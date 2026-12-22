@@ -19,6 +19,14 @@
 #include "common/limits.h"
 #include "common/banned.h"
 
+/* memmem is a GNU extension (not declared on EL9 without _GNU_SOURCE) */
+static int contains(const uint8_t *hay, size_t n, const char *needle, size_t m) {
+    for(size_t i = 0; m <= n && i <= n - m; i++)
+        if(memcmp(hay + i, needle, m) == 0)
+            return 1;
+    return 0;
+}
+
 static void keypair(uint8_t priv[32], uint8_t pub[32]) {
     EVP_PKEY *k = EVP_PKEY_Q_keygen(NULL, NULL, "X25519");
     size_t a = 32, b = 32;
@@ -69,7 +77,7 @@ static void test_round_trip(void) {
     CHECK(gds_seal_ca_keys(&c, (const uint8_t (*)[32])pub, 2, &blob) == GDS_OK);
     CHECK(blob.len > 16 && memcmp(blob.data, "OGKX", 4) == 0);
     /* nothing of the plaintext in the clear */
-    CHECK(blob.data && !memmem(blob.data, blob.len, "key-rsa", 7));
+    CHECK(blob.data && !contains(blob.data, blob.len, "key-rsa", 7));
 
     for(int i = 0; i < 2; i++) /* either recipient opens it */
         check_opens(&blob, priv[i], c.created);
