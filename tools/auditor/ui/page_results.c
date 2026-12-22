@@ -215,6 +215,7 @@ void page_results_event(Aud *a, const ga_event *ev) {
     case GA_EV_RESUMED:
     case GA_EV_PROMPT:
     case GA_EV_PROMPT_ANSWERED:
+    case GA_EV_CALL:
         break;
     }
 }

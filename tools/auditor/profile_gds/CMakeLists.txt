@@ -23,6 +23,16 @@ target_link_libraries(gdsaudit_profile_gds PUBLIC gdsaudit_core)
 add_executable(gdsaudit ../cli/main.c ../cli/discover.c ../cli/prompts.c)
 target_include_directories(gdsaudit PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../cli")
 target_link_libraries(gdsaudit PRIVATE gdsaudit_profile_gds gdsaudit_profile_client)
+# One "call" event per OPC UA service call (cli/calltrace.c): wrap the
+# client service functions where the linker can
+include(CheckLinkerFlag)
+check_linker_flag(C "LINKER:--wrap=gdsaudit_probe" GDSAUDIT_LD_WRAP)
+if(GDSAUDIT_LD_WRAP)
+    target_sources(gdsaudit PRIVATE ../cli/calltrace.c)
+    foreach(svc read write call browse browseNext translateBrowsePathsToNodeIds)
+        target_link_options(gdsaudit PRIVATE "LINKER:--wrap=UA_Client_Service_${svc}")
+    endforeach()
+endif()
 # next to mock_gds and the self-test targets
 set_target_properties(gdsaudit PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/..")
 if(NOT GDSAUDIT_SELFTESTS) # tests and self-test targets: full Linux builds only

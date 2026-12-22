@@ -54,7 +54,7 @@ void ga_jsonl_sink(const ga_event *ev, void *user);
 
 /* Owns the strings an parsed event points into. */
 typedef struct {
-    char *s[8];
+    char *s[12];
 } ga_jsonl_strings;
 
 /* Parse one line (without its newline). Returns 1 and fills *ev for a

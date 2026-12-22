@@ -285,6 +285,47 @@ static void prompts(void) {
     CHECK(!strcmp(ga_answer_name((ga_answer)7), "invalid")); // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange): on purpose
 }
 
+/* Service calls: round trip, optional node and result, no result of their
+ * own; service and status are required. */
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): flat checks
+static void calls(void) {
+    const ga_event evs[] = {
+        {.kind = GA_EV_CALL, .n = 4, .service = "Call", .node = "i=12647", .ops = 1,
+         .status = "Good", .result = "BadUserAccessDenied", .ms = 3.6},
+        {.kind = GA_EV_CALL, .service = "BrowseNext", .ops = 2, .status = "BadTimeout"},
+    };
+    const char *want[] = {
+        "{\"v\":1,\"ev\":\"call\",\"n\":4,\"service\":\"Call\",\"node\":\"i=12647\","
+        "\"ops\":1,\"status\":\"Good\",\"result\":\"BadUserAccessDenied\",\"ms\":4}",
+        "{\"v\":1,\"ev\":\"call\",\"n\":0,\"service\":\"BrowseNext\",\"ops\":2,"
+        "\"status\":\"BadTimeout\",\"ms\":0}",
+    };
+    for(size_t i = 0; i < 2; i++) {
+        char *line = to_line(&evs[i]);
+        CHECK(line && !strcmp(line, want[i]));
+        if(!line)
+            continue;
+        ga_event ev;
+        ga_jsonl_strings s;
+        CHECK(ga_jsonl_parse(line, strlen(line), &ev, &s) == 1);
+        CHECK(ev.kind == GA_EV_CALL && ev.n == evs[i].n && ev.ops == evs[i].ops);
+        CHECK(ev.service && !strcmp(ev.service, evs[i].service));
+        CHECK(ev.status && !strcmp(ev.status, evs[i].status));
+        CHECK(evs[i].node ? ev.node && !strcmp(ev.node, evs[i].node) : !ev.node);
+        CHECK(evs[i].result ? ev.result && !strcmp(ev.result, evs[i].result) : !ev.result);
+        ga_results r = {0};
+        CHECK(ga_results_apply(&r, &ev) && r.n == 0);
+        ga_results_free(&r);
+        ga_jsonl_strings_free(&s);
+        free(line);
+    }
+    const char *bad = "{\"v\":1,\"ev\":\"call\",\"n\":1,\"service\":\"Read\"}";
+    ga_event ev;
+    ga_jsonl_strings s;
+    CHECK(ga_jsonl_parse(bad, strlen(bad), &ev, &s) == -1); /* no status */
+    ga_jsonl_strings_free(&s);
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): flat checks
 static void units(void) {
     const char *u = ga_conformance_unit("SRV-TL-02");
@@ -363,6 +404,7 @@ int main(void) {
     roundtrip();
     refusals();
     prompts();
+    calls();
     units();
     json_check();
     if(failures) {

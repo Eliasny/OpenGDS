@@ -73,6 +73,16 @@ static void emit(const ga_event *ev) {
         sinks[i].fn(ev, sinks[i].user);
 }
 
+/* The test in progress (1-based), 0 between tests */
+static size_t currentTest;
+
+void ga_call_event(const char *service, const char *node, size_t ops, const char *status,
+                   const char *result, double ms) {
+    ga_event ev = {.kind = GA_EV_CALL, .n = currentTest, .service = service, .node = node,
+                   .ops = ops, .status = status, .result = result, .ms = ms};
+    emit(&ev);
+}
+
 static ga_prompt_fn promptFn;
 static void *promptUser;
 static size_t promptSeq;
@@ -272,6 +282,7 @@ static ga_verdict run_one(const ga_test *t, size_t k, void *profile, const ga_ru
                       .title = t->title, .needsWrite = t->needsWrite,
                       .needsOperator = t->needsOperator};
     emit(&start);
+    currentTest = k;
     double t0 = now_ms();
     if(ga_abort_requested())
         ga_not_tested(&ctx, "run aborted");
@@ -284,6 +295,7 @@ static ga_verdict run_one(const ga_test *t, size_t k, void *profile, const ga_ru
     if(!ctx.decided)
         ga_fail(&ctx, "test ended without a verdict (harness bug)");
     double ms = now_ms() - t0;
+    currentTest = 0;
     const char *directive = "";
     if(ctx.verdict == GA_NOT_SUPPORTED || ctx.verdict == GA_NOT_TESTED)
         directive = " # SKIP";

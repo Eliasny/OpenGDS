@@ -92,7 +92,8 @@ static void put_key_str(FILE *f, const char *key, const char *val) {
 /* By ga_event_kind */
 static const char *const kinds[] = {"run_started", "test_started", "note",
                                     "verdict",     "run_finished", "paused",
-                                    "resumed",     "prompt",       "prompt_answered"};
+                                    "resumed",     "prompt",       "prompt_answered",
+                                    "call"};
 
 bool ga_jsonl_write(FILE *f, const ga_event *ev) {
     if((size_t)ev->kind >= sizeof(kinds) / sizeof(kinds[0]))
@@ -142,6 +143,17 @@ bool ga_jsonl_write(FILE *f, const ga_event *ev) {
         fprintf(f, ",\"n\":%zu,\"seq\":%zu,\"answer\":\"%s\"", ev->n, ev->seq,
                 ga_answer_name(ev->answer));
         put_key_str(f, "text", ev->text);
+        break;
+    case GA_EV_CALL:
+        fprintf(f, ",\"n\":%zu", ev->n);
+        put_key_str(f, "service", ev->service);
+        if(ev->node)
+            put_key_str(f, "node", ev->node);
+        fprintf(f, ",\"ops\":%zu", ev->ops);
+        put_key_str(f, "status", ev->status);
+        if(ev->result)
+            put_key_str(f, "result", ev->result);
+        fprintf(f, ",\"ms\":%.0f", ev->ms >= 0 ? ev->ms : 0.0);
         break;
     }
     fputs("}\n", f);
@@ -384,7 +396,20 @@ void ga_jsonl_strings_free(ga_jsonl_strings *strs) {
 }
 
 /* Keys with string values, by slot in ga_jsonl_strings */
-enum { S_EV, S_PROFILE, S_TARGET, S_ID, S_CLAUSE, S_TITLE, S_TEXT, S_TIME };
+enum {
+    S_EV,
+    S_PROFILE,
+    S_TARGET,
+    S_ID,
+    S_CLAUSE,
+    S_TITLE,
+    S_TEXT,
+    S_TIME,
+    S_SERVICE,
+    S_NODE,
+    S_STATUS,
+    S_RESULT
+};
 
 static int string_slot(const char *key) {
     static const struct {
@@ -393,7 +418,8 @@ static int string_slot(const char *key) {
     } keys[] = {{"ev", S_EV},         {"profile", S_PROFILE}, {"target", S_TARGET},
                 {"id", S_ID},         {"clause", S_CLAUSE},   {"title", S_TITLE},
                 {"text", S_TEXT},     {"evidence", S_TEXT},   {"time", S_TIME},
-                {"verdict", -2},      {"answer", -3}};
+                {"service", S_SERVICE}, {"node", S_NODE}, {"status", S_STATUS},
+                {"result", S_RESULT}, {"verdict", -2},      {"answer", -3}};
     for(size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
         if(strcmp(key, keys[i].key) == 0)
             return keys[i].slot;
@@ -416,6 +442,8 @@ static bool scalar_member(const char *key, double d, bool isBool, bool b, ga_eve
         return !isBool && to_size(d, &ev->n);
     else if(!strcmp(key, "seq"))
         return !isBool && to_size(d, &ev->seq);
+    else if(!strcmp(key, "ops"))
+        return !isBool && to_size(d, &ev->ops);
     else if(!strcmp(key, "planned"))
         return !isBool && to_size(d, &ev->planned);
     else if(!strcmp(key, "ms"))
@@ -498,6 +526,12 @@ static int finish(ga_event *ev, const ga_jsonl_strings *strs, double schema, boo
     ev->title = strs->s[S_TITLE];
     ev->text = strs->s[S_TEXT];
     ev->time = strs->s[S_TIME];
+    ev->service = strs->s[S_SERVICE];
+    ev->node = strs->s[S_NODE];
+    ev->status = strs->s[S_STATUS];
+    ev->result = strs->s[S_RESULT];
+    if(ev->kind == GA_EV_CALL && (!ev->service || !ev->status))
+        return -1;
     bool numbered = ev->kind == GA_EV_TEST_STARTED || ev->kind == GA_EV_NOTE ||
                     ev->kind == GA_EV_VERDICT;
     if(numbered && ev->n == 0)
