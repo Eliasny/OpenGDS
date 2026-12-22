@@ -36,11 +36,11 @@ With `push = true` in `opengds.conf`, `opengdsd` keeps its push targets up to da
 A push target is a registered Server (or ClientAndServer) with an endpoint. Push targets live in the store, and an administrator manages them on the GDS host with `gdsctl`. There is no OPC UA method for it, so the GDS's OPC UA interface stays as Part 12 defines it.
 
 ```sh
-gdsctl push-targets add    --store /var/lib/opengds/gds.db --uri urn:example:press7
-gdsctl push-targets add    --store /var/lib/opengds/gds.db --uri urn:example:press8 \
+gdsctl push-targets add    --store /var/lib/opengds/opengds.db --uri urn:example:press7
+gdsctl push-targets add    --store /var/lib/opengds/opengds.db --uri urn:example:press8 \
                            --endpoint opc.tcp://press8.example:4840 --disabled
-gdsctl push-targets list   --store /var/lib/opengds/gds.db
-gdsctl push-targets remove --store /var/lib/opengds/gds.db --uri urn:example:press8
+gdsctl push-targets list   --store /var/lib/opengds/opengds.db
+gdsctl push-targets remove --store /var/lib/opengds/opengds.db --uri urn:example:press8
 ```
 
 Without `--endpoint`, the first `opc.tcp://` DiscoveryUrl of the record is used. A target goes away with its record (UnregisterApplication). `opengdsd` picks up changes at its next look, so it can keep running. These offline writes raise no OPC UA audit event.
