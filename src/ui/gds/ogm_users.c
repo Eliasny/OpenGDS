@@ -259,8 +259,10 @@ static void fill(OgmPage *p) {
         char n[16];
         (void)g_snprintf(n, sizeof(n), "%u", role_people(role));
         const char *t[RL_N] = {role->name, role_allows(role->name),
-                               role->idsStatus == UA_STATUSCODE_GOOD ? n : "Not readable"};
+                               role->idsStatus == UA_STATUSCODE_GOOD ? n : "Not listed"};
         OguiRow *r = ogui_row_new(role->name, t, RL_N);
+        if(role->idsStatus != UA_STATUSCODE_GOOD) /* the server keeps no list for it */
+            ogui_row_set_dimmed(r, 1u << RL_USERS);
         g_list_store_append(rst, r);
         g_object_unref(r);
     }
