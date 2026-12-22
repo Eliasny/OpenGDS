@@ -42,7 +42,7 @@ terminal). Skip leaves the test Not tested, fail fails it with the note.
 Without `--prompts`, every manual step is skipped. Prompts and answers are
 events (`prompt`, `prompt_answered`) and notes of the test. Every OPC UA
 service call the engine makes (Read, Write, Call, Browse, BrowseNext,
-TranslateBrowsePathsToNodeIds) is a `call` event with the first node, the
+TranslateBrowsePathsToNodeIds, HistoryRead) is a `call` event with the first node, the
 number of operations, the service result, the first operation result that is
 not Good and the time (`cli/calltrace.c`, linked with `ld --wrap`; builds
 whose linker has no `--wrap` emit none). Calls are not part of the results

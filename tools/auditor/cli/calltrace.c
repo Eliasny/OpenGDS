@@ -135,3 +135,18 @@ __wrap_UA_Client_Service_translateBrowsePathsToNodeIds(
            r.responseHeader.serviceResult, bad, t0);
     return r;
 }
+
+UA_HistoryReadResponse __real_UA_Client_Service_historyRead(UA_Client *client,
+                                                            const UA_HistoryReadRequest req);
+UA_HistoryReadResponse __wrap_UA_Client_Service_historyRead(UA_Client *client,
+                                                            const UA_HistoryReadRequest req);
+UA_HistoryReadResponse __wrap_UA_Client_Service_historyRead(UA_Client *client,
+                                                            const UA_HistoryReadRequest req) {
+    double t0 = now_ms();
+    UA_HistoryReadResponse r = __real_UA_Client_Service_historyRead(client, req);
+    UA_StatusCode bad = UA_STATUSCODE_GOOD;
+    FIRST_BAD(r, results, r.results[i_].statusCode);
+    report("HistoryRead", req.nodesToReadSize ? &req.nodesToRead[0].nodeId : NULL,
+           req.nodesToReadSize, r.responseHeader.serviceResult, bad, t0);
+    return r;
+}
