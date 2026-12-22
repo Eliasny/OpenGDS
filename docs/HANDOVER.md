@@ -4,9 +4,9 @@ Written on 22 December 2026, when the work moved from Claude project threads to 
 
 ## Rules that still apply
 
-1. **GitHub Actions may not be run.** Elias, 22 Dec 2026: "Stop using actions". All workflows are disabled in the repository settings; the workflow files are kept. Never enable, start or re-run a workflow, and never wait on CI. Put `[skip ci]` in commit messages. Only Elias can lift this rule.
+1. **GitHub Actions may not be run.** Elias, 22 Dec 2026: "Stop using actions". All workflows are disabled in the repository settings, and the workflow files were moved to `.github/workflows-disabled/`, where GitHub does not run them. Never enable, start or re-run a workflow, and never wait on CI. Put `[skip ci]` in commit messages. Only Elias can lift this rule.
 2. **Test locally.** Before merging, run the full suite with **clang and gcc** on the rebased head (`ctest` in both build directories), and write the results in the PR description. With these results, the author merges their own PR by hand: squash merge, one PR per piece of work.
-3. **Elias merges or approves workflow changes.** Any change under `.github/workflows/` needs his explicit OK.
+3. **Workflow files.** Moving a file back to `.github/workflows/`, or any other workflow change, needs Elias's explicit OK.
 4. **Answer OPC UA questions from the specs.** Never ask Elias an OPC UA technical question: read the spec (OPC 10000-x, v1.05.x) and cite the clause. Where a drawing or plan disagrees with the spec, the spec wins. Ask Elias only product, business, legal or preference questions, and never write an assumption into code or docs in place of asking.
 5. **Wording.** Say "primary/standby", never "master/slave".
 6. **Code direction.** Code flows only from this repository into downstream products, never back: don't copy code from a commercial downstream project into OpenGDS (MPL 2.0). Keep the plugin API (`src/server/gds_plugin.h`, the store and CA ABIs) and `src/ui/gds/ogm.h` stable; they have downstream users.
