@@ -458,12 +458,12 @@ static void t_update_bad_key(ga_ctx *ctx, void *p) {
 
 /* The Method `name` of ServerConfiguration; Not supported if absent. */
 static bool optional_method(ga_ctx *ctx, srv_target *t, const char *name, UA_NodeId *m) {
-    UA_StatusCode r = st_admin(t);
-    if(r != UA_STATUSCODE_GOOD) {
-        ga_not_tested(ctx, "setup: admin session -> %s", UA_StatusCode_name(r));
+    if(!st_admin_or_not_tested(ctx, t))
         return false;
-    }
-    r = uac_find_child(t->client, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION), name, m);
+    UA_StatusCode r =
+        uac_find_child(t->client, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION), name, m);
+    if(!st_answered_or_not_tested(ctx, t->client, r, name))
+        return false;
     if(r != UA_STATUSCODE_GOOD) {
         UA_NodeId_clear(m);
         ga_not_supported(ctx, "ServerConfiguration has no %s (Optional, 12 §7.10.3)", name);
@@ -487,15 +487,23 @@ static void t_update_get_certs(ga_ctx *ctx, void *p) {
         return;
     gds_buf cur = {0};
     UA_StatusCode r = st_presented(t, &cur);
+    if(r != UA_STATUSCODE_GOOD) { /* nothing to compare the answer with */
+        UA_NodeId_clear(&m);
+        ga_not_tested(ctx, "setup: endpoint certificate -> %s", UA_StatusCode_name(r));
+        return;
+    }
     UA_NodeId g = dag();
     UA_Variant in;
     UA_Variant_setScalar(&in, &g, &UA_TYPES[UA_TYPES_NODEID]);
     size_t outN = 0;
     UA_Variant *out = NULL;
-    if(r == UA_STATUSCODE_GOOD)
-        r = UA_Client_call(t->client, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION), m, 1, &in,
-                           &outN, &out);
+    r = UA_Client_call(t->client, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION), m, 1, &in,
+                       &outN, &out);
     UA_NodeId_clear(&m);
+    if(!st_answered_or_not_tested(ctx, t->client, r, "GetCertificates(DefaultApplicationGroup)")) {
+        gds_buf_free(&cur);
+        return;
+    }
     bool shape = r == UA_STATUSCODE_GOOD && outN == 2 &&
                  UA_Variant_hasArrayType(&out[0], &UA_TYPES[UA_TYPES_NODEID]) &&
                  UA_Variant_hasArrayType(&out[1], &UA_TYPES[UA_TYPES_BYTESTRING]);

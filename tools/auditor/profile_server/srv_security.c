@@ -292,23 +292,58 @@ static const char *const diagChildren[] = {"StartTime", "EndTime", "Result",
                                            "AffectedTrustLists", "AffectedCertificateGroups",
                                            "Errors"};
 
+/* Browse and read each child of diag on c, a session without SecurityAdmin:
+ * the number of Reads that were not refused. A call without an answer ends
+ * it and counts the session in *lost. */
+static size_t diag_readable(ga_ctx *ctx, UA_Client *c, UA_NodeId diag, const char *who,
+                            size_t *lost) {
+    size_t readable = 0;
+    for(size_t i = 0; i < GDS_ARRAY_SIZE(diagChildren); i++) {
+        UA_NodeId v;
+        UA_StatusCode r = uac_find_child(c, diag, diagChildren[i], &v);
+        if(st_no_answer(c, r)) {
+            ga_note(ctx, "%s: %s -> %s", who, diagChildren[i], UA_StatusCode_name(r));
+            (*lost)++;
+            break;
+        }
+        if(r != UA_STATUSCODE_GOOD) {
+            ga_note(ctx, "%s: %s not browsable", who, diagChildren[i]);
+            continue;
+        }
+        UA_Variant val;
+        UA_Variant_init(&val);
+        r = UA_Client_readValueAttribute(c, v, &val);
+        UA_Variant_clear(&val);
+        UA_NodeId_clear(&v);
+        ga_note(ctx, "%s: Read %s -> %s", who, diagChildren[i], UA_StatusCode_name(r));
+        if(st_no_answer(c, r)) {
+            (*lost)++;
+            break;
+        }
+        /* another code (Bad_OutOfService before any transaction, 12
+         * §7.10.17) means the access check let the Read through */
+        if(r != UA_STATUSCODE_BADUSERACCESSDENIED && r != UA_STATUSCODE_BADNOTREADABLE)
+            readable++;
+    }
+    return readable;
+}
+
 /* SRV-SEC-06: TransactionDiagnostics hidden from user and anon */
 static void t_sec_diag(ga_ctx *ctx, void *p) {
     srv_target *t = p;
-    UA_StatusCode r = st_admin(t);
-    UA_NodeId diag = UA_NODEID_NULL;
-    if(r == UA_STATUSCODE_GOOD &&
-       uac_find_child(t->client, ns0(UA_NS0ID_SERVERCONFIGURATION), "TransactionDiagnostics",
-                      &diag) != UA_STATUSCODE_GOOD) {
+    if(!st_admin_or_not_tested(ctx, t))
+        return;
+    UA_NodeId diag;
+    UA_StatusCode r = uac_find_child(t->client, ns0(UA_NS0ID_SERVERCONFIGURATION),
+                                     "TransactionDiagnostics", &diag);
+    if(!st_answered_or_not_tested(ctx, t->client, r, "TransactionDiagnostics"))
+        return;
+    if(r != UA_STATUSCODE_GOOD) {
         ga_not_supported(ctx, "no TransactionDiagnostics Object");
         return;
     }
-    if(r != UA_STATUSCODE_GOOD) {
-        ga_not_tested(ctx, "setup: admin session -> %s", UA_StatusCode_name(r));
-        return;
-    }
     const st_role roles[2] = {ST_USER, ST_ANON};
-    size_t readable = 0, tried = 0;
+    size_t readable = 0, tried = 0, lost = 0;
     for(size_t k = 0; k < 2; k++) {
         if(roles[k] == ST_USER && !t->userName)
             continue;
@@ -320,23 +355,7 @@ static void t_sec_diag(ga_ctx *ctx, void *p) {
             continue;
         }
         tried++;
-        for(size_t i = 0; i < GDS_ARRAY_SIZE(diagChildren); i++) {
-            UA_NodeId v;
-            if(uac_find_child(c, diag, diagChildren[i], &v) != UA_STATUSCODE_GOOD) {
-                ga_note(ctx, "%s: %s not browsable", who, diagChildren[i]);
-                continue;
-            }
-            UA_Variant val;
-            UA_Variant_init(&val);
-            r = UA_Client_readValueAttribute(c, v, &val);
-            UA_Variant_clear(&val);
-            UA_NodeId_clear(&v);
-            ga_note(ctx, "%s: Read %s -> %s", who, diagChildren[i], UA_StatusCode_name(r));
-            /* another code (Bad_OutOfService before any transaction, 12
-             * §7.10.17) means the access check let the Read through */
-            if(r != UA_STATUSCODE_BADUSERACCESSDENIED && r != UA_STATUSCODE_BADNOTREADABLE)
-                readable++;
-        }
+        readable += diag_readable(ctx, c, diag, who, &lost);
         st_client_free(c);
     }
     UA_NodeId_clear(&diag);
@@ -346,6 +365,10 @@ static void t_sec_diag(ga_ctx *ctx, void *p) {
         ga_fail(ctx, "%zu TransactionDiagnostics Read(s) without SecurityAdmin not refused with "
                      "Bad_UserAccessDenied or Bad_NotReadable",
                 readable);
+    else if(lost)
+        ga_not_tested(ctx, "no answer on %zu user or anonymous session(s): lost, or the call "
+                           "timed out",
+                      lost);
     else
         ga_pass(ctx, "TransactionDiagnostics not readable without SecurityAdmin");
 }
@@ -354,7 +377,7 @@ static void t_sec_diag(ga_ctx *ctx, void *p) {
 static void t_sec_tl_read(ga_ctx *ctx, void *p) {
     srv_target *t = p;
     const st_role roles[2] = {ST_USER, ST_ANON};
-    size_t opened = 0, other = 0, tried = 0;
+    size_t opened = 0, other = 0, tried = 0, lost = 0;
     for(size_t k = 0; k < 2; k++) {
         if(roles[k] == ST_USER && !t->userName)
             continue;
@@ -370,10 +393,13 @@ static void t_sec_tl_read(ga_ctx *ctx, void *p) {
         UA_Variant in;
         UA_Variant_setScalar(&in, &masks, &UA_TYPES[UA_TYPES_UINT32]);
         r = open_probe(c, TLM(OPENWITHMASKS), &in);
+        bool answered = !st_no_answer(c, r);
         st_client_free(c);
         ga_note(ctx, "%s: OpenWithMasks(All) -> %s", who, UA_StatusCode_name(r));
         if(r == UA_STATUSCODE_GOOD)
             opened++;
+        else if(!answered)
+            lost++;
         else if(r != UA_STATUSCODE_BADUSERACCESSDENIED)
             other++;
     }
@@ -383,6 +409,10 @@ static void t_sec_tl_read(ga_ctx *ctx, void *p) {
         ga_fail(ctx, "a file handle was returned without SecurityAdmin");
     else if(other)
         ga_warn(ctx, "refused, but not with BadUserAccessDenied");
+    else if(lost)
+        ga_not_tested(ctx, "no answer on %zu user or anonymous session(s): lost, or the call "
+                           "timed out",
+                      lost);
     else
         ga_pass(ctx, "OpenWithMasks refused with BadUserAccessDenied");
 }
@@ -394,7 +424,7 @@ static void t_sec_policies(ga_ctx *ctx, void *p) {
     size_t n = 0;
     UA_StatusCode r = st_endpoints(t, &eps, &n);
     if(r != UA_STATUSCODE_GOOD) {
-        ga_fail(ctx, "GetEndpoints -> %s", UA_StatusCode_name(r));
+        ga_not_tested(ctx, "setup: GetEndpoints -> %s", UA_StatusCode_name(r));
         return;
     }
     const UA_String dep[2] = {UA_STRING_STATIC(SP "Basic128Rsa15"), UA_STRING_STATIC(SP "Basic256")};

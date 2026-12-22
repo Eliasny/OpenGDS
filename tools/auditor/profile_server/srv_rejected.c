@@ -19,19 +19,18 @@
 #define PEER_BADSIG_URI "urn:opengds:auditor:peer-badsig"
 #define DAG UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP
 
-/* GetRejectedList on obj (ServerConfiguration or a CertificateGroup) as
- * admin: the Certificates output, deep-copied. */
-static UA_StatusCode rejected_list(srv_target *t, UA_UInt32 obj, UA_UInt32 method,
+/* GetRejectedList on obj (ServerConfiguration or a CertificateGroup) on c,
+ * the open admin session: the Certificates output, deep-copied. The status
+ * is that of this call alone; the tests open the session before
+ * (st_admin_or_not_tested). */
+static UA_StatusCode rejected_list(UA_Client *c, UA_UInt32 obj, UA_UInt32 method,
                                    UA_ByteString **out, size_t *n) {
     *out = NULL;
     *n = 0;
-    UA_StatusCode r = st_admin(t);
-    if(r != UA_STATUSCODE_GOOD)
-        return r;
     size_t outN = 0;
     UA_Variant *outV = NULL;
-    r = UA_Client_call(t->client, UA_NODEID_NUMERIC(0, obj), UA_NODEID_NUMERIC(0, method), 0, NULL,
-                       &outN, &outV);
+    UA_StatusCode r = UA_Client_call(c, UA_NODEID_NUMERIC(0, obj), UA_NODEID_NUMERIC(0, method), 0,
+                                     NULL, &outN, &outV);
     if(r == UA_STATUSCODE_GOOD) {
         if(outN < 1 || UA_Variant_isScalar(&outV[0]) ||
            (outV[0].type != &UA_TYPES[UA_TYPES_BYTESTRING] && outV[0].arrayLength > 0))
@@ -87,7 +86,8 @@ static gds_status make_peer(const char *cn, const char *uri, bool broken, gds_bu
 }
 
 /* Connect as a fresh self-signed peer, which the target must refuse; then
- * read the rejected list. *refused: the connection was refused. */
+ * read the rejected list on the open admin session. *refused: the
+ * connection was refused. */
 static UA_StatusCode refused_then_list(srv_target *t, const char *cn, const char *uri,
                                        bool broken, bool *refused, gds_buf *cert,
                                        UA_ByteString **l, size_t *n, ga_ctx *ctx) {
@@ -104,8 +104,8 @@ static UA_StatusCode refused_then_list(srv_target *t, const char *cn, const char
     *refused = r != UA_STATUSCODE_GOOD && st_cert_refusal(r);
     if(!*refused)
         return UA_STATUSCODE_GOOD;
-    r = rejected_list(t, UA_NS0ID_SERVERCONFIGURATION, UA_NS0ID_SERVERCONFIGURATION_GETREJECTEDLIST,
-                      l, n);
+    r = rejected_list(t->client, UA_NS0ID_SERVERCONFIGURATION,
+                      UA_NS0ID_SERVERCONFIGURATION_GETREJECTEDLIST, l, n);
     ga_note(ctx, "GetRejectedList -> %s, %zu entries", UA_StatusCode_name(r), *n);
     return r;
 }
@@ -114,6 +114,8 @@ static UA_StatusCode refused_then_list(srv_target *t, const char *cn, const char
  * recommended to be added. */
 static void t_rej_untrusted(ga_ctx *ctx, void *p) {
     srv_target *t = p;
+    if(!st_admin_or_not_tested(ctx, t))
+        return;
     gds_buf cert = {0};
     UA_ByteString *l = NULL;
     size_t n = 0;
@@ -138,6 +140,8 @@ static void t_rej_untrusted(ga_ctx *ctx, void *p) {
  * validation error are added; a broken signature is one (4 §6.1.3). */
 static void t_rej_invalid(ga_ctx *ctx, void *p) {
     srv_target *t = p;
+    if(!st_admin_or_not_tested(ctx, t))
+        return;
     gds_buf cert = {0};
     UA_ByteString *l = NULL;
     size_t n = 0;
@@ -174,10 +178,14 @@ static size_t first_undecodable(const UA_ByteString *l, size_t n) {
 /* SRV-REJ-03 (12 §7.10.12): Certificates is the DER form of each. */
 static void t_rej_decode(ga_ctx *ctx, void *p) {
     srv_target *t = p;
+    if(!st_admin_or_not_tested(ctx, t))
+        return;
     UA_ByteString *l = NULL;
     size_t n = 0;
-    UA_StatusCode r = rejected_list(t, UA_NS0ID_SERVERCONFIGURATION,
+    UA_StatusCode r = rejected_list(t->client, UA_NS0ID_SERVERCONFIGURATION,
                                     UA_NS0ID_SERVERCONFIGURATION_GETREJECTEDLIST, &l, &n);
+    if(!st_answered_or_not_tested(ctx, t->client, r, "GetRejectedList"))
+        return;
     size_t bad = r == UA_STATUSCODE_GOOD ? first_undecodable(l, n) : n;
     if(r != UA_STATUSCODE_GOOD && absent(r))
         ga_not_supported(ctx, "GetRejectedList -> %s", UA_StatusCode_name(r));
@@ -195,11 +203,15 @@ static void t_rej_decode(ga_ctx *ctx, void *p) {
  * DefaultApplicationGroup, if it has one. */
 static void t_rej_group(ga_ctx *ctx, void *p) {
     srv_target *t = p;
+    if(!st_admin_or_not_tested(ctx, t))
+        return;
     UA_ByteString *l = NULL;
     size_t n = 0;
     UA_StatusCode r = rejected_list(
-        t, DAG, UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_GETREJECTEDLIST,
-        &l, &n);
+        t->client, DAG,
+        UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_GETREJECTEDLIST, &l, &n);
+    if(!st_answered_or_not_tested(ctx, t->client, r, "DefaultApplicationGroup GetRejectedList"))
+        return;
     size_t bad = r == UA_STATUSCODE_GOOD ? first_undecodable(l, n) : n;
     if(r != UA_STATUSCODE_GOOD && absent(r))
         ga_not_supported(ctx, "DefaultApplicationGroup GetRejectedList -> %s",

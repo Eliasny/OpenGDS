@@ -27,7 +27,7 @@ verdict:
 | Fail | Behaviour contradicts the cited clause; evidence is attached | Run Failed, exit 1 |
 | Warn | Allowed by the spec but risky or ambiguous | Never fails a run |
 | Not supported | An Optional feature the target does not advertise | |
-| Not tested | A needed step did not happen (no `--allow-changes`, no hook, no operator) | Run Incomplete, exit 3 |
+| Not tested | A needed step did not happen (no `--allow-changes`, no hook, no operator, no session with the target) | Run Incomplete, exit 3 |
 
 The test catalogues in [README.md](README.md), [server-profile.md](server-profile.md)
 and [client-profile.md](client-profile.md) give, for each test, the check,
@@ -240,7 +240,9 @@ gives the same verdicts, with these differences:
 
 | Symptom | Likely cause and fix |
 | --- | --- |
-| Every test Not tested with `setup: admin session -> BadSecurityChecksFailed` | The target does not trust `<work>/admin/own/cert.der`, or does not map it to SecurityAdmin |
+| Most tests Not tested with `setup: admin session -> BadSecurityChecksFailed` | The target does not trust `<work>/admin/own/cert.der` |
+| SRV-REJ-03, SRV-TL-03 and others fail with `BadUserAccessDenied` | The target trusts `<work>/admin/own/cert.der` but does not map it to SecurityAdmin |
+| Tests Not tested with `(no answer: the Auditor's own session was lost or the call timed out)` | The target closed the connection or the session, or did not answer in time. Look in its log for a crash or a restart, then repeat the run |
 | Every session fails with Bad_CertificateChainIncomplete | The target's certificate is CA-issued: add `--target-trust` and `--target-crl` |
 | `BadCertificateUntrusted` on the plain identity | Trust `<work>/own/cert.der` on the target |
 | Tests needing `user` are Not tested | Give `--user` and `--user-password-file` |

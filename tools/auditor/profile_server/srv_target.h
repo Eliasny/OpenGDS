@@ -97,6 +97,21 @@ GDS_MUST_CHECK UA_StatusCode st_open(const srv_target *t, st_role role, const ch
                                      UA_MessageSecurityMode mode, UA_Client **out);
 /* Connect as SecurityAdmin over SignAndEncrypt, or reuse the open session. */
 GDS_MUST_CHECK UA_StatusCode st_admin(srv_target *t);
+/* st_admin as the first step of a test. When the session does not open, the
+ * test is decided Not tested ("setup: admin session -> <status>") and false
+ * is returned: a session the Auditor could not open says nothing about the
+ * target. */
+GDS_MUST_CHECK bool st_admin_or_not_tested(ga_ctx *ctx, srv_target *t);
+/* After that gate: is r, the status of the last call on c, the target's
+ * answer, or did the Auditor get none because its connection or session is
+ * gone or no response came in time? A Bad code the target sent and a response
+ * the client cannot decode are answers. */
+GDS_MUST_CHECK bool st_no_answer(UA_Client *c, UA_StatusCode r);
+/* The same as a second gate, after the call `what` that gave r: without an
+ * answer the test is decided Not tested ("<what> -> <status> (no answer:
+ * ...)") and false is returned. */
+GDS_MUST_CHECK bool st_answered_or_not_tested(ga_ctx *ctx, UA_Client *c, UA_StatusCode r,
+                                              const char *what);
 /* A second admin session on its own connection (fresh read-back). */
 GDS_MUST_CHECK UA_StatusCode st_admin_fresh(const srv_target *t, bool withPinned, UA_Client **out);
 void st_close(srv_target *t);

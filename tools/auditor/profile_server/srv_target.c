@@ -117,6 +117,49 @@ UA_StatusCode st_admin(srv_target *t) {
     return r;
 }
 
+bool st_admin_or_not_tested(ga_ctx *ctx, srv_target *t) {
+    UA_StatusCode r = st_admin(t);
+    if(r != UA_STATUSCODE_GOOD)
+        ga_not_tested(ctx, "setup: admin session -> %s", UA_StatusCode_name(r));
+    return r == UA_STATUSCODE_GOOD;
+}
+
+/* st_admin answers from the client's cached state, so a session can pass the
+ * gate above and be gone at the next call. These are the statuses that
+ * open62541's client then gives by itself; UA_Client_call returns them
+ * through the same value as a Method's result. */
+bool st_no_answer(UA_Client *c, UA_StatusCode r) {
+    UA_SessionState ss = UA_SESSIONSTATE_CLOSED;
+    UA_StatusCode conn = UA_STATUSCODE_GOOD;
+    if(c)
+        UA_Client_getState(c, NULL, &ss, &conn);
+    switch(r) {
+    case UA_STATUSCODE_GOOD:
+        return false;
+    case UA_STATUSCODE_BADCONNECTIONCLOSED:    /* the request could not be sent */
+    case UA_STATUSCODE_BADSECURECHANNELCLOSED: /* closed while the request waited */
+    case UA_STATUSCODE_BADTIMEOUT:             /* no response in time */
+        return true;
+    case UA_STATUSCODE_BADSESSIONIDINVALID:
+    case UA_STATUSCODE_BADSESSIONCLOSED:
+        /* The target had ended the session, for example after its timeout (4
+         * §5.7.2), and the client has dropped it. As a Method's result (12
+         * §7.10.9) the code leaves the session activated. */
+        return ss != UA_SESSIONSTATE_ACTIVATED;
+    default: /* why there is no connection: an ERR message, a failed reconnect */
+        return r == conn;
+    }
+}
+
+bool st_answered_or_not_tested(ga_ctx *ctx, UA_Client *c, UA_StatusCode r, const char *what) {
+    if(!st_no_answer(c, r))
+        return true;
+    ga_not_tested(ctx, "%s -> %s (no answer: the Auditor's own session was lost or the call "
+                       "timed out)",
+                  what, UA_StatusCode_name(r));
+    return false;
+}
+
 UA_StatusCode st_admin_fresh(const srv_target *t, bool withPinned, UA_Client **out) {
     *out = st_new_client(t, ST_ADMIN, withPinned, NULL, UA_MESSAGESECURITYMODE_SIGNANDENCRYPT);
     if(!*out)

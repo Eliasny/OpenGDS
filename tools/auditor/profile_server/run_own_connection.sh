@@ -1,0 +1,111 @@
+#!/bin/sh
+# Read-only runs of the server profile in which the Auditor's own admin
+# connection fails. That says nothing about the target: the tests are Not
+# tested, none is a Fail, and the exit code is 3.
+#   refused  the target does not trust the admin identity
+# The other runs lose the open admin session (push_test_server --lose-admin):
+#   killed   the target's process dies
+#   closed   the target ends the session
+#   hanging  the target answers no more (about 100 s: each test waits for its
+#            own timeout)
+# Usage: run_own_connection.sh <bindir> <workdir> <expected-dir> <port>
+# SPDX-License-Identifier: MPL-2.0
+set -u
+B=$(cd "$1" && pwd)
+rm -rf "$2"
+mkdir -p "$2"
+chmod 700 "$2"
+W=$(cd "$2" && pwd)
+E=$(cd "$3" && pwd)
+PORT=$4
+RC=0
+SRV=""
+# KILL: a process stopped by --lose-admin hang does not end on TERM
+trap '[ -n "$SRV" ] && kill -KILL "$SRV" 2>/dev/null; true' EXIT INT TERM
+
+"$B/gdsaudit" server --work "$W/aud" --init-only > /dev/null || exit 2
+# two names: push_test_server stores each --trust file under its own
+cp "$W/aud/own/cert.der" "$W/auditor-plain.der"
+cp "$W/aud/admin/own/cert.der" "$W/auditor-admin.der"
+
+# start <name> [options]: a fresh push_test_server on the next port that
+# trusts the Auditor's plain identity
+start() {
+    name=$1
+    shift
+    PORT=$((PORT + 1))
+    "$B/push_test_server" --port "$PORT" --pki "$W/pki-$name" \
+        --trust "$W/auditor-plain.der" "$@" > "$W/server-$name.log" 2>&1 &
+    SRV=$!
+    i=0
+    until grep -q "Creating listen socket" "$W/server-$name.log" 2>/dev/null; do
+        i=$((i + 1))
+        if [ $i -gt 100 ]; then
+            echo "push_test_server did not start:"
+            cat "$W/server-$name.log"
+            exit 2
+        fi
+        sleep 0.1
+    done
+}
+# start_losing <name> <how>: it trusts the admin identity as well and loses
+# its session when SRV-SEC-06 closes the anonymous one
+start_losing() {
+    start "$1" --trust "$W/auditor-admin.der" --admin-cert "$W/auditor-admin.der" \
+        --lose-admin "$2"
+}
+stop() {
+    kill -KILL "$SRV" 2>/dev/null
+    wait "$SRV" 2>/dev/null
+    SRV=""
+}
+failed() { # failed <name> <message>
+    echo "FAILED: $1: $2"
+    cat "$W/$1.tap"
+    RC=1
+}
+# audit <name> <exit code> [options]: a read-only run, TAP into <name>.tap
+audit() {
+    name=$1
+    want=$2
+    shift 2
+    "$B/gdsaudit" server --url "opc.tcp://127.0.0.1:$PORT" --tofu --work "$W/aud" "$@" \
+        > "$W/$name.tap" 2>&1
+    got=$?
+    [ $got -eq "$want" ] || failed "$name" "exit code $got, want $want"
+}
+# not_tested <name> <test> <evidence>: that test is Not tested, for this reason
+not_tested() {
+    grep -A1 " - $2 " "$W/$1.tap" | grep -q "verdict: not_tested ([0-9]* ms) $3" ||
+        failed "$1" "$2 should be not_tested with \"$3\""
+}
+
+echo "=== refused: the target does not trust the admin identity"
+start refused
+audit refused 3
+audit refused-pins 0 --expect "$E/own_connection_refused.csv"
+stop
+not_tested refused SRV-REJ-03 "setup: admin session -> Bad"
+not_tested refused SRV-REJ-04 "setup: admin session -> Bad"
+
+echo "=== killed: the connection breaks"
+start_losing killed kill
+audit killed 3 --only SRV-SEC-06,SRV-REJ-03
+stop
+not_tested killed SRV-REJ-03 "GetRejectedList -> Bad[A-Za-z]*Closed (no answer"
+
+echo "=== closed: the target ends the session"
+start_losing closed close
+audit closed 3 --only SRV-SEC-06,SRV-REJ-03
+stop
+not_tested closed SRV-REJ-03 "GetRejectedList -> BadSession[A-Za-z]* (no answer"
+
+echo "=== hanging: the target answers no more"
+start_losing hanging hang
+audit hanging 0 --expect "$E/own_connection_lost.csv"
+stop
+# still on the first session: each test made its own call and got no answer
+not_tested hanging SRV-REJ-04 "DefaultApplicationGroup GetRejectedList -> BadTimeout (no answer"
+
+[ $RC -eq 0 ] && echo "own connection refused or lost: Not tested, no verdict about the target"
+exit $RC
