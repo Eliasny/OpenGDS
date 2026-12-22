@@ -22,7 +22,7 @@ target_link_libraries(gdsaudit_profile_gds PUBLIC gdsaudit_core)
 
 add_executable(gdsaudit ../cli/main.c ../cli/discover.c ../cli/prompts.c)
 target_include_directories(gdsaudit PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../cli")
-target_link_libraries(gdsaudit PRIVATE gdsaudit_profile_gds gdsaudit_profile_client)
+target_link_libraries(gdsaudit PRIVATE gdsaudit_profile_gds gdsaudit_profile_client gds_version)
 # One "call" event per OPC UA service call (cli/calltrace.c): wrap the
 # client service functions where the linker can
 include(CheckLinkerFlag)
@@ -39,6 +39,9 @@ set_target_properties(gdsaudit PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURR
 if(NOT GDSAUDIT_SELFTESTS) # tests and self-test targets: full Linux builds only
     return()
 endif()
+
+# gdsaudit --help, --version and a wrong option
+gds_test_help_version(gdsaudit)
 
 # The spec tests against the mock GDS. The expected verdicts are pinned in
 # expected/mock_gds.csv: a verdict that changes (also to Pass) fails CI.

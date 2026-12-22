@@ -12,7 +12,8 @@ endif()
 add_executable(gdsaudit-gui app.c win_main.c page_target.c page_tests.c page_results.c
                page_compare.c dlg_allow_changes.c dlg_prompt.c)
 target_include_directories(gdsaudit-gui PRIVATE "${CMAKE_SOURCE_DIR}/src")
-target_link_libraries(gdsaudit-gui PRIVATE gdsaudit_avm ogui_gtk PkgConfig::GDSAUDIT_GTK4 gds_hardening)
+target_link_libraries(gdsaudit-gui PRIVATE gdsaudit_avm ogui_gtk PkgConfig::GDSAUDIT_GTK4 gds_hardening
+                      gds_version)
 # next to gdsaudit, where the UI looks for its engine
 set_target_properties(gdsaudit-gui PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/..")
 if(WIN32)
@@ -31,4 +32,15 @@ if(XVFB_RUN AND NOT OPENGDS_SANITIZE MATCHES "thread")
                          ENVIRONMENT "XDG_CONFIG_HOME=${CMAKE_CURRENT_BINARY_DIR}/smoke-config;XDG_DATA_HOME=${CMAKE_CURRENT_BINARY_DIR}/smoke-data;GSETTINGS_BACKEND=memory;GTK_A11Y=none;NO_AT_BRIDGE=1;GSK_RENDERER=cairo;LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/lsan.supp:print_suppressions=0")
 else()
     message(STATUS "gdsaudit-gui: xvfb-run not found, gui_smoke test skipped")
+endif()
+
+# The program's command line, without a display (tests/help_version.cmake):
+# not on Windows, where there always is one.
+if(NOT WIN32 AND NOT OPENGDS_SANITIZE MATCHES "thread")
+    gds_test_help_version(gdsaudit-gui -DGTK=ON
+        "-DOPTIONS=--plan=PLAN.toml,--smoke,--screenshot=DIR,--run=RUNDIR,--compare=OLDER NEWER,--select=TEST-ID,--version"
+        "-DWITH=--plan=p.toml,--smoke,--screenshot,d,--run=r,--compare,a,b,--compare=a,b,--select,t"
+        -DREFUSED=--smoke=1)
+    set_tests_properties(help_version_gdsaudit-gui PROPERTIES
+                         ENVIRONMENT "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/lsan.supp:print_suppressions=0")
 endif()

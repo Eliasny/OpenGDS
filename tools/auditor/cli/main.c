@@ -18,6 +18,8 @@
  *                [--settle-timeout S] [--request-timeout S]
  *                [--restart-cmd CMD] [--setup-cmd CMD] [--allow-reset]
  *
+ *   gdsaudit --help | --version   the usage, or "gdsaudit <version>"
+ *
  * Every subcommand also takes, before any "--":
  *   --events FILE  the engine's event stream as JSON Lines (engine.h)
  *   --report DIR   DIR/report.html, junit.xml, report.json and report.tap at
@@ -65,8 +67,8 @@
 #define MAX_TESTS 160
 #define MAX_SERVER_TESTS 128
 
-static int usage(const char *argv0) {
-    fprintf(stderr,
+static void print_usage(FILE *stream, const char *argv0) {
+    fprintf(stream,
             "usage: %s gds --url URL --trust CA.der [--trust ...] [--crl CRL] [--user U\n"
             "       --password-file F] [--work DIR] [--allow-changes] [--only PREFIX[,PREFIX...]]\n"
             "       [--expect FILE.csv] [--poll-seconds N] [--list|--list-tsv]\n"
@@ -80,9 +82,14 @@ static int usage(const char *argv0) {
             "       %s client --help\n"
             "       %s discover --url URL [--network] [--certs DIR]\n"
             "       %s run PLAN.toml [options]   (docs/auditor/plan-files.md)\n"
+            "       %s --help | --version\n"
             "Every subcommand also takes --events FILE (JSON Lines), --report DIR and\n"
             "--prompts FILE (operator answers: \"<n> done|skip|fail [note]\" per line).\n",
-            argv0, argv0, argv0, argv0, argv0);
+            argv0, argv0, argv0, argv0, argv0, argv0);
+}
+
+static int usage(const char *argv0) {
+    print_usage(stderr, argv0);
     return 2;
 }
 
@@ -749,6 +756,14 @@ int main(int argc, char **argv) {
     static char **planArgs[2]; /* static: still reachable on early returns */
     if(argc < 2)
         return usage(argv[0]);
+    if(strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
+        print_usage(stdout, argv[0]);
+        return 0;
+    }
+    if(strcmp(argv[1], "--version") == 0) {
+        printf("gdsaudit %s\n", OPENGDS_VERSION); /* the project's, from CMake */
+        return 0;
+    }
     if(strcmp(argv[1], "run") == 0) {
         if(!plan_command_line(argc, argv, planArgs, &argc))
             return 2;

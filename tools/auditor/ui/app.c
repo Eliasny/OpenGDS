@@ -10,6 +10,10 @@
  *                              prompt.png into DIR and quit; the run and
  *                              comparison are real run folders, so the
  *                              pictures show what the engine reported
+ *   gdsaudit-gui --help | --version
+ *                              the options, or "gdsaudit-gui <version>";
+ *                              neither needs a display
+ * A value may also be written --name=VALUE.
  *
  * The engine is the gdsaudit binary next to this one ($GDSAUDIT_ENGINE
  * overrides it). The window is the frontends' shell (src/ui).
@@ -234,22 +238,82 @@ static void on_activate(GtkApplication *app, gpointer data) {
         g_timeout_add(700, shot_step, NULL);
 }
 
+/* ---- command line ---- */
+
+/* Is argv[*i] the option `name` with its value, written "--name VALUE" or
+ * "--name=VALUE" (as --help shows it)? If so, *value is the value. */
+static gboolean option_value(int argc, char **argv, int *i, const char *name, const char **value) {
+    const char *a = argv[*i];
+    size_t n = strlen(name);
+    if(strncmp(a, name, n) != 0)
+        return FALSE;
+    if(a[n] == '=')
+        *value = a + n + 1;
+    else if(a[n] == '\0' && *i + 1 < argc)
+        *value = argv[++*i];
+    else
+        return FALSE;
+    return TRUE;
+}
+
+/* --compare takes two values: the first may be in the same argument */
+static const char compareEq[] = "--compare=";
+
+/* The program's options, for GApplication's --help. main() takes them out
+ * of the command line before GApplication reads it, so GApplication itself
+ * finds only --version and what main() left: an option with a value too
+ * many or too few. */
+static const GOptionEntry options[] = {
+    {"plan", 0, 0, G_OPTION_ARG_FILENAME, NULL,
+     "Open this plan file, as PLAN.toml alone does", "PLAN.toml"},
+    {"smoke", 0, 0, G_OPTION_ARG_NONE, NULL, "Open every tab and dialog, check them, quit", NULL},
+    {"screenshot", 0, 0, G_OPTION_ARG_FILENAME, NULL,
+     "Write a picture of every tab and dialog, quit", "DIR"},
+    {"run", 0, 0, G_OPTION_ARG_FILENAME, NULL, "With --screenshot: the run folder to show", "RUNDIR"},
+    {"compare", 0, 0, G_OPTION_ARG_FILENAME, NULL,
+     "With --screenshot: the two run folders to compare", "OLDER NEWER"},
+    {"select", 0, 0, G_OPTION_ARG_STRING, NULL, "With --screenshot: the test to select", "TEST-ID"},
+    {"version", 0, 0, G_OPTION_ARG_NONE, NULL, "Print the program's name and version, exit", NULL},
+    G_OPTION_ENTRY_NULL,
+};
+
+/* Before the display is opened: 0 or more ends the program with that status. */
+static int on_local_options(GApplication *app, GVariantDict *found, gpointer data) {
+    (void)app;
+    (void)data;
+    if(g_variant_dict_contains(found, "version")) {
+        g_print("gdsaudit-gui %s\n", OPENGDS_VERSION); /* the project's, from CMake */
+        opt.result = 0; /* also beside --smoke or --screenshot */
+        return 0;
+    }
+    for(const GOptionEntry *e = options; e->long_name; e++)
+        if(g_variant_dict_contains(found, e->long_name)) {
+            g_printerr("gdsaudit-gui: --%s: wrong number of values (see --help)\n", e->long_name);
+            return 1;
+        }
+    return -1;
+}
+
 int main(int argc, char **argv) {
     int keep = 1;
     for(int i = 1; i < argc; i++) {
         const char *a = argv[i];
+        const char *v = NULL;
         if(!strcmp(a, "--smoke"))
             opt.smoke = TRUE;
-        else if(!strcmp(a, "--screenshot") && i + 1 < argc)
-            opt.shotDir = argv[++i];
-        else if(!strcmp(a, "--plan") && i + 1 < argc)
-            opt.plan = argv[++i];
-        else if(!strcmp(a, "--run") && i + 1 < argc)
-            opt.run = argv[++i];
-        else if(!strcmp(a, "--select") && i + 1 < argc)
-            opt.select = argv[++i];
+        else if(option_value(argc, argv, &i, "--screenshot", &v))
+            opt.shotDir = v;
+        else if(option_value(argc, argv, &i, "--plan", &v))
+            opt.plan = v;
+        else if(option_value(argc, argv, &i, "--run", &v))
+            opt.run = v;
+        else if(option_value(argc, argv, &i, "--select", &v))
+            opt.select = v;
         else if(!strcmp(a, "--compare") && i + 2 < argc) {
             opt.cmpA = argv[++i];
+            opt.cmpB = argv[++i];
+        } else if(!strncmp(a, compareEq, sizeof(compareEq) - 1) && i + 1 < argc) {
+            opt.cmpA = a + sizeof(compareEq) - 1;
             opt.cmpB = argv[++i];
         } else if(a[0] != '-' && !opt.plan)
             opt.plan = a;
@@ -258,6 +322,9 @@ int main(int argc, char **argv) {
     }
     argc = keep;
     GtkApplication *app = gtk_application_new("org.opengds.Auditor", G_APPLICATION_NON_UNIQUE);
+    g_application_add_main_option_entries(G_APPLICATION(app), options);
+    g_application_set_option_context_parameter_string(G_APPLICATION(app), "[PLAN.toml]");
+    g_signal_connect(app, "handle-local-options", G_CALLBACK(on_local_options), NULL);
     g_signal_connect(app, "startup", G_CALLBACK(on_startup), NULL);
     g_signal_connect(app, "activate", G_CALLBACK(on_activate), NULL);
     int rc = g_application_run(G_APPLICATION(app), argc, argv);

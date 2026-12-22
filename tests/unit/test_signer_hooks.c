@@ -214,6 +214,10 @@ static void test_refusals(void) {
     bad.nPaths = GDS_SIGNER_MAX_HOOK_PATHS + 1;
     bad.paths = EXTRA;
     CHECK_EQ_INT(wait_child(run_child(noStore, &bad, -1)), 2);
+    /* --help and --version are opengds-signer's own: not answered with hooks */
+    char *help[] = {"signer", "--help", NULL}, *version[] = {"signer", "--version", NULL};
+    CHECK_EQ_INT(wait_child(run_child(help, &h, -1)), 2);
+    CHECK_EQ_INT(wait_child(run_child(version, &h, -1)), 2);
 }
 
 /* A store the hook cannot open: the signer exits 1 before serving. */

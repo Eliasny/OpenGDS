@@ -13,6 +13,22 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 option(OPENGDS_WERROR "Treat warnings as errors" ON)
+
+# The version every program prints for --version: OPENGDS_VERSION, for the
+# targets that link gds_version. It is the version of project() above, also
+# when another project builds OpenGDS as a subproject.
+add_library(gds_version INTERFACE)
+target_compile_definitions(gds_version INTERFACE OPENGDS_VERSION="${PROJECT_VERSION}")
+# gds_test_help_version(<program target> [<-D option>...]): a test of the
+# program's --help, --version and wrong option (tests/help_version.cmake,
+# which explains the options).
+function(gds_test_help_version target)
+    add_test(NAME help_version_${target}
+             COMMAND "${CMAKE_COMMAND}" "-DPROGRAM=$<TARGET_FILE:${target}>" -DNAME=${target}
+                     -DVERSION=${PROJECT_VERSION} ${ARGN}
+                     -P "${PROJECT_SOURCE_DIR}/tests/help_version.cmake")
+endfunction()
+
 # An embedder (UASM) may build OpenGDS as a subproject with add_subdirectory:
 # it then gets the libraries and the signer, without OpenGDS's tests,
 # examples and Auditor unless it asks for them.

@@ -6,6 +6,7 @@
  *   gdsctl restore --archive <archive> --passphrase-file <file>
  *                  --store <store.db> --ca-dir <dir> [--journal <file> ...]
  *   gdsctl push-targets add|remove|list --store <store.db> ... (push_targets.c)
+ *   gdsctl --help | --version   the usage, or "gdsctl <version>"
  *
  * verify-audit exit status: 0 everything verifies, 1 findings (listed on
  * stdout), 2 usage or a store or journal that cannot be read. backup: 0
@@ -38,14 +39,19 @@ typedef struct {
     size_t nJournals;
 } options;
 
-static int usage(void) {
-    fprintf(stderr,
+static void print_usage(FILE *stream) {
+    fprintf(stream,
             "usage: gdsctl verify-audit --store <store.db> --journal <file> [--journal <file> ...]\n"
             "       gdsctl backup --store <store.db> --ca-dir <dir> --out <archive>\n"
             "                     --passphrase-file <file> [--kdf-cost <10..20>]\n"
             "       gdsctl restore --archive <archive> --passphrase-file <file>\n"
             "                      --store <store.db> --ca-dir <dir> [--journal <file> ...]\n"
-            "       gdsctl push-targets add|remove|list --store <store.db> ...\n");
+            "       gdsctl push-targets add|remove|list --store <store.db> ...\n"
+            "       gdsctl --help | --version\n");
+}
+
+static int usage(void) {
+    print_usage(stderr);
     return 2;
 }
 
@@ -192,6 +198,14 @@ static int restore(const options *o) {
 }
 
 int main(int argc, char **argv) {
+    if(argc >= 2 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)) {
+        print_usage(stdout);
+        return 0;
+    }
+    if(argc >= 2 && strcmp(argv[1], "--version") == 0) {
+        printf("gdsctl %s\n", OPENGDS_VERSION); /* the project's, from CMake */
+        return 0;
+    }
     if(argc >= 2 && strcmp(argv[1], "push-targets") == 0)
         return gdsctl_push_targets(argc, argv);
     options o;

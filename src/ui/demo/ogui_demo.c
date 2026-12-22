@@ -8,6 +8,8 @@
  *                                confirm.png, error.png, signin.png,
  *                                trust-server.png into DIR and exit
  *   ogui-demo --smoke            open every part once and exit 0
+ *   ogui-demo --help | --version the options, or "ogui-demo <version>";
+ *                                neither needs a display
  * SPDX-License-Identifier: MPL-2.0 */
 #include <gtk/gtk.h>
 
@@ -568,6 +570,38 @@ static void activate(GtkApplication *app, gpointer data) {
         g_timeout_add(d->smoke ? 400 : 900, step, d);
 }
 
+/* ---- command line ---- */
+
+/* --screenshot DIR, or the value in the same argument as --help shows it */
+static const char screenshotEq[] = "--screenshot=";
+
+/* The program's options, for GApplication's --help. main() takes them out
+ * of the command line before GApplication reads it, so GApplication itself
+ * finds only --version and what main() left: an option with a value too
+ * many or too few. */
+static const GOptionEntry options[] = {
+    {"screenshot", 0, 0, G_OPTION_ARG_FILENAME, NULL,
+     "Write a picture of every part into DIR, exit", "DIR"},
+    {"smoke", 0, 0, G_OPTION_ARG_NONE, NULL, "Open every part once, exit", NULL},
+    {"version", 0, 0, G_OPTION_ARG_NONE, NULL, "Print the program's name and version, exit", NULL},
+    G_OPTION_ENTRY_NULL,
+};
+
+/* Before the display is opened: 0 or more ends the program with that status. */
+static int on_local_options(GApplication *app, GVariantDict *found, gpointer data) {
+    (void)app, (void)data;
+    if(g_variant_dict_contains(found, "version")) {
+        g_print("ogui-demo %s\n", OPENGDS_VERSION); /* the project's, from CMake */
+        return 0;
+    }
+    for(const GOptionEntry *e = options; e->long_name; e++)
+        if(g_variant_dict_contains(found, e->long_name)) {
+            g_printerr("ogui-demo: --%s: wrong number of values (see --help)\n", e->long_name);
+            return 1;
+        }
+    return -1;
+}
+
 int main(int argc, char **argv) {
     demo d = {0};
     int keep = 1;
@@ -576,11 +610,15 @@ int main(int argc, char **argv) {
             d.smoke = TRUE;
         else if(strcmp(argv[i], "--screenshot") == 0 && i + 1 < argc)
             d.shotDir = argv[++i];
+        else if(strncmp(argv[i], screenshotEq, sizeof(screenshotEq) - 1) == 0)
+            d.shotDir = argv[i] + sizeof(screenshotEq) - 1;
         else
             argv[keep++] = argv[i];
     }
     argc = keep;
     d.app = gtk_application_new("org.opengds.ui.Demo", G_APPLICATION_NON_UNIQUE);
+    g_application_add_main_option_entries(G_APPLICATION(d.app), options);
+    g_signal_connect(d.app, "handle-local-options", G_CALLBACK(on_local_options), NULL);
     g_signal_connect(d.app, "activate", G_CALLBACK(activate), &d);
     int rc = g_application_run(G_APPLICATION(d.app), argc, argv);
     g_object_unref(d.app);
