@@ -13,6 +13,8 @@
 #      one signer serves successive opengdsd connections
 #   7. approval = manual: the request waits until `gdsadm approvals approve`
 #      answers its dialog as a RegistrationAuthorityAdmin
+#   8. gdsctl backup while opengdsd runs, gdsctl restore to new places:
+#      opengdsd goes on from there with the same CAs, token key and clients
 # Usage: run_pull_vs_opengdsd.sh <build-dir> <work-dir> <expected.csv>
 # SPDX-License-Identifier: MPL-2.0
 set -u
@@ -24,6 +26,7 @@ PORT=${OPENGDS_PORT:-4854}
 GDSD="$B/src/daemon/opengdsd"
 SIGNER="$B/src/signer/opengds-signer"
 GDSADM="$B/src/daemon/gdsadm"
+GDSCTL="$B/src/gdsctl/gdsctl"
 AUDIT="$B/tools/auditor/gdsaudit"
 PULL="$B/tools/auditor/pull_test_client"
 
@@ -159,7 +162,7 @@ if [ "$(id -u)" = 0 ] && command -v setpriv > /dev/null && command -v unshare > 
     mkdir -p "$W/data-listen" "$LDIR/store" "$LDIR/ca"
     chmod 0750 "$W/data-listen" "$LDIR"
     cp "$W/ca.pw" "$LDIR/ca.pw"
-    cp -p "$W/ca/"* "$LDIR/ca/" # the same CA, now owned by the signer's user
+    cp -pR "$W/ca/." "$LDIR/ca/" # the same CAs, now owned by the signer's user
     chown -R 65534:0 "$LDIR"
     chmod 0711 "$W" # opengdsd's work dir: the signer may only traverse it
     LCA="$LDIR/ca"
@@ -227,5 +230,34 @@ wait "$PC" || { cat "$W/pull-manual.log"; fail "pull after approval"; }
 expect "PULL WORKFLOW COMPLETE" "$W/pull-manual.log"
 "$GDSADM" approvals list --store "$W/data/opengds.db" > "$W/pending.txt"
 [ -s "$W/pending.txt" ] && { cat "$W/pending.txt"; fail "requests still wait after approval"; }
+
+echo "=============== 8. gdsctl backup and restore ==============="
+printf 'pull-tracer-backup-passphrase\n' > "$W/backup.pw"
+chmod 600 "$W/backup.pw"
+"$GDSCTL" backup --store "$W/data/opengds.db" --ca-dir "$W/ca" --out "$W/pull.ogdsbak" \
+    --passphrase-file "$W/backup.pw" --kdf-cost 10 || fail "gdsctl backup of a running opengdsd"
 stop_gds
+R="$W/restored"
+mkdir -p "$R/data"
+"$GDSCTL" restore --archive "$W/pull.ogdsbak" --passphrase-file "$W/backup.pw" \
+    --store "$R/data/opengds.db" --ca-dir "$R/ca" || fail "gdsctl restore"
+diff -r "$W/ca" "$R/ca" || fail "the restored CA directory differs"
+sed -e "s#^data_dir = .*#data_dir = $R/data#" -e "s#^ca_dir = .*#ca_dir = $R/ca#" \
+    "$W/base.conf" > "$W/opengds.conf"
+start_gds "$W/gds-restored.log"
+# a client from before the backup, then a new one; both trust the original CA
+"$PULL" --gds "opc.tcp://127.0.0.1:$PORT" --pki "$W/pki-pull" --trust "$W/ca/ca.der" \
+    --crl "$W/ca/ca.crl" --user registrar --password-file "$W/registrar.pw" \
+    > "$W/pull-restored1.log" 2>&1 || { cat "$W/pull-restored1.log"; fail "pull after the restore"; }
+expect "already registered" "$W/pull-restored1.log"
+expect "updateRequired = false" "$W/pull-restored1.log"
+"$PULL" --gds "opc.tcp://127.0.0.1:$PORT" --pki "$W/pki-restored" --trust "$W/ca/ca.der" \
+    --crl "$W/ca/ca.crl" --user registrar --password-file "$W/registrar.pw" \
+    --app-uri "urn:opengds:pull-tracer:restored" > "$W/pull-restored2.log" 2>&1 \
+    || { cat "$W/pull-restored2.log"; fail "new client after the restore"; }
+expect "PULL WORKFLOW COMPLETE" "$W/pull-restored2.log"
+stop_gds
+for f in ca.der nistP256/ca.der nistP384/ca.der token/token.der; do
+    cmp "$W/ca/$f" "$R/ca/$f" || fail "opengdsd made a new $f after the restore"
+done
 echo "PULL TRACER PASSED"

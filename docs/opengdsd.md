@@ -52,7 +52,7 @@ The `opengds-signer: sandbox:` and `opengdsd: sandbox:` log lines (`Landlock ABI
 3. Write `opengds.conf`. Every key is listed in `src/daemon/config.h`, and `packaging/opengds.conf.example` is an example.
 
 On first start:
-- the signer creates the CA (RSA 3072, SHA-256, 10 years, decision G6) in `ca_dir`;
+- the signer creates its CAs in `ca_dir`: the RSA CA (RSA 3072, SHA-256, 10 years, decision G6), and one each for P-256 and P-384 in subdirectories (docs/ca.md);
 - `opengdsd` registers itself in its own store and gets its certificate through the normal request path, stored in `data_dir/own/`.
 
 The certificate is renewed when less than 30 days remain.
@@ -287,6 +287,62 @@ Each text line holds the UTC time, the severity, the EventType, the source and t
 `gdsadm watch` runs until SIGINT or SIGTERM, `--count` events or `--seconds` seconds, then exits 0; it exits 1 if it cannot connect or loses the connection.
 
 If ConditionRefresh fails, `gdsadm watch` says so on stderr and shows new events only.
+
+## Backup and restore
+
+`gdsctl backup` writes the store and the CA directory into one encrypted archive. `opengdsd` and the signer can keep running. As root on the GDS host:
+
+```sh
+gdsctl backup --store /var/lib/opengds/opengds.db --ca-dir /var/lib/opengds-signer/ca \
+    --out /root/opengds.ogdsbak --passphrase-file /root/backup-passphrase
+```
+
+The passphrase file holds the backup passphrase on one line. It is not the CA key passphrase. Nobody can open the archive without it.
+
+The archive holds the store and every file of the CA directory (docs/ca.md): the key, certificate and CRL of the RSA, P-256 and P-384 CAs, the AccessToken key and the issuance journal. The keys in it stay encrypted under the CA key passphrase.
+
+It does not hold:
+
+- **The CA key passphrase.** Keep it in a safe place, because the restored keys are useless without it. A copy of `/etc/opengds/ca-passphrase.cred` does not replace it: that file is encrypted with a key of its own host.
+- **`opengds.conf` and the users file.** Keep copies of them.
+- **`data_dir/own/`**, the GDS's own certificate and key. A restore does not need them: `opengdsd` gets a new certificate from the restored CA when it starts.
+
+### Restoring
+
+Stop `opengdsd` and the signer. `gdsctl restore` never replaces anything, so move the old state away first, all of it: SQLite would apply an old `opengds.db-wal` to the restored store, and `opengdsd` would go on using a certificate it finds in `own/`, even one from another CA. As root:
+
+```sh
+systemctl stop opengds.service opengds-signer.socket     # the signer ends with its connection
+mkdir -m 0700 /root/opengds-old
+mv /var/lib/opengds/* /var/lib/opengds-signer/ca /root/opengds-old/
+
+gdsctl restore --archive /root/opengds.ogdsbak --passphrase-file /root/backup-passphrase \
+    --store /var/lib/opengds/opengds.db --ca-dir /var/lib/opengds-signer/ca
+
+chown opengds:opengds /var/lib/opengds/opengds.db
+chmod 0640 /var/lib/opengds/opengds.db                   # the signer reads it through the group
+chown -R opengds-ca:opengds-ca /var/lib/opengds-signer/ca
+systemctl start opengds-signer.socket opengds.service
+```
+
+Restored files have mode 0600, directories 0700, and all belong to the user who ran `gdsctl`. The services cannot use them before the `chown`. On a host where the services never ran, make their directories before the restore:
+
+```sh
+install -d -m 0750 -o opengds -g opengds /var/lib/opengds
+install -d -m 0700 -o opengds-ca -g opengds-ca /var/lib/opengds-signer
+```
+
+Before it puts anything in place, `gdsctl restore` authenticates the archive and checks it as `gdsctl verify-audit` does. A certificate that is in no journal stops the restore; if other nodes signed for the same store, give their journals with `--journal FILE`. "signed, not committed" does not stop it: the signer had signed that certificate, but the store did not have it yet when the backup was made.
+
+| Exit code | `gdsctl backup` | `gdsctl restore` |
+|---|---|---|
+| 0 | archive written | restored |
+| 1 | | the check failed, nothing restored |
+| 2 | error, no archive | error, nothing restored |
+
+- Restore with the OpenGDS version that made the backup, and upgrade afterwards. A store with another schema version is refused with exit code 1.
+- A backup or restore that was cut off, by a power failure for example, can leave files: `opengds.ogdsbak.partial` and `opengds.ogdsbak.store` (an unencrypted copy of the store), or `opengds.db.restoring`, `ca.restoring` and a restored `opengds.db` without a CA directory. The next run stops with exit code 2 and names what is in the way. Delete it and run again.
+- What happened after the backup is not in it. Applications registered since then have to register again. Certificates issued since then stay valid, but the GDS does not know them. Certificates revoked since then have to be revoked again.
 
 ## Redundancy
 

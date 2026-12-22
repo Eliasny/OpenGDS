@@ -130,6 +130,8 @@ add_test(NAME unit_x509_users COMMAND test_x509_users "${CMAKE_CURRENT_BINARY_DI
 
 add_executable(test_backup test_backup.c)
 target_link_libraries(test_backup PRIVATE gds_backup)
+# the test removes a file after the backup has listed it, before it opens it
+target_link_options(test_backup PRIVATE "LINKER:--wrap=openat")
 add_test(NAME unit_backup
          COMMAND test_backup "${CMAKE_CURRENT_BINARY_DIR}/backup-run" "$<TARGET_FILE:gdsctl>")
 
