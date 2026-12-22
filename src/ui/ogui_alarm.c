@@ -163,7 +163,7 @@ int ogui_event_priority(const OguiEvent *e) {
 }
 
 char *ogui_event_time_text(const OguiEvent *e) {
-    if(!e->time)
+    if(e->time <= 0) /* none, or before 1970 (a server that left Time unset) */
         return g_strdup("");
     GDateTime *t = g_date_time_new_from_unix_utc_usec(e->time);
     if(!t)

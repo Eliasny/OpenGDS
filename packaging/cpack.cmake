@@ -29,6 +29,9 @@ endif()
 if(TARGET gdsaudit-gui)
     list(APPEND CPACK_COMPONENTS_ALL gdsaudit-gui)
 endif()
+if(TARGET opengds-manager)
+    list(APPEND CPACK_COMPONENTS_ALL opengds-manager)
+endif()
 set(CPACK_COMPONENT_OPENGDS_DISPLAY_NAME "OpenGDS server")
 set(CPACK_COMPONENT_OPENGDS_DESCRIPTION
     "opengdsd serves the OPC UA Global Discovery Server information model of\nOPC 10000-12: application directory, pull and push certificate management\nand trust lists. The CA key is held by a separate opengds-signer process.")
@@ -38,6 +41,9 @@ set(CPACK_COMPONENT_GDSAUDIT_DESCRIPTION
 set(CPACK_COMPONENT_GDSAUDIT-GUI_DISPLAY_NAME "OpenGDS Auditor desktop UI")
 set(CPACK_COMPONENT_GDSAUDIT-GUI_DESCRIPTION
     "gdsaudit-gui runs the OpenGDS Auditor from a GTK 4 window: targets,\nplans, live results, history and reports. Its results are a self-test,\nnot OPC Foundation certification.")
+set(CPACK_COMPONENT_OPENGDS-MANAGER_DISPLAY_NAME "OpenGDS Manager")
+set(CPACK_COMPONENT_OPENGDS-MANAGER_DESCRIPTION
+    "opengds-manager is the desktop program of OpenGDS: applications,\ncertificate requests, trust lists, users and roles, and the audit log of\none OpenGDS server, over OPC UA.")
 
 # --- Debian -----------------------------------------------------------------
 set(CPACK_DEB_COMPONENT_INSTALL ON)
@@ -60,6 +66,8 @@ set(CPACK_DEBIAN_GDSAUDIT-GUI_PACKAGE_SECTION "net")
 # dpkg-shlibdeps adds GTK 4; the engine is the gdsaudit package
 set(CPACK_DEBIAN_GDSAUDIT-GUI_PACKAGE_DEPENDS
     "gdsaudit (= ${PROJECT_VERSION}-${OPENGDS_PACKAGE_RELEASE})")
+set(CPACK_DEBIAN_OPENGDS-MANAGER_PACKAGE_NAME "opengds-manager")
+set(CPACK_DEBIAN_OPENGDS-MANAGER_PACKAGE_SECTION "net")
 
 # --- RPM --------------------------------------------------------------------
 set(CPACK_RPM_COMPONENT_INSTALL ON)
@@ -82,6 +90,9 @@ set(CPACK_RPM_GDSAUDIT-GUI_PACKAGE_NAME "gdsaudit-gui")
 set(CPACK_RPM_GDSAUDIT-GUI_PACKAGE_SUMMARY "Desktop UI of the OpenGDS Auditor")
 set(CPACK_RPM_GDSAUDIT-GUI_PACKAGE_GROUP "Applications/System")
 set(CPACK_RPM_GDSAUDIT-GUI_PACKAGE_REQUIRES "gdsaudit = ${PROJECT_VERSION}-${OPENGDS_PACKAGE_RELEASE}")
+set(CPACK_RPM_OPENGDS-MANAGER_PACKAGE_NAME "opengds-manager")
+set(CPACK_RPM_OPENGDS-MANAGER_PACKAGE_SUMMARY "Desktop program of OpenGDS")
+set(CPACK_RPM_OPENGDS-MANAGER_PACKAGE_GROUP "Applications/System")
 # Directories owned by the system (filesystem, systemd) are not ours to own.
 set(CPACK_RPM_EXCLUDE_FROM_AUTO_FILELIST_ADDITION
     /usr/lib/systemd /usr/lib/systemd/system /usr/lib/sysusers.d /usr/libexec

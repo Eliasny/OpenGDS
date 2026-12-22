@@ -64,6 +64,11 @@ state is plain text. The style sheet is `src/ui/ogui.css`, scoped to the
 `.ogui` class and loaded at APPLICATION priority. The light theme is used
 on every system, so that the frontends look the same on Linux and Windows.
 
+A table row can be dimmed as a whole or cell by cell
+(`ogui_row_set_dimmed`): a disabled user, a revocation list that is not
+needed. Event times are the event's Time field, DateTime or UtcTime; a
+time before 1970 (a server that left Time unset) shows as empty.
+
 Icons are from Lucide (ISC licence, `src/ui/icons/LICENSE.lucide`), each in
 a grey and a white version (`ogui-NAME.svg`, `ogui-NAME-light.svg`), built
 into the program as a GResource. `src/ui/icons/import.sh` imports a new one
@@ -188,3 +193,4 @@ reads a TrustList object with Open, Read and Close (OPC 10000-12 §7.8.2.2).
 | `integration_ui_session` | `OguiSession` against a real `opengdsd`: no trust, server certificate fetch, wrong password, sign-in, a waiting request as a DialogCondition with ConditionRefresh, a job, the DefaultApplicationGroup trust list, Respond2 approval (the pull client then finishes), disconnect, pinned certificate with and without its issuer |
 | `ui_smoke` | every part on a display (xvfb-run) |
 | `ui_screenshots` | the gallery pictures |
+| `integration_ui_manager` | the OpenGDS Manager against a real `opengdsd` (`docs/opengds-manager.md`) |

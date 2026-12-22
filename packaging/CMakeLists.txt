@@ -13,6 +13,7 @@ include(GNUInstallDirs)
 #   opengds   opengdsd, opengds-signer, gdsadm, systemd units, sysusers entries
 #   gdsaudit  the OpenGDS Auditor command-line tool
 #   gdsaudit-gui  the Auditor's desktop UI (only where GTK 4.12+ is found)
+#   opengds-manager  the OpenGDS desktop program (GTK 4.12+)
 set(OPENGDS_LIBEXECDIR "${CMAKE_INSTALL_LIBEXECDIR}/opengds")
 set(OPENGDS_UNITDIR "lib/systemd/system" CACHE STRING "systemd system unit directory (relative to the prefix)")
 set(OPENGDS_SYSUSERSDIR "lib/sysusers.d" CACHE STRING "sysusers.d directory (relative to the prefix)")
@@ -55,12 +56,24 @@ if(TARGET gdsaudit-gui)
             DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/gdsaudit-gui" COMPONENT gdsaudit-gui)
 endif()
 
+# The OpenGDS desktop program (docs/opengds-manager.md). It talks to any
+# OpenGDS over OPC UA, so it needs no other package.
+if(TARGET opengds-manager)
+    install(TARGETS opengds-manager RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}" COMPONENT opengds-manager)
+    install(FILES desktop/org.opengds.Manager.desktop
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/applications" COMPONENT opengds-manager)
+    install(FILES "${PROJECT_SOURCE_DIR}/docs/opengds-manager.md" "${PROJECT_SOURCE_DIR}/LICENSE"
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/opengds-manager" COMPONENT opengds-manager)
+endif()
+
 # The desktop entry and AppStream metadata must pass the validators that
 # software centres and Flathub run.
 find_program(DESKTOP_FILE_VALIDATE desktop-file-validate)
 if(DESKTOP_FILE_VALIDATE)
     add_test(NAME packaging_desktop_entry
              COMMAND "${DESKTOP_FILE_VALIDATE}" "${CMAKE_CURRENT_SOURCE_DIR}/desktop/org.opengds.Auditor.desktop")
+    add_test(NAME packaging_desktop_entry_manager
+             COMMAND "${DESKTOP_FILE_VALIDATE}" "${CMAKE_CURRENT_SOURCE_DIR}/desktop/org.opengds.Manager.desktop")
 endif()
 find_program(APPSTREAMCLI appstreamcli)
 if(APPSTREAMCLI)

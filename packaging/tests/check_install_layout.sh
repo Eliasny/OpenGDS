@@ -49,6 +49,11 @@ if [ -e "$BUILD/tools/auditor/gdsaudit-gui" ]; then
     # the UI runs the engine next to it
     want 755 /usr/bin/gdsaudit
 fi
+if [ -e "$BUILD/src/ui/opengds-manager" ]; then
+    want 755 /usr/bin/opengds-manager
+    want 644 /usr/share/applications/org.opengds.Manager.desktop
+    want 644 /usr/share/doc/opengds-manager/opengds-manager.md
+fi
 # Nothing outside /usr: configuration and state are created at run time.
 extra=$(cd "$ROOT" && find . -mindepth 1 -maxdepth 1 ! -name usr)
 if [ -n "$extra" ]; then

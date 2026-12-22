@@ -100,4 +100,26 @@ GDS_MUST_CHECK UA_StatusCode gdsc_get_trust_list(UA_Client *c, UA_UInt16 ns,
                                                  const UA_NodeId *appId, const UA_NodeId *group,
                                                  UA_TrustListDataType *out);
 
+/* QueryApplications (12 §6.5.10): one page of records with an identifier
+ * greater than startingRecordId (0: from the start), no filters. *next is
+ * the NextRecordId to continue with, 0 when there are no more.
+ * *apps: UA_Array_delete with UA_TYPES_APPLICATIONDESCRIPTION. */
+GDS_MUST_CHECK UA_StatusCode gdsc_query_applications(UA_Client *c, UA_UInt16 ns,
+                                                     UA_UInt32 startingRecordId,
+                                                     UA_UInt32 maxRecords,
+                                                     UA_ApplicationDescription **apps, size_t *n,
+                                                     UA_UInt32 *next);
+
+/* UpdateApplication (12 §6.5.6): rec->applicationId names the record. */
+GDS_MUST_CHECK UA_StatusCode gdsc_update_application(UA_Client *c, UA_UInt16 ns,
+                                                     const UA_ApplicationRecordDataType *rec);
+
+/* GetCertificates (12 v1.05.07 §7.9.8): the application's current
+ * certificates, one per CertificateType, of `group` (NULL: every group).
+ * *types and *certs have *n entries: UA_Array_delete them. */
+GDS_MUST_CHECK UA_StatusCode gdsc_get_certificates(UA_Client *c, UA_UInt16 ns,
+                                                   const UA_NodeId *appId, const UA_NodeId *group,
+                                                   UA_NodeId **types, UA_ByteString **certs,
+                                                   size_t *n);
+
 #endif

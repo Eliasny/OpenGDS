@@ -290,3 +290,87 @@ UA_StatusCode gdsc_get_trust_list(UA_Client *c, UA_UInt16 ns, const UA_NodeId *a
     UA_NodeId_clear(&tl);
     return r;
 }
+
+UA_StatusCode gdsc_query_applications(UA_Client *c, UA_UInt16 ns, UA_UInt32 startingRecordId,
+                                      UA_UInt32 maxRecords, UA_ApplicationDescription **apps,
+                                      size_t *n, UA_UInt32 *next) {
+    *apps = NULL;
+    *n = 0;
+    *next = 0;
+    UA_String none = UA_STRING_NULL;
+    UA_UInt32 anyType = 0;
+    UA_Variant in[7], *out = NULL;
+    size_t outN = 0;
+    UA_Variant_setScalar(&in[0], &startingRecordId, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_Variant_setScalar(&in[1], &maxRecords, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_Variant_setScalar(&in[2], &none, &UA_TYPES[UA_TYPES_STRING]);
+    UA_Variant_setScalar(&in[3], &none, &UA_TYPES[UA_TYPES_STRING]);
+    UA_Variant_setScalar(&in[4], &anyType, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_Variant_setScalar(&in[5], &none, &UA_TYPES[UA_TYPES_STRING]);
+    UA_Variant_setArray(&in[6], UA_EMPTY_ARRAY_SENTINEL, 0, &UA_TYPES[UA_TYPES_STRING]);
+    UA_StatusCode r =
+        dir_call(c, ns, UA_GDSID_DIRECTORY_QUERYAPPLICATIONS, 7, in, 3, &out, &outN);
+    if(r != UA_STATUSCODE_GOOD)
+        return r;
+    const void *p = NULL;
+    r = gds_arg_scalar(&out[1], &UA_TYPES[UA_TYPES_UINT32], &p);
+    if(r == UA_STATUSCODE_GOOD)
+        *next = *(const UA_UInt32 *)p;
+    size_t len = 0;
+    if(r == UA_STATUSCODE_GOOD)
+        r = gds_arg_array(&out[2], &UA_TYPES[UA_TYPES_APPLICATIONDESCRIPTION],
+                          GDS_MAX_QUERY_RECORDS, &p, &len);
+    if(r == UA_STATUSCODE_GOOD && len > 0)
+        r = UA_Array_copy(p, len, (void **)apps, &UA_TYPES[UA_TYPES_APPLICATIONDESCRIPTION]);
+    if(r == UA_STATUSCODE_GOOD)
+        *n = len;
+    out_free(out, outN);
+    return r;
+}
+
+UA_StatusCode gdsc_update_application(UA_Client *c, UA_UInt16 ns,
+                                      const UA_ApplicationRecordDataType *rec) {
+    UA_Variant in, *out = NULL;
+    size_t outN = 0;
+    UA_Variant_setScalar(&in, (void *)(uintptr_t)rec, record_type());
+    UA_StatusCode r = dir_call(c, ns, UA_GDSID_DIRECTORY_UPDATEAPPLICATION, 1, &in, 0, &out, &outN);
+    out_free(out, outN);
+    return r;
+}
+
+UA_StatusCode gdsc_get_certificates(UA_Client *c, UA_UInt16 ns, const UA_NodeId *appId,
+                                    const UA_NodeId *group, UA_NodeId **types,
+                                    UA_ByteString **certs, size_t *n) {
+    *types = NULL;
+    *certs = NULL;
+    *n = 0;
+    UA_NodeId anyGroup = UA_NODEID_NULL;
+    UA_Variant in[2], *out = NULL;
+    size_t outN = 0;
+    UA_Variant_setScalar(&in[0], (void *)(uintptr_t)appId, &UA_TYPES[UA_TYPES_NODEID]);
+    UA_Variant_setScalar(&in[1], (void *)(uintptr_t)(group ? group : &anyGroup),
+                         &UA_TYPES[UA_TYPES_NODEID]);
+    UA_StatusCode r = dir_call(c, ns, UA_GDSID_DIRECTORY_GETCERTIFICATES, 2, in, 2, &out, &outN);
+    if(r != UA_STATUSCODE_GOOD)
+        return r;
+    const void *tp = NULL, *cp = NULL;
+    size_t tn = 0, cn = 0;
+    r = gds_arg_array(&out[0], &UA_TYPES[UA_TYPES_NODEID], GDS_MAX_ARRAY_FIELD, &tp, &tn);
+    if(r == UA_STATUSCODE_GOOD)
+        r = gds_arg_array(&out[1], &UA_TYPES[UA_TYPES_BYTESTRING], GDS_MAX_ARRAY_FIELD, &cp, &cn);
+    if(r == UA_STATUSCODE_GOOD && tn != cn)
+        r = UA_STATUSCODE_BADUNEXPECTEDERROR;
+    if(r == UA_STATUSCODE_GOOD && tn > 0) {
+        r = UA_Array_copy(tp, tn, (void **)types, &UA_TYPES[UA_TYPES_NODEID]);
+        if(r == UA_STATUSCODE_GOOD)
+            r = UA_Array_copy(cp, cn, (void **)certs, &UA_TYPES[UA_TYPES_BYTESTRING]);
+        if(r != UA_STATUSCODE_GOOD) {
+            UA_Array_delete(*types, tn, &UA_TYPES[UA_TYPES_NODEID]);
+            *types = NULL;
+        }
+    }
+    if(r == UA_STATUSCODE_GOOD)
+        *n = tn;
+    out_free(out, outN);
+    return r;
+}

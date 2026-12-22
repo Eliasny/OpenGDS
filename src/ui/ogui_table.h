@@ -30,6 +30,11 @@ void ogui_row_set_priority(OguiRow *r, int priority); /* 0 = no marker */
 /* Show this row in the group-header style ("Trusted", "Issuers only"). */
 void ogui_row_set_group(OguiRow *r, gboolean group);
 gboolean ogui_row_get_group(OguiRow *r);
+/* Dim some texts of this row only, as a normal state ("Valid") next to
+ * rows whose same column is not normal ("Expires in 6 days"): bit i is
+ * text i; OGUI_ROW_DIM_ALL dims the whole row (a disabled user). */
+#define OGUI_ROW_DIM_ALL 0xffffffffu
+void ogui_row_set_dimmed(OguiRow *r, guint32 textMask);
 /* The program's own record, freed with `destroy` with the row. */
 void ogui_row_set_data(OguiRow *r, gpointer data, GDestroyNotify destroy);
 gpointer ogui_row_get_data(OguiRow *r);

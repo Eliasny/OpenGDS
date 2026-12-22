@@ -12,6 +12,7 @@ struct _OguiRow {
     char *texts[OGUI_ROW_MAX_COLUMNS];
     int priority;
     gboolean group;
+    guint32 dimmed; /* columns (by text index) shown dimmed in this row */
     gpointer data;
     GDestroyNotify destroy;
 };
@@ -81,6 +82,13 @@ void ogui_row_set_group(OguiRow *r, gboolean group) {
     g_signal_emit(r, sigs[SIG_CHANGED], 0);
 }
 
+void ogui_row_set_dimmed(OguiRow *r, guint32 textMask) {
+    if(r->dimmed == textMask)
+        return;
+    r->dimmed = textMask;
+    g_signal_emit(r, sigs[SIG_CHANGED], 0);
+}
+
 gboolean ogui_row_get_group(OguiRow *r) {
     return r->group;
 }
@@ -136,8 +144,12 @@ static void cell_update(GtkWidget *w, OguiRow *r, const col_info *ci) {
     gtk_widget_remove_css_class(w, "ogui-strong");
     if(ci->col.kind == OGUI_COL_MONO)
         gtk_widget_add_css_class(w, "ogui-mono");
-    if(ci->col.kind == OGUI_COL_DIM)
+    gboolean dim = ci->col.kind == OGUI_COL_DIM ||
+                   (ci->col.text < 32 && (r->dimmed & (1u << ci->col.text)) != 0);
+    if(dim)
         gtk_widget_add_css_class(w, "ogui-dim");
+    else
+        gtk_widget_remove_css_class(w, "ogui-dim");
 }
 
 static void on_row_changed(OguiRow *r, gpointer item) {
