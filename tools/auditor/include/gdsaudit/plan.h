@@ -81,6 +81,12 @@ bool ga_plan_save(const ga_plan *p, const char *path, char *err, size_t errLen);
 /* Write the plan as TOML. */
 bool ga_plan_write(const ga_plan *p, FILE *f);
 
+/* tests.only / --only: TRUE if test id is chosen. NULL chooses every
+ * test; else only is a comma-separated list of items, each an id prefix
+ * ("SRV-TL" picks every trust list test) or "=" and a whole id
+ * ("=gds.dir.unregister" picks that test, not gds.dir.unregister_revokes). */
+bool ga_plan_only_match(const char *only, const char *id);
+
 /* The command line the plan stands for: { profile, options..., ["--",
  * trigger...], NULL }, without the program name. Relative paths are joined
  * to baseDir (NULL or "" keeps them as they are). The array and its strings

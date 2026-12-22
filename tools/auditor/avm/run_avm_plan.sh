@@ -71,4 +71,20 @@ grep -q "^# UI command line: .* server .*--only SRV-CAP" "$W/ui.log" ||
 grep -q -- "--report $W/ui/report" "$W/ui.log" || fail "the UI's own report folder not used"
 verdicts "$W/ui/events.jsonl" > "$W/ui.csv"
 cmp -s "$W/expected.csv" "$W/ui.csv" || { diff "$W/expected.csv" "$W/ui.csv"; fail "verdicts differ"; }
-echo "ok: the plan gives the same verdicts headless and in the UI ($(wc -l < "$W/ui.csv") tests)"
+N1=$(wc -l < "$W/ui.csv")
+
+# Tests ticked one by one in the UI's checklist: tests.only is a list
+# (avm_tests_only), and the engine runs exactly those, headless and in the UI.
+sed -e 's/^only = "SRV-CAP"$/only = "SRV-CAP-02,=SRV-CAP-05"/' \
+    -e 's#headless/events.jsonl#picked/events.jsonl#' "$W/plans/cap.toml" > "$W/plans/picked.toml"
+"$B/gdsaudit" run "$W/plans/picked.toml" > "$W/picked.log" 2>&1
+verdicts "$W/plans/picked/events.jsonl" > "$W/picked.csv"
+[ "$(cut -d, -f1 "$W/picked.csv" | tr '\n' ' ')" = "SRV-CAP-02 SRV-CAP-05 " ] ||
+    { cat "$W/picked.csv"; fail "headless did not run exactly the ticked tests"; }
+"$A/avm_selftest" "$W/picked.csv" "$W/ui-picked" --plan "$W/plans/picked.toml" "$B/gdsaudit" \
+    > "$W/ui-picked.log" 2>&1
+grep -q "MISMATCH" "$W/ui-picked.log" && fail "UI verdicts differ from headless (ticked tests)"
+verdicts "$W/ui-picked/events.jsonl" > "$W/ui-picked.csv"
+cmp -s "$W/picked.csv" "$W/ui-picked.csv" ||
+    { diff "$W/picked.csv" "$W/ui-picked.csv"; fail "verdicts differ (ticked tests)"; }
+echo "ok: the plan gives the same verdicts headless and in the UI ($N1 tests; ticked tests too)"

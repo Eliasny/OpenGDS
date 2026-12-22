@@ -2,8 +2,8 @@
  *
  *   gdsaudit gds --url opc.tcp://host:4840 --trust ca.der [--trust ...]
  *                [--crl ca.crl] [--user admin --password-file FILE]
- *                [--work DIR] [--allow-changes] [--only PREFIX]
- *                [--expect FILE.csv] [--poll-seconds N] [--list]
+ *                [--work DIR] [--allow-changes] [--only PREFIX[,PREFIX...]]
+ *                [--expect FILE.csv] [--poll-seconds N] [--list|--list-tsv]
  *
  *   gdsaudit client [options] -- TRIGGER ARGV...   (profile_client/client_main.c)
  *
@@ -14,7 +14,7 @@
  *   gdsaudit server --url opc.tcp://host:4840 (--server-cert srv.der | --tofu)
  *                [--admin-cert C --admin-key K | --admin-user U --admin-password-file F]
  *                [--user U --user-password-file F] [--work DIR]
- *                [--allow-changes] [--only PREFIX] [--expect FILE.csv] [--list]
+ *                [--allow-changes] [--only PREFIX[,PREFIX...]] [--expect FILE.csv] [--list|--list-tsv]
  *                [--restart-cmd CMD] [--setup-cmd CMD] [--allow-reset]
  *
  * Every subcommand also takes, before any "--":
@@ -67,13 +67,13 @@
 static int usage(const char *argv0) {
     fprintf(stderr,
             "usage: %s gds --url URL --trust CA.der [--trust ...] [--crl CRL] [--user U\n"
-            "       --password-file F] [--work DIR] [--allow-changes] [--only PREFIX]\n"
-            "       [--expect FILE.csv] [--poll-seconds N] [--list]\n"
+            "       --password-file F] [--work DIR] [--allow-changes] [--only PREFIX[,PREFIX...]]\n"
+            "       [--expect FILE.csv] [--poll-seconds N] [--list|--list-tsv]\n"
             "   or: %s server --url URL (--server-cert SRV.der | --tofu)\n"
             "       [--admin-cert C --admin-key K | --admin-user U --admin-password-file F]\n"
-            "       [--user U --user-password-file F] [--work DIR] [--allow-changes] [--only PREFIX]\n"
+            "       [--user U --user-password-file F] [--work DIR] [--allow-changes] [--only PREFIX[,PREFIX...]]\n"
             "       [--target-trust CA.der]... [--target-crl CRL]...\n"
-            "       [--expect FILE.csv] [--list] [--init-only] [--slow] [--stop-after ID]\n"
+            "       [--expect FILE.csv] [--list|--list-tsv] [--init-only] [--slow] [--stop-after ID]\n"
             "       [--settle-timeout S] [--restart-cmd CMD] [--setup-cmd CMD] [--allow-reset]\n"
             "       %s client --help\n"
             "       %s discover --url URL [--network] [--certs DIR]\n"
@@ -187,6 +187,10 @@ static int gds_main(int argc, char **argv) {
         if(!strcmp(a, "--allow-changes")) {
             opt.allowChanges = true;
             continue;
+        }
+        if(!strcmp(a, "--list-tsv")) {
+            ga_list_tsv(stdout, all, nTests);
+            return 0;
         }
         if(!strcmp(a, "--list")) {
             for(size_t k = 0; k < nTests; k++)
@@ -313,6 +317,10 @@ static int server_main(int argc, char **argv) {
         if(!strcmp(a, "--init-only")) { /* create the identity and test PKI, then stop */
             initOnly = true;
             continue;
+        }
+        if(!strcmp(a, "--list-tsv")) {
+            ga_list_tsv(stdout, all, nTests);
+            return 0;
         }
         if(!strcmp(a, "--list")) {
             for(size_t k = 0; k < nTests; k++)

@@ -1,5 +1,6 @@
 # OpenGDS Auditor - the ConformanceUnit of each test, from the test catalogue
-# (docs/auditor/catalogue.csv), as a C table for the report writers. Runs at
+# (docs/auditor/catalogue.csv), as a C table for the report writers, and
+# the catalogue group the desktop UI files each test under. Runs at
 # configure time; CMake configures again when the catalogue changes.
 # SPDX-License-Identifier: MPL-2.0
 set(_ga_csv "${CMAKE_SOURCE_DIR}/docs/auditor/catalogue.csv")
@@ -13,8 +14,9 @@ list(POP_FRONT _ga_lines _ga_header)
 string(REPLACE "," ";" _ga_cols "${_ga_header}")
 list(FIND _ga_cols "id" _ga_id_col)
 list(FIND _ga_cols "conformance_unit" _ga_cu_col)
-if(_ga_id_col LESS 0 OR _ga_cu_col LESS 0)
-  message(FATAL_ERROR "${_ga_csv}: no id or conformance_unit column")
+list(FIND _ga_cols "group" _ga_group_col)
+if(_ga_id_col LESS 0 OR _ga_cu_col LESS 0 OR _ga_group_col LESS 0)
+  message(FATAL_ERROR "${_ga_csv}: no id, group or conformance_unit column")
 endif()
 set(_ga_rows "")
 foreach(_ga_line IN LISTS _ga_lines)
@@ -26,10 +28,12 @@ foreach(_ga_line IN LISTS _ga_lines)
   string(REPLACE "," ";" _ga_fields "${_ga_flat}")
   list(GET _ga_fields ${_ga_id_col} _ga_id)
   list(GET _ga_fields ${_ga_cu_col} _ga_cu)
-  if(NOT _ga_id MATCHES "^[A-Za-z0-9._-]+$" OR NOT _ga_cu MATCHES "^[A-Za-z0-9 .()/-]+$")
-    message(FATAL_ERROR "${_ga_csv}: cannot read id/conformance_unit in: ${_ga_line}")
+  list(GET _ga_fields ${_ga_group_col} _ga_group)
+  if(NOT _ga_id MATCHES "^[A-Za-z0-9._-]+$" OR NOT _ga_cu MATCHES "^[A-Za-z0-9 .()/-]+$" OR
+     NOT _ga_group MATCHES "^[A-Za-z0-9 .()/-]+$")
+    message(FATAL_ERROR "${_ga_csv}: cannot read id/group/conformance_unit in: ${_ga_line}")
   endif()
-  string(APPEND _ga_rows "    {\"${_ga_id}\", \"${_ga_cu}\"},\n")
+  string(APPEND _ga_rows "    {\"${_ga_id}\", \"${_ga_cu}\", \"${_ga_group}\"},\n")
 endforeach()
 set(GA_CU_TABLE_C "${CMAKE_CURRENT_BINARY_DIR}/ga_cu_table.c")
 file(CONFIGURE OUTPUT "${GA_CU_TABLE_C}" @ONLY CONTENT

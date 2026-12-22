@@ -263,7 +263,7 @@ static size_t collect(ga_test *all) {
 static int usage(void) {
     fprintf(stderr,
             "usage: gdsaudit client [--listen PORT (the probe server uses PORT+1)] [--listen-any] [--work DIR] [--user NAME]\n"
-            "       [--only PREFIX] [--expect FILE.csv] [--cycle-timeout S] [--list]\n"
+            "       [--only PREFIX] [--expect FILE.csv] [--cycle-timeout S] [--list|--list-tsv]\n"
             "       [--slow --cycle-period S]\n"
             "       -- TRIGGER [ARG...]\n"
             "TRIGGER runs one pull cycle of the client under test against the fake GDS;\n"
@@ -284,6 +284,8 @@ typedef struct {
 } cli_args;
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): flat option parsing
+static bool listTsv; /* --list-tsv */
+
 static bool parse_args(int argc, char **argv, cli_args *a) {
     for(int i = 1; i < argc; i++) {
         const char *k = argv[i];
@@ -294,6 +296,7 @@ static bool parse_args(int argc, char **argv, cli_args *a) {
         }
         if(!strcmp(k, "--listen-any")) { a->listenAny = true; continue; }
         if(!strcmp(k, "--list")) { a->list = true; continue; }
+        if(!strcmp(k, "--list-tsv")) { a->list = listTsv = true; continue; }
         if(!strcmp(k, "--slow")) { a->slow = true; continue; }
         if(i + 1 >= argc)
             return false;
@@ -318,6 +321,10 @@ int gdsaudit_client_main(int argc, char **argv) {
                   false, 0, {NULL, false, NULL, false}, NULL};
     if(!parse_args(argc, argv, &a))
         return usage();
+    if(a.list && listTsv) {
+        ga_list_tsv(stdout, all, nTests);
+        return 0;
+    }
     if(a.list) {
         for(size_t k = 0; k < nTests; k++)
             printf("%-14s %-28s %s\n", all[k].id, all[k].clause, all[k].title);

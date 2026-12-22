@@ -14,8 +14,8 @@ brought under the rules in `docs/architecture.md`.
 | `include/gdsaudit/plan.h` | Plan files: load, save, edit by `table.key`, and the command line a plan stands for ([docs/auditor/plan-files.md](../../docs/auditor/plan-files.md)) |
 | `include/gdsaudit/engine.h` | The engine API the front ends use: the event stream (run started, test started, note, verdict, run finished), event sinks, abort, and the JSON Lines schema |
 | `report/` | Result list built from the event stream, the JSON Lines writer and parser, the HTML, JUnit XML, JSON and TAP reports (libc only). CTests `auditor_report_events` and `auditor_report_formats` (`cli/test_reports.sh`: the four reports of a real run agree with the engine) |
-| `avm/` | View-model of the desktop UI (GLib/GIO, no GTK): the plan form, presets and checks (`avm_plan.c`), and a live run of the headless engine (`avm_run.c`). CTests `avm_plan` and `avm_run_vs_push_test_server` (the UI's way of running gives the verdicts pinned for the headless run) |
-| `ui/` | `gdsaudit-gui`, the GTK4 desktop app. CTest `gui_smoke` (the real window on a virtual display) |
+| `avm/` | View-model of the desktop UI (GLib/GIO, no GTK): the plan form, presets and checks (`avm_plan.c`), the test list and choice (`avm_tests.c`), and a live run of the headless engine (`avm_run.c`). CTests `avm_plan` and `avm_run_vs_push_test_server` (the UI's way of running gives the verdicts pinned for the headless run) |
+| `ui/` | `gdsaudit-gui`, the GTK4 desktop app on the frontends' shared base (`src/ui`): one file per tab (`page_target.c`, `page_tests.c`, `page_results.c` for Run and Results, `page_compare.c`), the window in `win_main.c`. CTest `gui_smoke` (every tab and dialog on a virtual display) |
 
 Build:
 
@@ -43,38 +43,50 @@ Without `--prompts`, every manual step is skipped. Prompts and answers are
 events (`prompt`, `prompt_answered`) and notes of the test. The HTML report has a table
 per ConformanceUnit, taken from `docs/auditor/catalogue.csv`.
 
-Desktop UI: `gdsaudit-gui` (built when GTK 4.12+ is found;
-`-DOPENGDS_BUILD_AUDITOR_GUI=ON|OFF|AUTO`, needs `libgtk-4-dev`). It runs the
-`gdsaudit` binary next to it (or `$GDSAUDIT_ENGINE`) with `--events` and shows
-the stream live, so it holds no test logic and gives the headless verdicts.
-Choose the profile (server, client, GDS) and a preset: quick read-only check,
-full run, or preparation for certification (full run that needs the hooks, so
-any Not tested makes the run Incomplete). Allowing changes asks for a
-confirmation naming the endpoint and the pinned certificate's thumbprint, and
-a banner stays while changes are allowed. Abort finishes the current test and
-restores the target; closing the window during a run does the same. Each run
-is kept in `~/.local/share/gdsaudit/runs/<time>-<profile>/` (`events.jsonl`,
-`output.log`, `report/`); Export writes `report.html`, `junit.xml`,
-`report.json`, `report.tap` and `events.jsonl` to a folder. Pause waits
-before the next test. When a test needs a manual step, an Operator step
-window shows it and the run waits: Done, Skip this step, or Report failure
-(which needs a note); Pause and Abort still work meanwhile. History lists
-the kept runs, opens one (or any folder with an `events.jsonl` from a headless
-`--events` run) and compares two runs test by test. The form is kept between
-sessions in `~/.config/gdsaudit/last-plan.toml` (no passwords: only the paths
-of password files). Open plan… and Save plan… read and write plan files
-([docs/auditor/plan-files.md](../../docs/auditor/plan-files.md)): a plan
-saved in the UI runs headless with `gdsaudit run PLAN.toml` with the same
-command line, and every UI run's command line is built from the plan. Keys
-the form has no field for (such as `tests.only`) are kept, shown under the
-plan buttons, and used. For the server profile, the restart command
-(`--restart-cmd`) lets the persistence tests restart the target;
+Desktop UI: `gdsaudit-gui [PLAN.toml]` (built when GTK 4.12+ and the
+frontends' shared base `src/ui` are built; `-DOPENGDS_BUILD_AUDITOR_GUI=ON|OFF|AUTO`,
+needs `libgtk-4-dev`). It is built on the frontends' shell
+([docs/ui-base.md](../../docs/ui-base.md)): menus, toolbar, a tree at the left,
+five tabs, a properties panel, the run log at the bottom and a status bar. It
+runs the `gdsaudit` binary next to it (or `$GDSAUDIT_ENGINE`) with
+`--events` and shows the stream live, so it holds no test logic and gives the
+headless verdicts.
+
+| Tab | What it does | Tree at the left | Properties |
+| --- | --- | --- | --- |
+| Target | What is tested (a device managed by a GDS, an application that uses a GDS, or a GDS), its address and sign-in. Find endpoints runs `gdsaudit discover` (below) and lists each endpoint's mode, policy, user tokens, security level and certificate thumbprint; Use this endpoint takes its address with its certificate pinned. Save target keeps it under a name (`~/.config/gdsaudit/targets.ini`, paths only) | Saved targets | The pinned or offered certificate |
+| Tests | The preset (quick read-only check, full run, preparation for certification: a full run that needs the hooks, so any Not tested makes the run Incomplete) and the checklist of tests with clause and what each does (reads, changes, operator). The checklist is `tests.only` (below) | The plan's groups (from `docs/auditor/catalogue.csv`), with counts | The plan, or the chosen test |
+| Run | A banner while the run may change the device, the group in progress with the progress bar, and every test with its verdict as it arrives | Each group's state | The run |
+| Results | The outcome, a filter by verdict and every test; a test's details show the engine's evidence line, its notes and the operator's answers, the clause and ConformanceUnit, with Test again (that test alone, same plan) and Copy as bug report | Each group's outcome | The selected test |
+| Compare runs | A run next to the run of the same target before it: both verdicts per test and Fixed, Still fails, New failure or Same | The kept runs by target | Both verdicts of the selected test |
+
+Allowing changes asks for a confirmation naming the device, its address and
+the pinned certificate's thumbprint (Cancel has the focus). Stop and restore
+finishes the current test and restores the target; closing the window during
+a run does the same. Pause waits before the next test. When a test needs a
+manual step, an Operator step window shows it and the run waits: Done, Skip
+or It failed (which needs a note). Each run is kept in
+`~/.local/share/gdsaudit/runs/<time>-<profile>/` (`events.jsonl`,
+`output.log`, `report/`); File > Open results folder shows any folder with an
+`events.jsonl`, also of a headless `--events` run. Report > Export report
+writes `report.html`, `junit.xml`, `report.json`, `report.tap` and
+`events.jsonl` to a folder. The plan is kept between sessions in
+`~/.config/gdsaudit/last-plan.toml` (no passwords: only the paths of password
+files). Open plan and Save read and write plan files
+([docs/auditor/plan-files.md](../../docs/auditor/plan-files.md)): a plan saved
+in the UI runs headless with `gdsaudit run PLAN.toml` with the same command
+line, and every UI run's command line is built from the plan; keys the window
+has no field for are kept and used. For the server profile, the restart
+command (`--restart-cmd`) lets the persistence tests restart the target;
 preparation for certification needs it.
-Targets finds a device's endpoints (`gdsaudit discover`, below), shows each
-endpoint's policy, mode, security level, user tokens and certificate
-thumbprint, and puts the chosen one in the form with its certificate pinned.
-The form can also be kept as a named saved target
-(`~/.config/gdsaudit/targets.ini`, paths only).
+
+The test list comes from the engine: `gdsaudit PROFILE --list-tsv` prints
+one line per test (id, clause, title, changes 0/1, operator 0/1). `--only`
+and `tests.only` take a comma-separated list: each item is an id prefix
+(`SRV-TL`), or `=` and a whole id (`=gds.dir.unregister`, not
+`gds.dir.unregister_revokes`); the checklist writes such a list.
+`gdsaudit-gui --screenshot DIR [--plan P] [--run RUNDIR] [--compare OLDER NEWER] [--select ID]`
+writes a picture of each tab and dialog from real run folders.
 
 `gdsaudit discover --url URL [--network] [--certs DIR]` runs FindServers,
 GetEndpoints on the URL and each opc.tcp DiscoveryUrl, and with `--network`

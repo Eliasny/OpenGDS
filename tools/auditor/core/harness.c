@@ -3,6 +3,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "harness.h"
 
+#include "gdsaudit/plan.h"
+
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -251,8 +253,14 @@ static double now_ms(void) {
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
 }
 
+void ga_list_tsv(FILE *f, const ga_test *tests, size_t n) {
+    for(size_t k = 0; k < n; k++)
+        fprintf(f, "%s\t%s\t%s\t%d\t%d\n", tests[k].id, tests[k].clause, tests[k].title,
+                tests[k].needsWrite ? 1 : 0, tests[k].needsOperator ? 1 : 0);
+}
+
 static bool selected(const ga_test *t, const ga_run_options *opt) {
-    return !opt->only || strncmp(t->id, opt->only, strlen(opt->only)) == 0;
+    return ga_plan_only_match(opt->only, t->id);
 }
 
 /* Run one test and print its TAP lines; returns its verdict. */

@@ -14,3 +14,12 @@ const char *ga_conformance_unit(const char *id) {
             return ga_cu_table[i].cu;
     return NULL;
 }
+
+const char *ga_test_group(const char *id) {
+    if(!id)
+        return NULL;
+    for(size_t i = 0; i < ga_cu_table_len; i++)
+        if(strcmp(ga_cu_table[i].id, id) == 0)
+            return ga_cu_table[i].group;
+    return NULL;
+}
