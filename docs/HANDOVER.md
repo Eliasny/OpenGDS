@@ -1,0 +1,131 @@
+# Handover: OpenGDS and the OpenGDS Auditor
+
+Written on 22 December 2026, when the work moved from Claude project threads to a local VS Code session. It records the state of `main` at that time, the standing rules, how to build and test locally, the decisions that have been made, and what is still open. Read it together with [CLAUDE.md](../CLAUDE.md), which holds the rules in short form.
+
+## Rules that still apply
+
+1. **GitHub Actions may not be run.** Elias, 22 Dec 2026: "Stop using actions". All workflows are disabled in the repository settings; the workflow files are kept. Never enable, start or re-run a workflow, and never wait on CI. Put `[skip ci]` in commit messages. Only Elias can lift this rule.
+2. **Test locally.** Before merging, run the full suite with **clang and gcc** on the rebased head (`ctest` in both build directories), and write the results in the PR description. With these results, the author merges their own PR by hand: squash merge, one PR per piece of work.
+3. **Elias merges or approves workflow changes.** Any change under `.github/workflows/` needs his explicit OK.
+4. **Answer OPC UA questions from the specs.** Never ask Elias an OPC UA technical question: read the spec (OPC 10000-x, v1.05.x) and cite the clause. Where a drawing or plan disagrees with the spec, the spec wins. Ask Elias only product, business, legal or preference questions, and never write an assumption into code or docs in place of asking.
+5. **Wording.** Say "primary/standby", never "master/slave".
+6. **Code direction.** Code flows only from this repository into downstream products, never back: don't copy code from a commercial downstream project into OpenGDS (MPL 2.0). Keep the plugin API (`src/server/gds_plugin.h`, the store and CA ABIs) and `src/ui/gds/ogm.h` stable; they have downstream users.
+7. **No made-up values in a UI.** If the server does not hold a value, leave the field out, or add a server read when it is a plain read of data the server already holds.
+8. **open62541 upstream.** Never post to the open62541 project. Prepare patches and issue texts in `docs/upstream/`; Elias posts them himself, and upstream commits are authored by him only.
+9. **No contact with Fraunhofer IOSB.**
+
+## What is on main (dd35588, 22 Dec 2026)
+
+- **opengdsd**: an OPC 10000-12 GDS on open62541 v1.5.10. It includes:
+  - Directory and pull certificate management, with RSA, NIST P-256 and P-384 (one issuing CA per curve).
+  - Push management with a scheduler (`gdsctl push-targets`).
+  - Trust lists and revocation.
+  - Approvals as Part 9 DialogConditions; renewals are auto-approved and new applications wait for an admin.
+  - KeyCredentials (§8.5, §8.6) and AccessTokens (§9.6, off by default).
+  - OPC 10000-18 users and roles.
+  - Annex G device setup and Reverse Connect.
+  - mDNS announce.
+  - The audit log, kept in the store with a hash chain. Since #171, past audit events are served over standard HistoryRead.
+- **opengds-signer**: a separate process that holds the CA keys (`docs/ca.md`). It can export sealed CA keys for backups (OGKX, #167).
+- **Command-line tools**: `gdsadm` (admin client), `gdsctl` (host tool) and `libgdsclient`. See `docs/opengdsd.md` and `docs/push.md`.
+- **Frontends** (`src/ui`, `docs/ui-base.md`, `docs/opengds-manager.md`):
+  - The shared GTK4 base (`ogui_core`, `ogui_gtk`, `ogui_net`).
+  - The OpenGDS Manager pages library `ogui_gds`, which another program can embed with `ogm_manager_embed` (#175).
+  - The `opengds-manager` program.
+- **OpenGDS Auditor** (`tools/auditor`, `docs/auditor/`): `gdsaudit` (headless, with plan files and JSON/TAP/HTML/JUnit reports) and `gdsaudit-gui`. The GUI was rebuilt in the approved style in #169; #174 added the call log and #176 fixed a use-after-free on File > Save.
+- **Packaging** (`docs/packaging.md`): .deb and .rpm packages, a container image, a static build and Windows. Releases are signed with Sigstore keyless only.
+
+The last merges are #170 (GetCertificateRequest, dialog Time), #171 (HistoryRead of audit events), #172 (OpenGDS Manager), #173 (EL9 build fix), #169, #174 and #176 (Auditor), and #175 (the embedding API).
+
+## Open items
+
+- **#176 has not had a full-suite run.** Only the window and view-model tests ran on it. Run the full suite with clang and gcc on current main first.
+- **Static checks**: about 40 style warnings remain, mostly in the shared base (`src/ui`).
+- **Open PRs**:
+  - #155 wires the Auditor into the release (GUI packages, static build, Windows, Flatpak, image). It touches `release.yml`, so it needs Elias.
+  - #65 is a CI job against the .NET reference server (workflow). It is stale while Actions are off.
+- **Stale branches**: many `claude/*` branches remain from squash-merged PRs. Their content is on main. Three never merged and are superseded: `claude/t1-signer` (#33), `claude/w2-next` (#137) and `claude/project-thread-08w0cy-rej-per`. Delete them only with Elias's OK.
+- **Auditor**:
+  - Calendar-bound work: a Windows smoke test and a vendor field run.
+  - The Windows MSI needs an Authenticode signing certificate (Elias's decision), an `.ico`, and LGPL notices for the GTK DLLs it ships.
+  - EL9 gets no `gdsaudit-gui`, because its GLib is too old.
+- **OpenGDS Manager**: these are left out because no OPC UA source exists:
+  - expiry alarm markers;
+  - Push now;
+  - which applications use a trust list;
+  - last sign-in;
+  - must-change-password;
+  - an "audit chain intact" check.
+
+  These screens are not drawn yet: first-run setup, key credentials, authorization service, reports, backup restore and settings.
+- **Spec finding not yet handled**: the Directory methods check only DiscoveryAdmin, not the ApplicationAdmin privilege (OPC 10000-12 §6.5.6, §6.2 Table 2). This would be a new plugin-API hook.
+- **open62541 upstream texts** in `docs/upstream/` are waiting for Elias to post them. When a fixed open62541 release is pinned, drop the matching patch from `docs/upstream/patches/v1.5.10/`.
+
+## Decisions already made (don't ask again)
+
+- **Architecture**:
+  - G1: the signer runs as its own process.
+  - G2: OpenSSL 3.5 at minimum.
+  - G3: data lives only in the store, and audit history is served from the store's audit table through HistoryRead (open62541 historizing on, 22 Dec).
+  - G4: a duplicate ApplicationUri gets Bad_AlreadyExists.
+  - G5: certificate contents come from the registration; only the public key comes from the CSR.
+  - G6: CA RSA 3072 / SHA-256 / 10 years; applications RSA 2048 / 1 year; ECC P-256 and P-384 with one CA per curve; no Brainpool or Curve25519/448.
+  - G8: at most 10,000 pending approvals.
+  - Default approval policy: "renewals".
+- **KeyCredentials (O3)**: approval follows the `approval` setting; the resources are listed in `opengdsd.conf`; the secret is stored as a salted hash.
+- **AccessTokens (O5)**:
+  - Resources are registered servers.
+  - Lifetimes: 1 h for access tokens, 24 h for refresh tokens (refresh tokens are kept in memory).
+  - Clients must have certificates from this GDS CA.
+  - Roles come from the users file.
+  - The signing key lives in the signer.
+  - The service is off by default.
+- **Scheduled push targets (O1)**: managed with `gdsctl` on the host; there are no OPC UA methods for them.
+- **Packaging**:
+  - P1: Sigstore keyless only.
+  - P2: RPMs for EL9 and Fedora.
+  - P3: `ghcr.io/eliasny/opengds`.
+  - P4: Debian 13, Ubuntu 24.04 and EL9, on amd64 and arm64.
+  - P5: the Auditor image is `ghcr.io/eliasny/gdsaudit`.
+- **Auditor verdicts**:
+  - A1: lost pushed state = Warn.
+  - A2: an expired certificate that is accepted = Warn.
+  - A3: SAN URI mismatch = Fail.
+  - A4: missing 1.05.07 SecureChannel enhancements = Warn.
+  - A5: Bad_SessionIdInvalid expected; other Bad codes Warn.
+  - A7: Warn after 30 s, Fail after 300 s.
+  - The "preparation for certification" preset is a strict full run: operator steps are required, and any Not tested makes the run Incomplete.
+  - The Windows GUI MSI stays in 1.0.
+- **Frontends (22 Dec 2026)**:
+  - The style is approved: an engineering-tool layout with ISA-101 greys, colour only for abnormal states, and numbered alarm priorities.
+  - The free OpenGDS Manager is the full program for one server.
+  - Alarm bands: 801–1000 = priority 1, 601–800 = 2, 401–600 = 3.
+  - Sign-in shows an unknown server's certificate and lets the operator trust that one certificate.
+  - The Lucide icons are bundled, with the ISC licence text shipped.
+  - Observer is a well-known role (OPC 10000-3 §4.9.2).
+- **Device onboarding** (OPC 10000-12 §7.5): a device authenticated under OPC 10000-21 is trusted without additional administrator approval. Devices without Part 21 support are onboarded manually (§7.1).
+
+## Building and testing locally
+
+The steps below were used in the project containers (Ubuntu 24.04, clang 18, gcc 13).
+
+```sh
+scripts/build_openssl.sh ~/deps/ossl                         # OpenSSL 3.5, static
+OPENSSL_ROOT=~/deps/ossl CC=clang scripts/build_open62541.sh ~/deps/o62   # v1.5.10 + every patch, historizing ON
+cmake -S . -B ~/b-clang -G Ninja -DOPEN62541_PREFIX=~/deps/o62 -DOPENSSL_ROOT_DIR=~/deps/ossl
+ninja -C ~/b-clang && (cd ~/b-clang && ctest -j2)
+CC=gcc cmake -S . -B ~/b-gcc -G Ninja -DOPEN62541_PREFIX=~/deps/o62 -DOPENSSL_ROOT_DIR=~/deps/ossl
+ninja -C ~/b-gcc && (cd ~/b-gcc && ctest -j2)
+```
+
+- The UI tests need GTK 4.12 or newer (`libgtk-4-dev`) and `xvfb-run`. The packages and the Auditor GUI need GLib 2.76 or newer.
+- **Rebuild the open62541 prefix** whenever `docs/upstream/patches/v1.5.10/` or `scripts/build_open62541.sh` changes. `cmake/open62541.cmake` checks the patch hashes, and historizing must be on (#171). After changing the prefix, use a fresh build directory: CMake caches the library path, and new headers with an old library crash.
+- **Parallel runs**: under `ctest -j2`, `avm_run_vs_push_test_server` and `integration_push_engine` can fail beside each other. They pass when run alone. Run them again alone before reporting a failure. Don't run two suites (for example release and ASan) at the same time, because their tests share ports.
+- **Leftover servers**: a `push_test_server` or `opengdsd` left over from a killed run shares its port silently (SO_REUSEPORT). Run `pkill push_test_server; pkill opengdsd` after killing a run.
+- **Sanitizers**: ASan+UBSan with `-DOPENGDS_SANITIZE=address,undefined`. For TSan, build open62541 with `SANITIZE=thread`, configure with `-DOPENGDS_SANITIZE=thread`, and run with `TSAN_OPTIONS=halt_on_error=1:suppressions=$PWD/tsan.supp`.
+- **Compiler traps**: gcc 13 does not let `(void)` silence `warn_unused_result`, so test the result instead. clang evaluates call arguments left to right, so never read an out-parameter in the same call that sets it. Build with both compilers.
+- **Spec texts**: reference.opcfoundation.org (Part 12 v1.05.07 markdown is downloadable) and the profile database API at profiles.opcfoundation.org.
+
+## UI drawings
+
+The approved drawings of the OpenGDS Manager and the Auditor are in [docs/ui-drawings/](ui-drawings/). Drawings 1, 2, 7, 8 and 9 are the OpenGDS Manager; 5, 6, 16, 17 and 18 are the Auditor. The pages follow them except where the server holds no such data (see "Open items").
