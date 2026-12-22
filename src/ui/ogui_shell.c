@@ -1,0 +1,497 @@
+/* OpenGDS frontends, shared base - the main window (ogui_shell.h).
+ * SPDX-License-Identifier: MPL-2.0 */
+#include "ogui_shell.h"
+
+#include "ogui_alarm.h"
+#include "ogui_style.h"
+
+#include "common/banned.h"
+
+#define SHELL_KEY "ogui-shell"
+
+struct _OguiShell {
+    GtkWindow *win;
+    char *product;
+    GMenu *menu;
+    GtkWidget *menubar;
+    GtkWidget *toolbar, *tools, *search;
+    GtkWidget *outer, *inner, *center; /* paned: nav | (center | props); center: tabs / bottom */
+    GtkWidget *nav, *props, *bottom;   /* region panels or NULL */
+    GtkNotebook *tabs;
+    GtkWidget *statusLeft, *statusRight;
+    int navW, propsW, bottomH; /* first sizes, set once the window has its size */
+    gboolean sized;
+    guint tick;
+};
+
+static void shell_free(gpointer p) {
+    OguiShell *s = p;
+    g_clear_object(&s->menu);
+    g_free(s->product);
+    g_free(s);
+}
+
+/* ---- panels ---- */
+
+static void on_panel_close(GtkButton *b, gpointer panel) {
+    (void)b;
+    gtk_widget_set_visible(GTK_WIDGET(panel), FALSE);
+}
+
+GtkWidget *ogui_panel_new(const char *title, GtkWidget *child) {
+    GtkWidget *panel = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_add_css_class(panel, "ogui-panel");
+    GtkWidget *head = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_widget_add_css_class(head, "ogui-panel-header");
+    GtkWidget *label = gtk_label_new(title);
+    gtk_label_set_xalign(GTK_LABEL(label), 0);
+    gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
+    gtk_widget_set_hexpand(label, TRUE);
+    gtk_box_append(GTK_BOX(head), label);
+    GtkWidget *extra = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_box_append(GTK_BOX(head), extra);
+    GtkWidget *close = gtk_button_new();
+    gtk_button_set_child(GTK_BUTTON(close), ogui_icon("x", FALSE));
+    gtk_widget_add_css_class(close, "ogui-panel-close");
+    gtk_widget_set_tooltip_text(close, "Hide this panel (View menu shows it again)");
+    gtk_accessible_update_property(GTK_ACCESSIBLE(close), GTK_ACCESSIBLE_PROPERTY_LABEL,
+                                   "Hide panel", -1);
+    g_signal_connect(close, "clicked", G_CALLBACK(on_panel_close), panel);
+    gtk_box_append(GTK_BOX(head), close);
+    gtk_box_append(GTK_BOX(panel), head);
+    if(child) {
+        gtk_widget_set_vexpand(child, TRUE);
+        gtk_box_append(GTK_BOX(panel), child);
+    }
+    g_object_set_data(G_OBJECT(panel), "ogui-title", label);
+    g_object_set_data(G_OBJECT(panel), "ogui-extra", extra);
+    return panel;
+}
+
+void ogui_panel_set_title(GtkWidget *panel, const char *title) {
+    GtkLabel *l = g_object_get_data(G_OBJECT(panel), "ogui-title");
+    if(l)
+        gtk_label_set_text(l, title);
+}
+
+void ogui_panel_add_header_widget(GtkWidget *panel, GtkWidget *w) {
+    GtkWidget *extra = g_object_get_data(G_OBJECT(panel), "ogui-extra");
+    if(extra)
+        gtk_box_append(GTK_BOX(extra), w);
+}
+
+GtkWidget *ogui_subheader_new(const char *title) {
+    GtkWidget *l = gtk_label_new(title);
+    gtk_label_set_xalign(GTK_LABEL(l), 0);
+    gtk_widget_add_css_class(l, "ogui-subheader");
+    return l;
+}
+
+GtkWidget *ogui_banner_new(int priority, const char *markup) {
+    GtkWidget *b = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 9);
+    gtk_widget_add_css_class(b, "ogui-banner");
+    gtk_box_append(GTK_BOX(b), priority > 0 ? ogui_alarm_marker_new(priority) : ogui_icon("info", FALSE));
+    GtkWidget *l = gtk_label_new(NULL);
+    gtk_label_set_markup(GTK_LABEL(l), markup);
+    gtk_label_set_wrap(GTK_LABEL(l), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(l), 0);
+    gtk_widget_set_hexpand(l, TRUE);
+    gtk_box_append(GTK_BOX(b), l);
+    return b;
+}
+
+GtkWidget *ogui_button_new(const char *icon, const char *label, gboolean primary) {
+    GtkWidget *btn = gtk_button_new();
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    if(icon)
+        gtk_box_append(GTK_BOX(box), ogui_icon(icon, primary));
+    GtkWidget *l = gtk_label_new_with_mnemonic(label);
+    gtk_box_append(GTK_BOX(box), l);
+    gtk_button_set_child(GTK_BUTTON(btn), box);
+    gtk_label_set_mnemonic_widget(GTK_LABEL(l), btn);
+    gtk_widget_add_css_class(btn, "ogui-button");
+    if(primary)
+        gtk_widget_add_css_class(btn, "ogui-primary");
+    return btn;
+}
+
+GtkWidget *ogui_banner_add_button(GtkWidget *banner, const char *icon, const char *label,
+                                  const char *action) {
+    GtkWidget *btn = ogui_button_new(icon, label, FALSE);
+    if(action)
+        gtk_actionable_set_action_name(GTK_ACTIONABLE(btn), action);
+    gtk_widget_set_valign(btn, GTK_ALIGN_CENTER);
+    gtk_box_append(GTK_BOX(banner), btn);
+    return btn;
+}
+
+GtkWidget *ogui_button_bar_new(void) {
+    GtkWidget *b = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_add_css_class(b, "ogui-button-bar");
+    gtk_widget_set_halign(b, GTK_ALIGN_FILL);
+    return b;
+}
+
+/* ---- window ---- */
+
+static const char *region_names[] = {"navigation", "properties", "bottom"};
+
+static GtkWidget **region_slot(OguiShell *s, const char *region) {
+    if(g_strcmp0(region, "navigation") == 0)
+        return &s->nav;
+    if(g_strcmp0(region, "properties") == 0)
+        return &s->props;
+    if(g_strcmp0(region, "bottom") == 0)
+        return &s->bottom;
+    return NULL;
+}
+
+static void sync_action(OguiShell *s, const char *region) {
+    GtkWidget **slot = region_slot(s, region);
+    char *name = g_strdup_printf("show-%s", region);
+    GAction *a = g_action_map_lookup_action(G_ACTION_MAP(s->win), name);
+    g_free(name);
+    if(a && slot)
+        g_simple_action_set_state(G_SIMPLE_ACTION(a),
+                                  g_variant_new_boolean(*slot && gtk_widget_get_visible(*slot)));
+}
+
+static void on_region_visible(GObject *o, GParamSpec *p, gpointer data) {
+    (void)p;
+    OguiShell *s = data;
+    for(size_t i = 0; i < G_N_ELEMENTS(region_names); i++) {
+        GtkWidget **slot = region_slot(s, region_names[i]);
+        if(slot && *slot == GTK_WIDGET(o))
+            sync_action(s, region_names[i]);
+    }
+}
+
+static void on_show_region(GSimpleAction *a, GVariant *v, gpointer data) {
+    OguiShell *s = data;
+    const char *name = g_action_get_name(G_ACTION(a)) + 5; /* "show-" */
+    ogui_shell_show_region(s, name, g_variant_get_boolean(v));
+}
+
+void ogui_shell_show_region(OguiShell *s, const char *region, gboolean show) {
+    GtkWidget **slot = region_slot(s, region);
+    if(slot && *slot)
+        gtk_widget_set_visible(*slot, show);
+    sync_action(s, region);
+}
+
+static void set_region(OguiShell *s, const char *region, GtkWidget *panel) {
+    GtkWidget **slot = region_slot(s, region);
+    if(!slot)
+        return;
+    if(*slot)
+        g_signal_handlers_disconnect_matched(*slot, G_SIGNAL_MATCH_DATA, 0, 0, NULL, NULL, s);
+    *slot = panel;
+    if(g_strcmp0(region, "navigation") == 0)
+        gtk_paned_set_start_child(GTK_PANED(s->outer), panel);
+    else if(g_strcmp0(region, "properties") == 0)
+        gtk_paned_set_end_child(GTK_PANED(s->inner), panel);
+    else
+        gtk_paned_set_end_child(GTK_PANED(s->center), panel);
+    if(panel)
+        g_signal_connect(panel, "notify::visible", G_CALLBACK(on_region_visible), s);
+    sync_action(s, region);
+}
+
+void ogui_shell_set_navigation(OguiShell *s, GtkWidget *panel) {
+    if(panel)
+        gtk_widget_set_size_request(panel, 200, -1);
+    set_region(s, "navigation", panel);
+}
+
+void ogui_shell_set_properties(OguiShell *s, GtkWidget *panel) {
+    if(panel)
+        gtk_widget_set_size_request(panel, 240, -1);
+    set_region(s, "properties", panel);
+}
+
+void ogui_shell_set_bottom(OguiShell *s, GtkWidget *panel) {
+    if(panel)
+        gtk_widget_set_size_request(panel, -1, 96);
+    set_region(s, "bottom", panel);
+}
+
+static GtkWidget *paned(GtkOrientation o) {
+    GtkWidget *p = gtk_paned_new(o);
+    gtk_paned_set_wide_handle(GTK_PANED(p), FALSE);
+    gtk_paned_set_shrink_start_child(GTK_PANED(p), FALSE);
+    gtk_paned_set_shrink_end_child(GTK_PANED(p), FALSE);
+    gtk_widget_add_css_class(p, "ogui-split");
+    return p;
+}
+
+static GMenu *submenu(GMenu *bar, const char *label) {
+    GMenu *m = g_menu_new();
+    g_menu_append_submenu(bar, label, G_MENU_MODEL(m));
+    g_object_unref(m);
+    return m;
+}
+
+static void section(GMenu *m, const char *const *items) {
+    GMenu *sec = g_menu_new();
+    for(size_t i = 0; items[i]; i += 2)
+        g_menu_append(sec, items[i], items[i + 1]);
+    g_menu_append_section(m, NULL, G_MENU_MODEL(sec));
+    g_object_unref(sec);
+}
+
+static void build_menu(OguiShell *s) {
+    s->menu = g_menu_new();
+    GMenu *file = submenu(s->menu, "_File");
+    static const char *const f1[] = {"_Connect…", "app.connect", "_Disconnect", "app.disconnect", NULL};
+    static const char *const f2[] = {"_Quit", "app.quit", NULL};
+    section(file, f1);
+    section(file, f2);
+    GMenu *edit = submenu(s->menu, "_Edit");
+    static const char *const e1[] = {"_Copy", "win.copy", "_Find", "win.find", NULL};
+    section(edit, e1);
+    GMenu *view = submenu(s->menu, "_View");
+    static const char *const v1[] = {"_Navigation", "win.show-navigation", "_Properties",
+                                     "win.show-properties", "_Events and alarms", "win.show-bottom",
+                                     NULL};
+    static const char *const v2[] = {"_Refresh", "win.refresh", NULL};
+    section(view, v1);
+    section(view, v2);
+    GMenu *window = submenu(s->menu, "_Window");
+    static const char *const w1[] = {"_New window", "app.new-window", NULL};
+    section(window, w1);
+    GMenu *help = submenu(s->menu, "_Help");
+    static const char *const h1[] = {"_About", "app.about", NULL};
+    section(help, h1);
+}
+
+GMenu *ogui_shell_menu(OguiShell *s) {
+    return s->menu;
+}
+
+void ogui_shell_insert_menu(OguiShell *s, const char *label, GMenuModel *menu) {
+    /* after File, Edit, View and the product menus already inserted, before Window */
+    int n = g_menu_model_get_n_items(G_MENU_MODEL(s->menu));
+    g_menu_insert_submenu(s->menu, n - 2, label, menu);
+}
+
+GtkWidget *ogui_shell_add_tool(OguiShell *s, const char *icon, const char *label,
+                               const char *action, const char *tooltip) {
+    GtkWidget *btn = gtk_button_new();
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    if(icon)
+        gtk_box_append(GTK_BOX(box), ogui_icon(icon, FALSE));
+    gtk_box_append(GTK_BOX(box), gtk_label_new(label));
+    gtk_button_set_child(GTK_BUTTON(btn), box);
+    gtk_widget_add_css_class(btn, "ogui-tool");
+    gtk_widget_set_focus_on_click(btn, FALSE);
+    if(action)
+        gtk_actionable_set_action_name(GTK_ACTIONABLE(btn), action);
+    if(tooltip)
+        gtk_widget_set_tooltip_text(btn, tooltip);
+    gtk_box_append(GTK_BOX(s->tools), btn);
+    return btn;
+}
+
+void ogui_shell_add_tool_separator(OguiShell *s) {
+    GtkWidget *sep = gtk_separator_new(GTK_ORIENTATION_VERTICAL);
+    gtk_widget_add_css_class(sep, "ogui-tool-separator");
+    gtk_box_append(GTK_BOX(s->tools), sep);
+}
+
+void ogui_shell_clear_tools(OguiShell *s) {
+    GtkWidget *c;
+    while((c = gtk_widget_get_first_child(s->tools)))
+        gtk_box_remove(GTK_BOX(s->tools), c);
+}
+
+GtkSearchEntry *ogui_shell_search(OguiShell *s, const char *placeholder) {
+    gtk_widget_set_visible(s->search, TRUE);
+    if(placeholder)
+        gtk_search_entry_set_placeholder_text(GTK_SEARCH_ENTRY(s->search), placeholder);
+    return GTK_SEARCH_ENTRY(s->search);
+}
+
+GtkNotebook *ogui_shell_tabs(OguiShell *s) {
+    return s->tabs;
+}
+
+static void on_tab_close(GtkButton *b, gpointer page) {
+    GtkWidget *nb = gtk_widget_get_ancestor(GTK_WIDGET(page), GTK_TYPE_NOTEBOOK);
+    (void)b;
+    if(nb)
+        gtk_notebook_remove_page(GTK_NOTEBOOK(nb), gtk_notebook_page_num(GTK_NOTEBOOK(nb), page));
+}
+
+int ogui_shell_add_tab(OguiShell *s, const char *icon, const char *title, GtkWidget *page,
+                       gboolean closable) {
+    GtkWidget *tab = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 7);
+    if(icon)
+        gtk_box_append(GTK_BOX(tab), ogui_icon(icon, FALSE));
+    GtkWidget *l = gtk_label_new(title);
+    gtk_box_append(GTK_BOX(tab), l);
+    if(closable) {
+        GtkWidget *x = gtk_button_new();
+        gtk_button_set_child(GTK_BUTTON(x), ogui_icon("x", FALSE));
+        gtk_widget_add_css_class(x, "ogui-tab-close");
+        gtk_accessible_update_property(GTK_ACCESSIBLE(x), GTK_ACCESSIBLE_PROPERTY_LABEL,
+                                       "Close tab", -1);
+        g_signal_connect(x, "clicked", G_CALLBACK(on_tab_close), page);
+        gtk_box_append(GTK_BOX(tab), x);
+    }
+    g_object_set_data(G_OBJECT(page), "ogui-tab-label", l);
+    int i = gtk_notebook_append_page(s->tabs, page, tab);
+    gtk_notebook_set_tab_reorderable(s->tabs, page, TRUE);
+    return i;
+}
+
+void ogui_shell_set_tab_title(OguiShell *s, GtkWidget *page, const char *title) {
+    (void)s;
+    GtkLabel *l = g_object_get_data(G_OBJECT(page), "ogui-tab-label");
+    if(l)
+        gtk_label_set_text(l, title);
+}
+
+static GtkWidget *status_segment(OguiShell *s, gboolean right) {
+    GtkWidget *seg = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_widget_add_css_class(seg, "ogui-status-segment");
+    gtk_box_append(GTK_BOX(right ? s->statusRight : s->statusLeft), seg);
+    return seg;
+}
+
+GtkLabel *ogui_shell_add_status(OguiShell *s, const char *icon, gboolean right) {
+    GtkWidget *seg = status_segment(s, right);
+    if(icon)
+        gtk_box_append(GTK_BOX(seg), ogui_icon(icon, FALSE));
+    GtkWidget *l = gtk_label_new("");
+    gtk_label_set_ellipsize(GTK_LABEL(l), PANGO_ELLIPSIZE_END);
+    gtk_box_append(GTK_BOX(seg), l);
+    return GTK_LABEL(l);
+}
+
+void ogui_shell_add_status_widget(OguiShell *s, GtkWidget *w, gboolean right) {
+    gtk_box_append(GTK_BOX(status_segment(s, right)), w);
+}
+
+void ogui_shell_set_context(OguiShell *s, const char *context) {
+    if(context && *context) {
+        char *t = g_strdup_printf("%s - %s", context, s->product);
+        gtk_window_set_title(s->win, t);
+        g_free(t);
+    } else {
+        gtk_window_set_title(s->win, s->product);
+    }
+}
+
+static gboolean on_tick(GtkWidget *w, GdkFrameClock *clock, gpointer data);
+
+void ogui_shell_set_region_size(OguiShell *s, const char *region, int px) {
+    if(g_strcmp0(region, "navigation") == 0)
+        s->navW = px;
+    else if(g_strcmp0(region, "properties") == 0)
+        s->propsW = px;
+    else if(g_strcmp0(region, "bottom") == 0)
+        s->bottomH = px;
+    s->sized = FALSE;
+    if(!s->tick)
+        s->tick = gtk_widget_add_tick_callback(GTK_WIDGET(s->win), on_tick, s, NULL);
+}
+
+/* Paned positions count from the start: the right and bottom panels get
+ * their size once the window knows its own. */
+static gboolean on_tick(GtkWidget *w, GdkFrameClock *clock, gpointer data) {
+    (void)w, (void)clock;
+    OguiShell *s = data;
+    int outerW = gtk_widget_get_width(s->outer);
+    int innerW = gtk_widget_get_width(s->inner), centerH = gtk_widget_get_height(s->center);
+    if(outerW <= 0)
+        return G_SOURCE_CONTINUE;
+    gtk_paned_set_position(GTK_PANED(s->outer), s->navW);
+    if(innerW > 0 && innerW > s->propsW)
+        gtk_paned_set_position(GTK_PANED(s->inner), innerW - s->propsW);
+    else
+        return G_SOURCE_CONTINUE; /* the inner paned gets its width next frame */
+    if(centerH > s->bottomH)
+        gtk_paned_set_position(GTK_PANED(s->center), centerH - s->bottomH);
+    s->sized = TRUE;
+    s->tick = 0;
+    return G_SOURCE_REMOVE;
+}
+
+GtkWindow *ogui_shell_window(OguiShell *s) {
+    return s->win;
+}
+
+OguiShell *ogui_shell_from_window(GtkWindow *w) {
+    return w ? g_object_get_data(G_OBJECT(w), SHELL_KEY) : NULL;
+}
+
+OguiShell *ogui_shell_new(GtkApplication *app, const char *product) {
+    ogui_style_init();
+    OguiShell *s = g_new0(OguiShell, 1);
+    s->product = g_strdup(product);
+    s->win = GTK_WINDOW(gtk_application_window_new(app));
+    g_object_set_data_full(G_OBJECT(s->win), SHELL_KEY, s, shell_free);
+    gtk_widget_add_css_class(GTK_WIDGET(s->win), "ogui");
+    gtk_window_set_default_size(s->win, 1440, 900);
+    ogui_shell_set_context(s, NULL);
+
+    for(size_t i = 0; i < G_N_ELEMENTS(region_names); i++) {
+        char *name = g_strdup_printf("show-%s", region_names[i]);
+        GSimpleAction *a = g_simple_action_new_stateful(name, NULL, g_variant_new_boolean(FALSE));
+        g_signal_connect(a, "change-state", G_CALLBACK(on_show_region), s);
+        g_action_map_add_action(G_ACTION_MAP(s->win), G_ACTION(a));
+        g_object_unref(a);
+        g_free(name);
+    }
+
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    build_menu(s);
+    s->menubar = gtk_popover_menu_bar_new_from_model(G_MENU_MODEL(s->menu));
+    gtk_widget_add_css_class(s->menubar, "ogui-menubar");
+    gtk_box_append(GTK_BOX(root), s->menubar);
+
+    s->toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+    gtk_widget_add_css_class(s->toolbar, "ogui-toolbar");
+    s->tools = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+    gtk_widget_set_hexpand(s->tools, TRUE);
+    gtk_box_append(GTK_BOX(s->toolbar), s->tools);
+    s->search = gtk_search_entry_new();
+    gtk_widget_add_css_class(s->search, "ogui-search");
+    gtk_widget_set_size_request(s->search, 220, -1);
+    gtk_widget_set_valign(s->search, GTK_ALIGN_CENTER);
+    gtk_widget_set_visible(s->search, FALSE);
+    gtk_box_append(GTK_BOX(s->toolbar), s->search);
+    gtk_box_append(GTK_BOX(root), s->toolbar);
+
+    s->outer = paned(GTK_ORIENTATION_HORIZONTAL);
+    s->inner = paned(GTK_ORIENTATION_HORIZONTAL);
+    s->center = paned(GTK_ORIENTATION_VERTICAL);
+    gtk_paned_set_resize_start_child(GTK_PANED(s->outer), FALSE);
+    gtk_paned_set_resize_end_child(GTK_PANED(s->inner), FALSE);
+    gtk_paned_set_resize_end_child(GTK_PANED(s->center), FALSE);
+    gtk_paned_set_end_child(GTK_PANED(s->outer), s->inner);
+    gtk_paned_set_start_child(GTK_PANED(s->inner), s->center);
+    s->tabs = GTK_NOTEBOOK(gtk_notebook_new());
+    gtk_notebook_set_scrollable(s->tabs, TRUE);
+    gtk_widget_add_css_class(GTK_WIDGET(s->tabs), "ogui-tabs");
+    gtk_paned_set_start_child(GTK_PANED(s->center), GTK_WIDGET(s->tabs));
+    gtk_widget_set_vexpand(s->outer, TRUE);
+    gtk_widget_add_css_class(s->outer, "ogui-body");
+    gtk_box_append(GTK_BOX(root), s->outer);
+
+    GtkWidget *status = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_add_css_class(status, "ogui-statusbar");
+    s->statusLeft = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    s->statusRight = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_hexpand(s->statusLeft, TRUE);
+    gtk_box_append(GTK_BOX(status), s->statusLeft);
+    gtk_box_append(GTK_BOX(status), s->statusRight);
+    gtk_box_append(GTK_BOX(root), status);
+
+    gtk_window_set_child(s->win, root);
+    s->navW = 236;
+    s->propsW = 304;
+    s->bottomH = 152;
+    s->tick = gtk_widget_add_tick_callback(GTK_WIDGET(s->win), on_tick, s, NULL);
+    return s;
+}

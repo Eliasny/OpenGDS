@@ -1,0 +1,190 @@
+# Frontends' shared base (src/ui)
+
+The OpenGDS manager, the UASM manager and the Auditor share one GTK4 base
+written in C, under MPL 2.0. It holds everything the three windows have in
+common, so that they look and act the same: the window layout, the style,
+the event and alarm lists, the certificate viewer and trust list
+comparison, the confirmations and error texts, and the connection and
+sign-in. Each frontend adds only its own screens.
+
+Code flows one way: from this open base into UASM, never back.
+
+The screens it was built for are the approved drawings in the project
+files (`ui-drawings/`). Which of them the servers can serve today over
+OPC UA, and what is missing, is in `frontends/screen-gaps.md` there.
+
+## Libraries
+
+| Library    | Needs                       | Holds |
+|------------|-----------------------------|-------|
+| `ogui_core` | OpenSSL                    | certificate and CRL facts (`ogui_cert`), trust list comparison (`ogui_trustdiff`), StatusCode texts and alarm priorities (`ogui_text`) |
+| `ogui_gtk`  | `ogui_core`, GTK 4.12+     | style and icons (`ogui_style`), window (`ogui_shell`), tables (`ogui_table`), tree (`ogui_nav`), properties (`ogui_props`), alarm markers and lists (`ogui_alarm`), confirmations and errors (`ogui_dialog`), certificate and trust list views (`ogui_certview`), the program's own certificates (`ogui_pki`) |
+| `ogui_net`  | `ogui_gtk`, open62541, `gds_client` | the session on a worker thread (`ogui_session`), the sign-in dialog (`ogui_signin`) |
+
+`#include "ogui.h"` gives all of them. `ogui-demo` is a gallery of every
+part with sample data: `ogui-demo --screenshot DIR` writes the pictures,
+`ogui-demo --smoke` opens and closes every part.
+
+CMake option `OPENGDS_BUILD_UI` = `AUTO` (default: built when GTK 4.12 is
+found), `ON` (fail without GTK) or `OFF`. `ogui_net` and the demo need the
+open62541 build as well, so the Auditor's GUI-only Windows build
+(`OPENGDS_AUDITOR_GUI_ONLY`) has `ogui_core` and `ogui_gtk` but no
+`ogui_net`.
+
+## Window layout
+
+`ogui_shell_new(app, "OpenGDS Manager")` makes the window of the drawings:
+
+```
+ menu bar        File  Edit  View  <product menus>  Window  Help
+ toolbar         [icon label] [icon label] |  ...              [find ...]
+ +-----------+-------------------------------------+-------------+
+ | tree      | tabs                                | properties  |
+ | (nav)     |                                     |             |
+ |           +-------------------------------------+             |
+ |           | events / alarms (bottom)            |             |
+ +-----------+-------------------------------------+-------------+
+ status bar  endpoint | security | user | alarms | counts | clock
+```
+
+- The title is `<context> - <product>` (`ogui_shell_set_context`).
+- Tree, properties and bottom regions can be closed and reopened from the
+  View menu (`win.show-navigation`, `win.show-properties`, `win.show-bottom`).
+  Their default sizes are 236, 304 and 152 pixels.
+- A tab has a close button unless the frontend opens it as fixed. A frontend opens one tab for each
+  thing the user works on, as engineering tools do.
+- Toolbar buttons are an icon with a short label. A button the user cannot
+  use right now is greyed out, not hidden.
+
+## Style
+
+Industrial HMI style, after ISA-101: grey surfaces, dark text, and colour
+**only** for something abnormal. Nothing is green for "fine": the normal
+state is plain text. The style sheet is `src/ui/ogui.css`, scoped to the
+`.ogui` class and loaded at APPLICATION priority. The light theme is used
+on every system, so that the frontends look the same on Linux and Windows.
+
+Icons are from Lucide (ISC licence, `src/ui/icons/LICENSE.lucide`), each in
+a grey and a white version (`ogui-NAME.svg`, `ogui-NAME-light.svg`), built
+into the program as a GResource. `src/ui/icons/import.sh` imports a new one
+from the `lucide-static` npm package. Add the name to `names.txt`.
+
+## Alarm priorities
+
+As in ISA-18.2, an alarm has a numbered priority with its own colour and
+shape, so it reads without colour vision too:
+
+| Severity (OPC 10000-9 §5.5.2) | Priority | Marker |
+|-------------------------------|----------|--------|
+| 801–1000 | 1 | red square |
+| 601–800  | 2 | yellow triangle |
+| 401–600  | 3 | orange circle |
+| 1–400    | none | no marker |
+
+Audit events never get a marker: they record what someone did. OpenGDS
+raises its approval dialogs (DialogConditionType) at severity 500, so a
+waiting certificate request shows as priority 3.
+
+The alarm list (`ogui_alarm_list_new`) keeps one row per ConditionId and
+removes it when the Condition's Retain turns FALSE (OPC 10000-9 §5.5.2).
+It sorts by priority, then time. The event list shows the newest event
+first. The session subscribes to events of the Server object and calls
+ConditionRefresh (OPC 10000-9 §5.5.7) after it connects. Events between
+RefreshStartEvent and RefreshEndEvent are marked as a refresh, so a list
+does not show them as new.
+
+## Confirmations
+
+`ogui_confirm` asks before anything that changes a server. The rules:
+
+- The title says what will happen ("Revoke the certificate of PLC 4?"),
+  the body says what follows from it, and the button repeats the verb
+  ("Revoke"). Never "OK" and "Yes".
+- If the step cannot be undone, Cancel has the focus. Otherwise Enter
+  confirms.
+- A step that cannot be undone says so on its own line ("This cannot be
+  undone.") and can ask the user to type the name (`typeToConfirm`).
+- `comment` is NONE, OPTIONAL or REQUIRED. A comment that is given goes to
+  the server with the action (for example, the Respond2 comment of an
+  approval), so it lands in the server's audit events.
+
+## Error texts
+
+`ogui_status_line(status, "Revoking PLC 4", ...)` turns a StatusCode into
+one sentence that says what happened and what to do, with the code's name
+at the end for the server's log:
+
+> Revoking PLC 4 failed: Your user may not do this. Ask a SecurityAdmin for
+> the role that allows it. (BadUserAccessDenied)
+
+`ogui_text.c` has the texts for the codes that the GDS, push, sign-in and
+certificate checks return. A code without a text shows its name. The test
+checks every name against open62541's.
+
+## Connection and sign-in
+
+`ogui_signin_dialog` asks for the server address (with recent addresses),
+then a user name and password, or a user certificate and key
+(X509IdentityToken). It also asks for the CA certificates and CRLs that
+vouch for servers. The session always uses SignAndEncrypt, with the
+strongest policy the server offers. A password is never stored. The
+address, user and file paths are kept in `<config>/opengds/<program>.ini`.
+
+The server's certificate is checked against an explicit trust list (OPC
+10000-4 §6.1.3). If nothing vouches for the server yet, the dialog shows
+its certificate and SHA-1 thumbprint and asks whether to trust it
+("Trust this server"; Cancel is the default). A trusted certificate is
+saved in the program's store (below) and trusted from then on. The
+dialog trusts that one certificate, not its CA:
+
+- If the server sent its issuers with its certificate (OPC 10000-6 §6.7.2
+  allows it), they are stored as issuers. Issuers only complete the chain
+  and vouch for no other server.
+- If it did not, a CA-issued server still fails with
+  BadCertificateChainIncomplete. The dialog then asks for the CA
+  certificate (the integration test covers both cases).
+
+`OguiSession` runs the open62541 client on a worker thread. The window
+never waits on the network. `ogui_session_run` runs a job on that thread
+and calls back on the main thread. The session drops the results of a
+connection that has since been closed. Its signals are `event` (an
+`OguiEvent`) and `connection-lost`.
+
+## Certificates of the program
+
+Each frontend has its own ApplicationInstance certificate per user and
+computer, made on first use. It is self-signed, RSA 2048, valid two years,
+with the URI `urn:<host>:opengds:<program>`, and it is renewed when fewer
+than 30 days remain:
+
+```
+<config>/opengds/pki/own/cert.der, key.der   (key mode 0600)
+<config>/opengds/pki/trusted/<SHA-1>.der     servers trusted in the dialog
+<config>/opengds/pki/issuers/<SHA-1>.der     issuers those servers sent
+```
+
+`<config>` is `g_get_user_config_dir()`. The GDS administrator can trust or
+map this certificate like any client's.
+
+## Certificate viewer and trust list comparison
+
+`ogui_certview_new` shows a certificate or CRL in groups: General,
+Application, Key, Use and Fingerprints. Dates are shown as dd.mm.yyyy and
+validity as text ("Expires in 6 days").
+
+`ogui_trustview_new("GDS", "PLC 5")` compares two trust lists (OPC 10000-12
+§7.8.2.1 TrustListDataType). Certificates match by SHA-256. CRLs match by
+issuer and are ordered by CRL number, then thisUpdate. Each entry is
+Same, Only at A, Only at B, Newer at A or B, or in another part
+(trusted at one side, issuer only at the other). The view selects the
+first difference and shows it in the viewer below. `ogui_session_read_trust_list`
+reads a TrustList object with Open, Read and Close (OPC 10000-12 §7.8.2.2).
+
+## Tests
+
+| Test | What |
+|------|------|
+| `ui_core` | certificate and CRL facts, comparison cases, StatusCode names against open62541, priority bands |
+| `integration_ui_session` | `OguiSession` against a real `opengdsd`: no trust, server certificate fetch, wrong password, sign-in, a waiting request as a DialogCondition with ConditionRefresh, a job, the DefaultApplicationGroup trust list, Respond2 approval (the pull client then finishes), disconnect, pinned certificate with and without its issuer |
+| `ui_smoke` | every part on a display (xvfb-run) |
+| `ui_screenshots` | the gallery pictures |

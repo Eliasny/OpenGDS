@@ -1,0 +1,267 @@
+/* OpenGDS frontends, shared base - the program's certificate store
+ * (ogui_pki.h).
+ * SPDX-License-Identifier: MPL-2.0 */
+#include "ogui_pki.h"
+
+#include <openssl/bn.h>
+#include <openssl/evp.h>
+#include <openssl/rand.h>
+#include <openssl/rsa.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+
+#include <errno.h>
+#include <string.h>
+#include <time.h>
+
+#include <glib/gstdio.h>
+
+#include "ogui_cert.h"
+
+#include "common/banned.h"
+
+#define OWN_DAYS 730
+#define RENEW_DAYS 30
+
+static char *pki_dir(const char *sub) {
+    return g_build_filename(g_get_user_config_dir(), "opengds", "pki", sub, NULL);
+}
+
+static GQuark pki_error(void) {
+    return g_quark_from_static_string("ogui-pki");
+}
+
+GBytes *ogui_pki_load_der(const char *path, GError **error) {
+    char *data = NULL;
+    gsize len = 0;
+    if(!g_file_get_contents(path, &data, &len, error))
+        return NULL;
+    if(len > 11 && memcmp(data, "-----BEGIN ", 11) == 0) {
+        if(strstr(data, "ENCRYPTED")) {
+            g_set_error(error, pki_error(), 1, "%s is protected by a password; use a key file "
+                        "without one, kept where only you can read it", path);
+            g_free(data);
+            return NULL;
+        }
+        const char *body = strchr(data, '\n');
+        const char *end = body ? strstr(body, "-----END ") : NULL;
+        if(!body || !end) {
+            g_set_error(error, pki_error(), 1, "%s is not a valid PEM file", path);
+            g_free(data);
+            return NULL;
+        }
+        char *b64 = g_strndup(body + 1, (gsize)(end - body - 1));
+        gsize dl = 0;
+        guchar *der = g_base64_decode(b64, &dl);
+        g_free(b64);
+        g_free(data);
+        return g_bytes_new_take(der, dl);
+    }
+    return g_bytes_new_take(data, len);
+}
+
+static gboolean write_file(const char *path, GBytes *b, int mode, GError **error) {
+    gsize len = 0;
+    const char *d = g_bytes_get_data(b, &len);
+    if(!g_file_set_contents_full(path, d, (gssize)len, G_FILE_SET_CONTENTS_CONSISTENT, mode, error))
+        return FALSE;
+    return TRUE;
+}
+
+static gboolean own_valid(GBytes *cert) {
+    ogui_cert_info c;
+    gsize len = 0;
+    const unsigned char *d = g_bytes_get_data(cert, &len);
+    return ogui_cert_parse(d, len, &c) && ogui_cert_validity(&c, time(NULL), RENEW_DAYS) == OGUI_VALIDITY_OK;
+}
+
+static gboolean add_ext(X509 *x, int nid, const char *value) {
+    X509V3_CTX ctx;
+    X509V3_set_ctx_nodb(&ctx);
+    X509V3_set_ctx(&ctx, x, x, NULL, NULL, 0);
+    X509_EXTENSION *e = X509V3_EXT_conf_nid(NULL, &ctx, nid, value);
+    gboolean ok = e && X509_add_ext(x, e, -1) == 1;
+    X509_EXTENSION_free(e);
+    return ok;
+}
+
+/* A self-signed ApplicationInstance certificate as OPC 10000-6 §6.2.2
+ * describes it: the ApplicationUri as the URI SubjectAltName, the host
+ * name as DNS name, keyCertSign because it signs itself. */
+static gboolean make_own(const char *program, GBytes **certOut, GBytes **keyOut, GError **error) {
+    const char *host = g_get_host_name();
+    char *uri = g_strdup_printf("urn:%s:opengds:%s", host, program);
+    char *cn = g_strdup_printf("OpenGDS %s", program);
+    EVP_PKEY *pk = EVP_RSA_gen(2048);
+    X509 *x = X509_new();
+    gboolean ok = pk && x;
+    unsigned char serial[16];
+    if(ok)
+        ok = RAND_bytes(serial, sizeof(serial)) == 1;
+    serial[0] &= 0x7f;
+    BIGNUM *bn = ok ? BN_bin2bn(serial, sizeof(serial), NULL) : NULL;
+    ok = ok && bn && BN_to_ASN1_INTEGER(bn, X509_get_serialNumber(x)) && X509_set_version(x, 2) == 1;
+    BN_free(bn);
+    X509_NAME *name = X509_get_subject_name(x);
+    ok = ok && X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_UTF8, (const unsigned char *)cn, -1, -1, 0) == 1 &&
+         X509_NAME_add_entry_by_txt(name, "DC", MBSTRING_UTF8, (const unsigned char *)host, -1, -1, 0) == 1 &&
+         X509_set_issuer_name(x, name) == 1 && X509_gmtime_adj(X509_getm_notBefore(x), -3600) &&
+         X509_gmtime_adj(X509_getm_notAfter(x), (long)OWN_DAYS * 86400) &&
+         X509_set_pubkey(x, pk) == 1;
+    char *san = g_strdup_printf("URI:%s,DNS:%s", uri, host);
+    ok = ok && add_ext(x, NID_basic_constraints, "critical,CA:FALSE") &&
+         add_ext(x, NID_key_usage,
+                 "critical,digitalSignature,nonRepudiation,keyEncipherment,dataEncipherment,keyCertSign") &&
+         add_ext(x, NID_ext_key_usage, "serverAuth,clientAuth") &&
+         add_ext(x, NID_subject_key_identifier, "hash") && add_ext(x, NID_subject_alt_name, san) &&
+         X509_sign(x, pk, EVP_sha256()) > 0;
+    g_free(san);
+    if(ok) {
+        unsigned char *cd = NULL, *kd = NULL;
+        int cl = i2d_X509(x, &cd);
+        int kl = i2d_PrivateKey(pk, &kd);
+        if(cl > 0 && kl > 0) {
+            *certOut = g_bytes_new(cd, (gsize)cl);
+            *keyOut = g_bytes_new(kd, (gsize)kl);
+            OPENSSL_cleanse(kd, (size_t)kl);
+        } else {
+            ok = FALSE;
+        }
+        OPENSSL_free(cd);
+        OPENSSL_free(kd);
+    }
+    if(!ok)
+        g_set_error(error, pki_error(), 2, "could not make this program's certificate");
+    X509_free(x);
+    EVP_PKEY_free(pk);
+    g_free(uri);
+    g_free(cn);
+    return ok;
+}
+
+gboolean ogui_pki_own(const char *program, GBytes **cert, GBytes **key, GError **error) {
+    *cert = *key = NULL;
+    char *dir = pki_dir("own");
+    char *cp = g_build_filename(dir, "cert.der", NULL), *kp = g_build_filename(dir, "key.der", NULL);
+    gboolean ok = FALSE;
+    GBytes *c = g_file_test(cp, G_FILE_TEST_EXISTS) ? ogui_pki_load_der(cp, NULL) : NULL;
+    GBytes *k = g_file_test(kp, G_FILE_TEST_EXISTS) ? ogui_pki_load_der(kp, NULL) : NULL;
+    if(c && k && own_valid(c)) {
+        *cert = c;
+        *key = k;
+        ok = TRUE;
+    } else {
+        if(c)
+            g_bytes_unref(c);
+        if(k)
+            g_bytes_unref(k);
+        if(g_mkdir_with_parents(dir, 0700) != 0) {
+            g_set_error(error, pki_error(), 3, "cannot create %s: %s", dir, g_strerror(errno));
+        } else if(make_own(program, cert, key, error) && write_file(kp, *key, 0600, error) &&
+                  write_file(cp, *cert, 0644, error)) {
+            ok = TRUE;
+        } else {
+            g_clear_pointer(cert, g_bytes_unref);
+            g_clear_pointer(key, g_bytes_unref);
+        }
+    }
+    g_free(cp);
+    g_free(kp);
+    g_free(dir);
+    return ok;
+}
+
+static GPtrArray *load_dir(const char *sub) {
+    GPtrArray *a = g_ptr_array_new_with_free_func((GDestroyNotify)g_bytes_unref);
+    char *dir = pki_dir(sub);
+    GDir *d = g_dir_open(dir, 0, NULL);
+    const char *n;
+    while(d && (n = g_dir_read_name(d))) {
+        if(!g_str_has_suffix(n, ".der"))
+            continue;
+        char *p = g_build_filename(dir, n, NULL);
+        GBytes *b = ogui_pki_load_der(p, NULL);
+        if(b)
+            g_ptr_array_add(a, b);
+        g_free(p);
+    }
+    if(d)
+        g_dir_close(d);
+    g_free(dir);
+    return a;
+}
+
+GPtrArray *ogui_pki_trusted(void) {
+    return load_dir("trusted");
+}
+
+GPtrArray *ogui_pki_issuers(void) {
+    return load_dir("issuers");
+}
+
+GPtrArray *ogui_pki_split_chain(GBytes *chain) {
+    GPtrArray *a = g_ptr_array_new_with_free_func((GDestroyNotify)g_bytes_unref);
+    gsize len = 0;
+    const unsigned char *d = g_bytes_get_data(chain, &len);
+    const unsigned char *p = d;
+    while(d && (gsize)(p - d) < len) {
+        const unsigned char *start = p;
+        X509 *x = d2i_X509(NULL, &p, (long)(len - (gsize)(p - d)));
+        if(!x)
+            break;
+        X509_free(x);
+        g_ptr_array_add(a, g_bytes_new(start, (gsize)(p - start)));
+    }
+    return a;
+}
+
+static char *thumb_name(GBytes *der) {
+    ogui_cert_info c;
+    gsize len = 0;
+    const unsigned char *d = g_bytes_get_data(der, &len);
+    if(!ogui_cert_parse(d, len, &c))
+        return NULL;
+    GString *s = g_string_new(NULL);
+    for(const char *p = c.sha1; *p; p++)
+        if(*p != ' ')
+            g_string_append_c(s, *p);
+    g_string_append(s, ".der");
+    return g_string_free(s, FALSE);
+}
+
+static gboolean store(const char *sub, GBytes *der, GError **error) {
+    char *name = thumb_name(der);
+    if(!name) {
+        g_set_error(error, pki_error(), 4, "not a certificate");
+        return FALSE;
+    }
+    char *dir = pki_dir(sub);
+    char *p = g_build_filename(dir, name, NULL);
+    gboolean ok = g_mkdir_with_parents(dir, 0700) == 0 && write_file(p, der, 0644, error);
+    g_free(p);
+    g_free(dir);
+    g_free(name);
+    return ok;
+}
+
+gboolean ogui_pki_trust(GBytes *chain, GError **error) {
+    GPtrArray *a = ogui_pki_split_chain(chain);
+    gboolean ok = a->len > 0;
+    if(!ok)
+        g_set_error(error, pki_error(), 4, "not a certificate");
+    for(guint i = 0; ok && i < a->len; i++)
+        ok = store(i == 0 ? "trusted" : "issuers", a->pdata[i], error);
+    g_ptr_array_unref(a);
+    return ok;
+}
+
+gboolean ogui_pki_is_trusted(GBytes *chain) {
+    GPtrArray *leaf = ogui_pki_split_chain(chain);
+    GPtrArray *a = ogui_pki_trusted();
+    gboolean hit = FALSE;
+    for(guint i = 0; leaf->len && i < a->len && !hit; i++)
+        hit = g_bytes_equal(a->pdata[i], leaf->pdata[0]);
+    g_ptr_array_unref(leaf);
+    g_ptr_array_unref(a);
+    return hit;
+}
