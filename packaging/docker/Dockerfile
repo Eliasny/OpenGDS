@@ -1,4 +1,4 @@
-# OpenGDS container image: opengdsd, opengds-signer and gdsadm on a
+# OpenGDS container image: opengdsd, opengds-signer, gdsadm and gdsctl on a
 # distroless base. Non-root, runs with a read-only root filesystem.
 # SPDX-License-Identifier: MPL-2.0
 #

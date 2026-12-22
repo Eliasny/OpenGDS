@@ -22,6 +22,7 @@ want() { # want <mode> <path>
 if [ -e "$BUILD/src/daemon/opengdsd" ]; then
     want 755 /usr/bin/opengdsd
     want 755 /usr/bin/gdsadm
+    want 755 /usr/bin/gdsctl
     want 755 /usr/libexec/opengds/opengds-signer
     want 644 /usr/lib/systemd/system/opengds.service
     want 644 /usr/lib/systemd/system/opengds-signer.socket
