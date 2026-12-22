@@ -913,6 +913,9 @@ bool gds_method_executable(const struct gds_server *s, const void *sessionContex
      * session, §5.2.8) */
     if(gds_roles_is_method(methodId))
         return true;
+    /* reading a waiting request back (gds_approvals.c) */
+    if(gds_approvals_is_read_method(methodId))
+        return gds_session_has(sessionContext, GDS_ROLE_REGISTRATION_AUTHORITY_ADMIN);
     int d = gds_embed_decide(s, sessionContext, methodId);
     if(d >= 0)
         return d == 1;

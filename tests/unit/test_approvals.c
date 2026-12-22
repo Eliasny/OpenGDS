@@ -228,6 +228,41 @@ static bool dialog_message_names(gds_server *s, const UA_NodeId *reqId, const ch
     return ok;
 }
 
+/* Approvals.GetCertificateRequest: the waiting request read back. */
+static UA_StatusCode get_request(gds_server *s, gds_session *as, const UA_NodeId *reqId,
+                                 const UA_NodeId *appId) {
+    UA_NodeId rid = dialog_of(reqId);
+    UA_Variant in;
+    UA_Variant_setScalar(&in, &rid, &UA_TYPES[UA_TYPES_NODEID]);
+    UA_CallMethodResult res = call_on(s, as, UA_NODEID_STRING(1, "Approvals"),
+                                      UA_NODEID_STRING(1, "Approvals.GetCertificateRequest"), &in, 1);
+    UA_StatusCode r = res.statusCode;
+    if(r == UA_STATUSCODE_GOOD) {
+        UA_NodeId group = UA_NODEID_NUMERIC(s->ns, UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
+        UA_NodeId type = UA_NS0ID(RSASHA256APPLICATIONCERTIFICATETYPE);
+        const UA_Variant *o = res.outputArguments;
+        bool ok = res.outputArgumentsSize == 4 &&
+                  UA_Variant_hasScalarType(&o[0], &UA_TYPES[UA_TYPES_NODEID]) &&
+                  UA_NodeId_equal(o[0].data, appId) &&
+                  UA_Variant_hasScalarType(&o[1], &UA_TYPES[UA_TYPES_NODEID]) &&
+                  UA_NodeId_equal(o[1].data, &group) &&
+                  UA_Variant_hasScalarType(&o[2], &UA_TYPES[UA_TYPES_NODEID]) &&
+                  UA_NodeId_equal(o[2].data, &type) &&
+                  UA_Variant_hasScalarType(&o[3], &UA_TYPES[UA_TYPES_BYTESTRING]);
+        if(ok) { /* the PKCS #10 request as sent */
+            const UA_ByteString *b = o[3].data;
+            const unsigned char *p = b->data;
+            X509_REQ *req = d2i_X509_REQ(NULL, &p, (long)b->length);
+            ok = req != NULL;
+            X509_REQ_free(req);
+        }
+        if(!ok)
+            r = UA_STATUSCODE_BADUNEXPECTEDERROR;
+    }
+    UA_CallMethodResult_clear(&res);
+    return r;
+}
+
 static bool dialog_exists(gds_server *s, const UA_NodeId *reqId) {
     UA_NodeClass nc;
     return UA_Server_readNodeClass(gds_server_ua(s), dialog_of(reqId), &nc) == UA_STATUSCODE_GOOD;
@@ -244,6 +279,12 @@ static void test_manual(gds_server *s, const UA_NodeId *appId, UA_NodeId *leftPe
     bool retain = false;
     CHECK(dialog_active(s, &a, &retain) && retain);
     CHECK(dialog_message_names(s, &a, TEST_URI ":app"));
+    /* the request read back, by RegistrationAuthorityAdmin only */
+    UA_NodeId gr = UA_NODEID_STRING(1, "Approvals.GetCertificateRequest");
+    CHECK(gds_method_executable(s, &approver, &gr));
+    CHECK(!gds_method_executable(s, &admin, &gr));
+    CHECK_EQ_INT(get_request(s, &approver, &a, appId), UA_STATUSCODE_GOOD);
+    CHECK_EQ_INT(get_request(s, &admin, &a, appId), UA_STATUSCODE_BADUSERACCESSDENIED);
     usleep(300000); /* the worker must not sign a Pending request */
     CHECK_EQ_INT(finish(s, appId, &a), UA_STATUSCODE_BADNOTHINGTODO);
 
@@ -261,6 +302,7 @@ static void test_manual(gds_server *s, const UA_NodeId *appId, UA_NodeId *leftPe
     /* approve: the dialog goes, the worker signs */
     CHECK_EQ_INT(respond2(s, &approver, &a, 0, "known device"), UA_STATUSCODE_GOOD);
     CHECK(!dialog_exists(s, &a));
+    CHECK_EQ_INT(get_request(s, &approver, &a, appId), UA_STATUSCODE_BADNOTFOUND); /* decided */
     CHECK_EQ_INT(finish_wait(s, appId, &a), UA_STATUSCODE_GOOD);
     CHECK(respond2(s, &approver, &a, 0, NULL) != UA_STATUSCODE_GOOD); /* decided */
 

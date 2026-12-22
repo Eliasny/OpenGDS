@@ -299,4 +299,7 @@ bool gds_method_executable(const struct gds_server *s, const void *sessionContex
 int gds_embed_decide(const struct gds_server *s, const void *sessionContext,
                      const UA_NodeId *methodId);
 
+/* Approvals.GetCertificateRequest (gds_approvals.c), for access control. */
+bool gds_approvals_is_read_method(const UA_NodeId *methodId);
+
 #endif
