@@ -255,9 +255,10 @@ static void update_counts(OgmManager *m);
 
 void ogm_manager_add_nav(OgmManager *m, OguiNavItem *parent, const char *const *ids) {
     for(size_t i = 0; i < G_N_ELEMENTS(navItems); i++) {
-        gboolean top = g_strcmp0(navItems[i].parent, "server") == 0, wanted = !top;
-        for(size_t k = 0; top && ids && ids[k]; k++)
-            wanted = wanted || g_strcmp0(ids[k], navItems[i].id) == 0;
+        /* an item asked for, or a child of one */
+        gboolean top = g_strcmp0(navItems[i].parent, "server") == 0, wanted = FALSE;
+        for(size_t k = 0; ids && ids[k]; k++)
+            wanted = wanted || g_strcmp0(ids[k], top ? navItems[i].id : navItems[i].parent) == 0;
         OguiNavItem *under = top ? parent : ogui_nav_find(m->nav, navItems[i].parent);
         if(wanted && (top || under))
             ogui_nav_add(m->nav, under, navItems[i].id, navItems[i].icon, navItems[i].label);
