@@ -384,6 +384,10 @@ GDS_MUST_CHECK gds_status gds_keycred_copy(gds_server *s, const gds_keycred_serv
                                            size_t n);
 GDS_MUST_CHECK UA_StatusCode gds_keycred_install(gds_server *s);
 void gds_keycred_free(gds_server *s);
+/* HistoryRead of past audit events on the Server Object, from the store's
+ * audit log (gds_history.c). Nothing without UA_ENABLE_HISTORIZING. Before
+ * the server runs. */
+GDS_MUST_CHECK UA_StatusCode gds_history_install(gds_server *s);
 /* Approvals (gds_approvals.c): the source object, Respond/Respond2 and a
  * dialog for every Pending request in the store. Before the server runs. */
 GDS_MUST_CHECK UA_StatusCode gds_approvals_install(gds_server *s);

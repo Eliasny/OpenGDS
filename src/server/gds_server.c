@@ -393,6 +393,8 @@ static gds_status install(gds_server *s, const gds_authz_config *authz,
     if(r == UA_STATUSCODE_GOOD)
         r = install_auditing(s);
     if(r == UA_STATUSCODE_GOOD)
+        r = gds_history_install(s);
+    if(r == UA_STATUSCODE_GOOD)
         r = gds_authz_install(s, authz, ownCert);
     if(r == UA_STATUSCODE_GOOD)
         r = gds_roles_install(s, users);
