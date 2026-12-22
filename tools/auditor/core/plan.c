@@ -939,3 +939,23 @@ char **ga_plan_argv(const ga_plan *p, const char *baseDir, int *argc) {
         *argc = (int)o.argc;
     return argv;
 }
+
+bool ga_plan_only_match(const char *only, const char *id) {
+    if(!only)
+        return true;
+    if(!id)
+        return false;
+    for(const char *p = only;;) {
+        const char *end = strchr(p, ',');
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        if(len > 1 && p[0] == '=') { /* a whole id */
+            if(strlen(id) == len - 1 && strncmp(id, p + 1, len - 1) == 0)
+                return true;
+        } else if(len > 0 && strncmp(id, p, len) == 0) {
+            return true;
+        }
+        if(!end)
+            return false;
+        p = end + 1;
+    }
+}

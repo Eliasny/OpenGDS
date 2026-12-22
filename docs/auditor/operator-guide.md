@@ -58,7 +58,8 @@ the pass rule and every other verdict's rule.
    `gdsaudit discover --url opc.tcp://plc:4840 --certs certs/` lists the
    endpoints (policy, mode, user tokens, thumbprint) and writes each server
    certificate as `<SHA-1 thumbprint>.der`; check the thumbprint against the
-   device before you pin it. The UI's Targets window does the same.
+   device before you pin it. In the desktop UI, Find endpoints on the Target
+   tab does the same, and Use this endpoint pins the certificate.
    `--tofu` (trust on first use) exists for test setups only.
 5. **CA-issued targets.** When a GDS already pushed the target's certificate,
    give its issuer and CRL too, or every session fails with
@@ -185,9 +186,14 @@ gdsaudit run plans/plc.toml
 
 The desktop UI (`gdsaudit-gui`) runs the same engine, so it gives the same
 verdicts. Read-only is its default; allowing changes asks for a confirmation
-naming the endpoint and the target certificate's thumbprint. Its presets: quick read-only check, full
-run, and preparation for certification (a full run that needs the hooks, so
-any Not tested makes it Incomplete).
+naming the device, its address and the pinned certificate's thumbprint. Its
+tabs follow the work: Target (what is tested and how the Auditor reaches it),
+Tests (a preset: quick read-only check, full run, or preparation for
+certification, a full run that needs the hooks so any Not tested makes it
+Incomplete; and the checklist of tests), Run, Results (each test's evidence,
+notes, clause and ConformanceUnit; Copy as bug report) and Compare runs (a run
+next to the one of the same target before it). The checklist is saved as
+`tests.only`, so the plan runs the same tests headless.
 
 ## 8. Reading the results
 
@@ -197,7 +203,7 @@ any Not tested makes it Incomplete).
 | `junit.xml` | CI: Fail is a failure, Not supported and Not tested are skipped |
 | `report.tap` | The shell: TAP 13 with a YAML block per test |
 | `report.json` | Machines and UASM: schema in [report-json.md](report-json.md) |
-| `--events FILE` | The live event stream as JSON Lines; the UI's History window opens it |
+| `--events FILE` | The live event stream as JSON Lines; the UI opens it with File > Open results folder |
 
 Exit codes: 0 all passed (Warns allowed), 1 at least one Fail (or a failed
 restore), 2 the run could not be done (bad options, target unreachable,

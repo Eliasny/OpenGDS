@@ -11,6 +11,7 @@
 
 typedef struct {
     const char *id, *cu;
+    const char *group; /* the catalogue's group: "Certificate update" */
 } ga_cu_row;
 
 extern const ga_cu_row ga_cu_table[];
@@ -22,5 +23,9 @@ extern const size_t ga_cu_table_len;
 /* The catalogue's unit for test id, GA_CU_TBD if not named yet, or NULL if
  * the test is not in the catalogue. */
 const char *ga_conformance_unit(const char *id);
+
+/* The catalogue's group of test id ("Trust list write"), or NULL if the
+ * test is not in the catalogue. */
+const char *ga_test_group(const char *id);
 
 #endif

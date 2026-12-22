@@ -46,7 +46,8 @@ ga_answer ga_prompt(ga_ctx *ctx, char *note, size_t noteLen, const char *fmt, ..
     GDS_FORMAT(4, 5);
 
 typedef struct {
-    const char *only;      /* run only ids with this prefix (NULL: all) */
+    const char *only;      /* run only ids with one of these comma-separated
+                              prefixes (NULL: all), ga_plan_only_match */
     bool allowChanges;     /* else needsWrite tests are Not tested */
     const char *expectCsv; /* compare verdicts with "id,verdict" lines */
     bool operatorAvailable; /* a person or hook is there: run needsOperator tests */
@@ -61,5 +62,9 @@ typedef struct {
  * mismatch too, so the conformance matrix never lies), 2 if the file is
  * unreadable or names an unknown test. */
 int ga_run(const ga_test *tests, size_t n, void *profile, const ga_run_options *opt);
+
+/* --list-tsv: one line per test, for programs (the desktop UI):
+ * id TAB clause TAB title TAB changes(0|1) TAB operator(0|1) */
+void ga_list_tsv(FILE *f, const ga_test *tests, size_t n);
 
 #endif

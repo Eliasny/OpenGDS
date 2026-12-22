@@ -1,8 +1,18 @@
 # Desktop UI: gdsaudit-gui (Auditor plan ui/)
 # SPDX-License-Identifier: MPL-2.0
-add_executable(gdsaudit-gui app.c win_main.c dlg_allow_changes.c dlg_prompt.c page_history.c page_targets.c)
+# The window is the frontends' shared base (src/ui, docs/ui-base.md):
+# without it there is no desktop UI.
+if(NOT TARGET ogui_gtk)
+    if(OPENGDS_BUILD_AUDITOR_GUI STREQUAL "ON")
+        message(FATAL_ERROR "gdsaudit-gui needs the frontends' base (OPENGDS_BUILD_UI)")
+    endif()
+    message(STATUS "gdsaudit-gui: the frontends' base (src/ui) is not built, desktop UI skipped")
+    return()
+endif()
+add_executable(gdsaudit-gui app.c win_main.c page_target.c page_tests.c page_results.c
+               page_compare.c dlg_allow_changes.c dlg_prompt.c)
 target_include_directories(gdsaudit-gui PRIVATE "${CMAKE_SOURCE_DIR}/src")
-target_link_libraries(gdsaudit-gui PRIVATE gdsaudit_avm PkgConfig::GDSAUDIT_GTK4 gds_hardening)
+target_link_libraries(gdsaudit-gui PRIVATE gdsaudit_avm ogui_gtk PkgConfig::GDSAUDIT_GTK4 gds_hardening)
 # next to gdsaudit, where the UI looks for its engine
 set_target_properties(gdsaudit-gui PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/..")
 if(WIN32)

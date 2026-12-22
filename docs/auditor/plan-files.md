@@ -75,7 +75,7 @@ user names, test prefixes, the trigger's arguments) are passed as written.
 | `identity.password_file` | path | `--user-password-file` | | `--password-file` |
 | `identity.client_user` | string | | `--user` (the fake GDS's user) | |
 | `tests.allow_changes` | bool | `--allow-changes` | | `--allow-changes` |
-| `tests.only` | string | `--only` | `--only` | `--only` |
+| `tests.only` | string (comma-separated id prefixes) | `--only` | `--only` | `--only` |
 | `tests.slow` | bool | `--slow` | `--slow` | |
 | `tests.expect` | path | `--expect` | `--expect` | `--expect` |
 | `tests.stop_after` | string | `--stop-after` | | |

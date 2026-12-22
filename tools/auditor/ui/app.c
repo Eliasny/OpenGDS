@@ -1,78 +1,240 @@
 /* OpenGDS Auditor desktop UI - gdsaudit-gui (Auditor plan ui/app.c).
  *
- *   gdsaudit-gui            the desktop app
- *   gdsaudit-gui --smoke    build the window, check it and quit (CI)
+ *   gdsaudit-gui [PLAN.toml]   the desktop app, with a plan file opened
+ *   gdsaudit-gui --smoke       build the window, open every tab and dialog,
+ *                              check them and quit (tests)
+ *   gdsaudit-gui --screenshot DIR [--plan PLAN.toml] [--run RUNDIR]
+ *                [--compare OLDER NEWER] [--select TEST-ID]
+ *                              write target.png, tests.png, run.png,
+ *                              results.png, compare.png, allow.png and
+ *                              prompt.png into DIR and quit; the run and
+ *                              comparison are real run folders, so the
+ *                              pictures show what the engine reported
  *
  * The engine is the gdsaudit binary next to this one ($GDSAUDIT_ENGINE
- * overrides it).
+ * overrides it). The window is the frontends' shell (src/ui).
  * SPDX-License-Identifier: MPL-2.0 */
 #include <string.h>
 
+#include "aud.h"
 #include "win_main.h"
 
 #include "common/banned.h"
 
-static gboolean smoke;
-static int smokeResult = 1;
+static struct {
+    gboolean smoke;
+    const char *shotDir, *plan, *run, *cmpA, *cmpB, *select;
+    int result;
+    int step;
+    GtkWindow *win;
+} opt = {.result = 1};
 
-static void smoke_answer(ga_answer a, const char *note, gpointer user) {
-    (void)a;
+static void ignore_answer(ga_answer ans, const char *note, gpointer user) {
+    (void)ans;
     (void)note;
-    (void)user; /* never pressed in the smoke run */
+    (void)user; /* never pressed here */
 }
 
-/* The main window, then History, Targets and an operator step over it:
- * every window is built and has its title; closing them all ends the app. */
-static gboolean smoke_check(gpointer data) {
-    GtkWindow *win = data;
-    gboolean ok = win_main_check(win);
-    page_history_present(win);
-    page_targets_present(win);
-    (void)dlg_prompt_present(win, 1, "SRV-X-01", "smoke", "Press the reset button", smoke_answer,
-                             NULL);
+static void ignore_allow(gboolean allowed, gpointer user) {
+    (void)allowed;
+    (void)user;
+}
+
+static gboolean has_toplevel(const char *title) {
     GListModel *tops = gtk_window_get_toplevels();
-    guint n = g_list_model_get_n_items(tops);
-    gboolean history = FALSE, targets = FALSE, prompt = FALSE;
-    GPtrArray *close = g_ptr_array_new();
-    for(guint i = 0; i < n; i++) {
+    gboolean found = FALSE;
+    for(guint i = 0; i < g_list_model_get_n_items(tops) && !found; i++) {
         GtkWindow *t = g_list_model_get_item(tops, i);
-        const char *title = gtk_window_get_title(t);
-        history = history || g_strcmp0(title, "Auditor history") == 0;
-        targets = targets || g_strcmp0(title, "Auditor targets") == 0;
-        prompt = prompt || g_strcmp0(title, "Operator step") == 0;
-        if(t != win)
+        found = g_strcmp0(gtk_window_get_title(t), title) == 0;
+        g_object_unref(t);
+    }
+    return found;
+}
+
+static void close_others(GtkWindow *main) {
+    GListModel *tops = gtk_window_get_toplevels();
+    GPtrArray *close = g_ptr_array_new();
+    for(guint i = 0; i < g_list_model_get_n_items(tops); i++) {
+        GtkWindow *t = g_list_model_get_item(tops, i);
+        if(t != main)
             g_ptr_array_add(close, t);
         g_object_unref(t);
     }
     for(guint i = 0; i < close->len; i++)
         gtk_window_destroy(g_ptr_array_index(close, i));
     g_ptr_array_unref(close);
-    if(!history || !targets || !prompt)
-        g_printerr("smoke: history %d, targets %d, operator step %d\n", history, targets, prompt);
-    smokeResult = ok && history && targets && prompt ? 0 : 1;
+}
+
+/* Every tab, then the operator step and the allow-changes dialog over
+ * the window: all are built and have their titles. */
+static gboolean smoke_check(gpointer data) {
+    GtkWindow *win = data;
+    gboolean ok = win_main_check(win);
+    (void)dlg_prompt_present(win, 1, "SRV-X-01", "smoke", "Press the reset button", ignore_answer,
+                             NULL);
+    dlg_allow_changes_run(win, "PLC 7", "opc.tcp://plc7:4840", "9E4107B8", FALSE, ignore_allow,
+                          NULL);
+    gboolean prompt = has_toplevel("Operator step"), allow = has_toplevel("Allow changes?");
+    gboolean title = g_str_has_suffix(gtk_window_get_title(win), "OpenGDS Auditor");
+    if(!ok || !prompt || !allow || !title)
+        g_printerr("smoke: window %d, operator step %d, allow changes %d, title %d\n", ok, prompt,
+                   allow, title);
+    close_others(win);
+    opt.result = ok && prompt && allow && title ? 0 : 1;
     gtk_window_destroy(win);
     return G_SOURCE_REMOVE;
+}
+
+/* ---- screenshots ---- */
+
+static void snap(GtkWidget *w, const char *name) {
+    int W = gtk_widget_get_width(w), H = gtk_widget_get_height(w);
+    if(W <= 0 || H <= 0)
+        return;
+    GdkPaintable *p = gtk_widget_paintable_new(w);
+    GtkSnapshot *s = gtk_snapshot_new();
+    gdk_paintable_snapshot(p, s, W, H);
+    GskRenderNode *node = gtk_snapshot_free_to_node(s);
+    GskRenderer *r = gtk_native_get_renderer(gtk_widget_get_native(w));
+    if(node && r) {
+        graphene_rect_t rect = GRAPHENE_RECT_INIT(0, 0, (float)W, (float)H);
+        GdkTexture *t = gsk_renderer_render_texture(r, node, &rect);
+        char *path = g_build_filename(opt.shotDir, name, NULL);
+        if(gdk_texture_save_to_png(t, path))
+            g_print("wrote %s\n", path);
+        else
+            g_printerr("gdsaudit-gui: cannot write %s\n", path);
+        g_free(path);
+        g_object_unref(t);
+    }
+    if(node)
+        gsk_render_node_unref(node);
+    g_object_unref(p);
+}
+
+static GtkWindow *top_dialog(GtkWindow *main) {
+    GListModel *l = gtk_window_get_toplevels();
+    GtkWindow *found = NULL;
+    for(guint i = 0; i < g_list_model_get_n_items(l) && !found; i++) {
+        GtkWindow *t = g_list_model_get_item(l, i);
+        if(t != main && gtk_widget_get_visible(GTK_WIDGET(t)))
+            found = t;
+        g_object_unref(t);
+    }
+    return found;
+}
+
+static gboolean shot_step(gpointer data) {
+    (void)data;
+    GtkWindow *w = opt.win;
+    GtkWindow *d;
+    GError *e = NULL;
+    switch(opt.step++) {
+    case 0: win_main_show_tab(w, 0); return G_SOURCE_CONTINUE;
+    case 1: snap(GTK_WIDGET(w), "target.png"); win_main_show_tab(w, 1); return G_SOURCE_CONTINUE;
+    case 2:
+        snap(GTK_WIDGET(w), "tests.png");
+        dlg_allow_changes_run(w, "PLC 7", "opc.tcp://plc7.bench:4840",
+                              "9E4107B8532CD06F11A4C2D3E4F5061728394A5B", FALSE, ignore_allow,
+                              NULL);
+        return G_SOURCE_CONTINUE;
+    case 3:
+        if((d = top_dialog(w)))
+            snap(GTK_WIDGET(d), "allow.png");
+        close_others(w);
+        if(opt.run && !win_main_show_run(w, opt.run, &e)) {
+            g_printerr("gdsaudit-gui: %s: %s\n", opt.run, e ? e->message : "");
+            g_clear_error(&e);
+        }
+        return G_SOURCE_CONTINUE;
+    case 4: /* the stored run is replayed from the main loop */
+        win_main_show_tab(w, 2);
+        return G_SOURCE_CONTINUE;
+    case 5:
+        snap(GTK_WIDGET(w), "run.png");
+        (void)dlg_prompt_present(w, 1, "SRV-PER-01", "Applied changes survive a restart",
+                                 "Restart the device: switch its power off and on. The test goes "
+                                 "on when the device answers again.",
+                                 ignore_answer, NULL);
+        return G_SOURCE_CONTINUE;
+    case 6:
+        if((d = top_dialog(w)))
+            snap(GTK_WIDGET(d), "prompt.png");
+        close_others(w);
+        win_main_show_tab(w, 3);
+        if(opt.select)
+            win_main_select_test(w, opt.select);
+        return G_SOURCE_CONTINUE;
+    case 7:
+        snap(GTK_WIDGET(w), "results.png");
+        if(opt.cmpA && opt.cmpB && !win_main_compare(w, opt.cmpA, opt.cmpB, &e)) {
+            g_printerr("gdsaudit-gui: compare: %s\n", e ? e->message : "");
+            g_clear_error(&e);
+        } else if(!opt.cmpA) {
+            win_main_show_tab(w, 4);
+        }
+        return G_SOURCE_CONTINUE;
+    case 8:
+        snap(GTK_WIDGET(w), "compare.png");
+        opt.result = 0;
+        gtk_window_destroy(w);
+        return G_SOURCE_REMOVE;
+    default: return G_SOURCE_REMOVE;
+    }
+}
+
+static void on_startup(GtkApplication *app, gpointer data) {
+    (void)app;
+    (void)data;
+    ogui_style_init();
 }
 
 static void on_activate(GtkApplication *app, gpointer data) {
     (void)data;
     GtkWindow *win = win_main_new(app);
+    opt.win = win;
+    if(opt.plan) {
+        GError *e = NULL;
+        if(!win_main_open_plan(win, opt.plan, &e))
+            g_printerr("gdsaudit-gui: %s: %s\n", opt.plan, e ? e->message : "");
+        g_clear_error(&e);
+    }
     gtk_window_present(win);
-    if(smoke)
+    if(opt.smoke)
         g_timeout_add(500, smoke_check, win);
+    else if(opt.shotDir)
+        g_timeout_add(700, shot_step, NULL);
 }
 
 int main(int argc, char **argv) {
-    if(argc == 2 && strcmp(argv[1], "--smoke") == 0) {
-        smoke = TRUE;
-        argc = 1;
+    int keep = 1;
+    for(int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if(!strcmp(a, "--smoke"))
+            opt.smoke = TRUE;
+        else if(!strcmp(a, "--screenshot") && i + 1 < argc)
+            opt.shotDir = argv[++i];
+        else if(!strcmp(a, "--plan") && i + 1 < argc)
+            opt.plan = argv[++i];
+        else if(!strcmp(a, "--run") && i + 1 < argc)
+            opt.run = argv[++i];
+        else if(!strcmp(a, "--select") && i + 1 < argc)
+            opt.select = argv[++i];
+        else if(!strcmp(a, "--compare") && i + 2 < argc) {
+            opt.cmpA = argv[++i];
+            opt.cmpB = argv[++i];
+        } else if(a[0] != '-' && !opt.plan)
+            opt.plan = a;
+        else
+            argv[keep++] = argv[i];
     }
-    GtkApplication *app =
-        gtk_application_new("org.opengds.Auditor", G_APPLICATION_NON_UNIQUE);
+    argc = keep;
+    GtkApplication *app = gtk_application_new("org.opengds.Auditor", G_APPLICATION_NON_UNIQUE);
+    g_signal_connect(app, "startup", G_CALLBACK(on_startup), NULL);
     g_signal_connect(app, "activate", G_CALLBACK(on_activate), NULL);
     int rc = g_application_run(G_APPLICATION(app), argc, argv);
     g_object_unref(app);
-    if(smoke)
-        return rc != 0 ? rc : smokeResult;
+    if(opt.smoke || opt.shotDir)
+        return rc != 0 ? rc : opt.result;
     return rc;
 }

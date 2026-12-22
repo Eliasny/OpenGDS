@@ -43,7 +43,7 @@ add_library(gdsaudit_core STATIC
     core/uaclient.c
     core/harness.c)
 target_include_directories(gdsaudit_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/core")
-target_link_libraries(gdsaudit_core PUBLIC gds_common gdsaudit_report)
+target_link_libraries(gdsaudit_core PUBLIC gds_common gdsaudit_report gdsaudit_plan)
 
 if(GDSAUDIT_SELFTESTS) # tests and self-test targets: full Linux builds only
 # Self-test targets: known-good reference implementations (Auditor plan, selftest/)

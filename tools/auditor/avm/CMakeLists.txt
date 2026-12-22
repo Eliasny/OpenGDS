@@ -1,7 +1,8 @@
 # View-model of the desktop UI (Auditor plan avm/): GLib and GIO only, no
 # GTK, so it is tested without a display.
 # SPDX-License-Identifier: MPL-2.0
-add_library(gdsaudit_avm STATIC avm_plan.c avm_planfile.c avm_run.c avm_history.c avm_target.c)
+add_library(gdsaudit_avm STATIC avm_plan.c avm_planfile.c avm_run.c avm_history.c avm_target.c
+            avm_tests.c)
 target_include_directories(gdsaudit_avm PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}"
                            PRIVATE "${CMAKE_SOURCE_DIR}/src")
 target_link_libraries(gdsaudit_avm PUBLIC gdsaudit_report gdsaudit_plan PkgConfig::GDSAUDIT_GIO
@@ -11,6 +12,11 @@ add_executable(test_avm_plan test_avm_plan.c)
 target_include_directories(test_avm_plan PRIVATE "${CMAKE_SOURCE_DIR}/src")
 target_link_libraries(test_avm_plan PRIVATE gdsaudit_avm gds_hardening)
 add_test(NAME avm_plan COMMAND test_avm_plan)
+
+add_executable(test_avm_tests test_avm_tests.c)
+target_include_directories(test_avm_tests PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_link_libraries(test_avm_tests PRIVATE gdsaudit_avm gds_hardening)
+add_test(NAME avm_tests COMMAND test_avm_tests)
 
 add_executable(test_avm_history test_avm_history.c)
 target_include_directories(test_avm_history PRIVATE "${CMAKE_SOURCE_DIR}/src")
