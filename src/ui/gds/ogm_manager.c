@@ -154,7 +154,13 @@ void ogm_open_page(OgmManager *m, OgmPage *p) {
 
 static void on_switch_page(GtkNotebook *nb, GtkWidget *w, guint n, gpointer data) {
     (void)nb, (void)n;
-    activate_page(data, g_object_get_data(G_OBJECT(w), "ogm-page"));
+    OgmManager *m = data;
+    OgmPage *p = g_object_get_data(G_OBJECT(w), "ogm-page");
+    if(!p && m->embedded) {
+        m->current = NULL; /* the embedder's own tab: its tools, its properties */
+        return;
+    }
+    activate_page(m, p);
 }
 
 static void on_search(GtkSearchEntry *e, gpointer data) {
@@ -163,9 +169,7 @@ static void on_search(GtkSearchEntry *e, gpointer data) {
         m->current->find(m->current, gtk_editable_get_text(GTK_EDITABLE(e)));
 }
 
-static void on_refresh(GSimpleAction *a, GVariant *v, gpointer data) {
-    (void)a, (void)v;
-    OgmManager *m = data;
+void ogm_manager_refresh(OgmManager *m) {
     if(!m->connected)
         return;
     ogm_reload_apps(m);
@@ -174,6 +178,11 @@ static void on_refresh(GSimpleAction *a, GVariant *v, gpointer data) {
         if(p->refresh)
             p->refresh(p);
     }
+}
+
+static void on_refresh(GSimpleAction *a, GVariant *v, gpointer data) {
+    (void)a, (void)v;
+    ogm_manager_refresh(data);
 }
 
 /* ---- the tree ---- */
@@ -240,6 +249,20 @@ static void build_nav(OgmManager *m) {
     for(size_t i = 0; i < G_N_ELEMENTS(navItems); i++)
         ogui_nav_add(m->nav, ogui_nav_find(m->nav, navItems[i].parent), navItems[i].id,
                      navItems[i].icon, navItems[i].label);
+}
+
+static void update_counts(OgmManager *m);
+
+void ogm_manager_add_nav(OgmManager *m, OguiNavItem *parent, const char *const *ids) {
+    for(size_t i = 0; i < G_N_ELEMENTS(navItems); i++) {
+        gboolean top = g_strcmp0(navItems[i].parent, "server") == 0, wanted = !top;
+        for(size_t k = 0; top && ids && ids[k]; k++)
+            wanted = wanted || g_strcmp0(ids[k], navItems[i].id) == 0;
+        OguiNavItem *under = top ? parent : ogui_nav_find(m->nav, navItems[i].parent);
+        if(wanted && (top || under))
+            ogui_nav_add(m->nav, under, navItems[i].id, navItems[i].icon, navItems[i].label);
+    }
+    update_counts(m);
 }
 
 static void set_count(OgmManager *m, const char *id, guint n, gboolean known) {
@@ -320,6 +343,14 @@ static void update_counts(OgmManager *m) {
             servers++;
     }
     gboolean known = m->apps != NULL;
+    if(!m->stApps) { /* embedded: the tree's counts only */
+        set_count(m, "apps", n, known);
+        set_count(m, "apps.servers", servers, known);
+        set_count(m, "apps.clients", clients, known);
+        set_count(m, "apps.both", both, known);
+        set_count(m, "requests", g_hash_table_size(m->pending), m->connected);
+        return;
+    }
     set_count(m, "apps", n, known);
     set_count(m, "apps.servers", servers, known);
     set_count(m, "apps.clients", clients, known);
@@ -438,7 +469,7 @@ static void on_event(OguiSession *s, OguiEvent *e, gpointer data) {
         }
     }
     /* the event list shows what happens; a refresh replays what was there */
-    if(!e->refresh || e->retain)
+    if(m->events && (!e->refresh || e->retain))
         ogui_event_list_add(m->events, e);
     for(guint i = 0; i < m->pages->len; i++) {
         OgmPage *p = g_ptr_array_index(m->pages, i);
@@ -476,13 +507,16 @@ static void set_connected(OgmManager *m, gboolean on) {
         if(p->connected)
             p->connected(p, on);
     }
-    g_simple_action_set_enabled(
-        G_SIMPLE_ACTION(g_action_map_lookup_action(G_ACTION_MAP(ogm_window(m)), "refresh")), on);
+    if(!m->embedded) /* an embedder's Refresh is its own */
+        g_simple_action_set_enabled(
+            G_SIMPLE_ACTION(g_action_map_lookup_action(G_ACTION_MAP(ogm_window(m)), "refresh")), on);
 }
 
 static void on_server(OgmManager *m, UA_StatusCode status, gpointer job, gpointer data) {
     (void)data;
     ogm_server_job *j = job;
+    GHashTableIter it;
+    gpointer v;
     if(status != UA_STATUSCODE_GOOD) {
         ogm_error(m, "Reading the server", status);
         return;
@@ -492,6 +526,22 @@ static void on_server(OgmManager *m, UA_StatusCode status, gpointer job, gpointe
     g_free(m->serverName);
     const char *name = ogui_session_server_name(m->session);
     m->serverName = g_strdup(name && *name ? name : j->serverName);
+    if(m->embedded) {
+        set_connected(m, TRUE);
+        g_hash_table_iter_init(&it, m->pending);
+        while(g_hash_table_iter_next(&it, NULL, &v))
+            if((m->roles & OGM_ROLE_RA_ADMIN) && !((ogm_pending *)v)->detail)
+                fetch_detail(m, v);
+        ogm_reload_apps(m);
+        for(guint i = 0; i < m->pages->len; i++) {
+            OgmPage *p = g_ptr_array_index(m->pages, i);
+            if(p->refresh && p != ogm_find_page(m, "apps"))
+                p->refresh(p);
+        }
+        if(m->current)
+            activate_page(m, m->current);
+        return;
+    }
     char *root = g_strdup_printf("%s (OpenGDS)", m->serverName ? m->serverName : "GDS");
     ogui_nav_item_set_label(ogui_nav_find(m->nav, "server"), root);
     g_free(root);
@@ -502,8 +552,6 @@ static void on_server(OgmManager *m, UA_StatusCode status, gpointer job, gpointe
     g_string_free(u, TRUE);
     set_connected(m, TRUE);
     /* requests the dialogs announced before the namespace was known */
-    GHashTableIter it;
-    gpointer v;
     g_hash_table_iter_init(&it, m->pending);
     while(g_hash_table_iter_next(&it, NULL, &v))
         if((m->roles & OGM_ROLE_RA_ADMIN) && !((ogm_pending *)v)->detail)
@@ -528,7 +576,8 @@ void ogm_manager_connected(OgmManager *m) {
     m->generation++;
     m->ns = 0;
     g_hash_table_remove_all(m->pending);
-    ogui_event_list_clear(m->events);
+    if(m->events)
+        ogui_event_list_clear(m->events);
     ogui_signin_status(m->session, m->stEndpoint, m->stSecurity, m->stUser);
     ogm_server_job *j = g_new0(ogm_server_job, 1);
     ogm_run(m, ogm_job_server, j, server_job_free, on_server, NULL);
@@ -543,8 +592,10 @@ void ogm_manager_disconnected(OgmManager *m) {
     m->appsLoading = FALSE;
     g_hash_table_remove_all(m->pending);
     ogui_signin_status(m->session, m->stEndpoint, m->stSecurity, m->stUser);
-    ogui_nav_item_set_label(ogui_nav_find(m->nav, "server"), "Not connected");
-    ogui_shell_set_context(m->shell, NULL);
+    if(!m->embedded) {
+        ogui_nav_item_set_label(ogui_nav_find(m->nav, "server"), "Not connected");
+        ogui_shell_set_context(m->shell, NULL);
+    }
     ogm_changed(m);
     if(m->current)
         activate_page(m, m->current);
@@ -606,15 +657,49 @@ static void manager_free(gpointer p) {
     g_free(m);
 }
 
-OgmManager *ogm_manager_new(GtkApplication *app, OguiShell *shell, OguiSession *session) {
+static OgmManager *manager_alloc(GtkApplication *app, OguiShell *shell, OguiSession *session) {
     OgmManager *m = g_new0(OgmManager, 1);
     m->app = app;
     m->shell = shell;
     m->session = g_object_ref(session);
     m->pages = g_ptr_array_new();
     m->pending = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, pending_free);
+    g_object_set_data_full(G_OBJECT(ogui_shell_window(shell)), "ogm-manager", m, manager_free);
+    return m;
+}
+
+static void add_pages(OgmManager *m) {
+    OgmPage *pages[] = {ogm_apps_page_new(m),  ogm_requests_page_new(m), ogm_trust_page_new(m),
+                        ogm_users_page_new(m), ogm_roles_page_new(m),    ogm_audit_page_new(m)};
+    for(size_t i = 0; i < G_N_ELEMENTS(pages); i++)
+        ogm_add_page(m, pages[i]);
+    m->eventHandler = g_signal_connect(m->session, "event", G_CALLBACK(on_event), m);
+    g_signal_connect(ogui_shell_tabs(m->shell), "switch-page", G_CALLBACK(on_switch_page), m);
+    g_signal_connect(ogui_shell_search(m->shell, "Find application"), "search-changed",
+                     G_CALLBACK(on_search), m);
+    set_connected(m, FALSE);
+}
+
+OgmManager *ogm_manager_embed(GtkApplication *app, OguiShell *shell, OguiSession *session, GtkWidget *nav,
+                              const OgmFrame *frame) {
+    OgmManager *m = manager_alloc(app, shell, session);
+    m->embedded = TRUE;
+    m->nav = nav;
+    m->props = frame->props;
+    m->propsPanel = frame->propsPanel;
+    m->propsFooter = frame->propsFooter;
+    add_pages(m);
+    return m;
+}
+
+gboolean ogm_manager_owns(OgmManager *m, GtkWidget *page) {
+    OgmPage *p = page ? g_object_get_data(G_OBJECT(page), "ogm-page") : NULL;
+    return p && p->m == m;
+}
+
+OgmManager *ogm_manager_new(GtkApplication *app, OguiShell *shell, OguiSession *session) {
+    OgmManager *m = manager_alloc(app, shell, session);
     GtkWindow *w = ogui_shell_window(shell);
-    g_object_set_data_full(G_OBJECT(w), "ogm-manager", m, manager_free);
 
     m->nav = ogui_nav_new();
     build_nav(m);
@@ -647,19 +732,9 @@ OgmManager *ogm_manager_new(GtkApplication *app, OguiShell *shell, OguiSession *
     g_action_map_add_action(G_ACTION_MAP(w), G_ACTION(refresh));
     g_object_unref(refresh);
 
-    GtkNotebook *nb = ogui_shell_tabs(shell);
-    g_signal_connect(nb, "switch-page", G_CALLBACK(on_switch_page), m);
-    g_signal_connect(ogui_shell_search(shell, "Find application"), "search-changed",
-                     G_CALLBACK(on_search), m);
-
-    OgmPage *pages[] = {ogm_apps_page_new(m),  ogm_requests_page_new(m), ogm_trust_page_new(m),
-                        ogm_users_page_new(m), ogm_roles_page_new(m),    ogm_audit_page_new(m)};
-    for(size_t i = 0; i < G_N_ELEMENTS(pages); i++)
-        ogm_add_page(m, pages[i]);
-    m->eventHandler = g_signal_connect(session, "event", G_CALLBACK(on_event), m);
+    add_pages(m);
     m->lostHandler = g_signal_connect(session, "connection-lost", G_CALLBACK(on_lost), m);
-    set_connected(m, FALSE);
-    ogm_open_page(m, pages[0]);
+    ogm_open_page(m, ogm_find_page(m, "apps"));
     update_counts(m);
     return m;
 }

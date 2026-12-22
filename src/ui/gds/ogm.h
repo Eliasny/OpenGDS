@@ -13,14 +13,16 @@
  *
  * The manager fills a shell (ogui_shell_new): the tree, the tabs, the
  * properties panel, the event list and the status bar, and it follows one
- * OguiSession. An embedder may add tree items of its own under
- * ogm_manager_root() and react to them with ogm_manager_on_nav().
+ * OguiSession. A program with its own frame embeds the pages instead
+ * (ogm_manager_embed): it keeps its tree, properties, bottom panel, status
+ * bar and Refresh, and adds the pages' tree items where it wants them.
  * SPDX-License-Identifier: MPL-2.0 */
 #ifndef OPENGDS_UI_OGM_H
 #define OPENGDS_UI_OGM_H
 
 #include <gtk/gtk.h>
 
+#include "ogui_nav.h"
 #include "ogui_session.h"
 #include "ogui_shell.h"
 
@@ -46,6 +48,32 @@ GtkWidget *ogm_manager_nav(OgmManager *m);
 typedef void (*OgmNavFunc)(OgmManager *m, const char *navId, gpointer data);
 /* Tree items the manager does not know go to `f`. */
 void ogm_manager_on_nav(OgmManager *m, OgmNavFunc f, gpointer data);
+
+/* ---- embedding ----
+ * The pages in a window whose frame belongs to the embedder (the UASM
+ * Manager). The pages fill `props` (an ogui_props grid) and title
+ * `propsPanel` (an ogui_panel) while one of them is the tab shown, and put
+ * their buttons in `propsFooter` (a horizontal box under the grid); the
+ * embedder's own tabs are left alone. The embedder:
+ *  - adds the pages' tree items with ogm_manager_add_nav, again after every
+ *    rebuild of its tree, and calls ogm_manager_open for a selected item;
+ *  - calls ogm_manager_connected / _disconnected and ogm_manager_refresh;
+ *  - keeps its own tools and properties off while ogm_manager_owns() the
+ *    tab shown. */
+typedef struct {
+    GtkWidget *props;
+    GtkWidget *propsPanel;
+    GtkWidget *propsFooter;
+} OgmFrame;
+OgmManager *ogm_manager_embed(GtkApplication *app, OguiShell *shell, OguiSession *session, GtkWidget *nav,
+                              const OgmFrame *frame);
+/* The tree items `ids` (NULL-terminated, of "requests", "apps", "groups",
+ * "access", "audit"), with their children, under `parent`. */
+void ogm_manager_add_nav(OgmManager *m, OguiNavItem *parent, const char *const *ids);
+/* Read the lists again (the Refresh tool). */
+void ogm_manager_refresh(OgmManager *m);
+/* Is `page` (a tab's widget) one of the manager's pages? */
+gboolean ogm_manager_owns(OgmManager *m, GtkWidget *page);
 
 /* Waiting until the lists have loaded (tests and screenshots): TRUE once
  * the applications have loaded and every waiting request's details. */
