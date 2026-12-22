@@ -115,6 +115,18 @@ KeyCredential push (§8.6), against `push_test_server` with a mutant per test:
 | ServiceStatus | 12 §8.6.5 | `SRV-KC-10` (pass, slow) |
 | OpenGDS as the administration component (§8.4): `gdsadm push keycred` and `keycred-delete` | 12 §8.4, §8.5.5 - §8.5.7, §8.6.3 - §8.6.8 | `integration_push_vs_opengdsd` step 7b |
 
+OpenGDS as the CertificateManager and Administration Component that pushes
+(`src/push/`, `gdsadm`):
+
+| Spec item | Clause | Tests |
+|---|---|---|
+| Only TrustedCertificates are trusted; IssuerCertificates complete a chain | 12 §7.8.2.8; 4 §6.1.3 | `unit_push_trust`; `integration_push_engine` cases `issuer-only`, `renew-foreign`, `rejected-issuer-only` |
+| The pushed TrustList must trust the one who pushes it | 12 §7.7.2 (Table 22) | `unit_push_trust`; `integration_push_vs_opengdsd` step 3b; `spec_annex_g_vs_opengdsd` step 6 |
+| The session with the GDS ends with the last call to it | 12 §6.3 | `integration_push_vs_opengdsd` step 4 |
+| No push to a Server in the application setup state | 12 Annex G.2, §7.10.3 | `integration_push_engine` case `setup-state`; `spec_annex_g_vs_opengdsd` step 6 |
+| RegisterApplication for an ApplicationUri that has a record: Bad_EntryExists; the record is used | 12 §6.4 (Table 3), §6.5.6 | `integration_push_vs_fake_gds` steps 2, 3 |
+| ProductUri of a record: the product's or none | 12 §6.5.5 | `integration_push_vs_opengdsd` step 3; `integration_push_vs_fake_gds` step 3 |
+
 ## Application setup (Annex G) and Reverse Connect (`tests/spec/`)
 
 OpenGDS's own client side of Annex G is covered by `tests/spec/test_spec_annex_g.c`
@@ -123,7 +135,7 @@ end with opengdsd by `tests/spec/run_annex_g_vs_opengdsd.sh`.
 
 | Spec item | Clause | Tests (verdict) |
 |---|---|---|
-| Push setup: setup state check (State NoConfiguration, InApplicationSetup) | 12 Annex G.2, §7.10.3 | `annexg.g2.state` (pass), `annexg.g2.not-in-setup` (pass) |
+| Push setup: setup state check (State NoConfiguration, InApplicationSetup) | 12 Annex G.2, §7.10.3 | `annexg.g2.in-setup` (pass), `annexg.g2.state` (pass), `annexg.g2.not-in-setup` (pass) |
 | Push setup: only a pre-authorized device | 12 Annex G.2 (last paragraph), §7.5 | `annexg.g2.not-preauthorized` (pass) |
 | Push setup: trust list, certificate, ApplyChanges; CancelChanges on failure, device stays in setup | 12 Annex G.2, §7.7.2, §7.10.11 | `annexg.g2.setup` (pass), `annexg.g2.presents-issued` (pass), `annexg.g2.cancel-in-setup` (pass) |
 | Push setup: SecurityAdmin Role configured (AddIdentity, Application rule), device leaves setup | 12 Annex G.2, G.3; 18 §4.4.3, §4.4.5 | `annexg.g2.admin-rule` (pass), `annexg.g2.setup` (pass) |

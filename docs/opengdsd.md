@@ -176,6 +176,8 @@ Every application that pulls its trust list from the GDS (GetTrustList, OPC 1000
 - `RemoveCertificate` takes the SHA-1 thumbprint. Removing a CA removes its CRLs, and is refused while another entry still needs it.
 - `Open` with Write+EraseExisting (0x06), `Write`, then `CloseAndUpdate` replaces the lists named in SpecifiedLists. `Close` without `CloseAndUpdate` discards what was written.
 
+A CA belongs in TrustedCertificates only when everything it issues is to be trusted. IssuerCertificates are there to complete chains and are not trusted themselves (§7.8.2.8); the push engine keeps to that when it connects to a device ([push.md](push.md)).
+
 Every change is validated first (structure, signatures, validity period, revocation) and refused as a whole if one entry fails. Copies of the GDS issuing CA certificates (RSA, P-256, P-384) and their CRLs in a written list are ignored, and those certificates cannot be removed. The entries are kept in the store, so they survive a restart and replicate with it. Each change moves `LastUpdateTime` and raises a TrustListUpdatedAuditEventType. Only one client can have the list open for writing, and a file handle unused for 60 seconds (`ActivityTimeout`) is closed. A store backend without trust list support (before store ABI minor 5) answers Bad_NotSupported.
 
 ## Audit events
@@ -199,7 +201,7 @@ Past events are read with the standard HistoryRead service (OPC 10000-11 §6.5.3
 
 ## Importing applications
 
-`gdsadm apps import` registers many applications at once, as a user with DiscoveryAdmin. Each record is one standard RegisterApplication call (OPC 10000-12 §6.5.5), so the GDS checks it exactly as it checks any other registration.
+`gdsadm apps import` registers many applications at once, as a user with DiscoveryAdmin. Each record is one standard RegisterApplication call (OPC 10000-12 §6.5.6), so the GDS checks it exactly as it checks any other registration. It works with any GDS.
 
 ```sh
 gdsadm apps import plant.csv --dry-run      # check the file; nothing is sent
@@ -214,7 +216,7 @@ A CSV file (RFC 4180, UTF-8) starts with a header row that names its columns, in
 | `ApplicationName` | yes | its name |
 | `ApplicationType` | yes | `Server`, `Client` or `ClientAndServer` |
 | `ApplicationNameLocale` | no | the name's locale, default `en` |
-| `ProductUri` | no | |
+| `ProductUri` | no | the URI the vendor gave the product, not the ApplicationUri |
 | `DiscoveryUrls` | Servers | URLs separated by spaces |
 | `ServerCapabilities` | no | Annex D identifiers separated by spaces, e.g. `DA LDS` |
 
@@ -226,7 +228,7 @@ urn:plant:hmi,HMI,Client,,
 
 A JSON file is `{"Applications": [...]}` with each element an ApplicationRecordDataType in the OPC UA JSON encoding (OPC 10000-6 §5.4), for example `{"ApplicationUri": "urn:plant:hmi", "ApplicationType": 1, "ApplicationNames": [{"Locale": "en", "Text": "HMI"}]}`. An ApplicationId in the file is ignored, because the GDS assigns it.
 
-The report has one tab-separated line per record: the line number in the file (or the element number in JSON), the ApplicationUri, and `registered` with the new ApplicationId, `exists`, `invalid` or `failed` with the status code. A record whose ApplicationUri is registered already is left as it is, so an import can be run again after fixing the failed rows. The exit code is 1 when any record was invalid or failed. The file may hold at most 100,000 records and 16 MiB.
+The report has one tab-separated line per record: the line number in the file (or the element number in JSON), the ApplicationUri, and `registered` with the new ApplicationId, `exists`, `invalid` or `failed` with the status code. A record whose ApplicationUri is registered already (the GDS answers Bad_EntryExists, §6.5.6, or Bad_AlreadyExists as `opengdsd` does) is left as it is, so an import can be run again after fixing the failed rows. The exit code is 1 when any record was invalid or failed. The file may hold at most 100,000 records and 16 MiB.
 
 ## Roles and users
 

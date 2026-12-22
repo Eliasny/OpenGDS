@@ -8,6 +8,9 @@
  *
  * G.2 PushManagement setup (src/push/push_setup.c) against the Auditor's
  * push_test_server --setup (setup credentials setup:secret):
+ *   annexg.g2.in-setup          which State and InApplicationSetup mean the
+ *                               setup state: the Property decides (§7.10.3),
+ *                               the State where it is absent (G.2)
  *   annexg.g2.state             a new device: State NoConfiguration,
  *                               InApplicationSetup TRUE (G.2 ¶2, ¶4)
  *   annexg.g2.not-preauthorized a device whose certificate is not the
@@ -318,6 +321,31 @@ static void describe(char *d, size_t len, const push_setup_report *rep, gds_stat
     snprintf(d, len, "%s; step %s: %s; push step %s", gds_status_name(s),
              push_setup_step_name(rep->failedStep), UA_StatusCode_name(rep->failedCode),
              push_step_name(rep->push.failedStep));
+}
+
+static void case_g2_in_setup(void) {
+    static const struct {
+        UA_ServerState state;
+        bool has, value, want;
+    } t[] = {
+        {UA_SERVERSTATE_NOCONFIGURATION, true, true, true},
+        {UA_SERVERSTATE_NOCONFIGURATION, true, false, false},
+        {UA_SERVERSTATE_NOCONFIGURATION, false, false, true},
+        {UA_SERVERSTATE_RUNNING, true, true, true},
+        {UA_SERVERSTATE_RUNNING, true, false, false},
+        {UA_SERVERSTATE_RUNNING, false, false, false},
+        {UA_SERVERSTATE_UNKNOWN, true, true, true}, /* the State could not be read */
+        {UA_SERVERSTATE_UNKNOWN, false, false, false},
+    };
+    char d[96] = "";
+    bool ok = true;
+    for(size_t i = 0; ok && i < GDS_ARRAY_SIZE(t); i++) {
+        push_setup_state st = {t[i].state, t[i].has, t[i].value};
+        ok = push_setup_in_setup(&st) == t[i].want;
+        snprintf(d, sizeof(d), "state=%d hasInSetup=%d inSetup=%d", (int)st.state, st.hasInSetup,
+                 st.inSetup);
+    }
+    result("annexg.g2.in-setup", ok, ok ? NULL : d);
 }
 
 static void case_g2_state(void) {
@@ -678,6 +706,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "setup failed: %s (see %s/*.log)\n", gds_status_name(s), F.work);
         return 1;
     }
+    case_g2_in_setup();
     case_g2_state();
     case_g2_not_preauthorized();
     case_g2_cancel();

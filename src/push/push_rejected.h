@@ -17,9 +17,11 @@
  *   1 "Ignore": nothing changes.
  * Either way the certificate is not offered again while opengdsd runs.
  * Unknown means: an application instance certificate (not a CA) with an
- * ApplicationUri, not already in the trust list and not issued by a CA in
- * it. At most maxOpen dialogs are open at once; later ones wait for the
- * next harvest.
+ * ApplicationUri, which the TrustedCertificates do not vouch for: it is not
+ * one of them, and no CA among them issued it, directly or through CAs of
+ * the IssuerCertificates, which are not trusted themselves (push_trust.h).
+ * At most maxOpen dialogs are open at once; later ones wait for the next
+ * harvest.
  * SPDX-License-Identifier: MPL-2.0 */
 #ifndef OPENGDS_PUSH_REJECTED_H
 #define OPENGDS_PUSH_REJECTED_H

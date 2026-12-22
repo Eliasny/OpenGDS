@@ -58,7 +58,8 @@ static int usage(void) {
                     "       gdsadm approvals approve|reject --url URL --user NAME "
                     "--password-file F --trust CA.der [--crl CA.crl] [--comment TEXT] "
                     "REQUEST_ID\n"
-                    "       gdsadm apps register --uri URI --name NAME --type TYPE ... CONNECTION\n"
+                    "       gdsadm apps register --uri URI --name NAME --type TYPE [--product-uri URI]\n"
+                    "                       [--discovery-url URL]... CONNECTION\n"
                     "       gdsadm apps import FILE --dry-run | CONNECTION\n"
                     "       gdsadm apps unregister URI CONNECTION\n"
                     "       gdsadm certs revoke URI --revoke-cert DER CONNECTION\n"
@@ -126,28 +127,12 @@ static void print_guid(const UA_Guid *g) {
     UA_String_clear(&s);
 }
 
-static const char *type_name(UA_ApplicationType t) {
-    switch(t) {
-    case UA_APPLICATIONTYPE_SERVER:
-        return "Server";
-    case UA_APPLICATIONTYPE_CLIENT:
-        return "Client";
-    case UA_APPLICATIONTYPE_CLIENTANDSERVER:
-        return "ClientAndServer";
-    case UA_APPLICATIONTYPE_DISCOVERYSERVER:
-        return "DiscoveryServer";
-    case __UA_APPLICATIONTYPE_FORCE32BIT:
-    default:
-        return "?";
-    }
-}
-
 static bool list_cb(void *ctx, int64_t recordId, const UA_ApplicationRecordDataType *rec) {
     (void)ctx;
     printf("%lld\t", (long long)recordId);
     print_guid(&rec->applicationId.identifier.guid);
-    printf("\t%s\t%.*s\n", type_name(rec->applicationType), (int)rec->applicationUri.length,
-           (const char *)rec->applicationUri.data);
+    printf("\t%s\t%.*s\n", gdsadm_app_type_name(rec->applicationType),
+           (int)rec->applicationUri.length, (const char *)rec->applicationUri.data);
     return true;
 }
 

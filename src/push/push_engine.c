@@ -11,7 +11,6 @@
 #include <open62541/types_gds_generated.h>
 #include <openssl/evp.h>
 #include <openssl/x509.h>
-#include <openssl/x509v3.h>
 
 #include <pthread.h>
 #include <stdio.h>
@@ -26,6 +25,8 @@
 #include "gds_plugin.h"
 #include "push_rejected.h"
 #include "push_sched.h"
+#include "push_setup.h"
+#include "push_trust.h"
 #include "push_workflows.h"
 #include "common/banned.h"
 
@@ -36,7 +37,6 @@
 #define DEFAULT_TIMEOUT_MS 10000u
 #define DEFAULT_SIGN_TIMEOUT_MS 60000u
 #define DEFAULT_PRESENT_TIMEOUT_MS 30000u
-#define MAX_ANCHORS ((size_t)64)
 
 typedef struct {
     UA_NodeId appId;
@@ -85,18 +85,6 @@ static UA_DateTime secs(uint32_t s) {
 
 /* ---- certificates ---- */
 
-static X509 *parse_cert(const UA_ByteString *der) {
-    if(!der || der->length == 0 || der->length > GDS_MAX_CERT_SIZE)
-        return NULL;
-    const unsigned char *p = der->data;
-    X509 *x = d2i_X509(NULL, &p, (long)der->length);
-    if(x && p != der->data + der->length) {
-        X509_free(x);
-        x = NULL;
-    }
-    return x;
-}
-
 static bool to_datetime(const ASN1_TIME *t, UA_DateTime *out) {
     struct tm tm;
     memset(&tm, 0, sizeof(tm));
@@ -107,22 +95,6 @@ static bool to_datetime(const ASN1_TIME *t, UA_DateTime *out) {
         return false;
     *out = (UA_DateTime)s * UA_DATETIME_SEC + UA_DATETIME_UNIX_EPOCH;
     return true;
-}
-
-/* Issued (and signed) by one of the CA certificates in cas */
-static bool issued_by(X509 *x, const UA_ByteString *cas, size_t n) {
-    for(size_t i = 0; i < n; i++) {
-        X509 *ca = parse_cert(&cas[i]);
-        bool hit = false;
-        if(ca && X509_check_ca(ca) && X509_check_issued(ca, x) == X509_V_OK) {
-            EVP_PKEY *k = X509_get0_pubkey(ca);
-            hit = k && X509_verify(x, k) == 1;
-        }
-        X509_free(ca);
-        if(hit)
-            return true;
-    }
-    return false;
 }
 
 /* ---- the trust list ---- */
@@ -216,27 +188,6 @@ static gds_status sign_cb(void *ctx, const gds_buf *csrDer, gds_buf *certOut,
     return st;
 }
 
-/* The CA certificates of the trust list vouch for the Server; every CRL
- * applies. Pointers into tl. */
-static void anchors(const UA_TrustListDataType *tl, gds_buf *trust, size_t *trustN,
-                    gds_buf *crls, size_t *crlN) {
-    *trustN = *crlN = 0;
-    const UA_ByteString *lists[2] = {tl->trustedCertificates, tl->issuerCertificates};
-    size_t sizes[2] = {tl->trustedCertificatesSize, tl->issuerCertificatesSize};
-    for(size_t l = 0; l < 2; l++)
-        for(size_t i = 0; i < sizes[l] && *trustN < MAX_ANCHORS; i++) {
-            X509 *x = parse_cert(&lists[l][i]);
-            if(x && X509_check_ca(x))
-                trust[(*trustN)++] = (gds_buf){lists[l][i].data, lists[l][i].length};
-            X509_free(x);
-        }
-    const UA_ByteString *cl[2] = {tl->trustedCrls, tl->issuerCrls};
-    size_t cs[2] = {tl->trustedCrlsSize, tl->issuerCrlsSize};
-    for(size_t l = 0; l < 2; l++)
-        for(size_t i = 0; i < cs[l] && *crlN < MAX_ANCHORS; i++)
-            crls[(*crlN)++] = (gds_buf){cl[l][i].data, cl[l][i].length};
-}
-
 /* What the Server presents now */
 static void look_at_cert(const push_engine *e, gdsc_session *dev, const UA_TrustListDataType *tl,
                          job_out *out) {
@@ -244,13 +195,14 @@ static void look_at_cert(const push_engine *e, gdsc_session *dev, const UA_Trust
     if(gdsc_session_server_cert(dev, &der) != GDS_OK)
         return;
     UA_ByteString bs = {der.len, der.data};
-    X509 *x = parse_cert(&bs);
+    X509 *x = push_cert_parse(&bs);
     if(x && to_datetime(X509_get0_notBefore(x), &out->notBefore) &&
        to_datetime(X509_get0_notAfter(x), &out->notAfter))
-        out->certOurs = e->issuersN
-                            ? issued_by(x, e->issuers, e->issuersN)
-                            : issued_by(x, tl->trustedCertificates, tl->trustedCertificatesSize) ||
-                                  issued_by(x, tl->issuerCertificates, tl->issuerCertificatesSize);
+        out->certOurs =
+            e->issuersN
+                ? push_cert_issued_by(x, e->issuers, e->issuersN)
+                : push_cert_issued_by(x, tl->trustedCertificates, tl->trustedCertificatesSize) ||
+                      push_cert_issued_by(x, tl->issuerCertificates, tl->issuerCertificatesSize);
     X509_free(x);
     gds_buf_free(&der);
 }
@@ -309,7 +261,7 @@ static void run_push(push_engine *e, UA_Client *c, const job_in *in, UA_TrustLis
                     in->uri, UA_StatusCode_name(r));
         } else {
             UA_ByteString bs = {rep.issued.len, rep.issued.data};
-            X509 *x = parse_cert(&bs);
+            X509 *x = push_cert_parse(&bs);
             if(x && to_datetime(X509_get0_notBefore(x), &out->notBefore) &&
                to_datetime(X509_get0_notAfter(x), &out->notAfter))
                 out->certOurs = true;
@@ -318,6 +270,64 @@ static void run_push(push_engine *e, UA_Client *c, const job_in *in, UA_TrustLis
         }
     }
     push_report_clear(&rep);
+}
+
+/* A session on the Server, which the GDS's trust list must vouch for
+ * (§7.8.2.8). NULL: refused, out->result and the log say why. */
+static gdsc_session *open_server(const push_engine *e, const job_in *in,
+                                 const UA_TrustListDataType *tl, job_out *out) {
+    push_anchors a;
+    gdsc_session *dev = NULL;
+    out->result = push_anchors_init(&a, tl);
+    if(out->result != UA_STATUSCODE_GOOD) {
+        fprintf(stderr, "opengds: push: %s: not connected, the GDS's trust list %s: %s\n", in->uri,
+                out->result == UA_STATUSCODE_BADCERTIFICATEUNTRUSTED ? "trusts no certificate"
+                                                                     : "cannot be used",
+                UA_StatusCode_name(out->result));
+        push_anchors_clear(&a);
+        return NULL;
+    }
+    if(a.issuersLeftOut)
+        fprintf(stderr, "opengds: push: %s: the trust list is too large for a session with its "
+                        "%zu issuer certificate(s); a chain that needs one is refused\n",
+                in->uri, a.issuersLeftOut);
+    gdsc_session_cfg c;
+    memset(&c, 0, sizeof(c));
+    c.endpointUrl = in->endpoint;
+    c.serverUri = in->uri;
+    c.cert = &e->cfg.cert;
+    c.key = &e->cfg.key;
+    c.trust = a.trust;
+    c.trustN = a.trustN;
+    c.issuers = a.issuers;
+    c.issuerN = a.issuerN;
+    c.crls = a.crls;
+    c.crlN = a.crlN;
+    c.identity = GDSC_IDENTITY_APP_CERT; /* Annex G.3 */
+    c.timeoutMs = e->cfg.timeoutMs;
+    out->result = gdsc_session_open(&c, &dev);
+    if(out->result != UA_STATUSCODE_GOOD)
+        fprintf(stderr, "opengds: push: %s: connect to %s: %s\n", in->uri, in->endpoint,
+                UA_StatusCode_name(out->result));
+    push_anchors_clear(&a);
+    return dev;
+}
+
+/* Annex G.2: a Server in the application setup state stays in it until the
+ * SecurityAdmin Role is configured, which `gdsadm push setup` does and a push
+ * does not. "it is good practice for a Client to always check the
+ * ServerState after creating a Session" */
+static bool in_setup(gdsc_session *dev, const job_in *in, job_out *out) {
+    push_setup_state st;
+    if(push_setup_probe(gdsc_session_client(dev), &st) != UA_STATUSCODE_GOOD) {
+        /* st holds what could be read */
+    }
+    if(!push_setup_in_setup(&st))
+        return false;
+    out->result = UA_STATUSCODE_BADINVALIDSTATE;
+    fprintf(stderr, "opengds: push: %s is in the application setup state: nothing pushed, use "
+                    "gdsadm push setup\n", in->uri);
+    return true;
 }
 
 static void run_job(push_engine *e, const job_in *in, job_out *out) {
@@ -333,27 +343,9 @@ static void run_job(push_engine *e, const job_in *in, job_out *out) {
         UA_TrustListDataType_clear(&tl);
         return;
     }
-    gds_buf trust[MAX_ANCHORS], crls[MAX_ANCHORS];
-    size_t trustN = 0, crlN = 0;
-    anchors(&tl, trust, &trustN, crls, &crlN);
-    gdsc_session_cfg c;
-    memset(&c, 0, sizeof(c));
-    c.endpointUrl = in->endpoint;
-    c.serverUri = in->uri;
-    c.cert = &e->cfg.cert;
-    c.key = &e->cfg.key;
-    c.trust = trust;
-    c.trustN = trustN;
-    c.crls = crls;
-    c.crlN = crlN;
-    c.identity = GDSC_IDENTITY_APP_CERT; /* Annex G.3 */
-    c.timeoutMs = e->cfg.timeoutMs;
-    gdsc_session *dev = NULL;
-    UA_StatusCode r = gdsc_session_open(&c, &dev);
-    if(r != UA_STATUSCODE_GOOD) {
-        out->result = r;
-        fprintf(stderr, "opengds: push: %s: connect to %s: %s\n", in->uri, in->endpoint,
-                UA_StatusCode_name(r));
+    gdsc_session *dev = open_server(e, in, &tl, out);
+    if(!dev || in_setup(dev, in, out)) {
+        gdsc_session_close(dev);
         UA_TrustListDataType_clear(&tl);
         return;
     }

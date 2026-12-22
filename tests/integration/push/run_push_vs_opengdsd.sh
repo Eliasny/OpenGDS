@@ -5,9 +5,15 @@
 #      (pull_test_client stands in for that step)
 #   2. the device (push_test_server) starts with its self-signed certificate,
 #      trusts the GDS CA and maps gdsadm's certificate to SecurityAdmin
-#   3. gdsadm apps register: the device's record in the GDS
+#   3. gdsadm apps register: the device's record in the GDS, with the
+#      ProductUri from --product-uri; a record without that option has none
+#   3b. gdsadm push now with a --cert from elsewhere, which the device trusts
+#      and the GDS's trust list does not: stopped before the write, because the
+#      device would no longer trust gdsadm (12 §7.7.2 Table 22); the device's
+#      trust list is unchanged
 #   4. gdsadm push now --server-cert: first push, the trust list from
-#      GetTrustList, then a certificate the GDS signed, then ApplyChanges
+#      GetTrustList, then a certificate the GDS signed, then ApplyChanges; the
+#      session with the GDS ends before that (12 §6.3)
 #   5. gdsadm push now again: the device is now trusted through the GDS CA
 #   6. a user without CertificateAuthorityAdmin is refused by the GDS before
 #      the device is touched (CancelChanges after a failed step is covered by
@@ -37,6 +43,8 @@ GDSADM="$B/src/daemon/gdsadm"
 PULL="$B/tools/auditor/pull_test_client"
 DEV="$B/tools/auditor/push_test_server"
 DEV_URI="urn:opengds:test:pushserver"
+PRODUCT_URI="http://opengds.invalid/products/push-test-server"
+PLAIN_URI="urn:opengds:push-tracer:no-product"
 
 rm -rf "$W"
 mkdir -p "$W"
@@ -102,17 +110,37 @@ GDS="opc.tcp://127.0.0.1:$PORT"
 ADM_CERT="$W/pki-adm/own/cert.der"
 ADM_KEY="$W/pki-adm/own/private/key.der"
 [ -f "$ADM_CERT" ] && [ -f "$ADM_KEY" ] || fail "no gdsadm certificate in $W/pki-adm/own"
-conn() { # conn <user> <password-file>
-    echo --gds "$GDS" --cert "$ADM_CERT" --key "$ADM_KEY" --trust "$W/ca/ca.der" \
+conn() { # conn <user> <password-file> [<cert> <key>]
+    echo --gds "$GDS" --cert "${3:-$ADM_CERT}" --key "${4:-$ADM_KEY}" --trust "$W/ca/ca.der" \
         --crl "$W/ca/ca.crl" --user "$1" --password-file "$2"
 }
+# A certificate from elsewhere (step 3b): self-signed, unknown to the GDS
+cat > "$W/foreign.cnf" <<'CNF'
+[req]
+distinguished_name = dn
+x509_extensions = ext
+prompt = no
+[dn]
+O = OpenGDS push tracer
+CN = gdsadm from elsewhere
+[ext]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature,nonRepudiation,keyEncipherment,dataEncipherment,keyCertSign
+extendedKeyUsage = clientAuth,serverAuth
+subjectAltName = URI:urn:opengds:push-tracer:foreign,DNS:localhost
+CNF
+openssl req -x509 -config "$W/foreign.cnf" -newkey rsa:2048 -nodes -sha256 -days 30 \
+    -keyout "$W/foreign.pem" -outform DER -out "$W/foreign.der" > "$W/openssl.txt" 2>&1 \
+    || { cat "$W/openssl.txt"; fail "openssl req"; }
+openssl pkey -in "$W/foreign.pem" -outform DER -out "$W/foreign.key" || fail "openssl pkey"
 
 echo "=============== 2. the device, self-signed, trusting the GDS CA ==============="
 # --break deprecated-policy adds Basic128Rsa15/Basic256 endpoints, which
 # present the RsaMinApplicationCertificateType certificate: the push replaces
 # only the RsaSha256 one (12 §7.8.4), and gdsadm must not expect it on them.
 "$DEV" --port "$DEV_PORT" --pki "$W/pki-dev" --trust "$W/ca/ca.der" --crl "$W/ca/ca.crl" \
-    --admin-cert "$ADM_CERT" --break deprecated-policy > "$W/device.log" 2>&1 &
+    --trust "$W/foreign.der" --admin-cert "$ADM_CERT" --admin-cert "$W/foreign.der" \
+    --break deprecated-policy > "$W/device.log" 2>&1 &
 DPID=$!
 wait_log "$DPID" "$W/device.log" push_test_server
 DEV_CERT=$(ls "$W"/pki-dev/ApplCerts/own/certs/selfsigned*.der 2>/dev/null | head -1)
@@ -121,9 +149,44 @@ DEV_CERT=$(ls "$W"/pki-dev/ApplCerts/own/certs/selfsigned*.der 2>/dev/null | hea
 echo "=============== 3. gdsadm apps register ==============="
 # shellcheck disable=SC2046 # conn's words are file names without spaces
 "$GDSADM" apps register --uri "$DEV_URI" --name "OpenGDS push test server" --type Server \
-    --discovery-url "opc.tcp://127.0.0.1:$DEV_PORT" $(conn admin "$W/admin.pw") \
-    > "$W/register.txt" 2>&1 || { cat "$W/register.txt"; fail "apps register"; }
+    --product-uri "$PRODUCT_URI" --discovery-url "opc.tcp://127.0.0.1:$DEV_PORT" \
+    $(conn admin "$W/admin.pw") > "$W/register.txt" 2>&1 \
+    || { cat "$W/register.txt"; fail "apps register"; }
 expect "registered $DEV_URI" "$W/register.txt"
+# shellcheck disable=SC2046
+"$GDSADM" apps register --uri "$PLAIN_URI" --name "No product" --type Client \
+    $(conn admin "$W/admin.pw") > "$W/register2.txt" 2>&1 \
+    || { cat "$W/register2.txt"; fail "apps register without --product-uri"; }
+# in_record <ApplicationUri> <text>: how often text stands in the stored record
+in_record() {
+    python3 - "$W/data/opengds.db" "$1" "$2" <<'PY'
+import sqlite3, sys
+con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+(record,), = con.execute("SELECT record FROM applications WHERE uri = ?", (sys.argv[2],))
+print(record.count(sys.argv[3].encode()))
+PY
+}
+[ "$(in_record "$DEV_URI" "$PRODUCT_URI")" = 1 ] || fail "the record does not have the --product-uri"
+for u in "$DEV_URI" "$PLAIN_URI"; do
+    [ "$(in_record "$u" "$u")" = 1 ] || fail "$u stands in more than the record's ApplicationUri"
+done
+
+echo "=============== 3b. a --cert the GDS's trust list does not vouch for ==============="
+dev_lists() { # the certificates and CRLs in the device's trust list
+    (cd "$W/pki-dev/ApplCerts" && find trusted issuer -type f -exec sha256sum {} + 2>/dev/null | sort)
+}
+dev_lists > "$W/lists1.txt"
+[ "$(wc -l < "$W/lists1.txt")" -eq 3 ] || { cat "$W/lists1.txt"; fail "not the trust list the device started with"; }
+# shellcheck disable=SC2046
+if "$GDSADM" push now "$DEV_URI" --server-cert "$DEV_CERT" \
+    $(conn admin "$W/admin.pw" "$W/foreign.der" "$W/foreign.key") > "$W/push0.txt" 2>&1; then
+    cat "$W/push0.txt"; fail "a push after which the device refuses gdsadm succeeded"
+fi
+cat "$W/push0.txt"
+expect "does not vouch for --cert: BadCertificateUntrusted" "$W/push0.txt"
+expect "nothing was changed on the device" "$W/push0.txt"
+dev_lists > "$W/lists2.txt"
+cmp "$W/lists1.txt" "$W/lists2.txt" || fail "the push that was stopped changed the device's trust list"
 
 echo "=============== 4. gdsadm push now (first push, pinned device certificate) ==============="
 # shellcheck disable=SC2046
@@ -132,6 +195,14 @@ echo "=============== 4. gdsadm push now (first push, pinned device certificate)
 cat "$W/push1.txt"
 expect "trust list updated, certificate updated, ApplyChanges done" "$W/push1.txt"
 expect "the device presents the issued certificate" "$W/push1.txt"
+last_time() { # last_time <log> <text>: the time of the last line with it
+    sed -n "s/^\[\([0-9-]* [0-9:.]*\) .*$2.*/\1/p" "$1" | tail -1
+}
+CLOSED=$(last_time "$W/gds.log" "Closing the Session")
+APPLIED=$(last_time "$W/device.log" "ApplyChanges -> Good")
+[ -n "$CLOSED" ] && [ -n "$APPLIED" ] || fail "no closed session or no ApplyChanges in the logs"
+[ "$(printf '%s\n%s\n' "$CLOSED" "$APPLIED" | sort | head -1)" = "$CLOSED" ] \
+    || fail "the session with the GDS was open until $CLOSED, after ApplyChanges at $APPLIED"
 
 echo "=============== 5. gdsadm push now (device trusted through the GDS CA) ==============="
 # shellcheck disable=SC2046

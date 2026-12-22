@@ -3,21 +3,28 @@
  * standard Part 12 methods, as any vendor's admin tool could:
  *
  *   gdsadm apps register --uri URI --name NAME --type Server|Client|ClientAndServer
- *                        [--discovery-url URL]... CONNECTION
- *       RegisterApplication (12 §6.5.5) as DiscoveryAdmin
+ *                        [--product-uri URI] [--discovery-url URL]... CONNECTION
+ *       RegisterApplication (12 §6.5.6) as DiscoveryAdmin. The ProductUri is
+ *       the one the vendor gave the product (§6.5.5), not the application's
+ *       own URI; without --product-uri the record has none
  *
  *   gdsadm push now URI [--server-url URL] [--server-cert DER]
  *                       [--device-user NAME --device-password-file FILE]
  *                       [--poll-seconds N] CONNECTION
  *       1. FindApplications (§6.5.4): the device's record and DiscoveryUrl
- *       2. GetTrustList (§7.9.8): the trust list the GDS keeps for it
+ *       2. GetTrustList (§7.9.9): the trust list the GDS keeps for it. It
+ *          replaces the device's, so it must vouch for --cert (§7.7.2 Table
+ *          22), or gdsadm stops here: the device would refuse it afterwards
  *       3. connect to the device. It maps gdsadm's certificate to SecurityAdmin
  *          (Annex G.3), or the administrator in --device-user (§7.4). The
  *          device is trusted through the GDS CA, or --server-cert for a device
- *          that still has its first self-signed certificate
+ *          that still has its first self-signed certificate. A device in the
+ *          application setup state (Annex G.2) is left as it is: it needs
+ *          push setup
  *       4. Update TrustList, then CreateSigningRequest -> StartSigningRequest
- *          and FinishRequest on the GDS as CertificateAuthorityAdmin (§7.9.4,
- *          §7.9.6) -> UpdateCertificate, then ApplyChanges (§7.7.2)
+ *          and FinishRequest on the GDS as CertificateAuthorityAdmin (§7.9.3,
+ *          §7.9.5), which ends the session with the GDS (§6.3)
+ *          -> UpdateCertificate, then ApplyChanges (§7.7.2)
  *       5. check the device now presents the issued certificate
  *
  *   gdsadm push now ... --reverse-port PORT
@@ -32,8 +39,9 @@
  *       with the device's setup credentials, trusting only its
  *       pre-authorized certificate; check it is in the application setup
  *       state; RegisterApplication from what it says about itself (an
- *       existing record with its ApplicationUri is reused); push the trust
- *       list and a certificate as in push now; add gdsadm's ApplicationUri
+ *       existing record with its ApplicationUri is reused, and what differs
+ *       in it is printed); push the trust list and a certificate as in push
+ *       now, also only if the list vouches for --cert; add gdsadm's ApplicationUri
  *       to its SecurityAdmin Role (OPC 10000-18); check it left setup.
  *       Without --setup-user the device must give SecurityAdmin to gdsadm's
  *       certificate while in setup.
@@ -56,9 +64,10 @@
  *   gdsadm apps import FILE [--dry-run] [CONNECTION]
  *       one RegisterApplication per record of a CSV or JSON file
  *       (gdsadm_import.h), with a report line per record. A record whose
- *       ApplicationUri is registered already (Bad_AlreadyExists) is reported
- *       and left as it is, so an import can be run again. --dry-run checks
- *       the file only and needs no CONNECTION.
+ *       ApplicationUri is registered already (Bad_EntryExists, §6.5.6;
+ *       opengdsd answers Bad_AlreadyExists) is reported and left as it is, so
+ *       an import can be run again. --dry-run checks the file only and needs
+ *       no CONNECTION.
  *
  *   gdsadm apps unregister URI CONNECTION
  *       UnregisterApplication (§6.5.8) as DiscoveryAdmin; the GDS revokes the
@@ -91,11 +100,13 @@
 #include "common/safeint.h"
 #include "push/push_keycred.h"
 #include "push/push_setup.h"
+#include "push/push_trust.h"
 #include "push/push_workflows.h"
 #include "common/banned.h"
 
 #define MAX_FILES 8
 #define MAX_URLS 8
+#define MAX_PRINT ((size_t)200) /* bytes of one value on a report line */
 #define DEFAULT_POLL_SECONDS 60
 #define PRESENT_TIMEOUT_MS 30000u
 #define REVERSE_WAIT_MS 60000u
@@ -105,7 +116,7 @@ typedef struct {
     const char *trustFiles[MAX_FILES], *crlFiles[MAX_FILES];
     size_t trustN, crlN;
     /* apps register */
-    const char *uri, *name, *type;
+    const char *uri, *name, *type, *productUri;
     const char *urls[MAX_URLS];
     size_t urlN;
     /* push now, push setup */
@@ -160,6 +171,7 @@ static bool parse_opt(adm_args *a, const char *opt, const char *v) {
         {"--uri", &a->uri},
         {"--name", &a->name},
         {"--type", &a->type},
+        {"--product-uri", &a->productUri},
         {"--server-url", &a->serverUrl},
         {"--server-cert", &a->serverCertFile},
         {"--device-user", &a->deviceUser},
@@ -289,6 +301,12 @@ static int open_gds(const adm_args *a, adm_files *f, gdsc_session **gds, UA_UInt
     return 0;
 }
 
+/* RegisterApplication found a record with this ApplicationUri:
+ * Bad_EntryExists (12 §6.5.6). opengdsd answers Bad_AlreadyExists. */
+static bool registered_already(UA_StatusCode r) {
+    return r == UA_STATUSCODE_BADENTRYEXISTS || r == UA_STATUSCODE_BADALREADYEXISTS;
+}
+
 /* ---- apps register ---- */
 
 static bool parse_type(const char *t, UA_ApplicationType *out) {
@@ -305,12 +323,24 @@ static bool parse_type(const char *t, UA_ApplicationType *out) {
     return true;
 }
 
+const char *gdsadm_app_type_name(UA_ApplicationType t) {
+    switch(t) {
+    case UA_APPLICATIONTYPE_SERVER: return "Server";
+    case UA_APPLICATIONTYPE_CLIENT: return "Client";
+    case UA_APPLICATIONTYPE_CLIENTANDSERVER: return "ClientAndServer";
+    case UA_APPLICATIONTYPE_DISCOVERYSERVER: return "DiscoveryServer";
+    case __UA_APPLICATIONTYPE_FORCE32BIT:
+    default: return "?";
+    }
+}
+
 int gdsadm_apps_register(int argc, char **argv) {
     adm_args a;
     UA_ApplicationType type = UA_APPLICATIONTYPE_SERVER;
     if(!parse_args(argc, argv, 3, &a) || !a.uri || !a.name || !parse_type(a.type, &type)) {
         fprintf(stderr, "usage: gdsadm apps register --uri URI --name NAME --type "
-                        "Server|Client|ClientAndServer [--discovery-url URL]... CONNECTION\n");
+                        "Server|Client|ClientAndServer [--product-uri URI] "
+                        "[--discovery-url URL]... CONNECTION\n");
         return 2;
     }
     adm_files f;
@@ -329,7 +359,8 @@ int gdsadm_apps_register(int argc, char **argv) {
         rec.applicationType = type;
         rec.applicationNames = &name;
         rec.applicationNamesSize = 1;
-        rec.productUri = UA_STRING((char *)(uintptr_t)a.uri);
+        if(a.productUri)
+            rec.productUri = UA_STRING((char *)(uintptr_t)a.productUri);
         rec.discoveryUrls = a.urlN ? urls : NULL;
         rec.discoveryUrlsSize = a.urlN;
         UA_NodeId id;
@@ -387,7 +418,7 @@ static void import_one(UA_Client *gds, UA_UInt16 ns, const gdsadm_import *im, si
         printf("\tregistered\t%.*s\n", (int)s.length, s.data ? (const char *)s.data : "");
         UA_String_clear(&s);
         n->registered++;
-    } else if(r == UA_STATUSCODE_BADALREADYEXISTS) {
+    } else if(registered_already(r)) {
         printf("\texists\n");
         n->exists++;
     } else {
@@ -449,20 +480,29 @@ int gdsadm_apps_import(int argc, char **argv) {
 /* ---- push now ---- */
 
 typedef struct {
-    UA_Client *gds;
+    gdsc_session *gds; /* NULL once it is closed */
     UA_UInt16 ns;
     UA_NodeId appId;
     unsigned pollSeconds;
 } sign_ctx;
 
+/* 12 §6.3: "shall disconnect as soon as it completes the sequence of actions
+ * needed to interact with the services" */
+static void leave_gds(sign_ctx *sc) {
+    gdsc_session_close(sc->gds);
+    sc->gds = NULL;
+}
+
 /* The device's CSR goes to the GDS, which builds the certificate from the
- * registered record (decision G5) */
+ * registered record (decision G5). This is the last call to the GDS: the
+ * device is updated and watched without a session there. */
 static gds_status sign_via_gds(void *ctx, const gds_buf *csr, gds_buf *certOut,
                                gds_buf *issuersOut, size_t *issuersN) {
     sign_ctx *sc = ctx;
     UA_NodeId group = gdsc_gds_default_group(sc->ns), type = GDSC_RSA_SHA256_APP_CERT;
-    UA_StatusCode r = gdsc_sign_csr(sc->gds, sc->ns, &sc->appId, &group, &type, csr,
-                                    sc->pollSeconds, certOut, issuersOut, issuersN);
+    UA_StatusCode r = gdsc_sign_csr(gdsc_session_client(sc->gds), sc->ns, &sc->appId, &group,
+                                    &type, csr, sc->pollSeconds, certOut, issuersOut, issuersN);
+    leave_gds(sc);
     if(r != UA_STATUSCODE_GOOD) {
         report("signing on the GDS (StartSigningRequest/FinishRequest)", r);
         return GDS_EREMOTE;
@@ -573,6 +613,56 @@ static gdsc_session_cfg device_cfg(const adm_args *a, adm_files *f, const char *
     return c;
 }
 
+static const char *state_name(UA_ServerState s) {
+    switch((int)s) { /* -Wswitch-enum: the enum has a FORCE32BIT member */
+    case UA_SERVERSTATE_RUNNING: return "Running";
+    case UA_SERVERSTATE_FAILED: return "Failed";
+    case UA_SERVERSTATE_NOCONFIGURATION: return "NoConfiguration";
+    case UA_SERVERSTATE_SUSPENDED: return "Suspended";
+    case UA_SERVERSTATE_SHUTDOWN: return "Shutdown";
+    case UA_SERVERSTATE_TEST: return "Test";
+    case UA_SERVERSTATE_COMMUNICATIONFAULT: return "CommunicationFault";
+    case UA_SERVERSTATE_UNKNOWN: return "Unknown";
+    case __UA_SERVERSTATE_FORCE32BIT:
+    default: return "?";
+    }
+}
+
+static const char *in_setup_name(const push_setup_state *st) {
+    return !st->hasInSetup ? "absent" : st->inSetup ? "TRUE" : "FALSE";
+}
+
+/* Annex G.2: "During the setup state the Client shall configure the
+ * SecurityAdmin Role. If the Client fails to do this Server shall stay in
+ * application setup state." push now leaves the Role alone. */
+static int refuse_in_setup(gdsc_session *dev, const char *uri) {
+    push_setup_state st;
+    if(push_setup_probe(gdsc_session_client(dev), &st) != UA_STATUSCODE_GOOD) {
+        /* no reason to stop: st holds what could be read */
+    }
+    if(!push_setup_in_setup(&st))
+        return 0;
+    fprintf(stderr,
+            "gdsadm: %s is in the application setup state (State %s, InApplicationSetup %s); "
+            "nothing was changed on it. Use gdsadm push setup\n",
+            uri, state_name(st.state), in_setup_name(&st));
+    return 1;
+}
+
+/* 12 §7.7.2 Table 22: the TrustList update "shall include all Certificates
+ * needed to trust the CertificateManager". tl replaces the device's list, so
+ * a --cert it does not vouch for would lock gdsadm out of the device. */
+static int check_own_cert(const adm_files *f, const UA_TrustListDataType *tl) {
+    UA_StatusCode r = push_trust_accepts(tl, &f->cert);
+    if(r == UA_STATUSCODE_GOOD)
+        return 0;
+    report("the GDS's trust list for the device does not vouch for --cert", r);
+    fprintf(stderr, "gdsadm: stopped, nothing was changed on the device: it would refuse gdsadm "
+                    "after this push. Use a certificate the GDS issued as --cert, or add this one "
+                    "(or its CA with the CA's CRL) to the GDS's trust list first\n");
+    return 1;
+}
+
 /* Steps 3-5 with the device's record and trust list in hand */
 static int push_to_device(const adm_args *a, adm_files *f, sign_ctx *sc, const char *url,
                           const UA_TrustListDataType *tl) {
@@ -581,6 +671,10 @@ static int push_to_device(const adm_args *a, adm_files *f, sign_ctx *sc, const c
     UA_StatusCode r = gdsc_session_open(&c, &dev);
     if(r != UA_STATUSCODE_GOOD)
         return report("connect to the device", r);
+    if(refuse_in_setup(dev, a->uri) != 0) {
+        gdsc_session_close(dev);
+        return 1;
+    }
     push_job job;
     memset(&job, 0, sizeof(job));
     job.certificateGroup = GDSC_DEFAULT_APP_GROUP;
@@ -624,7 +718,6 @@ int gdsadm_push_now(int argc, char **argv) {
     a.uri = argv[3];
     adm_files f;
     memset(&f, 0, sizeof(f));
-    gdsc_session *gds = NULL;
     sign_ctx sc;
     memset(&sc, 0, sizeof(sc));
     sc.pollSeconds = (unsigned)a.pollSeconds;
@@ -633,22 +726,21 @@ int gdsadm_push_now(int argc, char **argv) {
     UA_TrustListDataType tl;
     UA_TrustListDataType_init(&tl);
     char url[GDS_MAX_PATH];
-    int rc = open_gds(&a, &f, &gds, &sc.ns);
-    if(rc == 0) {
-        sc.gds = gdsc_session_client(gds);
-        rc = find_device(sc.gds, sc.ns, &a, &rec, url, sizeof(url));
-    }
+    int rc = open_gds(&a, &f, &sc.gds, &sc.ns);
+    if(rc == 0)
+        rc = find_device(gdsc_session_client(sc.gds), sc.ns, &a, &rec, url, sizeof(url));
     if(rc == 0) {
         sc.appId = rec.applicationId; /* borrowed from rec */
         UA_NodeId group = gdsc_gds_default_group(sc.ns);
-        UA_StatusCode r = gdsc_get_trust_list(sc.gds, sc.ns, &rec.applicationId, &group, &tl);
-        rc = r == UA_STATUSCODE_GOOD ? 0 : report("GetTrustList", r);
+        UA_StatusCode r = gdsc_get_trust_list(gdsc_session_client(sc.gds), sc.ns,
+                                              &rec.applicationId, &group, &tl);
+        rc = r == UA_STATUSCODE_GOOD ? check_own_cert(&f, &tl) : report("GetTrustList", r);
     }
     if(rc == 0)
         rc = push_to_device(&a, &f, &sc, url, &tl);
     UA_TrustListDataType_clear(&tl);
     UA_ApplicationRecordDataType_clear(&rec);
-    gdsc_session_close(gds);
+    leave_gds(&sc);
     files_clear(&f);
     return rc;
 }
@@ -784,96 +876,179 @@ int gdsadm_push_keycred_delete(int argc, char **argv) {
 
 /* ---- push setup (Annex G.2) ---- */
 
-/* The one record with this ApplicationUri; *id is a copy. */
-static int find_app_id(UA_Client *gds, UA_UInt16 ns, const char *uri, UA_NodeId *id) {
+/* The one record with this ApplicationUri; clear it. */
+static int find_record(UA_Client *gds, UA_UInt16 ns, const char *uri,
+                       UA_ApplicationRecordDataType *rec) {
     UA_ApplicationRecordDataType *recs = NULL;
     size_t n = 0;
     UA_StatusCode r = gdsc_find_applications(gds, ns, uri, &recs, &n);
     if(r != UA_STATUSCODE_GOOD)
         return report("FindApplications", r);
     int rc = 0;
-    if(n != 1) {
+    if(n == 1) {
+        *rec = recs[0]; /* moved out */
+        UA_ApplicationRecordDataType_init(&recs[0]);
+    } else {
         fprintf(stderr, "gdsadm: %s: %zu record(s), need exactly one\n", uri, n);
-        rc = 1;
-    } else if(UA_NodeId_copy(&recs[0].applicationId, id) != UA_STATUSCODE_GOOD) {
         rc = 1;
     }
     UA_Array_delete(recs, n, &UA_TYPES_GDS[UA_TYPES_GDS_APPLICATIONRECORDDATATYPE]);
     return rc;
 }
 
+static int find_app_id(UA_Client *gds, UA_UInt16 ns, const char *uri, UA_NodeId *id) {
+    UA_ApplicationRecordDataType rec;
+    UA_ApplicationRecordDataType_init(&rec);
+    int rc = find_record(gds, ns, uri, &rec);
+    *id = rec.applicationId; /* moved out */
+    UA_NodeId_init(&rec.applicationId);
+    UA_ApplicationRecordDataType_clear(&rec);
+    return rc;
+}
+
+/* Values from the GDS or a device on one report line: at most MAX_URLS of
+ * them and MAX_PRINT bytes of each, no control characters */
+static void print_values(const UA_String *v, size_t n) {
+    size_t shown = 0;
+    for(size_t i = 0; i < n && shown < MAX_URLS; i++) {
+        if(v[i].length == 0)
+            continue;
+        printf("%s", shown++ ? ", " : "");
+        for(size_t k = 0; k < v[i].length && k < MAX_PRINT; k++)
+            putchar(v[i].data[k] < 0x20 || v[i].data[k] == 0x7f ? '?' : v[i].data[k]);
+    }
+    printf("%s%s", shown ? "" : "none", n > MAX_URLS ? ", ..." : "");
+}
+
+static void print_difference(const char *field, const UA_String *gds, size_t gdsN,
+                             const UA_String *dev, size_t devN) {
+    printf("the GDS's record differs: %s ", field);
+    print_values(gds, gdsN);
+    printf(" (device: ");
+    print_values(dev, devN);
+    printf(")\n");
+}
+
+/* Every string of a is in b */
+static bool strings_in(const UA_String *a, size_t na, const UA_String *b, size_t nb) {
+    for(size_t i = 0; i < na; i++) {
+        bool found = false;
+        for(size_t k = 0; !found && k < nb; k++)
+            found = UA_String_equal(&a[i], &b[k]);
+        if(!found)
+            return false;
+    }
+    return true;
+}
+
+/* The certificate comes from the GDS's record, so the operator sees where it
+ * is not the one dev would register. 12 §6.4 Table 3: a record that "does not
+ * match the expected application record ... must be verified with a
+ * DiscoveryAdmin". */
+static void print_differences(const UA_ApplicationRecordDataType *rec,
+                              const UA_ApplicationRecordDataType *dev) {
+    if(rec->applicationType != dev->applicationType) {
+        UA_String g = UA_STRING((char *)(uintptr_t)gdsadm_app_type_name(rec->applicationType));
+        UA_String d = UA_STRING((char *)(uintptr_t)gdsadm_app_type_name(dev->applicationType));
+        print_difference("ApplicationType", &g, 1, &d, 1);
+    }
+    /* a device gives one name; the record's first is the default (§6.5.5) */
+    const UA_String none = UA_STRING_NULL, *name = &dev->applicationNames[0].text;
+    bool named = false;
+    for(size_t i = 0; !named && i < rec->applicationNamesSize; i++)
+        named = UA_String_equal(&rec->applicationNames[i].text, name);
+    if(!named)
+        print_difference("ApplicationName",
+                         rec->applicationNamesSize ? &rec->applicationNames[0].text : &none, 1,
+                         name, 1);
+    if(!UA_String_equal(&rec->productUri, &dev->productUri))
+        print_difference("ProductUri", &rec->productUri, 1, &dev->productUri, 1);
+    if(!strings_in(rec->discoveryUrls, rec->discoveryUrlsSize, dev->discoveryUrls,
+                   dev->discoveryUrlsSize) ||
+       !strings_in(dev->discoveryUrls, dev->discoveryUrlsSize, rec->discoveryUrls,
+                   rec->discoveryUrlsSize))
+        print_difference("DiscoveryUrls", rec->discoveryUrls, rec->discoveryUrlsSize,
+                         dev->discoveryUrls, dev->discoveryUrlsSize);
+}
 
 typedef struct {
     sign_ctx *sc;
+    const adm_files *f;
 } enroll_ctx;
 
 /* The record from what the device says about itself: names, type and
- * ProductUri from its ApplicationDescription, its DiscoveryUrls (or the URL
- * we reached it at) */
-static UA_StatusCode register_device(UA_Client *gds, UA_UInt16 ns,
-                                     const UA_ApplicationDescription *ad, const char *url,
-                                     UA_NodeId *id) {
-    UA_String u = UA_STRING((char *)(uintptr_t)(url ? url : ""));
+ * ProductUri (none if it gives none) from its ApplicationDescription, its
+ * DiscoveryUrls or the URL we reached it at (url). Borrows from ad and url. */
+static UA_ApplicationRecordDataType device_record(const UA_ApplicationDescription *ad,
+                                                  UA_String *url) {
     UA_ApplicationRecordDataType rec;
     UA_ApplicationRecordDataType_init(&rec);
     rec.applicationUri = ad->applicationUri;
     rec.applicationType = ad->applicationType;
     rec.applicationNames = (UA_LocalizedText *)(uintptr_t)&ad->applicationName;
     rec.applicationNamesSize = 1;
-    rec.productUri = ad->productUri.length ? ad->productUri : ad->applicationUri;
-    rec.discoveryUrls = ad->discoveryUrlsSize ? ad->discoveryUrls : (url ? &u : NULL);
-    rec.discoveryUrlsSize = ad->discoveryUrlsSize ? ad->discoveryUrlsSize : (url ? 1 : 0);
-    UA_StatusCode r = gdsc_register_application(gds, ns, &rec, id);
-    if(r == UA_STATUSCODE_GOOD)
-        printf("registered %.*s\n", (int)ad->applicationUri.length,
-               (const char *)ad->applicationUri.data);
-    return r;
+    rec.productUri = ad->productUri;
+    if(ad->discoveryUrlsSize) {
+        rec.discoveryUrls = ad->discoveryUrls;
+        rec.discoveryUrlsSize = ad->discoveryUrlsSize;
+    } else if(url->length) {
+        rec.discoveryUrls = url;
+        rec.discoveryUrlsSize = 1;
+    }
+    return rec;
+}
+
+/* RegisterApplication, or the record the GDS has: set up again, e.g. after
+ * ResetToServerDefaults. sc->appId names it. */
+static gds_status register_device(sign_ctx *sc, const UA_ApplicationRecordDataType *dev,
+                                  const char *uri) {
+    UA_Client *gds = gdsc_session_client(sc->gds);
+    UA_NodeId_clear(&sc->appId);
+    UA_StatusCode r = gdsc_register_application(gds, sc->ns, dev, &sc->appId);
+    if(r == UA_STATUSCODE_GOOD) {
+        printf("registered %s\n", uri);
+        return GDS_OK;
+    }
+    if(!registered_already(r)) {
+        report("RegisterApplication", r);
+        return GDS_EREMOTE;
+    }
+    printf("%s is registered already; using that record\n", uri);
+    UA_ApplicationRecordDataType rec;
+    UA_ApplicationRecordDataType_init(&rec);
+    if(find_record(gds, sc->ns, uri, &rec) != 0)
+        return GDS_EREMOTE;
+    print_differences(&rec, dev);
+    sc->appId = rec.applicationId; /* moved out */
+    UA_NodeId_init(&rec.applicationId);
+    UA_ApplicationRecordDataType_clear(&rec);
+    return GDS_OK;
 }
 
 static gds_status enroll_via_gds(void *ctx, const UA_ApplicationDescription *ad,
                                  const char *url, const UA_ByteString *serverCert,
                                  UA_TrustListDataType *tl) {
     (void)serverCert; /* the session checked it against the pre-authorized one */
-    sign_ctx *sc = ((enroll_ctx *)ctx)->sc;
+    const enroll_ctx *ec = ctx;
+    sign_ctx *sc = ec->sc;
     if(ad->applicationUri.length == 0 || ad->applicationUri.length >= GDS_MAX_APPLICATION_URI)
         return GDS_EINVAL;
     char uri[GDS_MAX_APPLICATION_URI];
     memcpy(uri, ad->applicationUri.data, ad->applicationUri.length);
     uri[ad->applicationUri.length] = '\0';
-    UA_NodeId_clear(&sc->appId);
-    UA_StatusCode r = register_device(sc->gds, sc->ns, ad, url, &sc->appId);
-    if(r == UA_STATUSCODE_BADALREADYEXISTS) {
-        /* set up again (e.g. after ResetToServerDefaults): the same record */
-        printf("%s is registered already; using that record\n", uri);
-        r = find_app_id(sc->gds, sc->ns, uri, &sc->appId) == 0 ? UA_STATUSCODE_GOOD
-                                                              : UA_STATUSCODE_BADNOTFOUND;
-    }
-    if(r != UA_STATUSCODE_GOOD) {
-        report("RegisterApplication", r);
-        return GDS_EREMOTE;
-    }
+    UA_String u = UA_STRING((char *)(uintptr_t)url);
+    UA_ApplicationRecordDataType dev = device_record(ad, &u);
+    gds_status s = register_device(sc, &dev, uri);
+    if(s != GDS_OK)
+        return s;
     UA_NodeId group = gdsc_gds_default_group(sc->ns);
-    r = gdsc_get_trust_list(sc->gds, sc->ns, &sc->appId, &group, tl);
+    UA_StatusCode r =
+        gdsc_get_trust_list(gdsc_session_client(sc->gds), sc->ns, &sc->appId, &group, tl);
     if(r != UA_STATUSCODE_GOOD) {
         report("GetTrustList", r);
         return GDS_EREMOTE;
     }
-    return GDS_OK;
-}
-
-static const char *state_name(UA_ServerState s) {
-    switch((int)s) { /* -Wswitch-enum: the enum has a FORCE32BIT member */
-    case UA_SERVERSTATE_RUNNING: return "Running";
-    case UA_SERVERSTATE_FAILED: return "Failed";
-    case UA_SERVERSTATE_NOCONFIGURATION: return "NoConfiguration";
-    case UA_SERVERSTATE_SUSPENDED: return "Suspended";
-    case UA_SERVERSTATE_SHUTDOWN: return "Shutdown";
-    case UA_SERVERSTATE_TEST: return "Test";
-    case UA_SERVERSTATE_COMMUNICATIONFAULT: return "CommunicationFault";
-    case UA_SERVERSTATE_UNKNOWN: return "Unknown";
-    case __UA_SERVERSTATE_FORCE32BIT:
-    default: return "?";
-    }
+    return check_own_cert(ec->f, tl) == 0 ? GDS_OK : GDS_ESTATE;
 }
 
 static int setup_usage(void) {
@@ -892,18 +1067,16 @@ int gdsadm_push_setup(int argc, char **argv) {
         return setup_usage();
     adm_files f;
     memset(&f, 0, sizeof(f));
-    gdsc_session *gds = NULL;
     sign_ctx sc;
     memset(&sc, 0, sizeof(sc));
     sc.pollSeconds = (unsigned)a.pollSeconds;
-    int rc = open_gds(&a, &f, &gds, &sc.ns);
+    int rc = open_gds(&a, &f, &sc.gds, &sc.ns);
     if(rc != 0) {
-        gdsc_session_close(gds);
+        leave_gds(&sc);
         files_clear(&f);
         return rc;
     }
-    sc.gds = gdsc_session_client(gds);
-    enroll_ctx ec = {&sc};
+    enroll_ctx ec = {&sc, &f};
     push_setup_job j;
     memset(&j, 0, sizeof(j));
     j.conn.endpointUrl = a.serverUrl;
@@ -930,12 +1103,14 @@ int gdsadm_push_setup(int argc, char **argv) {
     push_setup_report rep;
     gds_status s = push_setup_run(&j, &rep);
     printf("before: State %s, InApplicationSetup %s\n", state_name(rep.before.state),
-           !rep.before.hasInSetup ? "absent" : rep.before.inSetup ? "TRUE" : "FALSE");
+           in_setup_name(&rep.before));
     if(rep.failedStep != PUSH_SETUP_STEP_NONE || s != GDS_OK) {
         if(rep.failedStep == PUSH_SETUP_STEP_PUSH)
             print_report(&rep.push, a.serverUri);
         fprintf(stderr, "gdsadm: push setup failed at '%s': %s%s\n",
-                push_setup_step_name(rep.failedStep), UA_StatusCode_name(rep.failedCode),
+                push_setup_step_name(rep.failedStep),
+                rep.failedCode != UA_STATUSCODE_GOOD ? UA_StatusCode_name(rep.failedCode)
+                                                     : gds_status_name(s),
                 rep.failedStep == PUSH_SETUP_STEP_STATE &&
                         rep.failedCode == UA_STATUSCODE_BADINVALIDSTATE
                     ? " (the device is not in the application setup state; use push now)"
@@ -950,7 +1125,7 @@ int gdsadm_push_setup(int argc, char **argv) {
     }
     push_setup_report_clear(&rep);
     UA_NodeId_clear(&sc.appId);
-    gdsc_session_close(gds);
+    leave_gds(&sc);
     files_clear(&f);
     return rc;
 }

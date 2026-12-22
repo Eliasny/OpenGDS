@@ -2,15 +2,15 @@
 
 OpenGDS manages devices that cannot pull their own certificates with the push model of OPC 10000-12 v1.05.07 §7.7. An administrator can start a push with `gdsadm push now`, and `opengdsd` can push on its own schedule (see Scheduled pushes below).
 
-`gdsadm` is an Administration Component, as Part 12 calls it. It uses only standard OPC UA methods on the GDS and on the device, so any vendor's admin tool could do the same, and `gdsadm` works with any GDS and any push-capable Server.
+`gdsadm` is an Administration Component, as Part 12 calls it. It uses only standard OPC UA methods on the GDS and on the device, so any vendor's admin tool could do the same, and `gdsadm` works with any GDS and any push-capable Server. For example, it takes both Bad_EntryExists (§6.5.6) and the Bad_AlreadyExists of `opengdsd` as "this ApplicationUri is registered already".
 
 ## What `gdsadm push now` does
 
 1. Connects to the GDS with SignAndEncrypt, its own certificate and a user that has CertificateAuthorityAdmin. The GDS is trusted only through `--trust`.
-2. Finds the device's record with FindApplications (§6.5.4), and its trust list with GetTrustList (§7.9.8).
-3. Connects to the device with the strongest SecurityPolicy both sides support, refusing None, Basic128Rsa15 and Basic256. The device must map `gdsadm`'s certificate to SecurityAdmin (Annex G.3). The device is trusted through the GDS CA. For the first push to a device that still has its self-signed certificate, `--server-cert` pins that certificate.
+2. Finds the device's record with FindApplications (§6.5.4), and its trust list with GetTrustList (§7.9.9). That list replaces the device's, so it must vouch for `gdsadm`'s own certificate (`--cert`): that certificate, or a CA of its chain, is one of the TrustedCertificates, and it is neither expired nor revoked. Otherwise `gdsadm` stops here and changes nothing, because the device would refuse it after the push (§7.7.2 Table 22: the update "shall include all Certificates needed to trust the CertificateManager").
+3. Connects to the device with the strongest SecurityPolicy both sides support, refusing None, Basic128Rsa15 and Basic256. The device must map `gdsadm`'s certificate to SecurityAdmin (Annex G.3), or `--device-user` names an administrator of the device (§7.4). The device is trusted through the GDS CA. While a device still has its self-signed certificate, `--server-cert` pins that certificate. A new device in the application setup state is left as it is: its SecurityAdmin Role has to be configured too, which `gdsadm push setup` does (Annex G.2, see below).
 4. Writes the trust list first (Open, Write, CloseAndUpdate, §7.7.3), so the CA and CRLs arrive before the certificate that depends on them.
-5. Calls CreateSigningRequest on the device. The device keeps its key. The CSR goes to the GDS with StartSigningRequest and FinishRequest (§7.9.4, §7.9.6). The GDS builds the certificate from the registered record (decision G5). Then UpdateCertificate is called with the issuer chain.
+5. Calls CreateSigningRequest on the device. The device keeps its key. The CSR goes to the GDS with StartSigningRequest and FinishRequest (§7.9.3, §7.9.5). The GDS builds the certificate from the registered record (decision G5). `gdsadm` needs nothing more from the GDS then and closes that session (§6.3). Then UpdateCertificate is called with the issuer chain.
 6. Calls ApplyChanges if any step asked for it (§7.7.2). If a step fails after the device accepted an earlier one, it calls CancelChanges (§7.10.2).
 7. Checks that the device's endpoints now present the issued certificate.
 
@@ -22,10 +22,13 @@ CONN="--gds opc.tcp://gds.example:4840 --cert adm.der --key adm.key.der \
       --user admin --password-file /etc/opengds/admin.pw"
 
 gdsadm apps register --uri urn:example:press7 --name "Press 7" --type Server \
+    --product-uri http://vendor.example/press \
     --discovery-url opc.tcp://press7.example:4840 $CONN
-gdsadm push now urn:example:press7 --server-cert press7-selfsigned.der $CONN   # first push
+gdsadm push now urn:example:press7 --server-cert press7-selfsigned.der $CONN   # still self-signed
 gdsadm push now urn:example:press7 $CONN                                       # renewals
 ```
+
+`--product-uri` is the URI the vendor gave the product (§6.5.5), not the ApplicationUri. Without it the record has no ProductUri. For a new device in the application setup state use `gdsadm push setup` (see below) in place of the first two commands.
 
 ## Scheduled pushes
 
@@ -49,6 +52,8 @@ Without `--endpoint`, the first `opc.tcp://` DiscoveryUrl of the record is used.
 
 Every `push_interval` seconds the engine looks for due jobs, and runs at most `push_concurrency` at once. A job does the same steps as `gdsadm push now`, with the GDS's own application certificate as the identity: the device must map that certificate to SecurityAdmin (Annex G.3). A job first looks at the device: the certificate its endpoint presents and, when needed, its trust list. Only what differs is pushed. The engine keeps no state on disk, so a job that runs twice changes nothing the second time.
 
+The engine connects only to a device that the DefaultApplicationGroup trust list vouches for (§7.8.2.8). What vouches is a TrustedCertificate: the device's own certificate, or a CA of its chain. The IssuerCertificates only complete a chain; a device whose CA is in that list alone is refused. The CRLs of both lists count. With no TrustedCertificate at all, or with a CRL it cannot read, the engine does not connect to any device. open62541 takes issuer certificates only while the certificates and CRLs of the whole list have at most 65535 bytes: above that the engine connects without them, says so in the log, and refuses a device whose chain needs one.
+
 A target is due:
 
 - when the engine first sees it (on start, when it is added, or when this node becomes primary);
@@ -60,11 +65,13 @@ Every job waits a random delay of up to `push_jitter` seconds, so that many targ
 
 With redundancy, only the primary pushes. A standby does nothing, and a node that becomes primary looks at every target again.
 
-The first push to a device that still has its self-signed certificate needs that certificate pinned, so it stays a manual step: `gdsadm push now --server-cert`. After that the engine renews the certificate. It pushes only RSA application certificates (the DefaultApplicationGroup RsaSha256 type) for now.
+There is no trust on first use, so the first push to a device that still has its self-signed certificate stays a manual step: `gdsadm push setup` for a device in the application setup state, `gdsadm push now --server-cert` for any other. After that the engine renews the certificate. (A self-signed certificate that an administrator put into the trust list is trusted, so the engine pushes to that device by itself.) The engine pushes only RSA application certificates (the DefaultApplicationGroup RsaSha256 type) for now.
+
+A device in the application setup state gets nothing from the engine, because a push alone does not configure its SecurityAdmin Role (Annex G.2). The job fails with a line in the log and is tried again after the usual wait.
 
 ### Rejected clients
 
-GetRejectedList returns the certificates a device refused. For each client certificate that the GDS does not already trust, the engine opens a DialogCondition (OPC 10000-9 §5.6) named `Rejected_<hash>` on the object `Push` (namespace `urn:opengds:push`) with the options "Register and trust" and "Ignore". A user with DiscoveryAdmin answers it with Respond or Respond2. "Register and trust" registers the application as a Client from the certificate's application URI and adds the certificate to the DefaultApplicationGroup trusted list, which the engine then pushes to every target. At most 64 dialogs are open at a time.
+GetRejectedList returns the certificates a device refused. For each client certificate that the trust list does not already vouch for (as above: a CA that is only an IssuerCertificate does not count), the engine opens a DialogCondition (OPC 10000-9 §5.6) named `Rejected_<hash>` on the object `Push` (namespace `urn:opengds:push`) with the options "Register and trust" and "Ignore". A user with DiscoveryAdmin answers it with Respond or Respond2. "Register and trust" registers the application as a Client from the certificate's application URI and adds the certificate to the DefaultApplicationGroup trusted list, which the engine then pushes to every target. At most 64 dialogs are open at a time.
 
 ### Configuration
 
@@ -103,14 +110,19 @@ gdsadm push setup --server-url opc.tcp://press7.example:4840 \
    is one of the pre-authorized ones). A device that already has a
    certificate from the GDS CA is also accepted, and then refused in step 2.
 2. Reads ServerStatus.State and InApplicationSetup, and stops unless the
-   device is in the setup state.
+   device is in the setup state. InApplicationSetup decides (§7.10.3); the
+   State does for a device without that optional Property.
 3. Registers the device in the GDS from the ApplicationDescription it gives
-   (RegisterApplication). If the ApplicationUri is registered already, that
-   record is used. Registration comes first because StartSigningRequest
-   names the ApplicationId (§7.9.3).
-4. Pushes the trust list and a certificate as `push now` does, then
-   ApplyChanges. If a step fails, CancelChanges discards everything and the
-   device stays in setup.
+   (RegisterApplication), without a ProductUri if it gives none. If the
+   ApplicationUri is registered already, that record is used, and the
+   certificate comes from it. `gdsadm` then prints a line for each of
+   ApplicationType, ApplicationName, ProductUri and DiscoveryUrls that is not
+   what the device says, for example `the GDS's record differs: ProductUri
+   none (device: http://vendor.example/press)`. Registration comes first
+   because StartSigningRequest names the ApplicationId (§7.9.3).
+4. Pushes the trust list and a certificate as `push now` does, also only if
+   the list vouches for `--cert`, then ApplyChanges. If a step fails,
+   CancelChanges discards everything and the device stays in setup.
 5. Connects again, now trusting the device through the GDS CA, and adds
    `gdsadm`'s ApplicationUri to the device's SecurityAdmin Role (OPC
    10000-18 AddIdentity with an Application rule). An Anonymous rule in that
@@ -221,6 +233,7 @@ its own issue callback.
 | `src/push/push_engine.c` | The scheduler: due jobs, workers, looking at the device first |
 | `src/push/push_sched.c` | Timing: renewal point, back-off, jitter (no I/O) |
 | `src/push/push_rejected.c` | GetRejectedList results as DialogConditions |
+| `src/push/push_trust.c` | Whom a trust list vouches for: the device, a rejected client, `gdsadm` itself |
 | `src/server/gds_push_slot.c` | The replaceable scheduling slot and the push target list |
 | `src/gdsctl/push_targets.c` | `gdsctl push-targets` |
 | `src/push/push_setup.c` | Annex G.2 setup: state check, register, push, SecurityAdmin Role |
@@ -232,5 +245,6 @@ its own issue callback.
 | `tests/spec/test_spec_annex_g.c` | Annex G and Reverse Connect spec tests |
 | `tests/spec/run_annex_g_vs_opengdsd.sh` | The same end to end with opengdsd |
 | `tests/integration/test_push_flow.c` | Push engine against `push_test_server`: refusals, cancel, a full push |
-| `tests/integration/test_push_engine.c` | The scheduler against `push_test_server`: renewal, trust list, rejected dialog, back-off, standby |
-| `tests/integration/push/` | End to end: opengdsd, then `gdsadm push now`, then `push_test_server` |
+| `tests/integration/test_push_engine.c` | The scheduler against `push_test_server`: renewal, trust list, rejected dialog, back-off, standby, issuer list, setup state |
+| `tests/unit/test_push_trust.c` | Trusted and issuer lists, chains, CRLs, our own certificate |
+| `tests/integration/push/` | End to end: opengdsd, then `gdsadm push now`, then `push_test_server`; `gdsadm` with a GDS that answers Bad_EntryExists |
