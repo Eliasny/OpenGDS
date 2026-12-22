@@ -878,8 +878,9 @@ ACT(open_plan) {
 static void save_to(Aud *a, const char *path) {
     GError *e = NULL;
     if(avm_plan_save_file(&a->plan, path, &e)) {
+        char *keep = g_strdup(path); /* path may be a->planFile (Save) */
         g_free(a->planFile);
-        a->planFile = g_strdup(path);
+        a->planFile = keep;
         update_title(a);
         char *m = g_strdup_printf("Saved. The same run headless: gdsaudit run %s", path);
         aud_log(a, NULL, "Plan saved", m);
