@@ -19,6 +19,8 @@
  *   {"v":1,"ev":"paused"}  {"v":1,"ev":"resumed"}   (between two tests)
  *   {"v":1,"ev":"prompt","n":3,"seq":1,"text":"Restart the device, then .."}
  *   {"v":1,"ev":"prompt_answered","n":3,"seq":1,"answer":"done","text":"note"}
+ *   {"v":1,"ev":"call","n":3,"service":"Call","node":"i=12647","ops":1,
+ *    "status":"Good","result":"BadUserAccessDenied","ms":4}
  *   {"v":1,"ev":"run_finished","pass":10,"fail":1,"warn":0,"not_supported":1,
  *    "not_tested":0,"exit":1,"aborted":false,"time":".."}
  * Readers ignore unknown keys and unknown "ev" values.
@@ -59,7 +61,8 @@ typedef enum {
     GA_EV_PAUSED, /* between two tests, until resumed or aborted */
     GA_EV_RESUMED,
     GA_EV_PROMPT,         /* a test asks the operator for a manual step */
-    GA_EV_PROMPT_ANSWERED /* the operator's answer (text: their note) */
+    GA_EV_PROMPT_ANSWERED, /* the operator's answer (text: their note) */
+    GA_EV_CALL /* one OPC UA service call the engine made (n: 0 outside a test) */
 } ga_event_kind;
 
 /* The operator's answer to a prompt: the step is done, skip it (the test is
@@ -86,7 +89,13 @@ typedef struct {
     /* note: the line; verdict: the evidence line; prompt: the instruction;
      * prompt_answered: the operator's note */
     const char *text;
-    /* verdict */
+    /* call: the service ("Read", "Call", ..), the first node it names
+     * (the method for Call; NULL if none), the number of operations, the
+     * service result and the first operation result that is not Good (NULL
+     * if all are Good) */
+    const char *service, *node, *status, *result;
+    size_t ops;
+    /* verdict, call */
     double ms;
     /* run_started, run_finished: UTC, ISO 8601 */
     const char *time;

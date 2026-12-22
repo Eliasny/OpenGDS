@@ -601,6 +601,12 @@ static void on_run_event(AvmRun *run, const ga_event *ev, void *user) {
     case GA_EV_RUN_FINISHED:
         aud_log(a, NULL, ev->aborted ? "Run stopped" : "Run finished", NULL);
         break;
+    case GA_EV_CALL: /* what the engine sent and got back, nothing decoded */
+        t = g_strdup_printf("%s%s%s%s%s, %.0f ms", ev->node ? ev->node : "",
+                            ev->node ? ": " : "", ev->status, ev->result ? ", operation " : "",
+                            ev->result ? ev->result : "", ev->ms);
+        aud_log(a, test_of(a, ev->n), ev->service, t);
+        break;
     }
     g_free(t);
     page_tests_update_tree(a);

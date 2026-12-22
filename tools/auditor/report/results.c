@@ -169,6 +169,7 @@ bool ga_results_apply(ga_results *r, const ga_event *ev) {
     case GA_EV_RESUMED:
     case GA_EV_PROMPT:
     case GA_EV_PROMPT_ANSWERED:
+    case GA_EV_CALL:
         return true; /* no result of their own (prompts are notes too) */
     case GA_EV_RUN_FINISHED:
         r->finishedSeen = true;

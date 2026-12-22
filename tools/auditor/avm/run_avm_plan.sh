@@ -60,6 +60,10 @@ RC=$?
 [ $RC -eq 1 ] || fail "headless exit $RC, expected 1 (the mutant's Fail)"
 verdicts "$W/plans/headless/events.jsonl" > "$W/expected.csv"
 grep -q "SRV-CAP-02,fail" "$W/expected.csv" || fail "mutant not caught headless"
+# the Log panel's service calls (cli/calltrace.c): reads of the target's
+# capabilities inside a test, with their result
+grep -q '"ev":"call","n":[1-9][0-9]*,"service":"Read",.*"status":"Good"' \
+    "$W/plans/headless/events.jsonl" || fail "no service call events"
 
 # the UI's way; avm_selftest exits 1 for the engine's exit 1, so check its
 # comparison line instead of its exit code

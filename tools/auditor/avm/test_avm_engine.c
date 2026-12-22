@@ -72,6 +72,7 @@ static void on_event(AvmRun *run, const ga_event *ev, void *user) {
     case GA_EV_RUN_FINISHED:
     case GA_EV_PROMPT:
     case GA_EV_PROMPT_ANSWERED:
+    case GA_EV_CALL:
         break;
     }
 }

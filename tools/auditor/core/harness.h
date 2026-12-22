@@ -65,6 +65,11 @@ int ga_run(const ga_test *tests, size_t n, void *profile, const ga_run_options *
 
 /* --list-tsv: one line per test, for programs (the desktop UI):
  * id TAB clause TAB title TAB changes(0|1) TAB operator(0|1) */
+/* Emit a "call" event for one OPC UA service call (cli/calltrace.c),
+ * numbered with the test in progress. */
+void ga_call_event(const char *service, const char *node, size_t ops, const char *status,
+                   const char *result, double ms);
+
 void ga_list_tsv(FILE *f, const ga_test *tests, size_t n);
 
 #endif
