@@ -411,6 +411,10 @@ GDS_MUST_CHECK UA_StatusCode gds_alarm_last_event_id(const gds_alarm *a, UA_Byte
 /* Condition fields, scalar values only (OPC 10000-9 §5.5.2). */
 GDS_MUST_CHECK UA_StatusCode gds_cond_set_field(UA_Server *ua, UA_NodeId c, const char *field,
                                                 const void *v, const UA_DataType *t);
+/* Sets the condition's Time and ReceiveTime to now (OPC 10000-5 §6.4.2: the time the
+ * Event occurred) and raises its event. For conditions whose state hooks
+ * were detached, which therefore leave Time as it was. */
+GDS_MUST_CHECK UA_StatusCode gds_cond_trigger(UA_Server *ua, UA_NodeId c, UA_NodeId source);
 /* Removes open62541's write hook from a condition field (field/sub), so
  * that writing it fires no event of its own. */
 GDS_MUST_CHECK UA_StatusCode gds_cond_detach_hook(UA_Server *ua, UA_NodeId c, const char *field,

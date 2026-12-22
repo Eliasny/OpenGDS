@@ -63,6 +63,16 @@ UA_StatusCode gds_cond_set_field(UA_Server *ua, UA_NodeId c, const char *field, 
                                        UA_QUALIFIEDNAME(0, (char *)(uintptr_t)field));
 }
 
+UA_StatusCode gds_cond_trigger(UA_Server *ua, UA_NodeId c, UA_NodeId source) {
+    UA_DateTime now = UA_DateTime_now();
+    UA_StatusCode r = gds_cond_set_field(ua, c, "Time", &now, &UA_TYPES[UA_TYPES_DATETIME]);
+    if(r == UA_STATUSCODE_GOOD)
+        r = gds_cond_set_field(ua, c, "ReceiveTime", &now, &UA_TYPES[UA_TYPES_DATETIME]);
+    if(r == UA_STATUSCODE_GOOD)
+        r = UA_Server_triggerConditionEvent(ua, c, source, NULL);
+    return r;
+}
+
 UA_StatusCode gds_cond_set_two_state(UA_Server *ua, UA_NodeId c, const char *field, UA_Boolean id,
                                      const char *text) {
     UA_LocalizedText lt = UA_LOCALIZEDTEXT("en", (char *)(uintptr_t)text);

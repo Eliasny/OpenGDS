@@ -203,6 +203,29 @@ static bool dialog_active(gds_server *s, const UA_NodeId *reqId, bool *retain) {
     return exists && active;
 }
 
+/* The dialog's Time is the time it was raised (OPC 10000-5 §6.4.2), so a
+ * ConditionRefresh replays it: open62541 sets Time only in the state hooks
+ * that OpenGDS detaches from dialogs. */
+static bool dialog_time_recent(gds_server *s, const UA_NodeId *reqId, const char *field) {
+    UA_QualifiedName tp = UA_QUALIFIEDNAME(0, (char *)(uintptr_t)field);
+    UA_BrowsePathResult b = UA_Server_browseSimplifiedBrowsePath(gds_server_ua(s), dialog_of(reqId), 1, &tp);
+    bool ok = false;
+    UA_Variant v;
+    UA_Variant_init(&v);
+    if(b.statusCode == UA_STATUSCODE_GOOD && b.targetsSize == 1 &&
+       UA_Server_readValue(gds_server_ua(s), b.targets[0].targetId.nodeId, &v) == UA_STATUSCODE_GOOD &&
+       (UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_DATETIME]) ||
+        UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_UTCTIME]))) {
+        UA_DateTime t = *(UA_DateTime *)v.data, now = UA_DateTime_now();
+        ok = t <= now && now - t < 60 * UA_DATETIME_SEC;
+        if(!ok)
+            fprintf(stderr, "dialog %s: %lld, now %lld\n", field, (long long)t, (long long)now);
+    }
+    UA_Variant_clear(&v);
+    UA_BrowsePathResult_clear(&b);
+    return ok;
+}
+
 /* The dialog's Message names the request and its application (not a
  * text open62541 wrote on a state change). */
 static bool dialog_message_names(gds_server *s, const UA_NodeId *reqId, const char *uri) {
@@ -228,6 +251,41 @@ static bool dialog_message_names(gds_server *s, const UA_NodeId *reqId, const ch
     return ok;
 }
 
+/* Approvals.GetCertificateRequest: the waiting request read back. */
+static UA_StatusCode get_request(gds_server *s, gds_session *as, const UA_NodeId *reqId,
+                                 const UA_NodeId *appId) {
+    UA_NodeId rid = dialog_of(reqId);
+    UA_Variant in;
+    UA_Variant_setScalar(&in, &rid, &UA_TYPES[UA_TYPES_NODEID]);
+    UA_CallMethodResult res = call_on(s, as, UA_NODEID_STRING(1, "Approvals"),
+                                      UA_NODEID_STRING(1, "Approvals.GetCertificateRequest"), &in, 1);
+    UA_StatusCode r = res.statusCode;
+    if(r == UA_STATUSCODE_GOOD) {
+        UA_NodeId group = UA_NODEID_NUMERIC(s->ns, UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
+        UA_NodeId type = UA_NS0ID(RSASHA256APPLICATIONCERTIFICATETYPE);
+        const UA_Variant *o = res.outputArguments;
+        bool ok = res.outputArgumentsSize == 4 &&
+                  UA_Variant_hasScalarType(&o[0], &UA_TYPES[UA_TYPES_NODEID]) &&
+                  UA_NodeId_equal(o[0].data, appId) &&
+                  UA_Variant_hasScalarType(&o[1], &UA_TYPES[UA_TYPES_NODEID]) &&
+                  UA_NodeId_equal(o[1].data, &group) &&
+                  UA_Variant_hasScalarType(&o[2], &UA_TYPES[UA_TYPES_NODEID]) &&
+                  UA_NodeId_equal(o[2].data, &type) &&
+                  UA_Variant_hasScalarType(&o[3], &UA_TYPES[UA_TYPES_BYTESTRING]);
+        if(ok) { /* the PKCS #10 request as sent */
+            const UA_ByteString *b = o[3].data;
+            const unsigned char *p = b->data;
+            X509_REQ *req = d2i_X509_REQ(NULL, &p, (long)b->length);
+            ok = req != NULL;
+            X509_REQ_free(req);
+        }
+        if(!ok)
+            r = UA_STATUSCODE_BADUNEXPECTEDERROR;
+    }
+    UA_CallMethodResult_clear(&res);
+    return r;
+}
+
 static bool dialog_exists(gds_server *s, const UA_NodeId *reqId) {
     UA_NodeClass nc;
     return UA_Server_readNodeClass(gds_server_ua(s), dialog_of(reqId), &nc) == UA_STATUSCODE_GOOD;
@@ -244,6 +302,14 @@ static void test_manual(gds_server *s, const UA_NodeId *appId, UA_NodeId *leftPe
     bool retain = false;
     CHECK(dialog_active(s, &a, &retain) && retain);
     CHECK(dialog_message_names(s, &a, TEST_URI ":app"));
+    CHECK(dialog_time_recent(s, &a, "Time"));
+    CHECK(dialog_time_recent(s, &a, "ReceiveTime"));
+    /* the request read back, by RegistrationAuthorityAdmin only */
+    UA_NodeId gr = UA_NODEID_STRING(1, "Approvals.GetCertificateRequest");
+    CHECK(gds_method_executable(s, &approver, &gr));
+    CHECK(!gds_method_executable(s, &admin, &gr));
+    CHECK_EQ_INT(get_request(s, &approver, &a, appId), UA_STATUSCODE_GOOD);
+    CHECK_EQ_INT(get_request(s, &admin, &a, appId), UA_STATUSCODE_BADUSERACCESSDENIED);
     usleep(300000); /* the worker must not sign a Pending request */
     CHECK_EQ_INT(finish(s, appId, &a), UA_STATUSCODE_BADNOTHINGTODO);
 
@@ -261,6 +327,7 @@ static void test_manual(gds_server *s, const UA_NodeId *appId, UA_NodeId *leftPe
     /* approve: the dialog goes, the worker signs */
     CHECK_EQ_INT(respond2(s, &approver, &a, 0, "known device"), UA_STATUSCODE_GOOD);
     CHECK(!dialog_exists(s, &a));
+    CHECK_EQ_INT(get_request(s, &approver, &a, appId), UA_STATUSCODE_BADNOTFOUND); /* decided */
     CHECK_EQ_INT(finish_wait(s, appId, &a), UA_STATUSCODE_GOOD);
     CHECK(respond2(s, &approver, &a, 0, NULL) != UA_STATUSCODE_GOOD); /* decided */
 

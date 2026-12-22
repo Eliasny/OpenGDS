@@ -19,6 +19,13 @@
  * received, and none for requests another node decided.
  * Who may answer is decided in access control (RegistrationAuthorityAdmin,
  * gds_access.c); the handler checks again.
+ * GetCertificateRequest (ns=1;s=Approvals.GetCertificateRequest) reads a
+ * waiting request back for the administrator who decides it: its
+ * ApplicationId, CertificateGroupId, CertificateTypeId and the request as
+ * the device sent it (PKCS #10, DER), so a client can show what the
+ * device asked for next to its registration. OPC 10000-12 has no read of
+ * a request; this is a plain read of the store, RegistrationAuthorityAdmin
+ * only, like Respond2.
  * KeyCredential requests (OPC 10000-12 §8.5, gds_keycred.c) wait the same
  * way: their dialogs are named KeyCredentialRequest, the same Respond
  * approves (Approved) or rejects (Rejected) them in the store.
@@ -130,7 +137,7 @@ static UA_StatusCode raise_dialog(gds_server *s, const UA_Guid *reqId, const UA_
     if(r == UA_STATUSCODE_GOOD)
         r = dialog_fields(ua, c, reqId, appUri, service);
     if(r == UA_STATUSCODE_GOOD)
-        r = UA_Server_triggerConditionEvent(ua, c, src, NULL);
+        r = gds_cond_trigger(ua, c, src);
     if(r == UA_STATUSCODE_GOOD)
         s->pendingApprovals++;
     else
@@ -252,7 +259,7 @@ static UA_StatusCode close_dialog(UA_Server *ua, UA_NodeId c, UA_Int32 resp,
         r = gds_cond_set_field(ua, c, "Retain", &retain, &UA_TYPES[UA_TYPES_BOOLEAN]);
     UA_NodeId src = source_id();
     if(r == UA_STATUSCODE_GOOD)
-        r = UA_Server_triggerConditionEvent(ua, c, src, NULL);
+        r = gds_cond_trigger(ua, c, src);
     (void)UA_Server_deleteCondition(ua, c, src);
     return r;
 }
@@ -321,6 +328,89 @@ static GDS_METHOD(respond_cb) {
                                   *(const UA_Int32 *)input[0].data, NULL, false, output);
     return respond(gds_ctx(methodContext), objectId, sessionContext,
                    *(const UA_Int32 *)input[0].data, NULL, false);
+}
+
+/* ---- GetCertificateRequest ---- */
+
+#define GET_REQUEST_NAME "Approvals.GetCertificateRequest"
+
+bool gds_approvals_is_read_method(const UA_NodeId *methodId) {
+    UA_NodeId m = UA_NODEID_STRING(APP_NS, GET_REQUEST_NAME);
+    return UA_NodeId_equal(methodId, &m);
+}
+
+/* RequestId: the dialog's ConditionId (ns=1;g=<RequestId>). Outputs:
+ * ApplicationId, CertificateGroupId, CertificateTypeId, CertificateRequest.
+ * Only a request that waits (Pending): a decided one is Bad_NotFound. */
+static GDS_METHOD(get_request_cb) {
+    GDS_METHOD_UNUSED;
+    gds_server *s = gds_ctx(methodContext);
+    if(inputSize < 1)
+        return UA_STATUSCODE_BADARGUMENTSMISSING;
+    if(inputSize > 1)
+        return UA_STATUSCODE_BADTOOMANYARGUMENTS;
+    if(!UA_Variant_hasScalarType(&input[0], &UA_TYPES[UA_TYPES_NODEID]))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    if(!gds_session_has(sessionContext, GDS_ROLE_REGISTRATION_AUTHORITY_ADMIN))
+        return UA_STATUSCODE_BADUSERACCESSDENIED;
+    const UA_NodeId *rid = input[0].data;
+    if(rid->namespaceIndex != APP_NS || rid->identifierType != UA_NODEIDTYPE_GUID)
+        return UA_STATUSCODE_BADNOTFOUND;
+    gds_request q;
+    memset(&q, 0, sizeof(q));
+    gds_lock(s);
+    gds_status st = gds_store_req_get(s->store, &rid->identifier.guid, &q);
+    gds_unlock(s);
+    if(st == GDS_OK && q.state != GDS_REQ_PENDING)
+        st = GDS_ENOTFOUND;
+    UA_StatusCode r = st == GDS_ENOTFOUND ? UA_STATUSCODE_BADNOTFOUND
+                      : st != GDS_OK      ? gds_status_to_ua(st)
+                                          : UA_STATUSCODE_GOOD;
+    if(r == UA_STATUSCODE_GOOD) {
+        UA_NodeId app = UA_NODEID_GUID(s->ns, q.appId);
+        UA_NodeId group = UA_NODEID_NUMERIC(s->ns, q.groupId);
+        UA_NodeId type = UA_NODEID_NUMERIC(0, q.certType);
+        UA_ByteString csr = {q.csr.len, q.csr.data};
+        r = UA_Variant_setScalarCopy(&output[0], &app, &UA_TYPES[UA_TYPES_NODEID]);
+        if(r == UA_STATUSCODE_GOOD)
+            r = UA_Variant_setScalarCopy(&output[1], &group, &UA_TYPES[UA_TYPES_NODEID]);
+        if(r == UA_STATUSCODE_GOOD)
+            r = UA_Variant_setScalarCopy(&output[2], &type, &UA_TYPES[UA_TYPES_NODEID]);
+        if(r == UA_STATUSCODE_GOOD)
+            r = UA_Variant_setScalarCopy(&output[3], &csr, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    }
+    gds_request_clear(&q);
+    return r;
+}
+
+static UA_StatusCode add_get_request(gds_server *s) {
+    static const struct {
+        const char *name;
+        UA_UInt32 type;
+    } outs[] = {{"ApplicationId", UA_NS0ID_NODEID},
+                {"CertificateGroupId", UA_NS0ID_NODEID},
+                {"CertificateTypeId", UA_NS0ID_NODEID},
+                {"CertificateRequest", UA_NS0ID_BYTESTRING}};
+    UA_Argument in, out[4];
+    UA_Argument_init(&in);
+    in.name = UA_STRING("RequestId");
+    in.dataType = UA_NODEID_NUMERIC(0, UA_NS0ID_NODEID);
+    in.valueRank = UA_VALUERANK_SCALAR;
+    for(size_t i = 0; i < 4; i++) {
+        UA_Argument_init(&out[i]);
+        out[i].name = UA_STRING((char *)(uintptr_t)outs[i].name);
+        out[i].dataType = UA_NODEID_NUMERIC(0, outs[i].type);
+        out[i].valueRank = UA_VALUERANK_SCALAR;
+    }
+    UA_MethodAttributes ma = UA_MethodAttributes_default;
+    ma.displayName = UA_LOCALIZEDTEXT("en", "GetCertificateRequest");
+    ma.description = UA_LOCALIZEDTEXT("en", "The waiting certificate request as the application sent it");
+    ma.executable = true;
+    ma.userExecutable = true;
+    return UA_Server_addMethodNode(s->ua, UA_NODEID_STRING(APP_NS, GET_REQUEST_NAME), source_id(),
+                                   UA_NS0ID(HASCOMPONENT),
+                                   UA_QUALIFIEDNAME(APP_NS, "GetCertificateRequest"), ma,
+                                   get_request_cb, 1, &in, 4, out, s, NULL);
 }
 
 /* ---- synchronise with the store ---- */
@@ -520,6 +610,8 @@ UA_StatusCode gds_approvals_install(gds_server *s) {
     if(r == UA_STATUSCODE_GOOD)
         r = UA_Server_addReference(ua, UA_NS0ID(SERVER), UA_NS0ID(HASNOTIFIER),
                                    UA_EXPANDEDNODEID_STRING(APP_NS, "Approvals"), true);
+    if(r == UA_STATUSCODE_GOOD)
+        r = add_get_request(s);
     /* one method node serves every dialog: the context is the server */
     if(r == UA_STATUSCODE_GOOD)
         r = UA_Server_setMethodNodeCallback(ua, UA_NS0ID(DIALOGCONDITIONTYPE_RESPOND2), respond2_cb);

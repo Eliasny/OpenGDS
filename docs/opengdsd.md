@@ -91,6 +91,8 @@ A waiting request has state Pending. FinishRequest answers Bad_NothingToDo until
 
 Each waiting request is a standard Part 9 DialogCondition under the `Approvals` object (`ns=1;s=Approvals`), with NodeId `ns=1;g=<RequestId>`. Its ResponseOptionSet is Approve (0) and Reject (1). A session with the RegistrationAuthorityAdmin role answers with Respond2 (or Respond), and every answer emits an AuditConditionRespondEventType. Subscribe to events on the Server object and call ConditionRefresh to see every waiting request. The store holds the truth: the dialogs are raised again when `opengdsd` restarts. At most 10,000 requests wait at once; beyond that StartSigningRequest answers Bad_ServerTooBusy.
 
+To decide, an administrator can read a waiting request back with `GetCertificateRequest` on the `Approvals` object (`ns=1;s=Approvals.GetCertificateRequest`, RegistrationAuthorityAdmin only). Its input is the dialog's ConditionId; its outputs are the request's ApplicationId, CertificateGroupId, CertificateTypeId and the certificate request (PKCS #10, DER) as the application sent it. OPC 10000-12 has no such read, so this is an OpenGDS method; a request that no longer waits answers Bad_NotFound. The certificate is always made from the registration, never from the names in the request.
+
 From the GDS host:
 
 ```sh
