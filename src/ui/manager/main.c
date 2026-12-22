@@ -1,0 +1,363 @@
+/* OpenGDS Manager - the desktop program for one OpenGDS server
+ * (docs/opengds-manager.md). The pages are the library in src/ui/gds,
+ * the window and its parts the frontends' shared base (src/ui).
+ *
+ *   opengds-manager                       sign in with the dialog
+ *   opengds-manager --connect URL --user NAME --password-file FILE
+ *                   [--trust CA.der]... [--crl CA.crl]...
+ *                                         sign in at once (tests, kiosks)
+ *   --screenshot DIR   with --connect: write a picture of each page, exit
+ *   --smoke            with --connect: open every page once, exit 0
+ * SPDX-License-Identifier: MPL-2.0 */
+#include <gtk/gtk.h>
+
+#include <string.h>
+
+#include "ogm.h"
+#include "ogui.h"
+
+#include "common/banned.h"
+
+#define PROGRAM "manager"
+
+typedef struct {
+    GtkApplication *app;
+    OguiShell *shell;
+    OguiSession *session;
+    OgmManager *m;
+    GtkLabel *clock;
+    char *url, *user, *passwordFile, *shotDir;
+    GPtrArray *trust, *crls;
+    gboolean smoke;
+    int step, waits;
+    int rc;
+} prog;
+
+/* ---- sign-in ---- */
+
+static void on_signed_in(gboolean ok, gpointer data) {
+    prog *p = data;
+    if(ok)
+        ogm_manager_connected(p->m);
+}
+
+static void act_connect(GSimpleAction *a, GVariant *v, gpointer data) {
+    (void)a, (void)v;
+    prog *p = data;
+    ogui_signin_dialog(ogui_shell_window(p->shell), p->session, PROGRAM, "Connect to an OpenGDS server",
+                       on_signed_in, p);
+}
+
+static void act_disconnect(GSimpleAction *a, GVariant *v, gpointer data) {
+    (void)a, (void)v;
+    prog *p = data;
+    ogui_session_disconnect(p->session);
+    ogm_manager_disconnected(p->m);
+}
+
+static void act_quit(GSimpleAction *a, GVariant *v, gpointer data) {
+    (void)a, (void)v;
+    g_application_quit(G_APPLICATION(((prog *)data)->app));
+}
+
+static void act_about(GSimpleAction *a, GVariant *v, gpointer data) {
+    (void)a, (void)v;
+    prog *p = data;
+    ogui_show_message(ogui_shell_window(p->shell), "OpenGDS Manager",
+                      "The desktop program of OpenGDS, the open-source Global Discovery Server "
+                      "(OPC 10000-12). Licensed under the Mozilla Public License 2.0.");
+}
+
+static void on_direct(OguiSession *s, guint32 status, gpointer data) {
+    (void)s;
+    prog *p = data;
+    if(status != 0) {
+        char line[512];
+        ogui_status_line(status, "Signing in", line, sizeof(line));
+        g_printerr("opengds-manager: %s\n", line);
+        if(p->shotDir || p->smoke) {
+            p->rc = 1;
+            g_application_quit(G_APPLICATION(p->app));
+        } else {
+            ogui_show_error(ogui_shell_window(p->shell), "Signing in", status);
+        }
+        return;
+    }
+    ogm_manager_connected(p->m);
+}
+
+static GBytes *read_password(const char *path) {
+    char *text = NULL;
+    gsize len = 0;
+    if(!g_file_get_contents(path, &text, &len, NULL))
+        return NULL;
+    while(len && (text[len - 1] == '\n' || text[len - 1] == '\r'))
+        text[--len] = '\0';
+    GBytes *b = g_bytes_new(text, len);
+    memset(text, 0, len);
+    g_free(text);
+    return b;
+}
+
+static gboolean connect_direct(prog *p) {
+    OguiConnectParams *cp = ogui_connect_params_new();
+    cp->url = g_strdup(p->url);
+    cp->kind = OGUI_SIGNIN_USERNAME;
+    cp->user = g_strdup(p->user);
+    cp->password = p->passwordFile ? read_password(p->passwordFile) : NULL;
+    cp->events = TRUE;
+    GPtrArray *pinned = ogui_pki_trusted();
+    for(guint i = 0; i < pinned->len; i++)
+        g_ptr_array_add(cp->trust, g_bytes_ref(g_ptr_array_index(pinned, i)));
+    g_ptr_array_unref(pinned);
+    GPtrArray *issuers = ogui_pki_issuers();
+    for(guint i = 0; i < issuers->len; i++)
+        g_ptr_array_add(cp->issuers, g_bytes_ref(g_ptr_array_index(issuers, i)));
+    g_ptr_array_unref(issuers);
+    for(guint i = 0; i < p->trust->len; i++) {
+        GError *e = NULL;
+        GBytes *b = ogui_pki_load_der(g_ptr_array_index(p->trust, i), &e);
+        if(!b) {
+            g_printerr("opengds-manager: %s\n", e->message);
+            g_error_free(e);
+            ogui_connect_params_free(cp);
+            return FALSE;
+        }
+        g_ptr_array_add(cp->trust, b);
+    }
+    for(guint i = 0; i < p->crls->len; i++) {
+        GError *e = NULL;
+        GBytes *b = ogui_pki_load_der(g_ptr_array_index(p->crls, i), &e);
+        if(!b) {
+            g_printerr("opengds-manager: %s\n", e->message);
+            g_error_free(e);
+            ogui_connect_params_free(cp);
+            return FALSE;
+        }
+        g_ptr_array_add(cp->crls, b);
+    }
+    if(!cp->password) {
+        g_printerr("opengds-manager: --password-file is needed with --connect\n");
+        ogui_connect_params_free(cp);
+        return FALSE;
+    }
+    ogui_session_connect(p->session, cp, on_direct, p);
+    ogui_connect_params_free(cp);
+    return TRUE;
+}
+
+/* ---- pictures and smoke run ---- */
+
+static void snap(GtkWidget *w, const char *dir, const char *name) {
+    int W = gtk_widget_get_width(w), H = gtk_widget_get_height(w);
+    if(W <= 0 || H <= 0)
+        return;
+    GdkPaintable *pt = gtk_widget_paintable_new(w);
+    GtkSnapshot *s = gtk_snapshot_new();
+    gdk_paintable_snapshot(pt, s, W, H);
+    GskRenderNode *node = gtk_snapshot_free_to_node(s);
+    GskRenderer *r = gtk_native_get_renderer(gtk_widget_get_native(w));
+    if(node && r) {
+        graphene_rect_t rect = GRAPHENE_RECT_INIT(0, 0, (float)W, (float)H);
+        GdkTexture *t = gsk_renderer_render_texture(r, node, &rect);
+        char *path = g_build_filename(dir, name, NULL);
+        if(!gdk_texture_save_to_png(t, path))
+            g_printerr("opengds-manager: cannot write %s\n", path);
+        else
+            g_print("wrote %s\n", path);
+        g_free(path);
+        g_object_unref(t);
+    }
+    if(node)
+        gsk_render_node_unref(node);
+    g_object_unref(pt);
+}
+
+static const struct {
+    const char *nav, *shot;
+} tour[] = {
+    {"apps", "applications.png"},
+    {"requests", "certificate-request.png"},
+    {"groups.app", "trust-list.png"},
+    {"access.users", "users.png"},
+    {"access.roles", "roles.png"},
+    {"audit", "audit-log.png"},
+};
+
+static gboolean tour_step(gpointer data) {
+    prog *p = data;
+    GtkWidget *main = GTK_WIDGET(ogui_shell_window(p->shell));
+    /* wait for the sign-in and the lists, at most 60 s */
+    if(p->step == 0) {
+        if(!ogm_manager_idle(p->m)) {
+            if(++p->waits > 120) {
+                g_printerr("opengds-manager: the lists did not load\n");
+                p->rc = 1;
+                g_application_quit(G_APPLICATION(p->app));
+                return G_SOURCE_REMOVE;
+            }
+            return G_SOURCE_CONTINUE;
+        }
+        p->step = 1;
+    }
+    /* odd steps open a page, even ones take its picture */
+    int i = (p->step - 1) / 2;
+    if(i >= (int)G_N_ELEMENTS(tour)) {
+        g_application_quit(G_APPLICATION(p->app));
+        return G_SOURCE_REMOVE;
+    }
+    if(p->step % 2 == 1) {
+        p->waits = 0;
+        if(!ogm_manager_open(p->m, tour[i].nav)) {
+            g_printerr("opengds-manager: no page %s\n", tour[i].nav);
+            p->rc = 1;
+        }
+        const char *sel = g_getenv("OGM_SELECT_APP");
+        if(i == 0 && sel)
+            ogm_manager_select(p->m, sel);
+    } else if(!ogm_manager_idle(p->m) && ++p->waits <= 240) {
+        return G_SOURCE_CONTINUE; /* the page is still reading */
+    } else if(p->shotDir) {
+        snap(main, p->shotDir, tour[i].shot);
+    }
+    p->step++;
+    return G_SOURCE_CONTINUE;
+}
+
+/* ---- window ---- */
+
+static gboolean tick_clock(gpointer data) {
+    prog *p = data;
+    GDateTime *now = g_date_time_new_now_local();
+    char *t = g_date_time_format(now, "%d.%m.%Y %H:%M:%S");
+    gtk_label_set_text(p->clock, t);
+    g_free(t);
+    g_date_time_unref(now);
+    return G_SOURCE_CONTINUE;
+}
+
+static void add_menus(prog *p) {
+    GMenu *server = g_menu_new();
+    g_menu_append(server, "_Refresh", "win.refresh");
+    g_menu_append(server, "_Applications", "win.open::apps");
+    g_menu_append(server, "Certificate _requests", "win.open::requests");
+    g_menu_append(server, "_Audit log", "win.open::audit");
+    GMenu *certs = g_menu_new();
+    g_menu_append(certs, "_Register application…", "win.app-register");
+    g_menu_append(certs, "_View certificate", "win.app-view-cert");
+    g_menu_append(certs, "Re_voke…", "win.app-revoke");
+    g_menu_append(certs, "_Trust list", "win.open::groups.app");
+    GMenu *tools = g_menu_new();
+    g_menu_append(tools, "_Users", "win.open::access.users");
+    g_menu_append(tools, "R_oles", "win.open::access.roles");
+    ogui_shell_insert_menu(p->shell, "_Server", G_MENU_MODEL(server));
+    ogui_shell_insert_menu(p->shell, "_Certificates", G_MENU_MODEL(certs));
+    ogui_shell_insert_menu(p->shell, "_Tools", G_MENU_MODEL(tools));
+    g_object_unref(server);
+    g_object_unref(certs);
+    g_object_unref(tools);
+}
+
+static void act_open(GSimpleAction *a, GVariant *v, gpointer data) {
+    (void)a;
+    prog *p = data;
+    (void)ogm_manager_open(p->m, g_variant_get_string(v, NULL));
+}
+
+static void add_actions(prog *p) {
+    static const struct {
+        const char *name;
+        void (*f)(GSimpleAction *, GVariant *, gpointer);
+    } acts[] = {{"connect", act_connect}, {"disconnect", act_disconnect},
+                {"quit", act_quit},       {"about", act_about}};
+    for(size_t i = 0; i < G_N_ELEMENTS(acts); i++) {
+        GSimpleAction *a = g_simple_action_new(acts[i].name, NULL);
+        g_signal_connect(a, "activate", G_CALLBACK(acts[i].f), p);
+        g_action_map_add_action(G_ACTION_MAP(p->app), G_ACTION(a));
+        g_object_unref(a);
+    }
+    GSimpleAction *open = g_simple_action_new("open", G_VARIANT_TYPE_STRING);
+    g_signal_connect(open, "activate", G_CALLBACK(act_open), p);
+    g_action_map_add_action(G_ACTION_MAP(ogui_shell_window(p->shell)), G_ACTION(open));
+    g_object_unref(open);
+}
+
+static void activate(GtkApplication *app, gpointer data) {
+    prog *p = data;
+    if(p->shell) {
+        gtk_window_present(ogui_shell_window(p->shell));
+        return;
+    }
+    GBytes *cert = NULL, *key = NULL;
+    GError *e = NULL;
+    if(!ogui_pki_own(PROGRAM, &cert, &key, &e)) {
+        g_printerr("opengds-manager: the program's certificate: %s\n", e->message);
+        g_error_free(e);
+        p->rc = 1;
+        return;
+    }
+    p->session = ogui_session_new(cert, key);
+    g_bytes_unref(cert);
+    g_bytes_unref(key);
+    p->shell = ogui_shell_new(app, "OpenGDS Manager");
+    add_actions(p);
+    add_menus(p);
+    p->m = ogm_manager_new(app, p->shell, p->session);
+    p->clock = ogui_shell_add_status(p->shell, NULL, TRUE);
+    tick_clock(p);
+    g_timeout_add_seconds(1, tick_clock, p);
+    gtk_window_set_default_size(ogui_shell_window(p->shell), 1440, 900);
+    gtk_window_present(ogui_shell_window(p->shell));
+    if(p->url) {
+        if(!connect_direct(p)) {
+            p->rc = 2;
+            g_application_quit(G_APPLICATION(app));
+            return;
+        }
+        if(p->shotDir || p->smoke)
+            g_timeout_add(500, tour_step, p);
+    } else {
+        act_connect(NULL, NULL, p);
+    }
+}
+
+int main(int argc, char **argv) {
+    prog p = {0};
+    p.trust = g_ptr_array_new();
+    p.crls = g_ptr_array_new();
+    int keep = 1;
+    for(int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        gboolean more = i + 1 < argc;
+        if(strcmp(a, "--smoke") == 0)
+            p.smoke = TRUE;
+        else if(strcmp(a, "--screenshot") == 0 && more)
+            p.shotDir = argv[++i];
+        else if(strcmp(a, "--connect") == 0 && more)
+            p.url = argv[++i];
+        else if(strcmp(a, "--user") == 0 && more)
+            p.user = argv[++i];
+        else if(strcmp(a, "--password-file") == 0 && more)
+            p.passwordFile = argv[++i];
+        else if(strcmp(a, "--trust") == 0 && more)
+            g_ptr_array_add(p.trust, argv[++i]);
+        else if(strcmp(a, "--crl") == 0 && more)
+            g_ptr_array_add(p.crls, argv[++i]);
+        else
+            argv[keep++] = argv[i];
+    }
+    argc = keep;
+    if((p.shotDir || p.smoke) && !p.url) {
+        g_printerr("opengds-manager: --screenshot and --smoke need --connect\n");
+        return 2;
+    }
+    p.app = gtk_application_new("org.opengds.Manager", G_APPLICATION_NON_UNIQUE);
+    g_signal_connect(p.app, "activate", G_CALLBACK(activate), &p);
+    int rc = g_application_run(G_APPLICATION(p.app), argc, argv);
+    g_object_unref(p.app);
+    if(p.session)
+        g_object_unref(p.session);
+    g_ptr_array_unref(p.trust);
+    g_ptr_array_unref(p.crls);
+    return rc ? rc : p.rc;
+}

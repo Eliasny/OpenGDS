@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MPL-2.0
+[Desktop Entry]
+Type=Application
+Name=OpenGDS Manager
+GenericName=OPC UA GDS administration
+Comment=Manage applications, certificate requests, trust lists, users and the audit log of an OpenGDS server
+Exec=opengds-manager
+Terminal=false
+Categories=System;
+Keywords=OPC UA;GDS;certificate;trust list;OPC 10000-12;
+StartupNotify=true

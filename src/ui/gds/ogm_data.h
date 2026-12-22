@@ -1,0 +1,222 @@
+/* OpenGDS Manager pages - what the pages read from and do on a GDS, as
+ * jobs for OguiSession (ogui_session_run): each runs on the session's
+ * worker thread with the UA_Client, fills its job struct and returns a
+ * StatusCode; the page reads the struct in the done callback on the main
+ * thread. No GTK here, so the tests run the jobs against a real opengdsd.
+ *
+ * Everything is standard OPC UA, except GetCertificateRequest, OpenGDS's
+ * read of a waiting request (docs/opengdsd.md, "Approvals"):
+ *   applications  OPC 10000-12 §6.5 Directory: QueryApplications,
+ *                 FindApplications, RegisterApplication,
+ *                 UpdateApplication, UnregisterApplication
+ *   certificates  §7.9 GetCertificates, RevokeCertificate
+ *   requests      OPC 10000-9 §5.6 DialogCondition Respond2
+ *   trust list    §7.8.2 TrustListType AddCertificate, RemoveCertificate,
+ *                 Open / Write / CloseAndUpdate (reading: ogui_session)
+ *   users, roles  OPC 10000-18 §5 UserManagement, §4 RoleSet
+ *   audit history OPC 10000-11 §6.5 HistoryRead of events (ReadEventDetails)
+ * The UASM Manager uses the same jobs on its cluster.
+ * SPDX-License-Identifier: MPL-2.0 */
+#ifndef OPENGDS_UI_OGM_DATA_H
+#define OPENGDS_UI_OGM_DATA_H
+
+#include <glib.h>
+#include <open62541/client.h>
+#include <open62541/types_gds_generated.h>
+
+G_BEGIN_DECLS
+
+/* ---- the server ---- */
+
+typedef struct {
+    UA_UInt16 ns;        /* the GDS namespace (http://opcfoundation.org/UA/GDS/) */
+    char *serverName;    /* the GDS's ApplicationName, for the tree */
+    guint32 roles;       /* OGM_ROLE_* of the session */
+} ogm_server_job;
+
+/* Roles a session may hold, from the session's own read of RoleSet
+ * (only the Roles the server lets this session see). */
+#define OGM_ROLE_DISCOVERY_ADMIN (1u << 0)
+#define OGM_ROLE_CA_ADMIN (1u << 1)
+#define OGM_ROLE_RA_ADMIN (1u << 2)
+#define OGM_ROLE_SECURITY_ADMIN (1u << 3)
+
+/* Bind the GDS namespace and its DataTypes to the client and read the
+ * GDS's name. First job after connecting. */
+UA_StatusCode ogm_job_server(UA_Client *c, gpointer job);
+
+/* ---- applications ---- */
+
+typedef struct {
+    UA_NodeId id;           /* ApplicationId */
+    char *idText;
+    char *name, *uri, *productUri;
+    UA_ApplicationType type;
+    GStrv discoveryUrls;
+    GStrv capabilities;
+    GPtrArray *certs;       /* GBytes DER: current certificates (GetCertificates) */
+    UA_StatusCode certsStatus; /* why certs is empty, when it is */
+} ogm_app;
+
+void ogm_app_free(gpointer app);
+const char *ogm_app_type_text(UA_ApplicationType t);
+
+typedef struct {
+    UA_UInt16 ns;
+    GPtrArray *apps; /* ogm_app, out, sorted by name */
+} ogm_apps_job;
+
+/* Every registered application with its record and current certificates. */
+UA_StatusCode ogm_job_load_apps(UA_Client *c, gpointer job);
+void ogm_apps_job_free(gpointer job);
+
+typedef enum { OGM_APP_REGISTER = 0, OGM_APP_UPDATE, OGM_APP_UNREGISTER } ogm_app_op;
+
+typedef struct {
+    UA_UInt16 ns;
+    ogm_app_op op;
+    UA_ApplicationRecordDataType rec; /* REGISTER, UPDATE; UNREGISTER uses applicationId */
+    UA_NodeId newId;                  /* REGISTER: out */
+} ogm_app_edit_job;
+
+ogm_app_edit_job *ogm_app_edit_job_new(UA_UInt16 ns, ogm_app_op op);
+/* Fill rec from the form's texts; discovery URLs and capabilities are
+ * comma- or line-separated. */
+gboolean ogm_app_edit_set(ogm_app_edit_job *j, const char *name, const char *uri,
+                          const char *productUri, UA_ApplicationType type,
+                          const char *discoveryUrls, const char *capabilities);
+UA_StatusCode ogm_job_app_edit(UA_Client *c, gpointer job);
+void ogm_app_edit_job_free(gpointer job);
+
+typedef struct {
+    UA_UInt16 ns;
+    UA_NodeId appId;
+    GBytes *cert;
+} ogm_revoke_job;
+
+UA_StatusCode ogm_job_revoke(UA_Client *c, gpointer job);
+void ogm_revoke_job_free(gpointer job);
+
+/* ---- certificate requests ---- */
+
+typedef struct {
+    UA_UInt16 ns;
+    UA_NodeId requestId;   /* the dialog's ConditionId, ns=1;g=<RequestId> */
+    /* out */
+    UA_NodeId appId, group, certType;
+    GBytes *csr;
+    UA_ApplicationRecordDataType rec; /* the registration (FindApplications) */
+    gboolean hasRec;
+    GPtrArray *certs;      /* GBytes: the application's current certificates */
+} ogm_request_job;
+
+/* GetCertificateRequest, then the registration and current certificates
+ * of its application. */
+UA_StatusCode ogm_job_request(UA_Client *c, gpointer job);
+void ogm_request_job_free(gpointer job);
+
+typedef struct {
+    UA_NodeId condition;
+    UA_Int32 response;     /* 0 Approve, 1 Reject (OpenGDS ResponseOptionSet) */
+    char *comment;
+} ogm_respond_job;
+
+UA_StatusCode ogm_job_respond(UA_Client *c, gpointer job);
+void ogm_respond_job_free(gpointer job);
+
+/* ---- trust list ---- */
+
+UA_NodeId ogm_trust_list_id(UA_UInt16 ns); /* Directory DefaultApplicationGroup */
+
+typedef enum { OGM_TL_ADD_CERT = 0, OGM_TL_REMOVE_CERT, OGM_TL_WRITE } ogm_tl_op;
+
+typedef struct {
+    UA_UInt16 ns;
+    ogm_tl_op op;
+    GBytes *cert;           /* ADD_CERT */
+    char *thumbprint;       /* REMOVE_CERT: SHA-1, hex without spaces */
+    gboolean trusted;       /* ADD_CERT, REMOVE_CERT: trusted, or issuer */
+    UA_TrustListDataType tl; /* WRITE: the whole list */
+} ogm_tl_job;
+
+UA_StatusCode ogm_job_trust_list(UA_Client *c, gpointer job);
+void ogm_tl_job_free(gpointer job);
+
+/* ---- users and roles ---- */
+
+typedef struct {
+    UA_NodeId id;
+    char *name;                       /* BrowseName */
+    UA_IdentityMappingRuleType *ids;  /* Identities */
+    size_t idsN;
+    UA_StatusCode idsStatus;
+} ogm_role;
+
+void ogm_role_free(gpointer role);
+
+typedef struct {
+    UA_UserManagementDataType *users;
+    size_t usersN;
+    UA_StatusCode usersStatus;
+    GPtrArray *roles; /* ogm_role */
+} ogm_access_job;
+
+UA_StatusCode ogm_job_load_access(UA_Client *c, gpointer job);
+void ogm_access_job_free(gpointer job);
+
+/* Does the role have this identity rule (OPC 10000-18 §4.4.2)? A
+ * Thumbprint compares without regard to case. */
+gboolean ogm_role_has_identity(const ogm_role *r, UA_IdentityCriteriaType type,
+                               const char *criteria);
+
+typedef enum {
+    OGM_USER_ADD = 0,
+    OGM_USER_MODIFY,
+    OGM_USER_REMOVE,
+    OGM_ROLE_ADD_IDENTITY,
+    OGM_ROLE_REMOVE_IDENTITY
+} ogm_user_op;
+
+typedef struct {
+    ogm_user_op op;
+    char *user;
+    char *password;          /* ADD, MODIFY (setPassword): wiped when freed */
+    gboolean setPassword, setConfig, setDescription;
+    UA_UInt32 config;        /* UserConfigurationMask */
+    char *description;
+    UA_NodeId role;          /* ROLE_*: the role object */
+    UA_IdentityCriteriaType criteriaType; /* ROLE_*: UserName or Thumbprint */
+} ogm_user_job;
+
+ogm_user_job *ogm_user_job_new(ogm_user_op op, const char *user);
+UA_StatusCode ogm_job_user(UA_Client *c, gpointer job);
+void ogm_user_job_free(gpointer job);
+
+/* ---- audit history ---- */
+
+typedef struct {
+    gint64 time;          /* Unix microseconds */
+    char *eventType;      /* BrowseName of the EventType */
+    char *sourceName;
+    char *message;
+    char *clientUserId;
+    gboolean statusKnown, status;
+    guint16 severity;
+} ogm_audit_record;
+
+void ogm_audit_record_free(gpointer rec);
+
+typedef struct {
+    gint64 from, to;      /* Unix microseconds; the range to read */
+    guint max;            /* most records (0: 10,000) */
+    GPtrArray *records;   /* ogm_audit_record, out, oldest first */
+    gboolean more;        /* out: the server has more in the range */
+} ogm_history_job;
+
+/* HistoryRead of the Server object's audit events in [from, to). */
+UA_StatusCode ogm_job_history(UA_Client *c, gpointer job);
+void ogm_history_job_free(gpointer job);
+
+G_END_DECLS
+
+#endif

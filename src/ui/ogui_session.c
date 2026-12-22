@@ -569,7 +569,8 @@ static void drain_events(OguiSession *s) {
             e->message = str_of(&f[F_MESSAGE]);
             printable(e->sourceName);
             printable(e->message);
-            if(UA_Variant_hasScalarType(&f[F_TIME], &UA_TYPES[UA_TYPES_DATETIME]))
+            if(UA_Variant_hasScalarType(&f[F_TIME], &UA_TYPES[UA_TYPES_DATETIME]) ||
+               UA_Variant_hasScalarType(&f[F_TIME], &UA_TYPES[UA_TYPES_UTCTIME]))
                 e->time = (*(const UA_DateTime *)f[F_TIME].data - UA_DATETIME_UNIX_EPOCH) / UA_DATETIME_USEC;
             if(UA_Variant_hasScalarType(&f[F_SEVERITY], &UA_TYPES[UA_TYPES_UINT16]))
                 e->severity = *(const UA_UInt16 *)f[F_SEVERITY].data;

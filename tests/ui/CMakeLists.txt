@@ -34,6 +34,18 @@ if(TARGET ogui_net)
                  "$<TARGET_FILE:ogui-demo>" --screenshot "${CMAKE_CURRENT_BINARY_DIR}")
         set_tests_properties(ui_smoke ui_screenshots PROPERTIES TIMEOUT 120 ENVIRONMENT "${_ogui_env}")
         set_tests_properties(ui_screenshots PROPERTIES PASS_REGULAR_EXPRESSION "wrote .*trust-server.png")
+
+        # The OpenGDS Manager against a real opengdsd: every page once, and
+        # a picture of each (docs/opengds-manager.md)
+        if(TARGET opengds-manager AND OPENGDS_BUILD_AUDITOR)
+            add_test(NAME integration_ui_manager
+                     COMMAND "${XVFB_RUN}" -a -s "-screen 0 1600x1000x24"
+                             sh "${CMAKE_CURRENT_SOURCE_DIR}/run_manager.sh" "${CMAKE_BINARY_DIR}"
+                             "${CMAKE_CURRENT_BINARY_DIR}/manager-run" "${CMAKE_CURRENT_BINARY_DIR}/manager-shots")
+            set_tests_properties(integration_ui_manager PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE
+                                 ENVIRONMENT "LSAN_OPTIONS=suppressions=${PROJECT_SOURCE_DIR}/tools/auditor/ui/lsan.supp:print_suppressions=0"
+                                 PASS_REGULAR_EXPRESSION "MANAGER TEST PASSED")
+        endif()
     else()
         message(STATUS "frontends: xvfb-run not found, ui_smoke test skipped")
     endif()

@@ -85,4 +85,14 @@ if(TARGET gds_client)
     # screenshots (--screenshot DIR) and for the smoke test (--smoke).
     add_executable(ogui-demo demo/ogui_demo.c demo/demo_certs.c)
     target_link_libraries(ogui-demo PRIVATE ogui_net gds_hardening)
+
+    # The OpenGDS Manager's pages (docs/opengds-manager.md), a library so
+    # that the UASM Manager shows the same pages, and the program.
+    add_library(ogui_gds STATIC
+        gds/ogm_data.c gds/ogm_manager.c gds/ogm_apps.c gds/ogm_requests.c gds/ogm_trust.c
+        gds/ogm_users.c gds/ogm_audit.c gds/ogm_forms.c)
+    target_include_directories(ogui_gds PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/gds")
+    target_link_libraries(ogui_gds PUBLIC ogui_net PRIVATE gds_hardening)
+    add_executable(opengds-manager manager/main.c)
+    target_link_libraries(opengds-manager PRIVATE ogui_gds gds_hardening)
 endif()
