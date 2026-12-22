@@ -69,6 +69,12 @@ typedef struct {
     UA_UInt16 reversePort;
     const char *reverseHost;
     UA_UInt32 reverseWaitMs;
+    /* Issuer (CA) certificates that only complete the Server's chain and
+     * vouch for nothing (OPC 10000-12 §7.8.2.1 IssuerCertificates; chain
+     * building per OPC 10000-4 §6.1.3), e.g. with a pinned Server
+     * certificate issued by a CA that is not trusted itself */
+    const gds_buf *issuers;
+    size_t issuerN;
 } gdsc_session_cfg;
 
 typedef struct gdsc_session gdsc_session;

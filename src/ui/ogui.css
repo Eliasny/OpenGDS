@@ -1,0 +1,154 @@
+/* OpenGDS frontends, shared base - the style sheet (docs/ui-base.md, "Style").
+ * The values are those of the approved drawings (December 2026,
+ * ui-drawings/gen.js): ISA-101 greys, colour only for abnormal states.
+ * Every rule is scoped to .ogui, so a dialog of the system keeps its look.
+ * SPDX-License-Identifier: MPL-2.0 */
+
+/* ---- base ---- */
+window.ogui, window.ogui popover {
+  font-family: Inter, "Segoe UI", Cantarell, "Noto Sans", sans-serif;
+  font-size: 12.5px;
+  color: #1e2328;
+}
+window.ogui { background: #d4d7da; }
+window.ogui.ogui-dialog { background: #f4f5f6; }
+.ogui .ogui-mono { font-family: "DejaVu Sans Mono", Consolas, monospace; font-size: 11.3px; }
+.ogui .ogui-dim { color: #69737b; }
+.ogui .ogui-strong { font-weight: 600; }
+.ogui .ogui-fail { color: #c8102e; }
+.ogui .ogui-heading { font-size: 14.5px; font-weight: 600; }
+.ogui .ogui-pad { padding: 10px 12px; }
+.ogui .ogui-error { color: #c8102e; padding: 6px 0; }
+
+/* ---- menu and toolbar ---- */
+.ogui .ogui-menubar { background: #fbfbfc; min-height: 26px; padding: 0 6px; }
+.ogui .ogui-menubar > item { padding: 4px 9px; border-radius: 0; }
+.ogui .ogui-menubar > item:hover { background: #e1e4e7; }
+.ogui .ogui-toolbar {
+  background: #eceef0; min-height: 42px; padding: 0 6px;
+  border-top: 1px solid #c3c8cc; border-bottom: 1px solid #c3c8cc;
+}
+.ogui button.ogui-tool {
+  min-height: 30px; padding: 0 9px; border-radius: 3px;
+  background: none; border: none; box-shadow: none; color: #1e2328; font-weight: normal;
+}
+.ogui button.ogui-tool:hover { background: #ffffff; box-shadow: inset 0 0 0 1px #a9b1b8; }
+.ogui button.ogui-tool:active, .ogui button.ogui-tool:checked { background: #e1e4e7; }
+.ogui button.ogui-tool:disabled { opacity: 0.4; }
+.ogui .ogui-tool-separator { min-width: 1px; margin: 9px 5px; background: #c3c8cc; }
+.ogui entry.ogui-search, .ogui searchbar entry {
+  min-height: 26px; border-radius: 2px; background: #ffffff;
+  border: 1px solid #aab1b7; box-shadow: none; outline: none;
+}
+
+/* ---- body, panels, split handles ---- */
+.ogui .ogui-body { padding: 4px; }
+.ogui paned.ogui-split > separator {
+  min-width: 4px; min-height: 4px; background: #d4d7da; background-image: none; border: none;
+}
+.ogui .ogui-panel { background: #f4f5f6; border: 1px solid #b4babf; }
+.ogui .ogui-panel-header {
+  min-height: 25px; background: #e1e4e7; border-bottom: 1px solid #b4babf;
+  padding: 0 4px 0 8px; font-weight: 600;
+}
+.ogui button.ogui-panel-close, .ogui button.ogui-tab-close {
+  min-height: 18px; min-width: 18px; padding: 0; border: none; border-radius: 2px;
+  background: none; box-shadow: none;
+}
+.ogui button.ogui-panel-close:hover, .ogui button.ogui-tab-close:hover { background: #cdd2d6; }
+.ogui button.ogui-panel-close image, .ogui button.ogui-tab-close image { -gtk-icon-size: 12px; }
+.ogui .ogui-subheader {
+  min-height: 25px; background: #e1e4e7; border-top: 1px solid #b4babf;
+  border-bottom: 1px solid #b4babf; padding: 0 8px; font-weight: 600;
+}
+
+/* ---- tabs ---- */
+.ogui notebook.ogui-tabs { background: #f4f5f6; border: 1px solid #b4babf; }
+.ogui notebook.ogui-tabs > header {
+  background: #d4d7da; border-bottom: 1px solid #b4babf; padding: 0; box-shadow: none;
+}
+.ogui notebook.ogui-tabs > header > tabs { margin: 0; }
+.ogui notebook.ogui-tabs > header tab {
+  min-height: 26px; padding: 0 12px; margin: 2px 2px 0 0;
+  background: #e1e4e7; border: 1px solid #b4babf; border-bottom: none; border-radius: 0;
+  color: #4c565e; box-shadow: none; outline: none;
+}
+.ogui notebook.ogui-tabs > header tab:checked {
+  background: #f4f5f6; color: #1e2328; font-weight: 600; margin-top: 0;
+  min-height: 28px; box-shadow: inset 0 2px 0 #2f6390;
+}
+.ogui notebook.ogui-tabs > stack { background: #f4f5f6; }
+
+/* ---- tables and trees ---- */
+.ogui columnview.ogui-table, .ogui listview.ogui-nav { background: #ffffff; color: #1e2328; }
+.ogui columnview.ogui-table > header > button {
+  min-height: 25px; padding: 0 8px; background: #e9ebed; font-weight: 500; color: #38424a;
+  border-right: 1px solid #cdd2d6; border-bottom: 1px solid #b9bfc4; border-radius: 0;
+  box-shadow: none;
+}
+.ogui columnview.ogui-table > listview > row { min-height: 24px; border-bottom: 1px solid #e6e8ea; }
+.ogui columnview.ogui-table > listview > row > cell { padding: 0 8px; border-right: 1px solid #eff0f2; }
+.ogui columnview.ogui-table > listview > row:selected,
+.ogui listview.ogui-nav > row:selected { background: #cfe0ee; color: #1e2328; }
+.ogui columnview.ogui-table > listview > row:hover:not(:selected) { background: #f2f6f9; }
+.ogui columnview.ogui-table > listview > row.ogui-group-row { background: #f0f2f3; }
+.ogui columnview.ogui-table > listview > row.ogui-group-row label { font-weight: 600; }
+.ogui listview.ogui-nav > row { min-height: 23px; padding: 0 8px 0 6px; }
+.ogui listview.ogui-nav > row:hover:not(:selected) { background: #eef3f7; }
+.ogui listview.ogui-nav image { color: #4a545e; }
+.ogui .ogui-nav-count { color: #5f6970; font-size: 11.5px; }
+.ogui treeexpander expander { min-width: 12px; min-height: 12px; color: #7b858d; }
+
+/* ---- properties ---- */
+.ogui .ogui-props-frame { background: #ffffff; }
+.ogui .ogui-props { background: #ffffff; }
+.ogui .ogui-props-group {
+  min-height: 23px; background: #f0f2f3; font-weight: 600; padding: 0 6px;
+  border-bottom: 1px solid #e6e8ea;
+}
+.ogui .ogui-props-name {
+  min-height: 23px; background: #f7f8f8; color: #48525a; padding: 0 8px;
+  border-bottom: 1px solid #e6e8ea; border-right: 1px solid #eff0f2;
+}
+.ogui .ogui-props-value { min-height: 23px; padding: 0 8px; border-bottom: 1px solid #e6e8ea; }
+.ogui .ogui-props-note { padding: 6px 8px; color: #48525a; }
+
+/* ---- status bar ---- */
+.ogui .ogui-statusbar {
+  min-height: 24px; background: #e4e7e9; border-top: 1px solid #b4babf; font-size: 11.8px;
+}
+.ogui .ogui-status-segment { padding: 0 11px; border-right: 1px solid #c3c8cc; }
+.ogui .ogui-status-segment image { -gtk-icon-size: 13px; }
+
+/* ---- banners, buttons, inputs ---- */
+.ogui .ogui-banner {
+  padding: 8px 10px; background: #fff6d6; border-bottom: 1px solid #d9c06a;
+}
+.ogui button.ogui-button {
+  min-height: 26px; padding: 0 14px; border: 1px solid #9ea7ae; border-radius: 3px;
+  background: linear-gradient(#ffffff, #eef0f1); box-shadow: none; color: #1e2328;
+  font-weight: normal;
+}
+.ogui button.ogui-button:hover { background: linear-gradient(#ffffff, #e4e7e9); }
+.ogui button.ogui-button.ogui-primary {
+  background: #2f6390; border-color: #24506f; color: #ffffff;
+}
+.ogui button.ogui-button.ogui-primary:hover { background: #2a5a83; }
+.ogui button.ogui-button:disabled { opacity: 0.5; }
+.ogui .ogui-button-bar {
+  padding: 10px 12px; background: #e9ebed; border-top: 1px solid #c3c8cc;
+}
+.ogui entry, .ogui textview.ogui-input, .ogui passwordentry {
+  min-height: 26px; border: 1px solid #aab1b7; border-radius: 2px; background: #ffffff;
+  box-shadow: none;
+}
+.ogui entry:focus-within, .ogui passwordentry:focus-within, .ogui textview.ogui-input:focus-within {
+  border-color: #2f6390; outline: 1px solid #2f6390; outline-offset: -2px;
+}
+.ogui textview.ogui-input text { background: #ffffff; padding: 4px 6px; }
+
+/* ---- dialogs ---- */
+.ogui .ogui-dialog-body { padding: 16px 18px; }
+.ogui .ogui-form { padding: 16px 18px; }
+.ogui .ogui-fingerprint { padding: 8px 12px; background: #ffffff; font-size: 13px; }
+.ogui .ogui-trustview > label.ogui-pad { background: #ffffff; border-bottom: 1px solid #b4babf; }

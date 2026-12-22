@@ -278,6 +278,23 @@ static cert_tap *tap_install(UA_CertificateGroup *cg) {
     return t;
 }
 
+/* Issuer certificates complete chains and vouch for nothing */
+static UA_StatusCode add_issuers(UA_CertificateGroup *cg, const gds_buf *is, size_t n) {
+    if(!cg->addToTrustList)
+        return UA_STATUSCODE_BADNOTSUPPORTED;
+    UA_ByteString *il = borrow_list(is, n);
+    if(!il)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    UA_TrustListDataType tl;
+    UA_TrustListDataType_init(&tl);
+    tl.specifiedLists = UA_TRUSTLISTMASKS_ISSUERCERTIFICATES;
+    tl.issuerCertificates = il;
+    tl.issuerCertificatesSize = n;
+    UA_StatusCode r = cg->addToTrustList(cg, &tl);
+    free(il);
+    return r;
+}
+
 /* Client with our certificate, the explicit trust list and SignAndEncrypt */
 static UA_Client *client_new(const gdsc_session_cfg *pc, cert_tap **tap) {
     char uriBuf[GDS_MAX_APPLICATION_URI];
@@ -305,6 +322,8 @@ static UA_Client *client_new(const gdsc_session_cfg *pc, cert_tap **tap) {
     }
     free(tl);
     free(rl);
+    if(r == UA_STATUSCODE_GOOD && pc->issuerN)
+        r = add_issuers(&cfg.certificateVerification, pc->issuers, pc->issuerN);
     if(r == UA_STATUSCODE_GOOD)
         r = config_identity(&cfg, pc);
     if(r == UA_STATUSCODE_GOOD && !(*tap = tap_install(&cfg.certificateVerification)))
@@ -359,7 +378,7 @@ gds_status gdsc_cert_uri(const gds_buf *certDer, char *out, size_t outLen) {
 static bool cfg_valid(const gdsc_session_cfg *pc) {
     return pc && (pc->endpointUrl || pc->reversePort) && pc->cert && pc->cert->data && pc->key &&
            pc->key->data && (pc->reversePort == 0 || pc->serverUri) &&
-           (pc->trustN == 0 || pc->trust) && (pc->crlN == 0 || pc->crls) &&
+           (pc->trustN == 0 || pc->trust) && (pc->crlN == 0 || pc->crls) && (pc->issuerN == 0 || pc->issuers) &&
            (!pc->applicationUri || strlen(pc->applicationUri) < GDS_MAX_APPLICATION_URI) &&
            (pc->identityCert != NULL) == (pc->identityKey != NULL) &&
            (!pc->identityCert ||

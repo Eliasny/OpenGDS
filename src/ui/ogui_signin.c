@@ -1,0 +1,583 @@
+/* OpenGDS frontends, shared base - the sign-in dialog (ogui_signin.h).
+ * SPDX-License-Identifier: MPL-2.0 */
+#include "ogui_signin.h"
+
+#include <string.h>
+
+#include "ogui_certview.h"
+#include "ogui_pki.h"
+#include "ogui_shell.h"
+#include "ogui_style.h"
+#include "ogui_text.h"
+
+#include "common/banned.h"
+
+#define RECENT_MAX 8
+#define GROUP "signin"
+
+typedef struct {
+    GtkWindow *win;
+    OguiSession *session;
+    char *program;
+    OguiSigninFunc done;
+    gpointer data;
+    GtkWidget *url, *recentBox, *byPassword, *byCert, *user, *password, *cert, *key, *ca, *crl;
+    GtkWidget *passwordRows, *certRows;
+    GtkWidget *error, *spinner, *busyLabel, *connect, *cancel;
+    gboolean busy, cancelled, finished, askedTrust;
+    guint32 lastStatus; /* of the last connect */
+} signin;
+
+/* ---- settings ---- */
+
+static char *settings_path(const char *program) {
+    char *name = g_strdup_printf("%s.ini", program);
+    char *p = g_build_filename(g_get_user_config_dir(), "opengds", name, NULL);
+    g_free(name);
+    return p;
+}
+
+static void load_settings(signin *st) {
+    GKeyFile *k = g_key_file_new();
+    char *p = settings_path(st->program);
+    if(g_key_file_load_from_file(k, p, G_KEY_FILE_NONE, NULL)) {
+        struct {
+            const char *key;
+            GtkWidget *w;
+        } f[] = {{"url", st->url}, {"user", st->user}, {"cert", st->cert},
+                 {"key", st->key}, {"ca", st->ca},     {"crl", st->crl}};
+        for(size_t i = 0; i < G_N_ELEMENTS(f); i++) {
+            char *v = g_key_file_get_string(k, GROUP, f[i].key, NULL);
+            if(v)
+                gtk_editable_set_text(GTK_EDITABLE(f[i].w), v);
+            g_free(v);
+        }
+        char *kind = g_key_file_get_string(k, GROUP, "kind", NULL);
+        if(g_strcmp0(kind, "certificate") == 0)
+            gtk_check_button_set_active(GTK_CHECK_BUTTON(st->byCert), TRUE);
+        g_free(kind);
+    }
+    g_key_file_unref(k);
+    g_free(p);
+}
+
+static char **recent_urls(const char *program, gsize *n) {
+    GKeyFile *k = g_key_file_new();
+    char *p = settings_path(program);
+    char **l = NULL;
+    if(g_key_file_load_from_file(k, p, G_KEY_FILE_NONE, NULL))
+        l = g_key_file_get_string_list(k, GROUP, "recent", n, NULL);
+    g_key_file_unref(k);
+    g_free(p);
+    if(!l) {
+        *n = 0;
+        l = g_new0(char *, 1);
+    }
+    return l;
+}
+
+static void save_settings(signin *st) {
+    GKeyFile *k = g_key_file_new();
+    char *p = settings_path(st->program);
+    (void)g_key_file_load_from_file(k, p, G_KEY_FILE_KEEP_COMMENTS, NULL);
+    const char *url = gtk_editable_get_text(GTK_EDITABLE(st->url));
+    g_key_file_set_string(k, GROUP, "url", url);
+    g_key_file_set_string(k, GROUP, "user", gtk_editable_get_text(GTK_EDITABLE(st->user)));
+    g_key_file_set_string(k, GROUP, "cert", gtk_editable_get_text(GTK_EDITABLE(st->cert)));
+    g_key_file_set_string(k, GROUP, "key", gtk_editable_get_text(GTK_EDITABLE(st->key)));
+    g_key_file_set_string(k, GROUP, "ca", gtk_editable_get_text(GTK_EDITABLE(st->ca)));
+    g_key_file_set_string(k, GROUP, "crl", gtk_editable_get_text(GTK_EDITABLE(st->crl)));
+    g_key_file_set_string(k, GROUP, "kind",
+                          gtk_check_button_get_active(GTK_CHECK_BUTTON(st->byCert)) ? "certificate"
+                                                                                     : "password");
+    gsize n = 0;
+    char **old = recent_urls(st->program, &n);
+    GPtrArray *nl = g_ptr_array_new();
+    g_ptr_array_add(nl, (gpointer)(uintptr_t)url);
+    for(gsize i = 0; i < n && nl->len < RECENT_MAX; i++)
+        if(g_strcmp0(old[i], url) != 0)
+            g_ptr_array_add(nl, old[i]);
+    g_key_file_set_string_list(k, GROUP, "recent", (const char *const *)nl->pdata, nl->len);
+    g_ptr_array_unref(nl);
+    g_strfreev(old);
+    char *dir = g_path_get_dirname(p);
+    if(g_mkdir_with_parents(dir, 0700) == 0)
+        (void)g_key_file_save_to_file(k, p, NULL);
+    g_free(dir);
+    g_key_file_unref(k);
+    g_free(p);
+}
+
+/* ---- busy, errors, finish ---- */
+
+static void set_busy(signin *st, gboolean busy, const char *what) {
+    st->busy = busy;
+    gtk_widget_set_sensitive(st->connect, !busy);
+    gtk_widget_set_visible(st->spinner, busy);
+    gtk_spinner_set_spinning(GTK_SPINNER(st->spinner), busy);
+    gtk_label_set_text(GTK_LABEL(st->busyLabel), busy && what ? what : "");
+}
+
+static void show_error(signin *st, const char *text) {
+    gtk_label_set_text(GTK_LABEL(st->error), text ? text : "");
+    gtk_widget_set_visible(st->error, text && *text);
+}
+
+static void finish(signin *st, gboolean connected) {
+    if(st->finished)
+        return;
+    st->finished = TRUE;
+    if(st->done)
+        st->done(connected, st->data);
+    gtk_window_destroy(st->win);
+}
+
+static void signin_free(gpointer p) {
+    signin *st = p;
+    g_object_unref(st->session);
+    g_free(st->program);
+    g_free(st);
+}
+
+/* ---- connect ---- */
+
+static void add_files(GPtrArray *out, const char *list, GString *err) {
+    char **paths = g_strsplit(list ? list : "", ";", -1);
+    for(char **p = paths; *p; p++) {
+        char *path = g_strstrip(*p);
+        if(!*path)
+            continue;
+        GError *e = NULL;
+        GBytes *b = ogui_pki_load_der(path, &e);
+        if(b)
+            g_ptr_array_add(out, b);
+        else
+            g_string_append_printf(err, "%s%s", err->len ? " " : "", e ? e->message : path);
+        g_clear_error(&e);
+    }
+    g_strfreev(paths);
+}
+
+static void start_connect(signin *st);
+
+static void on_trust_answer(gboolean trust, gpointer data) {
+    signin *st = data;
+    GBytes *der = g_object_steal_data(G_OBJECT(st->win), "ogui-fetched");
+    if(trust && der) {
+        GError *e = NULL;
+        if(ogui_pki_trust(der, &e)) {
+            start_connect(st);
+        } else {
+            show_error(st, e ? e->message : "The certificate could not be saved.");
+            set_busy(st, FALSE, NULL);
+        }
+        g_clear_error(&e);
+    } else {
+        set_busy(st, FALSE, NULL);
+        show_error(st, "Not connected: the server's certificate was not trusted.");
+    }
+    if(der)
+        g_bytes_unref(der);
+}
+
+static void on_fetched(GBytes *der, guint32 status, gpointer data) {
+    signin *st = data;
+    if(st->cancelled) {
+        finish(st, FALSE);
+        return;
+    }
+    if(!der) {
+        char line[512];
+        ogui_status_line(status, "Reading the server's certificate", line, sizeof(line));
+        show_error(st, line);
+        set_busy(st, FALSE, NULL);
+        return;
+    }
+    if(ogui_pki_is_trusted(der)) {
+        /* trusted already, yet refused: something else is wrong */
+        if((st->lastStatus & 0xFFFF0000u) == 0x810D0000u)
+            show_error(st, "The server's certificate is trusted, but the server did not send the "
+                           "certificate of the CA that issued it. Choose that CA certificate "
+                           "under Certificate authorities, or ask the server's administrator "
+                           "for it.");
+        else
+            show_error(st, "The server's certificate is trusted, but the secure connection still "
+                           "failed. Check the clocks of both computers and the server's log.");
+        set_busy(st, FALSE, NULL);
+        return;
+    }
+    st->askedTrust = TRUE;
+    g_object_set_data_full(G_OBJECT(st->win), "ogui-fetched", g_bytes_ref(der),
+                           (GDestroyNotify)g_bytes_unref);
+    set_busy(st, TRUE, "Waiting for your answer…");
+    ogui_cert_trust_dialog(st->win, gtk_editable_get_text(GTK_EDITABLE(st->url)), der,
+                           on_trust_answer, st);
+}
+
+static gboolean untrusted(guint32 status) {
+    switch(status & 0xFFFF0000u) {
+    case 0x801A0000u: /* BadCertificateUntrusted */
+    case 0x810D0000u: /* BadCertificateChainIncomplete */
+    case 0x80130000u: /* BadSecurityChecksFailed */
+    case 0x80120000u: /* BadCertificateInvalid */
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+static void on_connected(OguiSession *s, guint32 status, gpointer data) {
+    (void)s;
+    signin *st = data;
+    if(st->cancelled) {
+        if(status == 0)
+            ogui_session_disconnect(st->session);
+        finish(st, FALSE);
+        return;
+    }
+    if(status == 0) {
+        save_settings(st);
+        gtk_editable_set_text(GTK_EDITABLE(st->password), "");
+        finish(st, TRUE);
+        return;
+    }
+    st->lastStatus = status;
+    if(untrusted(status) && !st->askedTrust) {
+        set_busy(st, TRUE, "Reading the server's certificate…");
+        ogui_fetch_server_cert(gtk_editable_get_text(GTK_EDITABLE(st->url)), 10000, on_fetched, st);
+        return;
+    }
+    char line[512];
+    ogui_status_line(status, "Connecting", line, sizeof(line));
+    show_error(st, line);
+    set_busy(st, FALSE, NULL);
+}
+
+static void start_connect(signin *st) {
+    show_error(st, NULL);
+    OguiConnectParams *p = ogui_connect_params_new();
+    GString *err = g_string_new(NULL);
+    char *url = g_strstrip(g_strdup(gtk_editable_get_text(GTK_EDITABLE(st->url))));
+    p->url = url;
+    if(gtk_check_button_get_active(GTK_CHECK_BUTTON(st->byCert))) {
+        p->kind = OGUI_SIGNIN_CERTIFICATE;
+        GError *e = NULL;
+        const char *cp = gtk_editable_get_text(GTK_EDITABLE(st->cert));
+        const char *kp = gtk_editable_get_text(GTK_EDITABLE(st->key));
+        p->userCert = *cp ? ogui_pki_load_der(cp, &e) : NULL;
+        if(e)
+            g_string_append_printf(err, "%s ", e->message);
+        g_clear_error(&e);
+        p->userKey = *kp ? ogui_pki_load_der(kp, &e) : NULL;
+        if(e)
+            g_string_append(err, e->message);
+        g_clear_error(&e);
+        if(!*cp || !*kp)
+            g_string_append(err, "Choose your user certificate and its key.");
+    } else {
+        p->kind = OGUI_SIGNIN_USERNAME;
+        p->user = g_strdup(gtk_editable_get_text(GTK_EDITABLE(st->user)));
+        const char *pw = gtk_editable_get_text(GTK_EDITABLE(st->password));
+        p->password = g_bytes_new(pw, strlen(pw));
+        if(!*p->user || !*pw)
+            g_string_append(err, "Enter your user name and password.");
+    }
+    add_files(p->trust, gtk_editable_get_text(GTK_EDITABLE(st->ca)), err);
+    add_files(p->crls, gtk_editable_get_text(GTK_EDITABLE(st->crl)), err);
+    GPtrArray *pinned = ogui_pki_trusted();
+    for(guint i = 0; i < pinned->len; i++)
+        g_ptr_array_add(p->trust, g_bytes_ref(pinned->pdata[i]));
+    g_ptr_array_unref(pinned);
+    GPtrArray *issuers = ogui_pki_issuers();
+    for(guint i = 0; i < issuers->len; i++)
+        g_ptr_array_add(p->issuers, g_bytes_ref(issuers->pdata[i]));
+    g_ptr_array_unref(issuers);
+    if(!g_str_has_prefix(url, "opc.tcp://"))
+        g_string_append(err, "Write the server address as opc.tcp://host:port.");
+    if(err->len) {
+        show_error(st, err->str);
+        set_busy(st, FALSE, NULL);
+    } else if(p->trust->len == 0 && !st->askedTrust) {
+        /* nothing vouches for any server yet: ask about this one */
+        set_busy(st, TRUE, "Reading the server's certificate…");
+        ogui_fetch_server_cert(url, 10000, on_fetched, st);
+    } else {
+        set_busy(st, TRUE, "Connecting…");
+        ogui_session_connect(st->session, p, on_connected, st);
+    }
+    g_string_free(err, TRUE);
+    ogui_connect_params_free(p);
+}
+
+static void on_connect(GtkButton *b, gpointer data) {
+    (void)b;
+    signin *st = data;
+    st->askedTrust = FALSE;
+    start_connect(st);
+}
+
+static void on_cancel(GtkButton *b, gpointer data) {
+    (void)b;
+    signin *st = data;
+    if(st->busy) {
+        /* an answer is on its way: hide now, finish when it arrives */
+        st->cancelled = TRUE;
+        gtk_widget_set_visible(GTK_WIDGET(st->win), FALSE);
+        return;
+    }
+    finish(st, FALSE);
+}
+
+static gboolean on_close_request(GtkWindow *w, gpointer data) {
+    (void)w;
+    on_cancel(NULL, data);
+    return TRUE;
+}
+
+/* ---- layout ---- */
+
+static void on_kind(GtkCheckButton *b, gpointer data) {
+    (void)b;
+    signin *st = data;
+    gboolean cert = gtk_check_button_get_active(GTK_CHECK_BUTTON(st->byCert));
+    gtk_widget_set_visible(st->passwordRows, !cert);
+    gtk_widget_set_visible(st->certRows, cert);
+}
+
+static void on_file_chosen(GObject *src, GAsyncResult *res, gpointer entry) {
+    GFile *f = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(src), res, NULL);
+    if(f) {
+        char *p = g_file_get_path(f);
+        const char *old = gtk_editable_get_text(GTK_EDITABLE(entry));
+        gboolean multi = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(entry), "ogui-multi"));
+        if(multi && *old) {
+            char *joined = g_strdup_printf("%s;%s", old, p);
+            gtk_editable_set_text(GTK_EDITABLE(entry), joined);
+            g_free(joined);
+        } else {
+            gtk_editable_set_text(GTK_EDITABLE(entry), p);
+        }
+        g_free(p);
+        g_object_unref(f);
+    }
+    g_object_unref(entry);
+}
+
+static void on_choose(GtkButton *b, gpointer entry) {
+    GtkFileDialog *fd = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(fd, g_object_get_data(G_OBJECT(entry), "ogui-title"));
+    gtk_file_dialog_open(fd, GTK_WINDOW(gtk_widget_get_root(GTK_WIDGET(b))), NULL, on_file_chosen,
+                         g_object_ref(entry));
+    g_object_unref(fd);
+}
+
+static GtkWidget *label(const char *text, GtkWidget *mnemonic) {
+    GtkWidget *l = gtk_label_new_with_mnemonic(text);
+    gtk_label_set_xalign(GTK_LABEL(l), 0);
+    if(mnemonic)
+        gtk_label_set_mnemonic_widget(GTK_LABEL(l), mnemonic);
+    return l;
+}
+
+static GtkWidget *file_row(GtkWidget **entry, const char *placeholder, const char *title,
+                           gboolean multi) {
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    *entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(*entry), placeholder);
+    gtk_widget_set_hexpand(*entry, TRUE);
+    g_object_set_data(G_OBJECT(*entry), "ogui-title", (gpointer)(uintptr_t)title);
+    g_object_set_data(G_OBJECT(*entry), "ogui-multi", GINT_TO_POINTER(multi));
+    GtkWidget *btn = ogui_button_new(NULL, "Choose…", FALSE);
+    g_signal_connect(btn, "clicked", G_CALLBACK(on_choose), *entry);
+    gtk_box_append(GTK_BOX(box), *entry);
+    gtk_box_append(GTK_BOX(box), btn);
+    return box;
+}
+
+static void on_recent(GtkListBox *lb, GtkListBoxRow *row, gpointer data) {
+    (void)lb;
+    signin *st = data;
+    GtkWidget *l = gtk_list_box_row_get_child(row);
+    gtk_editable_set_text(GTK_EDITABLE(st->url), gtk_label_get_text(GTK_LABEL(l)));
+    GtkWidget *pop = gtk_widget_get_ancestor(GTK_WIDGET(row), GTK_TYPE_POPOVER);
+    if(pop)
+        gtk_popover_popdown(GTK_POPOVER(pop));
+}
+
+static GtkWidget *url_row(signin *st) {
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    st->url = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(st->url), "opc.tcp://host:4840");
+    gtk_widget_set_hexpand(st->url, TRUE);
+    gtk_entry_set_activates_default(GTK_ENTRY(st->url), TRUE);
+    gtk_box_append(GTK_BOX(box), st->url);
+    gsize n = 0;
+    char **recent = recent_urls(st->program, &n);
+    if(n) {
+        GtkWidget *mb = gtk_menu_button_new();
+        gtk_menu_button_set_label(GTK_MENU_BUTTON(mb), "Recent");
+        GtkWidget *lb = gtk_list_box_new();
+        for(gsize i = 0; i < n; i++) {
+            GtkWidget *l = gtk_label_new(recent[i]);
+            gtk_label_set_xalign(GTK_LABEL(l), 0);
+            gtk_widget_add_css_class(l, "ogui-mono");
+            gtk_list_box_append(GTK_LIST_BOX(lb), l);
+        }
+        g_signal_connect(lb, "row-activated", G_CALLBACK(on_recent), st);
+        GtkWidget *pop = gtk_popover_new();
+        gtk_popover_set_child(GTK_POPOVER(pop), lb);
+        gtk_menu_button_set_popover(GTK_MENU_BUTTON(mb), pop);
+        gtk_box_append(GTK_BOX(box), mb);
+    }
+    g_strfreev(recent);
+    return box;
+}
+
+void ogui_signin_dialog(GtkWindow *parent, OguiSession *session, const char *program,
+                        const char *title, OguiSigninFunc done, gpointer data) {
+    ogui_style_init();
+    signin *st = g_new0(signin, 1);
+    st->session = g_object_ref(session);
+    st->program = g_strdup(program ? program : "frontend");
+    st->done = done;
+    st->data = data;
+    st->win = GTK_WINDOW(gtk_window_new());
+    gtk_window_set_title(st->win, title ? title : "Connect");
+    gtk_window_set_modal(st->win, TRUE);
+    gtk_window_set_resizable(st->win, FALSE);
+    if(parent)
+        gtk_window_set_transient_for(st->win, parent);
+    gtk_widget_add_css_class(GTK_WIDGET(st->win), "ogui");
+    gtk_widget_add_css_class(GTK_WIDGET(st->win), "ogui-dialog");
+    gtk_window_set_default_size(st->win, 620, -1);
+    g_object_set_data_full(G_OBJECT(st->win), "ogui-signin", st, signin_free);
+    g_signal_connect(st->win, "close-request", G_CALLBACK(on_close_request), st);
+
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    GtkWidget *grid = gtk_grid_new();
+    gtk_widget_add_css_class(grid, "ogui-form");
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 9);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 12);
+    int r = 0;
+    GtkWidget *ur = url_row(st);
+    gtk_grid_attach(GTK_GRID(grid), label("Server _address", st->url), 0, r, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), ur, 1, r++, 1, 1);
+
+    GtkWidget *kinds = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 18);
+    st->byPassword = gtk_check_button_new_with_mnemonic("User name and _password");
+    st->byCert = gtk_check_button_new_with_mnemonic("User _certificate");
+    gtk_check_button_set_group(GTK_CHECK_BUTTON(st->byCert), GTK_CHECK_BUTTON(st->byPassword));
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(st->byPassword), TRUE);
+    gtk_box_append(GTK_BOX(kinds), st->byPassword);
+    gtk_box_append(GTK_BOX(kinds), st->byCert);
+    gtk_grid_attach(GTK_GRID(grid), label("Sign in with", NULL), 0, r, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), kinds, 1, r++, 1, 1);
+
+    st->passwordRows = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(st->passwordRows), 9);
+    gtk_grid_set_column_spacing(GTK_GRID(st->passwordRows), 12);
+    st->user = gtk_entry_new();
+    st->password = gtk_password_entry_new();
+    gtk_password_entry_set_show_peek_icon(GTK_PASSWORD_ENTRY(st->password), TRUE);
+    g_object_set(st->password, "activates-default", TRUE, NULL);
+    gtk_widget_set_hexpand(st->user, TRUE);
+    gtk_grid_attach(GTK_GRID(st->passwordRows), label("_User name", st->user), 0, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(st->passwordRows), st->user, 1, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(st->passwordRows), label("Pass_word", st->password), 0, 1, 1, 1);
+    gtk_grid_attach(GTK_GRID(st->passwordRows), st->password, 1, 1, 1, 1);
+    st->certRows = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(st->certRows), 9);
+    gtk_grid_set_column_spacing(GTK_GRID(st->certRows), 12);
+    GtkWidget *cr = file_row(&st->cert, "DER or PEM file", "Your user certificate", FALSE);
+    GtkWidget *kr = file_row(&st->key, "DER or PEM file, without a password", "Its private key", FALSE);
+    gtk_grid_attach(GTK_GRID(st->certRows), label("Certificate", st->cert), 0, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(st->certRows), cr, 1, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(st->certRows), label("Private _key", st->key), 0, 1, 1, 1);
+    gtk_grid_attach(GTK_GRID(st->certRows), kr, 1, 1, 1, 1);
+    gtk_widget_set_visible(st->certRows, FALSE);
+    /* the labels line up with the outer grid: same first column width */
+    GtkSizeGroup *sg = gtk_size_group_new(GTK_SIZE_GROUP_HORIZONTAL);
+    gtk_grid_attach(GTK_GRID(grid), st->passwordRows, 0, r++, 2, 1);
+    gtk_grid_attach(GTK_GRID(grid), st->certRows, 0, r++, 2, 1);
+
+    GtkWidget *car = file_row(&st->ca, "CA certificate of the server (optional)",
+                              "CA certificate that vouches for the server", TRUE);
+    GtkWidget *crlr = file_row(&st->crl, "Its revocation list (optional)", "Revocation list", TRUE);
+    gtk_grid_attach(GTK_GRID(grid), label("_Trust", st->ca), 0, r, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), car, 1, r++, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), label("Revocation _list", st->crl), 0, r, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), crlr, 1, r++, 1, 1);
+    GtkWidget *hint = gtk_label_new("Without a CA certificate you are shown the server's own "
+                                    "certificate and asked whether to trust it.");
+    gtk_label_set_xalign(GTK_LABEL(hint), 0);
+    gtk_label_set_wrap(GTK_LABEL(hint), TRUE);
+    gtk_widget_add_css_class(hint, "ogui-dim");
+    gtk_grid_attach(GTK_GRID(grid), hint, 1, r++, 1, 1);
+    for(GtkWidget *c = gtk_widget_get_first_child(grid); c; c = gtk_widget_get_next_sibling(c)) {
+        int col = 0;
+        gtk_grid_query_child(GTK_GRID(grid), c, &col, NULL, NULL, NULL);
+        if(col == 0 && GTK_IS_LABEL(c))
+            gtk_size_group_add_widget(sg, c);
+    }
+    for(GtkWidget *g = st->passwordRows; g; g = g == st->passwordRows ? st->certRows : NULL)
+        for(GtkWidget *c = gtk_widget_get_first_child(g); c; c = gtk_widget_get_next_sibling(c)) {
+            int col = 0;
+            gtk_grid_query_child(GTK_GRID(g), c, &col, NULL, NULL, NULL);
+            if(col == 0)
+                gtk_size_group_add_widget(sg, c);
+        }
+    g_object_unref(sg);
+
+    st->error = gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(st->error), 0);
+    gtk_label_set_wrap(GTK_LABEL(st->error), TRUE);
+    gtk_label_set_selectable(GTK_LABEL(st->error), TRUE);
+    gtk_widget_add_css_class(st->error, "ogui-error");
+    gtk_widget_set_visible(st->error, FALSE);
+    gtk_grid_attach(GTK_GRID(grid), st->error, 0, r++, 2, 1);
+    gtk_box_append(GTK_BOX(root), grid);
+
+    GtkWidget *bar = ogui_button_bar_new();
+    st->spinner = gtk_spinner_new();
+    gtk_widget_set_visible(st->spinner, FALSE);
+    st->busyLabel = gtk_label_new("");
+    gtk_widget_add_css_class(st->busyLabel, "ogui-dim");
+    gtk_box_append(GTK_BOX(bar), st->spinner);
+    gtk_box_append(GTK_BOX(bar), st->busyLabel);
+    GtkWidget *spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_hexpand(spacer, TRUE);
+    gtk_box_append(GTK_BOX(bar), spacer);
+    st->cancel = ogui_button_new(NULL, "_Cancel", FALSE);
+    st->connect = ogui_button_new("plug-zap", "C_onnect", TRUE);
+    g_signal_connect(st->cancel, "clicked", G_CALLBACK(on_cancel), st);
+    g_signal_connect(st->connect, "clicked", G_CALLBACK(on_connect), st);
+    gtk_box_append(GTK_BOX(bar), st->cancel);
+    gtk_box_append(GTK_BOX(bar), st->connect);
+    gtk_box_append(GTK_BOX(root), bar);
+    gtk_window_set_child(st->win, root);
+    gtk_window_set_default_widget(st->win, st->connect);
+
+    g_signal_connect(st->byPassword, "toggled", G_CALLBACK(on_kind), st);
+    g_signal_connect(st->byCert, "toggled", G_CALLBACK(on_kind), st);
+    load_settings(st);
+    on_kind(NULL, st);
+    gtk_window_present(st->win);
+    const char *u = gtk_editable_get_text(GTK_EDITABLE(st->url));
+    gtk_widget_grab_focus(!*u ? st->url
+                          : gtk_check_button_get_active(GTK_CHECK_BUTTON(st->byCert)) ? st->connect
+                          : *gtk_editable_get_text(GTK_EDITABLE(st->user)) ? st->password
+                                                                           : st->user);
+}
+
+void ogui_signin_status(OguiSession *s, GtkLabel *endpoint, GtkLabel *security, GtkLabel *user) {
+    gboolean on = s && ogui_session_is_connected(s);
+    if(endpoint)
+        gtk_label_set_text(endpoint, on ? ogui_session_url(s) : "Not connected");
+    if(security) {
+        char *t = on ? g_strdup_printf("SignAndEncrypt, %s", ogui_session_policy(s)) : g_strdup("");
+        gtk_label_set_text(security, t);
+        g_free(t);
+    }
+    if(user)
+        gtk_label_set_text(user, on ? ogui_session_user(s) : "");
+}
