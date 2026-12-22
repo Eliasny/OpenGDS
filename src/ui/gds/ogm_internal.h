@@ -46,6 +46,7 @@ struct _OgmManager {
     GtkWidget *nav, *props, *propsPanel, *propsFooter, *events;
     GtkLabel *stEndpoint, *stSecurity, *stUser, *stApps, *stRequests;
     gboolean connected;
+    gboolean embedded;          /* ogm_manager_embed: the frame is the embedder's */
     UA_UInt16 ns;
     guint32 roles;              /* OGM_ROLE_* */
     char *serverName;

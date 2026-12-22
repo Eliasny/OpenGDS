@@ -69,6 +69,18 @@ says so. New audit events are added on top while the page is open
 CSV; a cell that starts with `=`, `+`, `-` or `@` gets a leading apostrophe so that a
 spreadsheet does not run them.
 
+## Embedding the pages
+
+A program with a frame of its own (the UASM Manager) shows the same pages
+with `ogm_manager_embed` (`src/ui/gds/ogm.h`) instead of
+`ogm_manager_new`. It keeps its tree, properties panel, bottom panel,
+status bar and Refresh; it adds the pages' tree items it wants
+(`ogm_manager_add_nav`, again after every rebuild of its tree), opens them
+with `ogm_manager_open`, and tells the manager when the session connects,
+ends or should read again. While one of the pages is the tab shown, the
+page fills the properties and sets the tools; the embedder's own tabs are
+left alone (`ogm_manager_owns`).
+
 ## Not shown
 
 The drawings have some things the server cannot serve over OPC UA today;
