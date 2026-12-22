@@ -137,7 +137,7 @@ static UA_StatusCode raise_dialog(gds_server *s, const UA_Guid *reqId, const UA_
     if(r == UA_STATUSCODE_GOOD)
         r = dialog_fields(ua, c, reqId, appUri, service);
     if(r == UA_STATUSCODE_GOOD)
-        r = UA_Server_triggerConditionEvent(ua, c, src, NULL);
+        r = gds_cond_trigger(ua, c, src);
     if(r == UA_STATUSCODE_GOOD)
         s->pendingApprovals++;
     else
@@ -259,7 +259,7 @@ static UA_StatusCode close_dialog(UA_Server *ua, UA_NodeId c, UA_Int32 resp,
         r = gds_cond_set_field(ua, c, "Retain", &retain, &UA_TYPES[UA_TYPES_BOOLEAN]);
     UA_NodeId src = source_id();
     if(r == UA_STATUSCODE_GOOD)
-        r = UA_Server_triggerConditionEvent(ua, c, src, NULL);
+        r = gds_cond_trigger(ua, c, src);
     (void)UA_Server_deleteCondition(ua, c, src);
     return r;
 }

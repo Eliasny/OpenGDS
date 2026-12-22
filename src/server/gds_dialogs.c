@@ -150,7 +150,7 @@ static UA_StatusCode close_fields(gds_server *s, const UA_NodeId *id, const UA_N
     if(r == UA_STATUSCODE_GOOD)
         r = gds_cond_set_field(ua, *id, "Retain", &retain, &UA_TYPES[UA_TYPES_BOOLEAN]);
     if(r == UA_STATUSCODE_GOOD)
-        r = UA_Server_triggerConditionEvent(ua, *id, *source, NULL);
+        r = gds_cond_trigger(ua, *id, *source);
     return r;
 }
 
@@ -482,7 +482,7 @@ gds_status gds_server_add_dialog(gds_server *s, const gds_dialog_def *def, UA_No
         st = insert(s, d);
     (void)reserve(s, -1);
     if(st == GDS_OK) {
-        UA_StatusCode r = UA_Server_triggerConditionEvent(s->ua, d->id, d->source, NULL);
+        UA_StatusCode r = gds_cond_trigger(s->ua, d->id, d->source);
         if(r != UA_STATUSCODE_GOOD)
             fprintf(stderr, "opengds: a dialog's first event: %s\n", UA_StatusCode_name(r));
         return GDS_OK;

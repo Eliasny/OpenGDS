@@ -203,6 +203,29 @@ static bool dialog_active(gds_server *s, const UA_NodeId *reqId, bool *retain) {
     return exists && active;
 }
 
+/* The dialog's Time is the time it was raised (OPC 10000-5 §6.4.2), so a
+ * ConditionRefresh replays it: open62541 sets Time only in the state hooks
+ * that OpenGDS detaches from dialogs. */
+static bool dialog_time_recent(gds_server *s, const UA_NodeId *reqId, const char *field) {
+    UA_QualifiedName tp = UA_QUALIFIEDNAME(0, (char *)(uintptr_t)field);
+    UA_BrowsePathResult b = UA_Server_browseSimplifiedBrowsePath(gds_server_ua(s), dialog_of(reqId), 1, &tp);
+    bool ok = false;
+    UA_Variant v;
+    UA_Variant_init(&v);
+    if(b.statusCode == UA_STATUSCODE_GOOD && b.targetsSize == 1 &&
+       UA_Server_readValue(gds_server_ua(s), b.targets[0].targetId.nodeId, &v) == UA_STATUSCODE_GOOD &&
+       (UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_DATETIME]) ||
+        UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_UTCTIME]))) {
+        UA_DateTime t = *(UA_DateTime *)v.data, now = UA_DateTime_now();
+        ok = t <= now && now - t < 60 * UA_DATETIME_SEC;
+        if(!ok)
+            fprintf(stderr, "dialog %s: %lld, now %lld\n", field, (long long)t, (long long)now);
+    }
+    UA_Variant_clear(&v);
+    UA_BrowsePathResult_clear(&b);
+    return ok;
+}
+
 /* The dialog's Message names the request and its application (not a
  * text open62541 wrote on a state change). */
 static bool dialog_message_names(gds_server *s, const UA_NodeId *reqId, const char *uri) {
@@ -279,6 +302,8 @@ static void test_manual(gds_server *s, const UA_NodeId *appId, UA_NodeId *leftPe
     bool retain = false;
     CHECK(dialog_active(s, &a, &retain) && retain);
     CHECK(dialog_message_names(s, &a, TEST_URI ":app"));
+    CHECK(dialog_time_recent(s, &a, "Time"));
+    CHECK(dialog_time_recent(s, &a, "ReceiveTime"));
     /* the request read back, by RegistrationAuthorityAdmin only */
     UA_NodeId gr = UA_NODEID_STRING(1, "Approvals.GetCertificateRequest");
     CHECK(gds_method_executable(s, &approver, &gr));
