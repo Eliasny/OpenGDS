@@ -10,6 +10,7 @@
  * SPDX-License-Identifier: MPL-2.0 */
 #include <openssl/evp.h>
 #include <openssl/rand.h>
+#include <openssl/x509v3.h>
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -1033,6 +1034,52 @@ static void test_gdsctl(const paths *p) {
     (void)unlink(err);
 }
 
+/* gdsctl stops with exit code 2 and says which path is not there. */
+static void not_there(char *const argv[], const char *errTo, const char *missing) {
+    CHECK_EQ_INT(run_to(argv, errTo), 2);
+    if(!CHECK(says(errTo, missing, ": No such file or directory")))
+        fprintf(stderr, "  not named: %s\n", missing);
+    (void)unlink(errTo);
+}
+
+/* What gdsctl is given and does not find is named: also the directory a new
+ * file should go to, and a --ca-dir with a slash at its end. */
+static void test_not_there(const paths *p, const char *archive) {
+    path err, pf, none, noneOut, noneDb, out, db, ca, slash, f;
+    join(err, p->dest, "/stderr");
+    put_file(join(pf, p->dest, "/pass"), passBytes, sizeof(passBytes) - 1);
+    join(none, p->dest, "/none");
+    join(noneOut, none, "/n.ogdsbak");
+    join(noneDb, none, "/n.db");
+    join(out, p->dest, "/n.ogdsbak");
+    join(db, p->dest, "/n.db");
+    join(ca, p->dest, "/n-ca");
+    join(slash, ca, "/");
+    char *toNone[] = {ARG(p->gdsctl), ARG("backup"), ARG("--store"), ARG(p->db),
+                      ARG("--ca-dir"), ARG(p->ca), ARG("--out"), ARG(noneOut),
+                      ARG("--passphrase-file"), ARG(pf), NULL};
+    not_there(toNone, err, join(f, noneOut, ".partial"));
+    char *noCa[] = {ARG(p->gdsctl), ARG("backup"), ARG("--store"), ARG(p->db), ARG("--ca-dir"),
+                    ARG(none), ARG("--out"), ARG(out), ARG("--passphrase-file"), ARG(pf),
+                    ARG("--kdf-cost"), ARG("10"), NULL};
+    not_there(noCa, err, none);
+    no_archive(out);
+    char *noArchive[] = {ARG(p->gdsctl), ARG("restore"), ARG("--archive"), ARG(none),
+                         ARG("--passphrase-file"), ARG(pf), ARG("--store"), ARG(db),
+                         ARG("--ca-dir"), ARG(ca), NULL};
+    not_there(noArchive, err, none);
+    char *storeToNone[] = {ARG(p->gdsctl), ARG("restore"), ARG("--archive"), ARG(archive),
+                           ARG("--passphrase-file"), ARG(pf), ARG("--store"), ARG(noneDb),
+                           ARG("--ca-dir"), ARG(ca), NULL};
+    not_there(storeToNone, err, join(f, noneDb, ".restoring-plain"));
+    char *caSlash[] = {ARG(p->gdsctl), ARG("restore"), ARG("--archive"), ARG(archive),
+                       ARG("--passphrase-file"), ARG(pf), ARG("--store"), ARG(db),
+                       ARG("--ca-dir"), ARG(slash), NULL};
+    not_there(caSlash, err, join(f, slash, ".restoring"));
+    nothing_left(db, ca);
+    (void)unlink(pf);
+}
+
 /* ---- the CA directory as the CA writes it ---- */
 
 /* The files of a CA directory once the signer has run with the
@@ -1062,10 +1109,9 @@ static void ca_ids_free(ca_ids *c) {
     gds_buf_free(&c->token);
 }
 
-/* Opens the CAs in dir, making what is missing as the signer does, and
- * reads who they are. */
-static bool ca_open(const char *dir, ca_ids *out) {
-    memset(out, 0, sizeof(*out));
+/* Opens the CAs in dir, making what is missing as the signer does; NULL
+ * when that fails. */
+static gds_ca *open_ca(const char *dir) {
     gds_ca_config cfg;
     gds_ca_config_init(&cfg);
     cfg.dir = dir;
@@ -1073,7 +1119,14 @@ static bool ca_open(const char *dir, ca_ids *out) {
     cfg.caKeyBits = 2048; /* fast test; the default is 3072 */
     cfg.keyPassphrase = &caPass;
     gds_ca *ca = NULL;
-    if(!CHECK(gds_ca_openssl_open(&cfg, &ca) == GDS_OK) || !ca)
+    return CHECK(gds_ca_openssl_open(&cfg, &ca) == GDS_OK) ? ca : NULL;
+}
+
+/* Opens the CAs in dir and reads who they are. */
+static bool ca_open(const char *dir, ca_ids *out) {
+    memset(out, 0, sizeof(*out));
+    gds_ca *ca = open_ca(dir);
+    if(!ca)
         return false;
     bool ok = true;
     for(unsigned i = 0; i < GDS_CA_ISSUERS; i++)
@@ -1171,10 +1224,65 @@ static void real_failures(const paths *p, const char *archive, const char *realD
     (void)unlink(other);
 }
 
-/* Every openat of this program and of the code under test comes here
- * (--wrap=openat in CMakeLists.txt). leaving: a file name that is removed
- * right before it is opened, once; NULL for none. */
-static const char *leaving;
+/* The calls below are those of this program and of the code under test
+ * (--wrap in CMakeLists.txt). SQLite's own are not, it is a shared library. */
+
+/* A file name that is removed right before openat opens it, once. */
+static const char *leaving; /* NULL for none */
+
+/* What a backup or a restore does while the test watches it. */
+typedef struct {
+    const char *clear; /* the path of a file that is not encrypted */
+    int made;          /* new files and directories */
+    int loose;         /* of these, made with a mode that lets others in */
+    int writes;
+    int named; /* writes while there was something at clear */
+} watch;
+
+static watch *watching; /* NULL for none */
+
+/* result: of a call that makes a file or a directory with this mode. */
+static int saw_new(int result, mode_t mode) {
+    if(watching && result >= 0) {
+        watching->made++;
+        watching->loose += (mode & 077) != 0;
+    }
+    return result;
+}
+
+int __real_mkdir(const char *name, mode_t mode);
+int __wrap_mkdir(const char *name, mode_t mode);
+int __wrap_mkdir(const char *name, mode_t mode) {
+    return saw_new(__real_mkdir(name, mode), mode);
+}
+
+int __real_mkdirat(int dir, const char *name, mode_t mode);
+int __wrap_mkdirat(int dir, const char *name, mode_t mode);
+int __wrap_mkdirat(int dir, const char *name, mode_t mode) {
+    return saw_new(__real_mkdirat(dir, name, mode), mode);
+}
+
+ssize_t __real_write(int fd, const void *data, size_t n);
+ssize_t __wrap_write(int fd, const void *data, size_t n);
+ssize_t __wrap_write(int fd, const void *data, size_t n) {
+    if(watching) {
+        watching->writes++;
+        watching->named += exists(watching->clear);
+    }
+    return __real_write(fd, data, n);
+}
+
+int __real_open(const char *name, int flags, ...);
+int __wrap_open(const char *name, int flags, ...);
+int __wrap_open(const char *name, int flags, ...) {
+    if(!(flags & O_CREAT))
+        return __real_open(name, flags);
+    va_list ap;
+    va_start(ap, flags);
+    mode_t mode = va_arg(ap, mode_t); // NOLINT(clang-analyzer-valist.Uninitialized): va_start above
+    va_end(ap);
+    return saw_new(__real_open(name, flags, mode), mode);
+}
 
 int __real_openat(int dir, const char *name, int flags, ...);
 int __wrap_openat(int dir, const char *name, int flags, ...);
@@ -1188,7 +1296,39 @@ int __wrap_openat(int dir, const char *name, int flags, ...) {
     }
     if(leaving && strcmp(name, leaving) == 0 && unlinkat(dir, name, 0) == 0)
         leaving = NULL;
-    return __real_openat(dir, name, flags, mode);
+    int fd = __real_openat(dir, name, flags, mode);
+    return flags & O_CREAT ? saw_new(fd, mode) : fd;
+}
+
+/* What is not encrypted is for this user only from the start: every file
+ * and directory is made that way, not narrowed later. The copy of the store
+ * and the decrypted archive have no name any more when the first byte of
+ * the archive, or the first decrypted one, is written. */
+static void private_files(const paths *p, const char *realDb, const char *realCa) {
+    path archive, copy, db, plain, ca;
+    join(archive, p->dest, "/p.ogdsbak");
+    join(copy, archive, ".store");
+    join(db, p->dest, "/p.db");
+    join(plain, db, ".restoring-plain");
+    join(ca, p->dest, "/p-ca");
+    watch out = {.clear = copy}, back = {.clear = plain};
+    gds_restore_summary sum;
+    watching = &out;
+    CHECK(gds_backup_create(realDb, realCa, archive, &pass, COST) == GDS_OK);
+    watching = &back;
+    CHECK(gds_backup_restore(archive, &pass, db, ca, NULL, 0, NULL, NULL, &sum) == GDS_OK);
+    watching = NULL;
+    CHECK(out.made >= 2); /* the copy of the store and the archive */
+    CHECK_EQ_INT(out.loose, 0);
+    CHECK(out.writes > 0);
+    CHECK_EQ_INT(out.named, 0);
+    /* the decrypted archive, the store, the CA files and their 4 directories */
+    CHECK(back.made >= (int)REAL_FILES + 6);
+    CHECK_EQ_INT(back.loose, 0);
+    CHECK(back.writes > 0);
+    CHECK_EQ_INT(back.named, 0);
+    clean(db, ca);
+    (void)unlink(archive);
 }
 
 /* opengdsd and the signer run on during a backup, and the CA writes
@@ -1209,6 +1349,42 @@ static void busy_ca(const paths *p, const char *realDb, const char *realCa) {
         (void)unlink(tmp);
         (void)unlink(archive);
     }
+}
+
+/* Revokes this serial at each CA in dir. Then the CRL of each has this many
+ * entries. */
+static void revoke_in(const char *dir, uint8_t serial, int entries) {
+    gds_ca *ca = open_ca(dir);
+    gds_buf sn = {&serial, 1};
+    for(unsigned i = 0; ca && i < GDS_CA_ISSUERS; i++) {
+        gds_buf der = {0};
+        CHECK(gds_ca_revoke_issuer(ca, (gds_ca_issuer)i, &sn) == GDS_OK);
+        CHECK(gds_ca_get_issuer_crl(ca, (gds_ca_issuer)i, &der) == GDS_OK);
+        const unsigned char *at = der.data;
+        X509_CRL *crl = d2i_X509_CRL(NULL, &at, (long)der.len);
+        CHECK_EQ_INT(crl ? sk_X509_REVOKED_num(X509_CRL_get_REVOKED(crl)) : -1, entries);
+        X509_CRL_free(crl);
+        gds_buf_free(&der);
+    }
+    gds_ca_close(ca);
+}
+
+/* The CRLs in an archive are as old as it is. The step in docs/opengdsd.md
+ * for what was revoked since then: the newest CRLs are copied over the
+ * restored ones. The CAs take them, and add the next revocation to them. */
+static void newest_crls(const paths *p, const char *archive, const char *realCa) {
+    static const char *const crls[] = {"/ca.crl", "/nistP256/ca.crl", "/nistP384/ca.crl"};
+    path db, ca, from, to;
+    join(db, p->dest, "/c.db");
+    join(ca, p->dest, "/c-ca");
+    revoke_in(realCa, 0x51, 1); /* after the backup */
+    gds_restore_summary sum;
+    if(CHECK(gds_backup_restore(archive, &pass, db, ca, NULL, 0, NULL, NULL, &sum) == GDS_OK)) {
+        for(size_t i = 0; i < GDS_ARRAY_SIZE(crls); i++)
+            copy_file(join(from, realCa, crls[i]), join(to, ca, crls[i]));
+        revoke_in(ca, 0x52, 2);
+    }
+    clean(db, ca);
 }
 
 /* The regression test: gdsctl backup failed on every directory the CA
@@ -1239,8 +1415,10 @@ static void test_real_ca(const paths *p) {
         }
         clean(db, ca);
         real_gdsctl(p, realDb, realCa);
+        private_files(p, realDb, realCa);
         real_failures(p, archive, realDb, realCa, st, &app);
         busy_ca(p, realDb, realCa);
+        newest_crls(p, archive, realCa);
     }
     gds_store_close(st);
     ca_ids_free(&orig);
@@ -1253,9 +1431,9 @@ int main(int argc, char **argv) {
         return 2;
     }
     paths p;
-    path archive, f;
+    path archive;
     p.gdsctl = argv[2];
-    join(p.dir, argv[1], "");
+    join(p.dir, argv[1], "/backup-test"); /* its own: it is removed below */
     join(p.db, p.dir, "/store.db");
     join(p.ca, p.dir, "/ca");
     join(p.journal, p.ca, "/" GDS_JOURNAL_FILE);
@@ -1264,10 +1442,7 @@ int main(int argc, char **argv) {
     join(archive, p.dest, "/first.ogdsbak");
     /* what an earlier run left */
     rm_trees(p.dest);
-    rm_tree(p.ca);
-    rm_tree(join(f, p.dir, "/real-ca"));
-    rm_tree(join(f, p.dir, "/odd-ca"));
-    rm_files(p.dir);
+    rm_trees(p.dir);
     CHECK(gds_mkdirs(p.dest, 0700) == GDS_OK);
 
     gds_store *st = NULL;
@@ -1287,6 +1462,7 @@ int main(int argc, char **argv) {
         test_hostile(&p, archive);
         test_blocking(&p, st, &app);
         test_gdsctl(&p);
+        test_not_there(&p, archive);
     }
     gds_store_close(st);
     (void)unlink(archive);

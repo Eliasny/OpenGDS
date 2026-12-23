@@ -77,6 +77,12 @@ static gds_status in_the_way(const char *path) {
     return GDS_EEXISTS;
 }
 
+/* r, with the path and the reason (errno) on stderr. */
+static gds_status failed(const char *path, gds_status r) {
+    fprintf(stderr, "gdsctl: %s: %s\n", path, strerror(errno));
+    return r;
+}
+
 /* A dangling link counts as something. */
 static gds_status nothing_at(const char *path) {
     struct stat sb;
@@ -106,7 +112,7 @@ static gds_status create_new(const char *path, int flags, int *fd) {
     *fd = open(path, flags | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, FILE_MODE);
     if(*fd >= 0)
         return GDS_OK;
-    return errno == EEXIST ? in_the_way(path) : GDS_EIO;
+    return errno == EEXIST ? in_the_way(path) : failed(path, GDS_EIO);
 }
 
 /* Is path (not a link) the open file fd? */
@@ -269,8 +275,9 @@ static gds_status seal_fd(sealer *s, uint8_t type, const char *name, int fd, boo
 /* An online copy of the store in one file (rollback journal, not WAL): the
  * new, empty file out, open as fd. SQLite opens it once more by name, so
  * the name must still be that file, and the copy must have arrived in it.
- * SQLITE_OPEN_NOFOLLOW refuses a link in any part of a path; the links the
- * user gave are resolved first. */
+ * SQLITE_OPEN_NOFOLLOW refuses a link in any part of a path. The links in
+ * out are resolved first, so an archive can go below a linked directory. A
+ * store there is refused, as the store code refuses it. */
 static gds_status snapshot(const char *storePath, const char *out, int fd) {
     sqlite3 *src = NULL, *dst = NULL;
     char *name = realpath(out, NULL);
@@ -302,6 +309,19 @@ static gds_status snapshot(const char *storePath, const char *out, int fd) {
         return GDS_OK;
     fprintf(stderr, "gdsctl: store snapshot: %s was replaced while it was written\n", out);
     return GDS_EIO;
+}
+
+/* The copy of the store in the new file path, open as *fd. SQLite needs the
+ * name while it writes. Then the name goes: the copy is not encrypted, and
+ * without a name it is gone when this process ends, however it ends. */
+static gds_status copy_store(const char *storePath, const char *path, int *fd) {
+    gds_status r = create_new(path, O_RDWR, fd);
+    if(r != GDS_OK)
+        return r;
+    r = snapshot(storePath, path, *fd);
+    if(unlink(path) != 0 && r == GDS_OK)
+        r = failed(path, GDS_EIO);
+    return r;
 }
 
 /* A file of the CA directory, open. Its name is its path below that
@@ -448,7 +468,7 @@ static gds_status list_ca(const char *caDir, ca_list *l) {
     memset(l, 0, sizeof(*l));
     DIR *d = dir_of(open(caDir, O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     if(!d)
-        return GDS_ENOTFOUND;
+        return failed(caDir, GDS_ENOTFOUND);
     gds_status r = list_top(d, caDir, l);
     (void)closedir(d);
     if(r == GDS_OK)
@@ -514,10 +534,10 @@ static gds_status write_archive(int out, const uint8_t *header, const uint8_t *k
     return r;
 }
 
-/* The store snapshot, then the archive, from the two new files. */
-static gds_status fill_archive(const char *storePath, const char *caDir, const char *snapPath,
-                               int snap, int out, const gds_buf *passphrase, unsigned log2N) {
-    gds_status r = snapshot(storePath, snapPath, snap);
+/* The archive into the new file out: a new header, the key for it from the
+ * passphrase, then the store copy snap and the CA directory. */
+static gds_status fill_archive(const char *caDir, int snap, int out, const gds_buf *passphrase,
+                               unsigned log2N) {
     uint8_t header[HEADER_LEN], key[KEY_LEN];
     memcpy(header, magic, MAGIC_LEN);
     header[MAGIC_LEN] = KDF_SCRYPT;
@@ -525,8 +545,7 @@ static gds_status fill_archive(const char *storePath, const char *caDir, const c
     header[MAGIC_LEN + 2] = SCRYPT_R;
     header[MAGIC_LEN + 3] = SCRYPT_P;
     uint8_t *salt = header + MAGIC_LEN + 4;
-    if(r == GDS_OK && RAND_bytes(salt, SALT_LEN + NONCE_LEN) != 1)
-        r = GDS_ECRYPTO;
+    gds_status r = RAND_bytes(salt, SALT_LEN + NONCE_LEN) == 1 ? GDS_OK : GDS_ECRYPTO;
     if(r == GDS_OK)
         r = derive(passphrase, salt, log2N, SCRYPT_R, SCRYPT_P, key);
     if(r == GDS_OK)
@@ -548,11 +567,11 @@ gds_status gds_backup_create(const char *storePath, const char *caDir, const cha
     if(r == GDS_OK)
         r = nothing_at(archive);
     if(r == GDS_OK)
-        r = create_new(snapPath, O_RDWR, &snap);
-    if(r == GDS_OK)
         r = create_new(partial, O_WRONLY, &out);
     if(r == GDS_OK)
-        r = fill_archive(storePath, caDir, snapPath, snap, out, passphrase, log2N);
+        r = copy_store(storePath, snapPath, &snap);
+    if(r == GDS_OK)
+        r = fill_archive(caDir, snap, out, passphrase, log2N);
     if(out >= 0 && close(out) != 0 && r == GDS_OK)
         r = GDS_EIO;
     if(r == GDS_OK && rename(partial, archive) != 0)
@@ -562,10 +581,8 @@ gds_status gds_backup_create(const char *storePath, const char *caDir, const cha
     /* only what was made here is removed */
     if(r != GDS_OK && out >= 0)
         (void)unlink(partial);
-    if(snap >= 0) {
+    if(snap >= 0)
         (void)close(snap);
-        (void)unlink(snapPath);
-    }
     return r;
 }
 
@@ -613,7 +630,7 @@ static gds_status open_archive(const char *archive, const gds_buf *pass, const c
     *out = -1;
     int in = open(archive, O_RDONLY | O_CLOEXEC);
     if(in < 0)
-        return GDS_ENOTFOUND;
+        return failed(archive, GDS_ENOTFOUND);
     uint8_t header[HEADER_LEN] = {0}, tag[TAG_LEN], key[KEY_LEN];
     uint64_t body = 0;
     gds_status r = read_header(in, header, tag, &body);
@@ -812,7 +829,7 @@ static gds_status staging_make(staging *s) {
     if(r != GDS_OK)
         return r;
     if(mkdir(s->ca, DIR_MODE) != 0)
-        return errno == EEXIST ? in_the_way(s->ca) : GDS_EIO;
+        return errno == EEXIST ? in_the_way(s->ca) : failed(s->ca, GDS_EIO);
     s->caFd = open(s->ca, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if(s->caFd < 0) {
         (void)rmdir(s->ca);

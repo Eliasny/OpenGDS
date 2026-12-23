@@ -307,6 +307,8 @@ It does not hold:
 - **`opengds.conf` and the users file.** Keep copies of them.
 - **`data_dir/own/`**, the GDS's own certificate and key. A restore does not need them: `opengdsd` gets a new certificate from the restored CA when it starts.
 
+The archive of a GDS that runs without a signer (neither `signer` nor `signer_socket` set, for development only), or once did, cannot be restored. The CA inside `opengdsd` keeps no issuance journal, so `gdsctl restore` finds the certificates from that time in no journal and stops with exit code 1.
+
 ### Restoring
 
 Stop `opengdsd` and the signer. `gdsctl restore` never replaces anything, so move the old state away first, all of it: SQLite would apply an old `opengds.db-wal` to the restored store, and `opengdsd` would go on using a certificate it finds in `own/`, even one from another CA. As root:
@@ -318,6 +320,10 @@ mv /var/lib/opengds/* /var/lib/opengds-signer/ca /root/opengds-old/
 
 gdsctl restore --archive /root/opengds.ogdsbak --passphrase-file /root/backup-passphrase \
     --store /var/lib/opengds/opengds.db --ca-dir /var/lib/opengds-signer/ca
+
+for d in . nistP256 nistP384; do                         # the newest CRLs, see below
+    cp /root/opengds-old/ca/$d/ca.crl /var/lib/opengds-signer/ca/$d/ca.crl
+done
 
 chown opengds:opengds /var/lib/opengds/opengds.db
 chmod 0640 /var/lib/opengds/opengds.db                   # the signer reads it through the group
@@ -332,6 +338,8 @@ install -d -m 0750 -o opengds -g opengds /var/lib/opengds
 install -d -m 0700 -o opengds-ca -g opengds-ca /var/lib/opengds-signer
 ```
 
+The CRLs in the archive are as old as the backup. With them, every certificate revoked since then is valid again. That is why the newest CRLs are copied over them before the start. If the old CA directory is lost, take the CRLs from an application that has updated its trust list since the last revocation. `openssl crl -inform DER -in FILE -noout -issuer -crlnumber` shows the CA of a CRL and its number; the highest number is the newest. The signer does not start with a CRL that its CA did not sign.
+
 Before it puts anything in place, `gdsctl restore` authenticates the archive and checks it as `gdsctl verify-audit` does. A certificate that is in no journal stops the restore; if other nodes signed for the same store, give their journals with `--journal FILE`. "signed, not committed" does not stop it: the signer had signed that certificate, but the store did not have it yet when the backup was made.
 
 | Exit code | `gdsctl backup` | `gdsctl restore` |
@@ -341,8 +349,8 @@ Before it puts anything in place, `gdsctl restore` authenticates the archive and
 | 2 | error, no archive | error, nothing restored |
 
 - Restore with the OpenGDS version that made the backup, and upgrade afterwards. A store with another schema version is refused with exit code 1.
-- A backup or restore that was cut off, by a power failure for example, can leave files: `opengds.ogdsbak.partial` and `opengds.ogdsbak.store` (an unencrypted copy of the store), or `opengds.db.restoring`, `ca.restoring` and a restored `opengds.db` without a CA directory. The next run stops with exit code 2 and names what is in the way. Delete it and run again.
-- What happened after the backup is not in it. Applications registered since then have to register again. Certificates issued since then stay valid, but the GDS does not know them. Certificates revoked since then have to be revoked again.
+- A backup or restore that was cut off, by a power failure for example, can leave files: `opengds.ogdsbak.partial` (and `opengds.ogdsbak.store`, not encrypted, if the store was being copied), or `opengds.db.restoring`, `ca.restoring` and a restored `opengds.db` without a CA directory. The next run stops with exit code 2 and names what is in the way. Delete it and run again.
+- What happened after the backup is not in it. Applications registered since then have to register again. Certificates issued since then stay valid, but the GDS does not know them and cannot revoke them. Certificates revoked since then stay revoked through the newest CRLs. The store does not know that, and GetCertificateStatus goes by the store: revoke the ones issued before the backup once more.
 
 ## Redundancy
 
