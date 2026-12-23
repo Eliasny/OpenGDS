@@ -14,6 +14,7 @@
 # Usage: run_push_vs_fake_gds.sh <build-dir> <work-dir>
 # SPDX-License-Identifier: MPL-2.0
 set -u
+. "$(dirname "$0")/../../listening.sh" # listening()
 HOOK=no
 [ "${1:-}" = --hook ] && { HOOK=yes; shift; }
 B=$(cd "${1:?build dir}" && pwd)
@@ -87,7 +88,7 @@ chmod 600 "$W/setup.pw"
 "$DEV" --port "$DEV_PORT" --pki "$W/pki-dev" --setup --admin setup:secret > "$W/device.log" 2>&1 &
 DPID=$!
 i=0
-until grep -q "listening at\|Creating listen socket" "$W/device.log" 2>/dev/null; do
+until listening "$W/device.log"; do
     i=$((i + 1))
     kill -0 "$DPID" 2>/dev/null || fail "push_test_server exited during start"
     [ $i -gt 300 ] && fail "push_test_server did not start in 30 s"
