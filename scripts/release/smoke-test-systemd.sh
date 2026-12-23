@@ -48,6 +48,11 @@ sudo -u opengds gdsadm certs status --store "$STORE" | grep -q "$URI" || fail "n
 sudo test -s /var/lib/opengds-signer/ca/ca.der || fail "no CA certificate in the signer's state"
 [ "$(sudo stat -c '%U %a' /var/lib/opengds-signer)" = "opengds-ca 700" ] || fail "signer state owner or mode"
 [ "$(stat -c '%U:%G %a' /run/opengds/signer.sock)" = "opengds-ca:opengds 660" ] || fail "signer socket owner or mode"
+# gdsctl, from the same package, on the same files: the store agrees with the
+# signer's journal, and the push target list can be read.
+sudo gdsctl verify-audit --store "$STORE" --journal /var/lib/opengds-signer/ca/issuance.journal ||
+    fail "gdsctl verify-audit"
+sudo -u opengds gdsctl push-targets list --store "$STORE" || fail "gdsctl push-targets list"
 
 # The sandbox as systemd applies it (the offline check runs in ctest).
 sudo systemd-analyze security --no-pager opengds.service | tail -1

@@ -4,7 +4,7 @@ OpenGDS ships as:
 
 | Artifact | For | Contents |
 |---|---|---|
-| `opengds_<ver>-1~deb13_<arch>.deb`, `…~ubuntu24.04…` | Debian 13, Ubuntu 24.04 | server: `opengdsd`, `opengds-signer`, `gdsadm`, systemd units |
+| `opengds_<ver>-1~deb13_<arch>.deb`, `…~ubuntu24.04…` | Debian 13, Ubuntu 24.04 | server: `opengdsd`, `opengds-signer`, `gdsadm`, `gdsctl`, systemd units |
 | `opengds-<ver>-1.el9.<arch>.rpm`, `…fc<N>…` | RHEL, Alma and Rocky 9; Fedora | the same |
 | `gdsaudit_…deb`, `gdsaudit-…rpm` | the same distributions | the OpenGDS Auditor command-line tool |
 | `gdsaudit-gui_…deb`, `gdsaudit-gui-…rpm` | distributions with GTK 4.12 or newer | the Auditor's desktop UI (`gdsaudit-gui`, desktop entry `org.opengds.Auditor`); needs `gdsaudit` of the same version |
@@ -24,6 +24,7 @@ OpenSSL 3.5 (decision G2) and open62541 v1.5.10 are linked statically, so the pa
 |---|---|
 | `/usr/bin/opengdsd` | the GDS server |
 | `/usr/bin/gdsadm` | administration on the GDS host (reads the store read-only) |
+| `/usr/bin/gdsctl` | the host tool, which works on the store and the CA directory directly, not over OPC UA: `push-targets` (docs/push.md), `backup`, `restore` and `verify-audit` |
 | `/usr/libexec/opengds/opengds-signer` | the CA key holder (decision G1) |
 | `/usr/lib/systemd/system/opengds.service` | `opengdsd`, user `opengds` |
 | `/usr/lib/systemd/system/opengds-signer.socket`, `opengds-signer@.service` | the signer, user `opengds-ca`, started per `opengdsd` connection |

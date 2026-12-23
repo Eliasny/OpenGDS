@@ -10,7 +10,7 @@
 include(GNUInstallDirs)
 
 # Components:
-#   opengds   opengdsd, opengds-signer, gdsadm, systemd units, sysusers entries
+#   opengds   opengdsd, opengds-signer, gdsadm, gdsctl, systemd units, sysusers entries
 #   gdsaudit  the OpenGDS Auditor command-line tool
 #   gdsaudit-gui  the Auditor's desktop UI (only where GTK 4.12+ is found)
 #   opengds-manager  the OpenGDS desktop program (GTK 4.12+)
@@ -20,7 +20,7 @@ set(OPENGDS_SYSUSERSDIR "lib/sysusers.d" CACHE STRING "sysusers.d directory (rel
 set(OPENGDS_DOCDIR "${CMAKE_INSTALL_DATADIR}/doc/opengds")
 
 if(TARGET opengdsd)
-    install(TARGETS opengdsd gdsadm RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}" COMPONENT opengds)
+    install(TARGETS opengdsd gdsadm gdsctl RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}" COMPONENT opengds)
     install(TARGETS opengds-signer RUNTIME DESTINATION "${OPENGDS_LIBEXECDIR}" COMPONENT opengds)
 
     # The unit and the example configuration name /usr/bin and
