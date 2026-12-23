@@ -146,8 +146,8 @@ typedef struct {
 
 /* Start the server (listening, not yet iterating). */
 GDS_MUST_CHECK gds_status fg_start(const fg_config *cfg);
-/* Serve pending network events; returns quickly. */
-void fg_iterate(void);
+/* Serve pending network events; with wait, up to 500 ms for the next one. */
+void fg_iterate(bool wait);
 /* UA_Server_newWithConfig with stdout muted (shared with the probe server) */
 UA_Server *fg_new_server_quietly(UA_ServerConfig *sc);
 void fg_stop(void);

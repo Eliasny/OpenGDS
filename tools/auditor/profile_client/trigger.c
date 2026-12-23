@@ -47,9 +47,18 @@ static double now_ms(void) {
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
 }
 
+/* Serve the fake GDS and, while there is one, the probe server. A wait for
+ * the GDS's next event (up to 500 ms) would hold up every message to the
+ * probe, and a connection takes about nine of them: the client under test
+ * would run into its own time limit. So with a probe neither server waits. */
 static void serve(void) {
-    fg_iterate();
+    bool probing = probe_running();
+    fg_iterate(!probing);
+    if(!probing)
+        return;
     probe_iterate();
+    struct timespec pause = {0, 1000000L}; /* 1 ms */
+    (void)nanosleep(&pause, NULL);
 }
 
 typedef struct {

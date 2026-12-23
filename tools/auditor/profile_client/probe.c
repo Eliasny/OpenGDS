@@ -28,6 +28,7 @@ static struct {
 } P;
 
 const char *probe_url(void) { return P.url; }
+bool probe_running(void) { return P.server != NULL; }
 bool probe_connected(void) { return P.connected; }
 const gds_buf *probe_client_cert(void) { return &P.clientCert; }
 
