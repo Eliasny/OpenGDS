@@ -81,12 +81,16 @@ admin clients ┼──► opengdsd  (user opengds, no key)  ───┘    (pu
 ### Threads and ownership across them
 
 - The open62541 server thread only decodes, dispatches and encodes. Method callbacks that do more than a lookup are async (`UA_Server_setAsyncCallMethodResult`) and run on the worker pool.
-- **Async results are completed on the server thread** (docs/spikes/02). A worker never calls `UA_Server_setAsyncCallMethodResult` and never sees the output pointer: it posts its result to a queue that a server-thread callback drains. The upstream tutorial pattern (completing from the worker) deadlocks with the cancel callback in v1.5.10. The cancel callback runs under the server lock and takes no lock of ours. No lock of ours is held across any call into open62541.
+- **Async results are completed on the server thread** (docs/spikes/02). A worker never calls `UA_Server_setAsyncCallMethodResult` and never sees the output pointer: it posts its result to a queue that a server-thread callback drains. The upstream tutorial pattern (completing from the worker) deadlocks with the cancel callback in v1.5.10. The cancel callback runs under the server lock and takes no lock of ours.
 - **Signing is not an async method call.** StartSigningRequest and StartNewKeyPairRequest validate and store the request (synchronous, about a millisecond), return the request id, and queue the signing or key generation as a background job to the signer. FinishRequest reads the store. A disconnect loses nothing and no call ties up a session while the signer works. Async method calls stay for calls that must answer with a slow result, such as push work on a managed server.
 - Bounds: `maxAsyncOperationQueueSize` 256 (a full worker queue refuses with `Bad_TooManyOperations`), `asyncOperationTimeout` 30 s (clients are told to wait longer), event `queueSizeLimits.max` 10000 so pending approval dialogs survive a ConditionRefresh (docs/spikes/01), and a configured cap on pending approvals.
 - Shutdown order: stop the server loop and join its thread, stop and join the workers, run the completion callback once on the deleting thread, then `UA_Server_delete`.
 - A job handed to the worker pool **owns** its input: the server thread deep-copies the method arguments into the job (`UA_copy`) and never touches them again. The worker frees them. No pointer into open62541's request buffers crosses a thread.
-- Shared state is one of: immutable after start, owned by one thread and reached by message, or protected by a single named mutex with a documented lock order (`docs/locking.md`). No lock is held across a call into a plugin, OpenSSL, the store or the network.
+- Shared state is one of: immutable after start, owned by one thread and reached by message, or protected by a named mutex (`gds_internal.h`). The nesting that occurs:
+  - `tlLock` (the stored application TrustList) is taken before `storeLock`; `kpLock` may be taken under `storeLock`, and `crlLock` and the CA backend's own locks under `tlLock`.
+  - `sessLock` may be taken under the AuthorizationService's table lock, the role rules' lock under `sessLock`, and `roleLock` under `dialogLock`. Every other mutex is a leaf.
+  - `storeLock` is held across store calls, never across a CA call. `tlLock` is held across both, `ptlLock` across writing a plugin trust list's file.
+  - Method callbacks take these under open62541's server lock, so a thread that holds one does not call into the server. The one exception runs on the server thread: the AuthorizationService writes a renewed ServiceCertificate under its table lock.
 - Reference-counted buffers (encoded trust lists) use C11 atomics and are immutable once published.
 - TSan runs the integration tests on every push, with `tsan.supp` holding the two lock-order reports inside open62541 v1.5.11 (`UA_Timer_add`, `UA_Timer_process`) that cannot deadlock because the event loop mutex gates them. The file names the open62541 version and is re-checked when the pin moves. Timeout, cancel, disconnect mid-call, full queue and shutdown with calls in flight each get a test under TSan and ASan.
 
@@ -317,7 +321,6 @@ New or changed files, in the plan's file-by-file style.
 | `src/gdsctl/backup.c` | `gdsctl backup` / `restore`: an online store snapshot and the CA directory with its sub-directories (key, certificate and CRL of each issuing CA, the AccessToken key, the issuance journal) in one AES-256-GCM archive keyed by scrypt of a backup passphrase. Restore authenticates the archive, then puts it in place only if `verify-audit` finds nothing but "signed, not committed" (other nodes' journals can be given) |
 | `packaging/systemd/opengds-signer@.service`, `opengds-signer.socket` | Signer unit (one instance per opengdsd connection, `Accept=yes`) and the socket between the two |
 | `docs/memory-safety.md` | Published memory-safety roadmap (F1) |
-| `docs/locking.md` | Lock order and thread ownership |
 | `tests/unit/test_alloc_fail.c` | Allocation failure injection |
 | `tests/fuzz/fuzz_methods.c`, `fuzz_signer_msg.c`, `fuzz_cert_chain.c`, `fuzz_daemon_config.c`, `fuzz_users.c`, `fuzz_auditor_responses.c` | New fuzz targets |
 | `.github/workflows/ci.yml` | Matrix: GCC/Clang × release/ASan+UBSan/TSan, analysis jobs, checksec |

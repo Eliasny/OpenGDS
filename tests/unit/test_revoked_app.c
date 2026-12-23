@@ -260,6 +260,7 @@ static UA_Client *connect_as(fixture *f, const pair *app, const char *appUri, co
         UA_ClientConfig_clear(&cfg);
         return NULL;
     }
+    cfg.timeout = 30000; /* a stalled disk can outlast the default 5 s */
     cfg.securityMode = UA_MESSAGESECURITYMODE_SIGNANDENCRYPT;
     UA_String_clear(&cfg.securityPolicyUri);
     cfg.securityPolicyUri = UA_STRING_ALLOC(B256);
@@ -501,6 +502,16 @@ static bool each_answers(fixture *f, UA_Client *c, const UA_NodeId *app, UA_Stat
     return CHECK_EQ_INT(plugin_call(f, c, ID_OPERATE, NULL), want) && ok; /* the rule's Role */
 }
 
+/* The UserExecutable Attribute of the method with the rule's Role. */
+static bool operate_executable(fixture *f, UA_Client *c, bool want) {
+    UA_Boolean is = !want;
+    return CHECK(c != NULL) &&
+           CHECK_EQ_INT(UA_Client_readUserExecutableAttribute(
+                            c, UA_NODEID_NUMERIC(f->plugin, ID_OPERATE), &is),
+                        UA_STATUSCODE_GOOD) &&
+           CHECK(is == want);
+}
+
 static bool own_rights(fixture *f, UA_Client *c, const UA_NodeId *app, const char *uri) {
     char told[300];
     (void)snprintf(told, sizeof(told), "%s+self", uri);
@@ -538,7 +549,9 @@ static void test_revoked(fixture *f, const char *uri) {
         UA_Client *c1 = connect_as(f, &one, uri, NULL), *c2 = connect_as(f, &two, uri, NULL);
         CHECK(own_rights(f, c1, &app, uri));
         CHECK(own_rights(f, c2, &app, uri));
+        CHECK(operate_executable(f, c1, true));
         CHECK_EQ_INT(revoke_cert(f, &app, &one), UA_STATUSCODE_GOOD);
+        CHECK(operate_executable(f, c1, false));
         CHECK(no_rights(f, c1, &app)); /* the session that was open */
         UA_Client *again = connect_as(f, &one, uri, NULL), *c3 = connect_as(f, &two, uri, NULL);
         CHECK(no_rights(f, again, &app));
