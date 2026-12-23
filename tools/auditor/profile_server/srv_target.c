@@ -937,6 +937,8 @@ gds_status st_make_leaf(const testca_t *issuer, EVP_PKEY *key, const char *cn, c
 }
 
 void st_discard(UA_Client *c) {
+    if(!c)
+        return;
     UA_NodeId m;
     if(uac_find_child(c, ns0(UA_NS0ID_SERVERCONFIGURATION), "CancelChanges", &m) ==
        UA_STATUSCODE_GOOD) {

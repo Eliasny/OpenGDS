@@ -8,6 +8,10 @@
 #   closed   the target ends the session
 #   hanging  the target answers no more (about 100 s: each test waits for its
 #            own timeout)
+# The last run writes to the target (--allow-changes):
+#   few      the target allows two Sessions, and the one that ApplyChanges cut
+#            off still counts: SRV-TXN-11 gets no second one. It is Not tested,
+#            and the target gets its snapshot back
 # Usage: run_own_connection.sh <bindir> <workdir> <expected-dir> <port>
 # SPDX-License-Identifier: MPL-2.0
 set -u
@@ -106,6 +110,14 @@ audit hanging 0 --expect "$E/own_connection_lost.csv"
 stop
 # still on the first session: each test made its own call and got no answer
 not_tested hanging SRV-REJ-04 "DefaultApplicationGroup GetRejectedList -> BadTimeout (no answer"
+
+echo "=== few: the target allows two sessions"
+start few --trust "$W/auditor-admin.der" --admin-cert "$W/auditor-admin.der" --max-sessions 2
+audit few 3 --allow-changes --only SRV-TL-02,SRV-UPD-01,SRV-TXN-03,SRV-TXN-11
+stop
+not_tested few SRV-TXN-11 "setup: t-good2 .* -> BadTooManySessions"
+grep -q "^# restore: snapshot pushed back and applied" "$W/few.tap" ||
+    failed few "the snapshot was not restored"
 
 [ $RC -eq 0 ] && echo "own connection refused or lost: Not tested, no verdict about the target"
 exit $RC

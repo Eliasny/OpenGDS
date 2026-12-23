@@ -7,7 +7,7 @@ brought under the rules in `docs/architecture.md`.
 | Path | Contents |
 | --- | --- |
 | `core/` | X.509 helpers, test CA (`TEST` subjects, 30-day validity), OPC UA client helpers with checked results; `plan.c`: plan files (libc only, CTests `auditor_plan_files` and `auditor_run_plan`) |
-| `selftest/` | Known-good targets: `push_test_server` (its PushManagement methods and `--break` mutants in `push_mgmt.c`; `--lose-admin` ends the Auditor's admin session during a run), `pull_test_client`, and `run_demo.sh` (CTest `selftest_demo_flow`) |
+| `selftest/` | Known-good targets: `push_test_server` (its PushManagement methods and `--break` mutants in `push_mgmt.c`; `--lose-admin` ends the Auditor's admin session during a run, `--max-sessions` limits the Sessions), `pull_test_client`, and `run_demo.sh` (CTest `selftest_demo_flow`) |
 | `profile_server/` | `gdsaudit server`: the server profile of [docs/auditor/server-profile.md](../../docs/auditor/server-profile.md), with `run_vs_push.sh` (CTest `srv_profile_vs_push_test_server`: pinned verdicts against the good target, every mutant caught) and `run_own_connection.sh` (CTest `srv_profile_own_connection`: the Auditor's own admin session refused or lost gives Not tested, never Fail). `push_driver`: the demo's CertificateManager script |
 | `profile_client/` | `mock_gds`: plays a minimal GDS for pull clients, loopback only by default (seed of the client profile) |
 | `profile_gds/` | OpenGDS T0 spec test programs (week 1) |

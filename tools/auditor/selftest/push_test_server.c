@@ -26,7 +26,7 @@
  *       [--admin user:password]... [--user user:password]...
  *       [--admin-cert gds.der]... [--no-anonymous] [--accept-keys] [--setup]
  *       [--reverse-connect opc.tcp://host:port]...
- *       [--lose-admin kill|hang|close]
+ *       [--lose-admin kill|hang|close] [--max-sessions N]
  *       [--break <mutant>] [--list-mutants]
  * --setup: start in the application setup state until the SecurityAdmin
  * Role has an identity (push_setup.h).
@@ -38,6 +38,8 @@
  * is killed or stopped (a stopped one ends only with SIGKILL), or it closes
  * them. No fault of the target: the Auditor must report Not tested
  * (profile_server/run_own_connection.sh).
+ * --max-sessions: refuse another Session with Bad_TooManySessions, as a
+ * small device does.
  */
 #include <open62541/plugin/accesscontrol_default.h>
 #include <open62541/plugin/create_certificate.h>
@@ -497,7 +499,7 @@ static int usage(const char *argv0) {
             "          [--admin user:password]... [--user user:password]...\n"
             "          [--admin-cert gds.der]... [--no-anonymous] [--accept-keys] [--setup]\n"
             "          [--reverse-connect URL]... [--lose-admin kill|hang|close]\n"
-            "          [--break MUTANT] [--list-mutants]\n",
+            "          [--max-sessions N] [--break MUTANT] [--list-mutants]\n",
             argv0);
     return 2;
 }
@@ -506,6 +508,7 @@ static int usage(const char *argv0) {
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 int main(int argc, char **argv) {
     long port = 4841;
+    long maxSessions = 0; /* 0: the library's default */
     const char *pki = "./pki-push";
     const char *trust[MAX_SEED], *crls[MAX_SEED], *reverse[MAX_SEED];
     size_t trustN = 0, crlN = 0, reverseN = 0;
@@ -535,6 +538,9 @@ int main(int argc, char **argv) {
         i++;
         if(!strcmp(a, "--port")) {
             if(!gds_parse_long(v, 1, 65535, &port))
+                return usage(argv[0]);
+        } else if(!strcmp(a, "--max-sessions")) {
+            if(!gds_parse_long(v, 1, 1000, &maxSessions))
                 return usage(argv[0]);
         } else if(!strcmp(a, "--break")) {
             if(!pm_mutant_known(v)) {
@@ -680,6 +686,9 @@ int main(int argc, char **argv) {
     UA_LocalizedText_clear(&config->applicationDescription.applicationName);
     config->applicationDescription.applicationName =
         UA_LOCALIZEDTEXT_ALLOC("en", "OpenGDS Push Test Server");
+
+    if(maxSessions)
+        config->maxSessions = (UA_UInt16)maxSessions;
 
     /* Policy None only for discovery (GetEndpoints), never for sessions */
     config->securityPolicyNoneDiscoveryOnly = !pm_breaking("allow-none");

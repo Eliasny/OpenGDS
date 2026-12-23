@@ -117,7 +117,8 @@ GDS_MUST_CHECK UA_StatusCode st_admin_fresh(const srv_target *t, bool withPinned
 void st_close(srv_target *t);
 /* Undo what a probing session got accepted by mistake (CancelChanges, if the
  * target has it), then close the session, which discards its transaction
- * (12 §7.10.2), and free the client. */
+ * (12 §7.10.2), and free the client. NULL (the session did not open) is
+ * allowed, as for st_client_free. */
 void st_discard(UA_Client *c);
 void st_client_free(UA_Client *c);
 void st_clear(srv_target *t);
