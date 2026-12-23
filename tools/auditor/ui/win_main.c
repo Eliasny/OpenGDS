@@ -882,7 +882,7 @@ static void save_to(Aud *a, const char *path) {
         g_free(a->planFile);
         a->planFile = keep;
         update_title(a);
-        char *m = g_strdup_printf("Saved. The same run headless: gdsaudit run %s", path);
+        char *m = g_strdup_printf("Saved. The same run headless: gdsaudit run %s", keep);
         aud_log(a, NULL, "Plan saved", m);
         g_free(m);
     } else {
