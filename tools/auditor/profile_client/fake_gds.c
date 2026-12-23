@@ -1155,14 +1155,14 @@ gds_status fg_start(const fg_config *cfg) {
     return s;
 }
 
-void fg_iterate(void) {
+void fg_iterate(bool wait) {
     if(G.server && G.closePending) {
         G.closePending = false;
         (void)UA_Server_closeSession(G.server, &G.toClose);
         UA_NodeId_clear(&G.toClose);
     }
     if(G.server)
-        (void)UA_Server_run_iterate(G.server, true);
+        (void)UA_Server_run_iterate(G.server, wait);
 }
 
 void fg_stop(void) {

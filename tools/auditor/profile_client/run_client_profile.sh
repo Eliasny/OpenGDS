@@ -27,6 +27,11 @@ if [ "$WHAT" = good ]; then
     RC=$?
     echo "# gdsaudit exit code $RC"
     [ $RC -ne 0 ] && tail -40 "$W/good/trigger.log"
+    # the probe server answers at once: the client never waits out its 5 s
+    if grep -q 'probe connection -> BadTimeout' "$W/good/trigger.log"; then
+        echo "not ok: $(grep -c 'probe connection -> BadTimeout' "$W/good/trigger.log") connections to the probe server timed out"
+        RC=1
+    fi
     exit $RC
 fi
 
