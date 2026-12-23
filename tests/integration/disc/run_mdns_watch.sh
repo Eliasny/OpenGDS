@@ -125,7 +125,14 @@ WATCH="--url $URL --password-file $W/admin.pw --trust $W/ca/ca.der --crl $W/ca/c
     > "$W/watch.json" 2> "$W/watch-json.log" &
 WP=$!
 BG="$WP"
-sleep 2 # the subscription is up before the request arrives
+# the request must arrive after gdsadm watch subscribed: it is not a refresh then
+i=0
+until grep -q "Created the MonitoredItem" "$W/gds.log"; do
+    i=$((i + 1))
+    kill -0 "$WP" 2>/dev/null || fail "gdsadm watch ended before it subscribed"
+    [ $i -gt 300 ] && fail "gdsadm watch did not subscribe in 30 s"
+    sleep 0.1
+done
 "$PULL" --gds "$URL" --pki "$W/pki" --trust "$W/ca/ca.der" --crl "$W/ca/ca.crl" \
     --user registrar --password-file "$W/admin.pw" --app-uri "urn:opengds:mdns-watch:device" \
     --poll-seconds 60 > "$W/pull.log" 2>&1 &
