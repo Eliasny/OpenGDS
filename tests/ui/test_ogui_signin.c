@@ -9,6 +9,10 @@
  *      open, and the dialog's sign-in fails: the window says Not connected
  *   3. the dialog's sign-in starts before the program's own is answered,
  *      and fails: the late answer changes nothing
+ *   4. the page Applications says that the reading failed only after it
+ *      failed, and no longer once a new reading starts (the failure is set
+ *      by hand)
+ * In 1 the page must never have said so.
  * Usage: test_ogui_signin URL CA_DER CRL_DER PASSWORD_FILE SERVER_PID
  * SPDX-License-Identifier: MPL-2.0 */
 #include <gtk/gtk.h>
@@ -19,6 +23,7 @@
 
 #include "check.h"
 #include "ogm.h"
+#include "ogm_internal.h"
 #include "ogui_pki.h"
 #include "ogui_session.h"
 #include "ogui_shell.h"
@@ -30,6 +35,8 @@
 #define TITLE "Connect to the test server"
 #define WIDGETS_MAX 100000u
 #define WAIT_SECONDS 30
+#define FAILED "The applications could not be read."
+#define READING "Reading the applications…"
 
 static struct {
     const char *url, *ca, *crl;
@@ -113,6 +120,30 @@ static guint dialogs(void) {
 static gboolean tool_is(const char *label) {
     GtkWidget *tool = first_widget(GTK_WIDGET(ogui_shell_window(T.shell)), has_class, "ogui-tool");
     return tool && first_widget(tool, has_label, label);
+}
+
+/* How often a label of the window has been given the FAILED text. */
+static guint saidFailed;
+
+static void on_label(GtkLabel *l, GParamSpec *ps, gpointer data) {
+    (void)ps, (void)data;
+    if(strcmp(gtk_label_get_text(l), FAILED) == 0)
+        saidFailed++;
+}
+
+static guint watched;
+
+static gboolean watch(GtkWidget *w, const char *unused) {
+    (void)unused;
+    if(GTK_IS_LABEL(w)) {
+        g_signal_connect(w, "notify::label", G_CALLBACK(on_label), NULL);
+        watched++;
+    }
+    return FALSE; /* every widget */
+}
+
+static gboolean window_says(const char *text) {
+    return first_widget(GTK_WIDGET(ogui_shell_window(T.shell)), has_label, text) != NULL;
 }
 
 /* ---- waiting ---- */
@@ -310,6 +341,23 @@ static void test_overtaken(void) {
     g_clear_weak_pointer(&d.win);
 }
 
+/* ---- 4. the page Applications after a failed reading ---- */
+
+static void test_failed_reading(void) {
+    printf("=== 4. a reading that failed, then a new one\n");
+    sign_out();
+    direct_sign_in();
+    CHECK(wait_for(idle));
+    g_clear_pointer(&T.m->apps, g_ptr_array_unref);
+    T.m->appsStatus = UA_STATUSCODE_BADTIMEOUT;
+    ogm_changed(T.m);
+    CHECK(window_says(FAILED));
+    ogm_reload_apps(T.m);
+    CHECK(window_says(READING) && !window_says(FAILED));
+    CHECK(wait_for(idle));
+    CHECK(!window_says(READING));
+}
+
 /* ---- the program ---- */
 
 static void nothing(GSimpleAction *a, GVariant *v, gpointer data) {
@@ -337,10 +385,14 @@ static void on_activate(GtkApplication *app, gpointer data) {
     T.shell = ogui_shell_new(app, PRODUCT);
     T.m = ogm_manager_new(app, T.shell, T.session);
     gtk_window_present(ogui_shell_window(T.shell));
+    (void)first_widget(GTK_WIDGET(ogui_shell_window(T.shell)), watch, NULL);
+    CHECK(watched > 0);
 
     test_cancel_and_retry();
+    CHECK_EQ_INT(saidFailed, 0);
     test_failed_over_session();
     test_overtaken();
+    test_failed_reading();
 
     gtk_window_destroy(ogui_shell_window(T.shell));
     g_object_unref(T.session);

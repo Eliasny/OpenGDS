@@ -180,8 +180,10 @@ static void fill(OgmPage *p) {
     if(keep)
         ogui_table_select(ap->table, keep);
     g_free(keep);
+    /* without a list, only a reading that failed says so */
+    gboolean failed = !m->appsLoading && m->appsStatus != UA_STATUSCODE_GOOD;
     const char *note = !m->connected                  ? "Not connected."
-                       : !m->apps && m->appsLoading   ? "Reading the applications…"
+                       : !m->apps && !failed          ? "Reading the applications…"
                        : !m->apps                     ? "The applications could not be read."
                        : shown == 0 && m->apps->len   ? "No application matches."
                        : shown == 0                   ? "No application is registered yet."

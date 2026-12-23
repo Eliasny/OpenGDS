@@ -436,6 +436,10 @@ void ogm_reload_apps(OgmManager *m) {
     if(!m->connected || m->appsLoading)
         return;
     m->appsLoading = TRUE;
+    if(m->appsStatus != UA_STATUSCODE_GOOD) {
+        m->appsStatus = UA_STATUSCODE_GOOD;
+        ogm_changed(m); /* the page said that the last reading failed */
+    }
     ogm_apps_job *j = g_new0(ogm_apps_job, 1);
     j->ns = m->ns;
     ogm_run(m, ogm_job_load_apps, j, ogm_apps_job_free, on_apps, NULL);
@@ -614,6 +618,7 @@ void ogm_manager_connected(OgmManager *m) {
     m->generation++;
     session_changed(m);
     m->ns = 0;
+    m->appsStatus = UA_STATUSCODE_GOOD;
     g_hash_table_remove_all(m->pending);
     if(m->events)
         ogui_event_list_clear(m->events);
@@ -630,6 +635,7 @@ void ogm_manager_disconnected(OgmManager *m) {
         g_ptr_array_unref(m->apps);
     m->apps = NULL;
     m->appsLoading = FALSE;
+    m->appsStatus = UA_STATUSCODE_GOOD;
     g_hash_table_remove_all(m->pending);
     ogui_signin_status(m->session, m->stEndpoint, m->stSecurity, m->stUser);
     if(!m->embedded) {
