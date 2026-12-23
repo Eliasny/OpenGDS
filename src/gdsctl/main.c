@@ -11,11 +11,13 @@
  * stdout), 2 usage or a store or journal that cannot be read. backup: 0
  * written, 2 error. restore: 0 restored, 1 findings (nothing restored), 2
  * error. The passphrase file holds the backup passphrase (one line); it is
- * not the CA key passphrase, which stays inside the archive's CA key.
+ * not the CA key passphrase, which is in no archive: the CA keys in it stay
+ * encrypted under that one (docs/opengdsd.md, "Backup and restore").
  * SPDX-License-Identifier: MPL-2.0 */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "backup.h"
 #include "common/safeint.h"
@@ -195,6 +197,7 @@ int main(int argc, char **argv) {
     options o;
     if(!parse(argc, argv, &o))
         return usage();
+    (void)umask(077); /* an archive and restored files are for this user only */
     if(o.cmd == CMD_BACKUP)
         return backup(&o);
     if(o.cmd == CMD_RESTORE)

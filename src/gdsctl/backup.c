@@ -38,6 +38,8 @@
 #define T_CA 2
 #define STORE_NAME "store.db"
 #define LINE_TAIL 4096
+#define FILE_MODE 0600
+#define DIR_MODE 0700
 
 /* ---- small file helpers ---- */
 
@@ -69,9 +71,80 @@ static bool read_all(int fd, void *p, size_t n) {
     return true;
 }
 
-static bool exists(const char *path) {
+/* GDS_EEXISTS, with the path that is in the way on stderr. */
+static gds_status in_the_way(const char *path) {
+    fprintf(stderr, "gdsctl: %s already exists\n", path);
+    return GDS_EEXISTS;
+}
+
+/* r, with the path and the reason (errno) on stderr. */
+static gds_status failed(const char *path, gds_status r) {
+    fprintf(stderr, "gdsctl: %s: %s\n", path, strerror(errno));
+    return r;
+}
+
+/* A dangling link counts as something. */
+static gds_status nothing_at(const char *path) {
     struct stat sb;
-    return lstat(path, &sb) == 0;
+    return lstat(path, &sb) == 0 ? in_the_way(path) : GDS_OK;
+}
+
+/* What SQLite keeps beside a database, and leaves there after a crash. At
+ * the next open it takes such a file for the database's own, so one that an
+ * earlier store left would change the store restored in its place. */
+static const char *const sideFiles[] = {"-wal", "-shm", "-journal"};
+
+/* Nothing where a store is to go, and nothing beside that place. */
+static gds_status no_store_at(const char *path) {
+    gds_status r = nothing_at(path);
+    for(size_t i = 0; r == GDS_OK && i < GDS_ARRAY_SIZE(sideFiles); i++) {
+        char p[GDS_MAX_PATH];
+        r = gds_path(p, sizeof(p), "%s%s", path, sideFiles[i]);
+        if(r == GDS_OK)
+            r = nothing_at(p);
+    }
+    return r;
+}
+
+/* A new file, for this user only from the start (0600): never over an
+ * existing name, never through a link. */
+static gds_status create_new(const char *path, int flags, int *fd) {
+    *fd = open(path, flags | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, FILE_MODE);
+    if(*fd >= 0)
+        return GDS_OK;
+    return errno == EEXIST ? in_the_way(path) : failed(path, GDS_EIO);
+}
+
+/* Is path (not a link) the open file fd? */
+static bool is_file(const char *path, int fd) {
+    struct stat a, b;
+    return lstat(path, &a) == 0 && fstat(fd, &b) == 0 && a.st_dev == b.st_dev &&
+           a.st_ino == b.st_ino;
+}
+
+/* The directory stream of the open directory fd, which it takes (also when
+ * it fails). */
+static DIR *dir_of(int fd) {
+    DIR *d = fd >= 0 ? fdopendir(fd) : NULL;
+    if(!d && fd >= 0)
+        (void)close(fd);
+    return d;
+}
+
+/* The next entry of d other than "." and ".."; NULL at the end, with *r
+ * (when given) set if the directory could not be read. */
+static const char *next_name(DIR *d, gds_status *r) {
+    for(;;) {
+        errno = 0;
+        const struct dirent *e = readdir(d);
+        if(!e) {
+            if(errno != 0 && r)
+                *r = GDS_EIO;
+            return NULL;
+        }
+        if(strcmp(e->d_name, ".") != 0 && strcmp(e->d_name, "..") != 0)
+            return e->d_name;
+    }
 }
 
 /* fsync the directory that holds path */
@@ -185,11 +258,8 @@ static gds_status seal_stream(sealer *s, int fd, uint64_t size) {
     return r;
 }
 
-static gds_status seal_file(sealer *s, uint8_t type, const char *name, const char *path,
-                            bool wholeLines) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if(fd < 0)
-        return GDS_EIO;
+/* One entry from the open file fd, which must be a regular file. */
+static gds_status seal_fd(sealer *s, uint8_t type, const char *name, int fd, bool wholeLines) {
     struct stat sb;
     gds_status r = fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode) ? GDS_OK : GDS_EINVAL;
     uint64_t size = r == GDS_OK ? (uint64_t)sb.st_size : 0;
@@ -199,18 +269,23 @@ static gds_status seal_file(sealer *s, uint8_t type, const char *name, const cha
         r = seal_entry_head(s, type, name, size);
     if(r == GDS_OK)
         r = seal_stream(s, fd, size);
-    (void)close(fd);
     return r;
 }
 
-/* An online copy of the store in one file (rollback journal, not WAL). */
-static gds_status snapshot(const char *storePath, const char *out) {
+/* An online copy of the store in one file (rollback journal, not WAL): the
+ * new, empty file out, open as fd. SQLite opens it once more by name, so
+ * the name must still be that file, and the copy must have arrived in it.
+ * SQLITE_OPEN_NOFOLLOW refuses a link in any part of a path. The links in
+ * out are resolved first, so an archive can go below a linked directory. A
+ * store there is refused, as the store code refuses it. */
+static gds_status snapshot(const char *storePath, const char *out, int fd) {
     sqlite3 *src = NULL, *dst = NULL;
-    int rc = sqlite3_open_v2(storePath, &src, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW, NULL);
+    char *name = realpath(out, NULL);
+    int rc = name && is_file(name, fd) ? SQLITE_OK : SQLITE_CANTOPEN;
     if(rc == SQLITE_OK)
-        rc = sqlite3_open_v2(out, &dst, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
+        rc = sqlite3_open_v2(storePath, &src, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW, NULL);
     if(rc == SQLITE_OK)
-        (void)chmod(out, 0600);
+        rc = sqlite3_open_v2(name, &dst, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, NULL);
     sqlite3_backup *b = rc == SQLITE_OK ? sqlite3_backup_init(dst, "main", src, "main") : NULL;
     if(b) {
         rc = sqlite3_backup_step(b, -1);
@@ -226,69 +301,198 @@ static gds_status snapshot(const char *storePath, const char *out) {
                 dst ? sqlite3_errmsg(dst) : sqlite3_errstr(rc));
     sqlite3_close(dst);
     sqlite3_close(src);
-    return rc == SQLITE_OK ? GDS_OK : GDS_EIO;
+    free(name);
+    if(rc != SQLITE_OK)
+        return GDS_EIO;
+    struct stat sb;
+    if(fstat(fd, &sb) == 0 && sb.st_size > 0)
+        return GDS_OK;
+    fprintf(stderr, "gdsctl: store snapshot: %s was replaced while it was written\n", out);
+    return GDS_EIO;
 }
 
-static int name_cmp(const void *a, const void *b) {
-    return strcmp(*(char *const *)a, *(char *const *)b);
-}
-
-typedef struct {
-    char *names[GDS_BACKUP_MAX_FILES];
-    size_t n;
-} name_list;
-
-static void names_free(name_list *l) {
-    for(size_t i = 0; i < l->n; i++)
-        free(l->names[i]);
-    l->n = 0;
-}
-
-/* The CA directory's entries, sorted; only regular files are allowed. */
-static gds_status list_ca(const char *caDir, name_list *l) {
-    memset(l, 0, sizeof(*l));
-    DIR *d = opendir(caDir);
-    if(!d)
-        return GDS_ENOTFOUND;
-    gds_status r = GDS_OK;
-    struct dirent *e;
-    while(r == GDS_OK && (e = readdir(d)) != NULL) {
-        if(strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
-            continue;
-        char path[GDS_MAX_PATH];
-        struct stat sb;
-        r = gds_path(path, sizeof(path), "%s/%s", caDir, e->d_name);
-        if(r == GDS_OK && (lstat(path, &sb) != 0 || !S_ISREG(sb.st_mode))) {
-            fprintf(stderr, "gdsctl: %s is not a regular file\n", path);
-            r = GDS_EINVAL;
-        }
-        if(r == GDS_OK && (l->n == GDS_BACKUP_MAX_FILES || strlen(e->d_name) > MAX_NAME))
-            r = GDS_ETOOBIG;
-        if(r == GDS_OK && !(l->names[l->n++] = strdup(e->d_name)))
-            r = GDS_ENOMEM;
-    }
-    (void)closedir(d);
-    if(r == GDS_OK)
-        qsort((void *)l->names, l->n, sizeof(l->names[0]), name_cmp);
-    else
-        names_free(l);
+/* The copy of the store in the new file path, open as *fd. SQLite needs the
+ * name while it writes. Then the name goes: the copy is not encrypted, and
+ * without a name it is gone when this process ends, however it ends. */
+static gds_status copy_store(const char *storePath, const char *path, int *fd) {
+    gds_status r = create_new(path, O_RDWR, fd);
+    if(r != GDS_OK)
+        return r;
+    r = snapshot(storePath, path, *fd);
+    if(unlink(path) != 0 && r == GDS_OK)
+        r = failed(path, GDS_EIO);
     return r;
 }
 
-static gds_status seal_body(sealer *s, const char *snap, const char *caDir) {
-    gds_status r = seal_file(s, T_STORE, STORE_NAME, snap, false);
-    name_list l;
+/* A file of the CA directory, open. Its name is its path below that
+ * directory: "file" or "dir/file". */
+typedef struct {
+    char *name;
+    int fd;
+} ca_file;
+
+typedef struct {
+    ca_file f[GDS_BACKUP_MAX_FILES];
+    size_t n;
+} ca_list;
+
+static void list_free(ca_list *l) {
+    for(size_t i = 0; i < l->n; i++) {
+        free(l->f[i].name);
+        (void)close(l->f[i].fd);
+    }
+    l->n = 0;
+}
+
+static int file_cmp(const void *a, const void *b) {
+    return strcmp(((const ca_file *)a)->name, ((const ca_file *)b)->name);
+}
+
+/* A name from the CA directory for a message: control characters become
+ * '?', so a file name cannot drive the terminal. */
+static const char *shown(const char *name, char out[MAX_NAME + 1]) {
+    size_t i = 0;
+    for(; i < MAX_NAME && name[i] != '\0'; i++)
+        out[i] = (unsigned char)name[i] < 0x20 || name[i] == 0x7f ? '?' : name[i];
+    out[i] = '\0';
+    return out;
+}
+
+/* "gdsctl: <caDir>/[<sub>/]<name> <what>" on stderr. */
+static void complain(const char *caDir, const char *sub, const char *name, const char *what) {
+    char s[MAX_NAME + 1], n[MAX_NAME + 1];
+    fprintf(stderr, "gdsctl: %s/%s%s%s %s\n", caDir, sub ? shown(sub, s) : "", sub ? "/" : "",
+            shown(name, n), what);
+}
+
+/* Opens one entry of the directory dir. No link is followed, a FIFO is not
+ * waited for, and the type is read from the descriptor, so what is checked
+ * is what is copied. GDS_EINVAL: neither a regular file nor a directory.
+ * GDS_ENOTFOUND: gone since it was listed (the CA renames a finished
+ * <file>.tmp over <file>). GDS_EIO: it cannot be opened. */
+static gds_status open_entry(int dir, const char *name, int *fd, bool *isDir) {
+    *fd = openat(dir, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if(*fd < 0 && errno == ENOENT)
+        return GDS_ENOTFOUND;
+    if(*fd < 0) /* ELOOP: a link; ENXIO: a socket */
+        return errno == ELOOP || errno == ENXIO ? GDS_EINVAL : GDS_EIO;
+    struct stat sb;
+    if(fstat(*fd, &sb) == 0 && (S_ISREG(sb.st_mode) || S_ISDIR(sb.st_mode))) {
+        *isDir = S_ISDIR(sb.st_mode);
+        return GDS_OK;
+    }
+    (void)close(*fd);
+    *fd = -1;
+    return GDS_EINVAL;
+}
+
+/* Adds the open file fd, which it takes, under its name below the CA
+ * directory. */
+static gds_status list_add(ca_list *l, const char *caDir, const char *sub, const char *name,
+                           int fd) {
+    char full[MAX_NAME + 1];
+    gds_status r = sub ? gds_path(full, sizeof(full), "%s/%s", sub, name)
+                       : gds_path(full, sizeof(full), "%s", name);
+    if(r != GDS_OK) {
+        complain(caDir, sub, name, "has a path of more than 255 bytes below the CA directory");
+    } else if(l->n == GDS_BACKUP_MAX_FILES) {
+        fprintf(stderr, "gdsctl: %s holds more than %d files\n", caDir, GDS_BACKUP_MAX_FILES);
+        r = GDS_ETOOBIG;
+    }
+    char *copy = r == GDS_OK ? strdup(full) : NULL;
+    if(r == GDS_OK && !copy)
+        r = GDS_ENOMEM;
+    if(r != GDS_OK) {
+        (void)close(fd);
+        return r;
+    }
+    l->f[l->n].name = copy;
+    l->f[l->n].fd = fd;
+    l->n++;
+    return GDS_OK;
+}
+
+/* The files of the sub-directory sub. The CA writes one level of
+ * sub-directories and no deeper, so only regular files are allowed here. */
+static gds_status list_sub(DIR *d, const char *caDir, const char *sub, ca_list *l) {
+    gds_status r = GDS_OK;
+    const char *name;
+    while(r == GDS_OK && (name = next_name(d, &r)) != NULL) {
+        int fd = -1;
+        bool isDir = false;
+        r = open_entry(dirfd(d), name, &fd, &isDir);
+        if(r == GDS_ENOTFOUND) {
+            r = GDS_OK;
+            continue;
+        }
+        if(r == GDS_OK && isDir) {
+            (void)close(fd);
+            r = GDS_EINVAL;
+        }
+        if(r != GDS_OK)
+            complain(caDir, sub, name,
+                     r == GDS_EINVAL ? "is not a regular file" : "cannot be opened");
+        else
+            r = list_add(l, caDir, sub, name, fd);
+    }
+    return r;
+}
+
+/* The files of the CA directory itself and of each of its sub-directories. */
+static gds_status list_top(DIR *d, const char *caDir, ca_list *l) {
+    gds_status r = GDS_OK;
+    const char *name;
+    while(r == GDS_OK && (name = next_name(d, &r)) != NULL) {
+        int fd = -1;
+        bool isDir = false;
+        r = open_entry(dirfd(d), name, &fd, &isDir);
+        if(r == GDS_ENOTFOUND) {
+            r = GDS_OK;
+        } else if(r != GDS_OK) {
+            complain(caDir, NULL, name, r == GDS_EINVAL ? "is not a regular file or a directory"
+                                                        : "cannot be opened");
+        } else if(!isDir) {
+            r = list_add(l, caDir, NULL, name, fd);
+        } else {
+            DIR *sub = dir_of(fd);
+            r = sub ? list_sub(sub, caDir, name, l) : GDS_EIO;
+            if(sub)
+                (void)closedir(sub);
+        }
+    }
+    return r;
+}
+
+/* Every file of the CA directory, two levels, open and sorted by name. */
+static gds_status list_ca(const char *caDir, ca_list *l) {
+    memset(l, 0, sizeof(*l));
+    DIR *d = dir_of(open(caDir, O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if(!d)
+        return failed(caDir, GDS_ENOTFOUND);
+    gds_status r = list_top(d, caDir, l);
+    (void)closedir(d);
+    if(r == GDS_OK)
+        qsort(l->f, l->n, sizeof(l->f[0]), file_cmp);
+    else
+        list_free(l);
+    return r;
+}
+
+static gds_status seal_body(sealer *s, int snap, const char *caDir) {
+    gds_status r = seal_fd(s, T_STORE, STORE_NAME, snap, false);
+    ca_list l;
     if(r == GDS_OK)
         r = list_ca(caDir, &l);
     if(r != GDS_OK)
         return r;
     for(size_t i = 0; i < l.n && r == GDS_OK; i++) {
-        char path[GDS_MAX_PATH];
-        r = gds_path(path, sizeof(path), "%s/%s", caDir, l.names[i]);
-        if(r == GDS_OK)
-            r = seal_file(s, T_CA, l.names[i], path, strcmp(l.names[i], GDS_JOURNAL_FILE) == 0);
+        const char *name = l.f[i].name;
+        if(i > 0 && strcmp(name, l.f[i - 1].name) == 0)
+            continue; /* listed twice: replaced while the directory was read */
+        /* the journal is the one the signer keeps in the CA directory itself */
+        r = seal_fd(s, T_CA, name, l.f[i].fd, strcmp(name, GDS_JOURNAL_FILE) == 0);
     }
-    names_free(&l);
+    list_free(&l);
     uint8_t end = T_END;
     return r == GDS_OK && !seal(s, &end, 1) ? GDS_EIO : r;
 }
@@ -308,17 +512,15 @@ static gds_status cipher_init(EVP_CIPHER_CTX *ctx, bool enc, const uint8_t *key,
     return GDS_OK;
 }
 
-/* Header, entries and tag into the new file `partial`. */
-static gds_status write_archive(const char *partial, const uint8_t *header, const uint8_t *key,
-                                const char *snap, const char *caDir) {
+/* Header, entries and tag into the new file out. */
+static gds_status write_archive(int out, const uint8_t *header, const uint8_t *key, int snap,
+                                const char *caDir) {
     sealer s;
-    s.fd = -1;
+    s.fd = out;
     s.ctx = EVP_CIPHER_CTX_new();
     gds_status r = s.ctx ? cipher_init(s.ctx, true, key, header) : GDS_ENOMEM;
-    if(r == GDS_OK) {
-        s.fd = open(partial, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-        r = s.fd >= 0 && write_all(s.fd, header, HEADER_LEN) ? GDS_OK : GDS_EIO;
-    }
+    if(r == GDS_OK && !write_all(out, header, HEADER_LEN))
+        r = GDS_EIO;
     if(r == GDS_OK)
         r = seal_body(&s, snap, caDir);
     uint8_t tag[TAG_LEN];
@@ -326,11 +528,29 @@ static gds_status write_archive(const char *partial, const uint8_t *header, cons
     if(r == GDS_OK && (EVP_EncryptFinal_ex(s.ctx, s.out, &outLen) != 1 || outLen != 0 ||
                        EVP_CIPHER_CTX_ctrl(s.ctx, EVP_CTRL_GCM_GET_TAG, TAG_LEN, tag) != 1))
         r = GDS_ECRYPTO;
-    if(r == GDS_OK && (!write_all(s.fd, tag, TAG_LEN) || fsync(s.fd) != 0))
-        r = GDS_EIO;
-    if(s.fd >= 0 && close(s.fd) != 0 && r == GDS_OK)
+    if(r == GDS_OK && (!write_all(out, tag, TAG_LEN) || fsync(out) != 0))
         r = GDS_EIO;
     EVP_CIPHER_CTX_free(s.ctx);
+    return r;
+}
+
+/* The archive into the new file out: a new header, the key for it from the
+ * passphrase, then the store copy snap and the CA directory. */
+static gds_status fill_archive(const char *caDir, int snap, int out, const gds_buf *passphrase,
+                               unsigned log2N) {
+    uint8_t header[HEADER_LEN], key[KEY_LEN];
+    memcpy(header, magic, MAGIC_LEN);
+    header[MAGIC_LEN] = KDF_SCRYPT;
+    header[MAGIC_LEN + 1] = (uint8_t)log2N;
+    header[MAGIC_LEN + 2] = SCRYPT_R;
+    header[MAGIC_LEN + 3] = SCRYPT_P;
+    uint8_t *salt = header + MAGIC_LEN + 4;
+    gds_status r = RAND_bytes(salt, SALT_LEN + NONCE_LEN) == 1 ? GDS_OK : GDS_ECRYPTO;
+    if(r == GDS_OK)
+        r = derive(passphrase, salt, log2N, SCRYPT_R, SCRYPT_P, key);
+    if(r == GDS_OK)
+        r = write_archive(out, header, key, snap, caDir);
+    OPENSSL_cleanse(key, sizeof(key));
     return r;
 }
 
@@ -339,39 +559,30 @@ gds_status gds_backup_create(const char *storePath, const char *caDir, const cha
     if(!storePath || !caDir || !archive || log2N < GDS_BACKUP_MIN_LOG2N ||
        log2N > GDS_BACKUP_MAX_LOG2N)
         return GDS_EINVAL;
-    if(exists(archive))
-        return GDS_EEXISTS;
-    char partial[GDS_MAX_PATH], snap[GDS_MAX_PATH];
+    char partial[GDS_MAX_PATH], snapPath[GDS_MAX_PATH];
+    int snap = -1, out = -1;
     gds_status r = gds_path(partial, sizeof(partial), "%s.partial", archive);
     if(r == GDS_OK)
-        r = gds_path(snap, sizeof(snap), "%s.store", archive);
-    if(r != GDS_OK)
-        return r;
-    if(exists(partial) || exists(snap))
-        return GDS_EEXISTS;
-    r = snapshot(storePath, snap);
-
-    uint8_t header[HEADER_LEN], key[KEY_LEN];
-    memcpy(header, magic, MAGIC_LEN);
-    header[MAGIC_LEN] = KDF_SCRYPT;
-    header[MAGIC_LEN + 1] = (uint8_t)log2N;
-    header[MAGIC_LEN + 2] = SCRYPT_R;
-    header[MAGIC_LEN + 3] = SCRYPT_P;
-    uint8_t *salt = header + MAGIC_LEN + 4;
-    if(r == GDS_OK && RAND_bytes(salt, SALT_LEN + NONCE_LEN) != 1)
-        r = GDS_ECRYPTO;
+        r = gds_path(snapPath, sizeof(snapPath), "%s.store", archive);
     if(r == GDS_OK)
-        r = derive(passphrase, salt, log2N, SCRYPT_R, SCRYPT_P, key);
+        r = nothing_at(archive);
     if(r == GDS_OK)
-        r = write_archive(partial, header, key, snap, caDir);
-    OPENSSL_cleanse(key, sizeof(key));
+        r = create_new(partial, O_WRONLY, &out);
+    if(r == GDS_OK)
+        r = copy_store(storePath, snapPath, &snap);
+    if(r == GDS_OK)
+        r = fill_archive(caDir, snap, out, passphrase, log2N);
+    if(out >= 0 && close(out) != 0 && r == GDS_OK)
+        r = GDS_EIO;
     if(r == GDS_OK && rename(partial, archive) != 0)
         r = GDS_EIO;
     if(r == GDS_OK)
         sync_parent(archive);
-    else
+    /* only what was made here is removed */
+    if(r != GDS_OK && out >= 0)
         (void)unlink(partial);
-    (void)unlink(snap);
+    if(snap >= 0)
+        (void)close(snap);
     return r;
 }
 
@@ -410,11 +621,16 @@ static gds_status decrypt_body(EVP_CIPHER_CTX *ctx, int in, int out, uint64_t bo
     return r;
 }
 
-/* Decrypts the archive into the file plain (0600) and checks the tag. */
-static gds_status open_archive(const char *archive, const gds_buf *pass, const char *plain) {
+/* Decrypts the archive and checks the tag. The clear text goes into a new
+ * file that loses its name (plain) at once: *out is the only way to it. So
+ * nothing can be put in its place before it is read back, and it is gone
+ * when this process ends, however it ends. */
+static gds_status open_archive(const char *archive, const gds_buf *pass, const char *plain,
+                               int *out) {
+    *out = -1;
     int in = open(archive, O_RDONLY | O_CLOEXEC);
     if(in < 0)
-        return GDS_ENOTFOUND;
+        return failed(archive, GDS_ENOTFOUND);
     uint8_t header[HEADER_LEN] = {0}, tag[TAG_LEN], key[KEY_LEN];
     uint64_t body = 0;
     gds_status r = read_header(in, header, tag, &body);
@@ -425,45 +641,53 @@ static gds_status open_archive(const char *archive, const gds_buf *pass, const c
     if(r == GDS_OK)
         r = ctx ? cipher_init(ctx, false, key, header) : GDS_ENOMEM;
     OPENSSL_cleanse(key, sizeof(key));
-    int out = -1;
-    if(r == GDS_OK) {
-        out = open(plain, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-        r = out >= 0 ? GDS_OK : GDS_EIO;
-    }
     if(r == GDS_OK)
-        r = decrypt_body(ctx, in, out, body, tag);
-    EVP_CIPHER_CTX_free(ctx);
-    if(out >= 0 && close(out) != 0 && r == GDS_OK)
+        r = create_new(plain, O_RDWR, out);
+    if(r == GDS_OK && unlink(plain) != 0)
         r = GDS_EIO;
+    if(r == GDS_OK)
+        r = decrypt_body(ctx, in, *out, body, tag);
+    EVP_CIPHER_CTX_free(ctx);
     (void)close(in);
+    if(r != GDS_OK && *out >= 0) {
+        (void)close(*out);
+        *out = -1;
+    }
     return r;
 }
 
-static bool name_ok(const char *n, size_t len) {
-    if(len == 0 || len > MAX_NAME || (len <= 2 && n[0] == '.' && (len == 1 || n[1] == '.')))
-        return false;
-    for(size_t i = 0; i < len; i++)
-        if(n[i] == '/' || n[i] == '\0')
-            return false;
-    return true;
+/* One part of an entry name: not empty, not "." and not "..". */
+static bool part_ok(const char *p, size_t len) {
+    return len > 0 && !(p[0] == '.' && (len == 1 || (len == 2 && p[1] == '.')));
 }
 
-static gds_status copy_out(FILE *f, uint64_t size, const char *path) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if(fd < 0)
-        return GDS_EIO;
+/* An entry name is "file" or "dir/file": one '/' at most. That leaves no
+ * absolute path, no way up and nothing deeper than the CA writes. */
+static bool name_ok(const char *n, size_t len) {
+    if(len == 0 || len > MAX_NAME || memchr(n, '\0', len))
+        return false;
+    const char *slash = memchr(n, '/', len);
+    if(!slash)
+        return part_ok(n, len);
+    size_t dirLen = (size_t)(slash - n), fileLen = len - dirLen - 1;
+    return part_ok(n, dirLen) && part_ok(slash + 1, fileLen) && !memchr(slash + 1, '/', fileLen);
+}
+
+/* size bytes of f into the open file fd, synced. */
+static gds_status copy_out(FILE *f, uint64_t size, int fd) {
     uint8_t *buf = malloc(CHUNK);
     gds_status r = buf ? GDS_OK : GDS_ENOMEM;
     for(uint64_t left = size; r == GDS_OK && left > 0;) {
         size_t k = left < CHUNK ? (size_t)left : CHUNK;
-        if(fread(buf, 1, k, f) != k || !write_all(fd, buf, k))
-            r = GDS_EINVAL;
+        if(fread(buf, 1, k, f) != k)
+            r = GDS_EINVAL; /* the entry is longer than the archive */
+        else if(!write_all(fd, buf, k))
+            r = GDS_EIO;
         left -= k;
     }
     free(buf);
     if(r == GDS_OK && fsync(fd) != 0)
         r = GDS_EIO;
-    (void)close(fd);
     return r;
 }
 
@@ -486,55 +710,199 @@ static gds_status read_entry_head(FILE *f, uint8_t *type, char name[MAX_NAME + 1
     return GDS_OK;
 }
 
-/* Splits the plaintext into the staged store file and CA directory. */
-static gds_status unpack(const char *plain, const char *stStore, const char *stCa, bool *journal,
-                         int64_t *entries) {
-    FILE *f = fopen(plain, "rb");
-    if(!f)
+/* The sub-directory name of the staging directory ca, made (0700) when the
+ * archive names it first. GDS_EINVAL: the archive has a file of that name. */
+static gds_status sub_dir(int ca, const char *name, int *fd) {
+    *fd = -1;
+    if(mkdirat(ca, name, DIR_MODE) != 0 && errno != EEXIST)
         return GDS_EIO;
-    gds_status r = mkdir(stCa, 0700) == 0 ? GDS_OK : GDS_EIO;
+    *fd = openat(ca, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if(*fd < 0)
+        return errno == ENOTDIR ? GDS_EINVAL : GDS_EIO;
+    if(fchmod(*fd, DIR_MODE) == 0)
+        return GDS_OK;
+    (void)close(*fd);
+    *fd = -1;
+    return GDS_EIO;
+}
+
+/* One CA entry into the staging directory ca, as a new file (0600). A name
+ * that is there already is GDS_EINVAL: the archive has it twice, or as a
+ * file and as a directory. */
+static gds_status unpack_ca(FILE *f, uint64_t size, int ca, const char *name) {
+    const char *slash = strchr(name, '/');
+    const char *file = slash ? slash + 1 : name;
+    int dir = ca, fd = -1;
+    gds_status r = GDS_OK;
+    if(slash) {
+        char sub[MAX_NAME + 1];
+        size_t len = (size_t)(slash - name);
+        memcpy(sub, name, len);
+        sub[len] = '\0';
+        r = sub_dir(ca, sub, &dir);
+    }
+    if(r == GDS_OK) {
+        fd = openat(dir, file, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, FILE_MODE);
+        if(fd < 0)
+            r = errno == EEXIST ? GDS_EINVAL : GDS_EIO;
+    }
+    if(r == GDS_OK && fchmod(fd, FILE_MODE) != 0)
+        r = GDS_EIO;
+    if(r == GDS_OK)
+        r = copy_out(f, size, fd);
+    if(fd >= 0)
+        (void)close(fd);
+    if(slash && dir >= 0) {
+        if(r == GDS_OK && fsync(dir) != 0)
+            r = GDS_EIO;
+        (void)close(dir);
+    }
+    return r;
+}
+
+/* Splits the entries in f into the staged store file and the staging
+ * directory ca. */
+static gds_status unpack(FILE *f, int store, int ca, bool *journal, int64_t *entries) {
     bool haveStore = false;
+    size_t caFiles = 0;
     uint8_t type = T_STORE;
+    gds_status r = GDS_OK;
     while(r == GDS_OK) {
-        char name[MAX_NAME + 1], path[GDS_MAX_PATH];
+        char name[MAX_NAME + 1];
         uint64_t size = 0;
         r = read_entry_head(f, &type, name, &size);
         if(r != GDS_OK || type == T_END)
             break;
         if(type == T_STORE && !haveStore && strcmp(name, STORE_NAME) == 0) {
             haveStore = true;
-            r = gds_path(path, sizeof(path), "%s", stStore);
-        } else if(type == T_CA) {
-            *journal = *journal || strcmp(name, GDS_JOURNAL_FILE) == 0;
-            r = gds_path(path, sizeof(path), "%s/%s", stCa, name);
-        } else {
+            r = copy_out(f, size, store);
+        } else if(type != T_CA) {
             r = GDS_EINVAL;
+        } else if(caFiles == GDS_BACKUP_MAX_FILES) {
+            r = GDS_ETOOBIG;
+        } else {
+            caFiles++;
+            *journal = *journal || strcmp(name, GDS_JOURNAL_FILE) == 0;
+            r = unpack_ca(f, size, ca, name);
         }
-        if(r == GDS_OK)
-            r = exists(path) ? GDS_EINVAL : copy_out(f, size, path);
         if(r == GDS_OK)
             (*entries)++;
     }
     uint8_t extra;
     if(r == GDS_OK && (!haveStore || fread(&extra, 1, 1, f) != 0))
         r = GDS_EINVAL;
-    (void)fclose(f);
+    if(r == GDS_OK && fsync(ca) != 0)
+        r = GDS_EIO;
     return r;
 }
 
-static void remove_tree(const char *dir) {
-    DIR *d = opendir(dir);
-    if(d) {
-        struct dirent *e;
-        while((e = readdir(d)) != NULL) {
-            char path[GDS_MAX_PATH];
-            if(strcmp(e->d_name, ".") != 0 && strcmp(e->d_name, "..") != 0 &&
-               gds_path(path, sizeof(path), "%s/%s", dir, e->d_name) == GDS_OK)
-                (void)unlink(path);
-        }
-        (void)closedir(d);
+/* What a restore makes next to its targets until everything has checked. */
+typedef struct {
+    char plain[GDS_MAX_PATH]; /* <store>.restoring-plain, for a moment */
+    char store[GDS_MAX_PATH]; /* <store>.restoring */
+    char ca[GDS_MAX_PATH];    /* <ca-dir>.restoring */
+    int storeFd, caFd;        /* -1: not made by this restore */
+} staging;
+
+/* The names, with nothing there yet: what an interrupted restore left is
+ * found before the work starts. */
+static gds_status staging_init(staging *s, const char *storePath, const char *caDir) {
+    s->storeFd = -1;
+    s->caFd = -1;
+    gds_status r = gds_path(s->plain, sizeof(s->plain), "%s.restoring-plain", storePath);
+    if(r == GDS_OK)
+        r = gds_path(s->store, sizeof(s->store), "%s.restoring", storePath);
+    if(r == GDS_OK)
+        r = gds_path(s->ca, sizeof(s->ca), "%s.restoring", caDir);
+    if(r == GDS_OK)
+        r = nothing_at(s->plain);
+    if(r == GDS_OK)
+        r = no_store_at(s->store);
+    return r == GDS_OK ? nothing_at(s->ca) : r;
+}
+
+/* The staged store file and the staging directory, both new. */
+static gds_status staging_make(staging *s) {
+    gds_status r = create_new(s->store, O_WRONLY, &s->storeFd);
+    if(r == GDS_OK && fchmod(s->storeFd, FILE_MODE) != 0)
+        r = GDS_EIO;
+    if(r != GDS_OK)
+        return r;
+    if(mkdir(s->ca, DIR_MODE) != 0)
+        return errno == EEXIST ? in_the_way(s->ca) : failed(s->ca, GDS_EIO);
+    s->caFd = open(s->ca, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if(s->caFd < 0) {
+        (void)rmdir(s->ca);
+        return GDS_EIO;
     }
-    (void)rmdir(dir);
+    return fchmod(s->caFd, DIR_MODE) == 0 ? GDS_OK : GDS_EIO;
+}
+
+/* Unlinks the files of the open directory fd, which it takes. */
+static void remove_files(int fd) {
+    DIR *d = dir_of(fd);
+    const char *name;
+    while(d && (name = next_name(d, NULL)) != NULL)
+        (void)unlinkat(dirfd(d), name, 0);
+    if(d)
+        (void)closedir(d);
+}
+
+/* Removes the staging directory path, open as ca: its files, and of each
+ * sub-directory the files and then the sub-directory. unpack makes no more
+ * than these two levels. No link is followed. */
+static void remove_tree(const char *path, int ca) {
+    DIR *d = dir_of(openat(ca, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    const char *name;
+    while(d && (name = next_name(d, NULL)) != NULL) {
+        if(unlinkat(ca, name, 0) == 0)
+            continue;
+        int sub = openat(ca, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if(sub >= 0)
+            remove_files(sub);
+        (void)unlinkat(ca, name, AT_REMOVEDIR);
+    }
+    if(d)
+        (void)closedir(d);
+    (void)rmdir(path);
+}
+
+/* The end of a restore: what it made and did not put in place is removed.
+ * Side files go in any case; SQLite makes them to read a store in WAL mode. */
+static void staging_end(const staging *s, bool inPlace) {
+    for(size_t i = 0; s->storeFd >= 0 && i < GDS_ARRAY_SIZE(sideFiles); i++) {
+        char p[GDS_MAX_PATH];
+        if(gds_path(p, sizeof(p), "%s%s", s->store, sideFiles[i]) == GDS_OK)
+            (void)unlink(p);
+    }
+    if(s->storeFd >= 0) {
+        if(!inPlace)
+            (void)unlink(s->store);
+        (void)close(s->storeFd);
+    }
+    if(s->caFd >= 0) {
+        if(!inPlace)
+            remove_tree(s->ca, s->caFd);
+        (void)close(s->caFd);
+    }
+}
+
+/* Decrypts the archive and unpacks it into the staging files. */
+static gds_status stage(staging *s, const char *archive, const gds_buf *pass, bool *journal,
+                        int64_t *entries) {
+    int plain = -1;
+    gds_status r = open_archive(archive, pass, s->plain, &plain);
+    if(r == GDS_OK)
+        r = staging_make(s);
+    FILE *f = r == GDS_OK && lseek(plain, 0, SEEK_SET) == 0 ? fdopen(plain, "rb") : NULL;
+    if(!f) {
+        if(plain >= 0)
+            (void)close(plain);
+        return r == GDS_OK ? GDS_EIO : r;
+    }
+    r = unpack(f, s->storeFd, s->caFd, journal, entries);
+    (void)fclose(f);
+    return r;
 }
 
 typedef struct {
@@ -578,6 +946,28 @@ static gds_status check(const char *stStore, const char *stCa, bool journal,
     return r;
 }
 
+/* A restore replaces nothing: both places must be free. */
+static gds_status no_targets_at(const char *storePath, const char *caDir) {
+    gds_status r = no_store_at(storePath);
+    return r == GDS_OK ? nothing_at(caDir) : r;
+}
+
+/* Both renames, or neither. */
+static gds_status put_in_place(const staging *s, const char *storePath, const char *caDir) {
+    gds_status r = no_targets_at(storePath, caDir); /* the check took its time */
+    if(r != GDS_OK)
+        return r;
+    if(rename(s->store, storePath) != 0)
+        return GDS_EIO;
+    if(rename(s->ca, caDir) != 0) {
+        (void)rename(storePath, s->store); /* all or nothing */
+        return GDS_EIO;
+    }
+    sync_parent(storePath);
+    sync_parent(caDir);
+    return GDS_OK;
+}
+
 gds_status gds_backup_restore(const char *archive, const gds_buf *passphrase,
                               const char *storePath, const char *caDir,
                               const char *const *journals, size_t nJournals,
@@ -585,39 +975,20 @@ gds_status gds_backup_restore(const char *archive, const gds_buf *passphrase,
     memset(sum, 0, sizeof(*sum));
     if(!archive || !storePath || !caDir || (nJournals && !journals))
         return GDS_EINVAL;
-    if(exists(storePath) || exists(caDir))
-        return GDS_EEXISTS;
-    char plain[GDS_MAX_PATH], stStore[GDS_MAX_PATH], stCa[GDS_MAX_PATH];
-    gds_status r = gds_path(plain, sizeof(plain), "%s.restoring-plain", storePath);
+    staging s;
+    gds_status r = no_targets_at(storePath, caDir);
     if(r == GDS_OK)
-        r = gds_path(stStore, sizeof(stStore), "%s.restoring", storePath);
-    if(r == GDS_OK)
-        r = gds_path(stCa, sizeof(stCa), "%s.restoring", caDir);
+        r = staging_init(&s, storePath, caDir);
     if(r != GDS_OK)
         return r;
-    if(exists(plain) || exists(stStore) || exists(stCa))
-        return GDS_EEXISTS;
-    r = open_archive(archive, passphrase, plain);
     bool journal = false;
+    r = stage(&s, archive, passphrase, &journal, &sum->entries);
     if(r == GDS_OK)
-        r = unpack(plain, stStore, stCa, &journal, &sum->entries);
-    (void)unlink(plain);
-    if(r == GDS_OK)
-        r = check(stStore, stCa, journal, journals, nJournals, report, ctx, sum);
+        r = check(s.store, s.ca, journal, journals, nJournals, report, ctx, sum);
     if(r == GDS_OK && sum->blocking > 0)
         r = GDS_ESTATE;
-    if(r == GDS_OK && rename(stStore, storePath) != 0)
-        r = GDS_EIO;
-    if(r == GDS_OK && rename(stCa, caDir) != 0) {
-        (void)rename(storePath, stStore); /* all or nothing */
-        r = GDS_EIO;
-    }
-    if(r == GDS_OK) {
-        sync_parent(storePath);
-        sync_parent(caDir);
-        return GDS_OK;
-    }
-    (void)unlink(stStore);
-    remove_tree(stCa);
+    if(r == GDS_OK)
+        r = put_in_place(&s, storePath, caDir);
+    staging_end(&s, r == GDS_OK);
     return r;
 }
