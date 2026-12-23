@@ -284,13 +284,19 @@ bool gds_ptl_may_call(struct gds_server *s, const void *sessionContext,
 size_t gds_access_sessions_with(unsigned roles, bool anonymous, bool authenticated,
                                 UA_NodeId *out, size_t max);
 
-/* getUserExecutable: may this session call this method? Namespace 0:
- * the open methods, the ServerConfiguration methods of the user certificate
- * list for SecurityAdmin, and DialogConditionType Respond/Respond2
- * (approvals) for RegistrationAuthorityAdmin.
- * The GDS namespace: yes, its methods check rights themselves. Methods
- * that an embedder bound (gds_plugin.h): their Roles and security mode.
- * Any other method: no. */
+/* A session and a method: two questions, two answers.
+ *
+ * gds_method_executable is the session's part of the Call gate
+ * (getUserExecutableOnObject, which adds the object): does the call reach
+ * the method? Namespace 0: the open methods, the ServerConfiguration
+ * methods of the user certificate list for SecurityAdmin, and
+ * DialogConditionType Respond/Respond2 (approvals) for
+ * RegistrationAuthorityAdmin.
+ * The GDS namespace and the OPC 10000-18 methods: yes for every session.
+ * These methods check the caller themselves, so a refusal names its cause
+ * (Bad_UserAccessDenied, Bad_SecurityModeInsufficient, Bad_InvalidState)
+ * and can be audited. Methods that an embedder bound (gds_plugin.h): their
+ * Roles and security mode. Any other method: no. */
 struct gds_server;
 bool gds_method_executable(const struct gds_server *s, const void *sessionContext,
                            const UA_NodeId *methodId);
@@ -298,6 +304,29 @@ bool gds_method_executable(const struct gds_server *s, const void *sessionContex
  * namespace 0 method that no embedder bound. */
 int gds_embed_decide(const struct gds_server *s, const void *sessionContext,
                      const UA_NodeId *methodId);
+
+/* gds_method_user_executable is the UserExecutable attribute
+ * (getUserExecutable; OPC 10000-3 §5.7.1: it "indicates if the Method is
+ * currently executable taking user access rights into account"). It is
+ * FALSE only when every call by this session would be refused for its
+ * rights. Whatever the arguments, a hook or the node role (a standby)
+ * decide stays TRUE: a wrong FALSE hides a function the user has, and
+ * §5.7.1 lets no Client take TRUE as a promise.
+ *  - an OPC 10000-18 method: an administrator over SignAndEncrypt, and for
+ *    ChangePassword every session over SignAndEncrypt (gds_roles.c);
+ *  - a GDS method bound for Roles only, such as RegisterApplication: a
+ *    session with one of them (gds_own_user_executable);
+ *  - any other method: as gds_method_executable. That answer knows no
+ *    object, so a method of a plugin dialog, alarm or trust list, which
+ *    the Call gate decides per object, can still read FALSE for a session
+ *    that may call it.
+ * The RolePermissions of the method node count as they do for a Call. */
+bool gds_method_user_executable(struct gds_server *s, const void *sessionContext,
+                                const UA_NodeId *methodId);
+/* The part for the GDS's own methods (gds_validate.c): 1 yes, 0 no, -1 a
+ * method that was not bound for Roles only. */
+int gds_own_user_executable(const struct gds_server *s, const void *sessionContext,
+                            const UA_NodeId *methodId);
 
 /* Approvals.GetCertificateRequest (gds_approvals.c), for access control. */
 bool gds_approvals_is_read_method(const UA_NodeId *methodId);

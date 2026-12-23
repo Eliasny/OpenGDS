@@ -474,15 +474,25 @@ static GDS_METHOD(query_servers) {
     return query(server, sessionId, gds_ctx(methodContext), Q_SERVERS, inputSize, input, output);
 }
 
+/* The callers are what the UserExecutable attribute answers
+ * (gds_bind_method); each method checks them itself as well. Register,
+ * Update and Unregister are for DiscoveryAdmin only today. When a
+ * Privilege of §6.2 Table 2 is honoured for them (§6.5.6 - §6.5.8), they
+ * become GDS_CALLERS_ANY; the OpenGDS Manager, which names DiscoveryAdmin
+ * from RegisterApplication's answer (src/ui/gds/ogm_data.c), changes then.
+ * GetApplication is for the application itself too. */
 UA_StatusCode gds_directory_install(gds_server *s) {
     static const gds_method_entry m[] = {
-        {UA_GDSID_DIRECTORY_FINDAPPLICATIONS, find_applications},
-        {UA_GDSID_DIRECTORY_REGISTERAPPLICATION, register_application},
-        {UA_GDSID_DIRECTORY_UPDATEAPPLICATION, update_application},
-        {UA_GDSID_DIRECTORY_UNREGISTERAPPLICATION, unregister_application},
-        {UA_GDSID_DIRECTORY_GETAPPLICATION, get_application},
-        {UA_GDSID_DIRECTORY_QUERYAPPLICATIONS, query_applications},
-        {UA_GDSID_DIRECTORY_QUERYSERVERS, query_servers},
+        {UA_GDSID_DIRECTORY_FINDAPPLICATIONS, find_applications, GDS_CALLERS_ANY, 0},
+        {UA_GDSID_DIRECTORY_REGISTERAPPLICATION, register_application, GDS_CALLERS_ROLES,
+         GDS_ROLE_DISCOVERY_ADMIN},
+        {UA_GDSID_DIRECTORY_UPDATEAPPLICATION, update_application, GDS_CALLERS_ROLES,
+         GDS_ROLE_DISCOVERY_ADMIN},
+        {UA_GDSID_DIRECTORY_UNREGISTERAPPLICATION, unregister_application, GDS_CALLERS_ROLES,
+         GDS_ROLE_DISCOVERY_ADMIN},
+        {UA_GDSID_DIRECTORY_GETAPPLICATION, get_application, GDS_CALLERS_ANY, 0},
+        {UA_GDSID_DIRECTORY_QUERYAPPLICATIONS, query_applications, GDS_CALLERS_ANY, 0},
+        {UA_GDSID_DIRECTORY_QUERYSERVERS, query_servers, GDS_CALLERS_ANY, 0},
     };
     return gds_install_methods(s, m, GDS_ARRAY_SIZE(m));
 }

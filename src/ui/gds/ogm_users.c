@@ -349,16 +349,20 @@ static GPtrArray *job_list(void) {
 
 /* ---- properties ---- */
 
+/* Each button by the method it calls (OGM_MAY_*): Set password and
+ * Disable are ModifyUser. */
 static void update_actions(OgmPage *p) {
-    gboolean sec = (p->m->roles & OGM_ROLE_SECURITY_ADMIN) != 0;
+    guint32 may = p->m->may;
+    gboolean modify = (may & OGM_MAY_MODIFY_USER) != 0;
     ident *u = selected_ident(p);
     gboolean pw = u && u->password;
     gboolean fileUser = pw && (u->config & UC_NO_DELETE) && (u->config & UC_NO_CHANGE_BY_USER) &&
                         g_strcmp0(u->description, "users file") == 0;
-    ogm_action_enable(p->m, "user-add", sec);
-    ogm_action_enable(p->m, "user-password", sec && pw && !fileUser);
-    ogm_action_enable(p->m, "user-disable", sec && pw && !fileUser);
-    ogm_action_enable(p->m, "user-remove", sec && pw && !(u->config & UC_NO_DELETE));
+    ogm_action_enable(p->m, "user-add", (may & OGM_MAY_ADD_USER) != 0);
+    ogm_action_enable(p->m, "user-password", modify && pw && !fileUser);
+    ogm_action_enable(p->m, "user-disable", modify && pw && !fileUser);
+    ogm_action_enable(p->m, "user-remove",
+                      (may & OGM_MAY_REMOVE_USER) && pw && !(u->config & UC_NO_DELETE));
     ogm_action_enable(p->m, "user-roles", TRUE);
 }
 
@@ -404,7 +408,6 @@ static void show_user_props(OgmPage *p) {
         ogui_props_note(g, "This name has Roles but no password on this server.");
     ogui_props_group(g, "Roles");
     const ogm_access_job *d = up->data;
-    gboolean sec = (m->roles & OGM_ROLE_SECURITY_ADMIN) != 0;
     for(guint i = 0; d && d->roles && i < d->roles->len; i++) {
         const ogm_role *role = g_ptr_array_index(d->roles, i);
         /* §4.3: these Roles take no identity rules of people */
@@ -414,7 +417,8 @@ static void show_user_props(OgmPage *p) {
         gboolean has = ogm_role_has_identity(role, u->type, u->criteria);
         GtkWidget *c = gtk_check_button_new_with_label(role->name);
         gtk_check_button_set_active(GTK_CHECK_BUTTON(c), has);
-        gtk_widget_set_sensitive(c, sec);
+        /* a tick goes with RemoveIdentity and comes with AddIdentity */
+        gtk_widget_set_sensitive(c, has ? role->mayRemove : role->mayAdd);
         g_object_set_data(G_OBJECT(c), "ogm-was", GINT_TO_POINTER(has));
         g_object_set_data(G_OBJECT(c), "ogm-role", (gpointer)(uintptr_t)role);
         g_signal_connect(c, "toggled", G_CALLBACK(on_check_toggled), p);

@@ -12,6 +12,8 @@
  *                      session (--smoke also disconnects and signs in again)
  *   --screenshot DIR   with --connect: write a picture of each page, exit
  *   --smoke            with --connect: open every page once, exit 0
+ * Both print, for the tests, which buttons of each page work ("page apps:
+ * app-register=1 ...") and at the end the status bar ("status: ...").
  * SPDX-License-Identifier: MPL-2.0 */
 #include <gtk/gtk.h>
 
@@ -23,6 +25,7 @@
 #include "common/banned.h"
 
 #define PROGRAM "manager"
+#define MAX_WIDGETS 100000u /* most widgets a walk of the window visits */
 
 typedef struct {
     GtkApplication *app;
@@ -330,23 +333,70 @@ static gboolean snap(GtkWidget *w, const char *dir, const char *name) {
     return drawn;
 }
 
-/* Every item of the tree; shot NULL: opened, but no picture. The items below
- * Applications filter one page, so each is opened after another of them. */
+/* Every item of the tree, with its picture (shot NULL: opened, but no
+ * picture) and the actions of its buttons. The items below Applications
+ * filter one page, so each is opened after another of them. */
 static const struct {
-    const char *nav, *shot;
+    const char *nav, *shot, *actions;
 } tour[] = {
-    {"apps", "applications.png"},
-    {"apps.servers", NULL},
-    {"apps.clients", NULL},
-    {"apps.both", NULL},
-    {"apps", NULL},
-    {"apps.clients", NULL},
-    {"requests", "certificate-request.png"},
-    {"groups.app", "trust-list.png"},
-    {"access.users", "users.png"},
-    {"access.roles", "roles.png"},
-    {"audit", "audit-log.png"},
+    {"apps", "applications.png", "app-register app-edit app-unregister app-view-cert app-revoke"},
+    {"apps.servers", NULL, NULL},
+    {"apps.clients", NULL, NULL},
+    {"apps.both", NULL, NULL},
+    {"apps", NULL, NULL},
+    {"apps.clients", NULL, NULL},
+    {"requests", "certificate-request.png", "req-approve req-reject req-view req-goto-app"},
+    {"groups.app", "trust-list.png", "tl-add-cert tl-add-crl tl-remove tl-view tl-export"},
+    {"access.users", "users.png", "user-add user-password user-disable user-remove"},
+    {"access.roles", "roles.png", NULL},
+    {"audit", "audit-log.png", "audit-export audit-pause"},
 };
+
+/* "page apps: app-register=1 app-edit=0 ...": which buttons of the page
+ * shown work, as the window has them now. For the tests. */
+static void print_actions(prog *p, const char *nav, const char *actions) {
+    GActionMap *map = G_ACTION_MAP(ogui_shell_window(p->shell));
+    char **names = g_strsplit(actions, " ", -1);
+    GString *s = g_string_new(NULL);
+    for(char **n = names; *n; n++) {
+        GAction *a = g_action_map_lookup_action(map, *n);
+        if(a)
+            g_string_append_printf(s, " %s=%d", *n, g_action_get_enabled(a) ? 1 : 0);
+    }
+    g_print("page %s:%s\n", nav, s->str);
+    g_string_free(s, TRUE);
+    g_strfreev(names);
+}
+
+/* The widget after `w` under `root`, a parent before its children. */
+static GtkWidget *widget_after(GtkWidget *root, GtkWidget *w) {
+    GtkWidget *next = gtk_widget_get_first_child(w);
+    while(!next && w && w != root) {
+        next = gtk_widget_get_next_sibling(w);
+        w = gtk_widget_get_parent(w);
+    }
+    return next;
+}
+
+/* "status: opc.tcp://... | SignAndEncrypt, ... | dana (SecurityAdmin) | ...":
+ * the status bar as it reads. For the tests. */
+static void print_status(prog *p) {
+    GtkWidget *root = GTK_WIDGET(ogui_shell_window(p->shell)), *bar = NULL;
+    guint left = MAX_WIDGETS;
+    for(GtkWidget *w = root; w && !bar && left; w = widget_after(root, w), left--)
+        if(gtk_widget_has_css_class(w, "ogui-statusbar"))
+            bar = w;
+    GString *s = g_string_new(NULL);
+    for(GtkWidget *w = bar; w && left; w = widget_after(bar, w), left--) {
+        if(!GTK_IS_LABEL(w))
+            continue;
+        if(s->len)
+            g_string_append(s, " | ");
+        g_string_append(s, gtk_label_get_text(GTK_LABEL(w)));
+    }
+    g_print("status: %s\n", s->str);
+    g_string_free(s, TRUE);
+}
 
 static gboolean tour_step(gpointer data) {
     prog *p = data;
@@ -362,6 +412,7 @@ static gboolean tour_step(gpointer data) {
     /* odd steps open a page, even ones take its picture */
     int i = (p->step - 1) / 2;
     if(i >= (int)G_N_ELEMENTS(tour)) {
+        print_status(p);
         if(p->smoke) {
             p->step = 0;
             g_timeout_add(500, again_step, p);
@@ -384,11 +435,15 @@ static gboolean tour_step(gpointer data) {
             ogm_manager_select(p->m, sel);
     } else if(!ogm_manager_idle(p->m) && ++p->waits <= 240) {
         return G_SOURCE_CONTINUE; /* the page is still reading */
-    } else if(p->shotDir && tour[i].shot && !snap(main, p->shotDir, tour[i].shot)) {
-        if(++p->waits <= 240)
-            return G_SOURCE_CONTINUE;
-        g_printerr("opengds-manager: no picture %s: the window is not drawn\n", tour[i].shot);
-        p->rc = 1;
+    } else {
+        if(p->shotDir && tour[i].shot && !snap(main, p->shotDir, tour[i].shot)) {
+            if(++p->waits <= 240)
+                return G_SOURCE_CONTINUE;
+            g_printerr("opengds-manager: no picture %s: the window is not drawn\n", tour[i].shot);
+            p->rc = 1;
+        }
+        if(tour[i].actions)
+            print_actions(p, tour[i].nav, tour[i].actions);
     }
     p->step++;
     return G_SOURCE_CONTINUE;

@@ -919,10 +919,25 @@ bool gds_method_executable(const struct gds_server *s, const void *sessionContex
            server_configuration_method(id);
 }
 
+/* The UserExecutable attribute: the rule is in gds_access.h. The first
+ * part that knows the method answers. */
+bool gds_method_user_executable(struct gds_server *s, const void *sessionContext,
+                                const UA_NodeId *methodId) {
+    int d = gds_roles_user_executable(sessionContext, methodId);
+    if(d < 0)
+        d = gds_own_user_executable(s, sessionContext, methodId);
+    if(d < 0)
+        d = gds_method_executable(s, sessionContext, methodId) ? 1 : 0;
+    /* RolePermissions of an embedder's method node, as for a Call (issue #49) */
+    return d == 1 && gds_node_call_allowed(s, sessionContext, methodId);
+}
+
+/* The attribute read. Not the Call gate (executable_on): that one stays
+ * wide, so that the methods refuse with their own codes and audit it. */
 static UA_Boolean executable(UA_Server *server, UA_AccessControl *ac, const UA_NodeId *sid,
                              void *sctx, const UA_NodeId *methodId, void *mctx) {
     (void)ac, (void)sid, (void)mctx;
-    return gds_method_executable(UA_Server_getConfig(server)->context, sctx, methodId);
+    return gds_method_user_executable(UA_Server_getConfig(server)->context, sctx, methodId);
 }
 static UA_Boolean executable_on(UA_Server *server, UA_AccessControl *ac, const UA_NodeId *sid,
                                 void *sctx, const UA_NodeId *methodId, void *mctx,

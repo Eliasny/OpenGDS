@@ -825,18 +825,23 @@ static void init_variables(gds_server *s) {
     (void)UA_Server_writeValue(s->ua, UA_NODEID_NUMERIC(s->ns, TL_NODE(WRITABLE)), v);
 }
 
+/* The callers (gds_bind_method): AddCertificate and RemoveCertificate are
+ * for CertificateAuthorityAdmin only (may_change). For the file methods
+ * the mode (Open) or the file handle decides, so every session may try. */
 UA_StatusCode gds_trustlist_install(gds_server *s) {
     static const gds_method_entry m[] = {
-        {TL_NODE(OPEN), tl_open},
-        {TL_NODE(OPENWITHMASKS), tl_open_with_masks},
-        {TL_NODE(READ), tl_read},
-        {TL_NODE(WRITE), tl_write},
-        {TL_NODE(CLOSE), tl_close},
-        {TL_NODE(CLOSEANDUPDATE), tl_close_and_update},
-        {TL_NODE(ADDCERTIFICATE), tl_add_certificate},
-        {TL_NODE(REMOVECERTIFICATE), tl_remove_certificate},
-        {TL_NODE(GETPOSITION), tl_get_position},
-        {TL_NODE(SETPOSITION), tl_set_position},
+        {TL_NODE(OPEN), tl_open, GDS_CALLERS_ANY, 0},
+        {TL_NODE(OPENWITHMASKS), tl_open_with_masks, GDS_CALLERS_ANY, 0},
+        {TL_NODE(READ), tl_read, GDS_CALLERS_ANY, 0},
+        {TL_NODE(WRITE), tl_write, GDS_CALLERS_ANY, 0},
+        {TL_NODE(CLOSE), tl_close, GDS_CALLERS_ANY, 0},
+        {TL_NODE(CLOSEANDUPDATE), tl_close_and_update, GDS_CALLERS_ANY, 0},
+        {TL_NODE(ADDCERTIFICATE), tl_add_certificate, GDS_CALLERS_ROLES,
+         GDS_ROLE_CERTIFICATE_AUTHORITY_ADMIN},
+        {TL_NODE(REMOVECERTIFICATE), tl_remove_certificate, GDS_CALLERS_ROLES,
+         GDS_ROLE_CERTIFICATE_AUTHORITY_ADMIN},
+        {TL_NODE(GETPOSITION), tl_get_position, GDS_CALLERS_ANY, 0},
+        {TL_NODE(SETPOSITION), tl_set_position, GDS_CALLERS_ANY, 0},
     };
     openList = NULL;
     gds_access_on_session_free(on_session_free);

@@ -180,12 +180,16 @@ static void fill(OgmPage *p) {
     show_props(p);
 }
 
+/* Each button by the method it calls (OGM_MAY_*); a revocation list goes
+ * in with Open, Write and CloseAndUpdate, and CloseAndUpdate changes the
+ * list. */
 static void update_actions(OgmPage *p) {
-    gboolean ca = (p->m->roles & OGM_ROLE_CA_ADMIN) != 0, have = P(p)->tl != NULL;
+    guint32 may = p->m->may;
+    gboolean have = P(p)->tl != NULL;
     tl_entry *e = selected(p);
-    ogm_action_enable(p->m, "tl-add-cert", ca && have);
-    ogm_action_enable(p->m, "tl-add-crl", ca && have);
-    ogm_action_enable(p->m, "tl-remove", ca && e);
+    ogm_action_enable(p->m, "tl-add-cert", (may & OGM_MAY_TL_ADD) && have);
+    ogm_action_enable(p->m, "tl-add-crl", (may & OGM_MAY_TL_UPDATE) && have);
+    ogm_action_enable(p->m, "tl-remove", (may & OGM_MAY_TL_REMOVE) && e);
     ogm_action_enable(p->m, "tl-view", e != NULL);
     ogm_action_enable(p->m, "tl-export", e != NULL);
 }

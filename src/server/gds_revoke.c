@@ -241,7 +241,8 @@ gds_status gds_server_revoke_serial(gds_server *s, const UA_ByteString *serial,
 
 UA_StatusCode gds_revoke_install(gds_server *s) {
     static const gds_method_entry m[] = {
-        {UA_GDSID_DIRECTORY_REVOKECERTIFICATE, revoke_certificate},
+        {UA_GDSID_DIRECTORY_REVOKECERTIFICATE, revoke_certificate, GDS_CALLERS_ROLES,
+         GDS_ROLE_CERTIFICATE_AUTHORITY_ADMIN},
     };
     /* Optional on CertificateDirectoryType (§7.9.6): not in the nodeset */
     static const gds_method_arg in[] = {{"ApplicationId", UA_NS0ID_NODEID, false},

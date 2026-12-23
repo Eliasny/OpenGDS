@@ -22,6 +22,11 @@ unsigned gds_roles_evaluate(const gds_session *s, unsigned fileRoles);
 void gds_roles_cert_facts(const UA_ByteString *der, gds_session *s);
 /* A RoleType or UserManagement method that OpenGDS bound? Any thread. */
 bool gds_roles_is_method(const UA_NodeId *methodId);
+/* The UserExecutable attribute of such a method for this session
+ * (gds_method_user_executable): 1 yes, 0 no, -1 not one of them. Yes for
+ * an administrator (gds_roles_admin), and for ChangePassword for every
+ * session over SignAndEncrypt (§5.2.8). Any thread. */
+int gds_roles_user_executable(const void *sessionContext, const UA_NodeId *methodId);
 /* A Property readable by administrators only (Identities, Applications,
  * Endpoints of a Role; UserManagement Users)? Any thread. */
 bool gds_roles_is_secret(const UA_NodeId *nodeId);

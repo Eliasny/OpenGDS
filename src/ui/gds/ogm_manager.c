@@ -202,15 +202,34 @@ static void on_search(GtkSearchEntry *e, gpointer data) {
         m->current->find(m->current, gtk_editable_get_text(GTK_EDITABLE(e)));
 }
 
-void ogm_manager_refresh(OgmManager *m) {
-    if(!m->connected)
-        return;
+static void set_user_text(OgmManager *m);
+static void fetch_details(OgmManager *m);
+
+/* What the session may call came back: only now the pages read again,
+ * because each sets its buttons when it fills. */
+static void on_rights(OgmManager *m, UA_StatusCode status, gpointer job, gpointer data) {
+    (void)data;
+    const ogm_rights_job *j = job;
+    /* no answer proves nothing: no button until the next one */
+    m->may = status == UA_STATUSCODE_GOOD ? j->may : 0;
+    set_user_text(m);
+    fetch_details(m);
     ogm_reload_apps(m);
     for(guint i = 0; i < m->pages->len; i++) {
         OgmPage *p = g_ptr_array_index(m->pages, i);
         if(p->refresh)
             p->refresh(p);
     }
+}
+
+/* A session's Roles can change while it is open (OPC 10000-18 §4.4.1), so
+ * a Refresh asks first what the session may call, then reads the lists. */
+void ogm_manager_refresh(OgmManager *m) {
+    if(!m->connected)
+        return;
+    ogm_rights_job *j = g_new0(ogm_rights_job, 1);
+    j->ns = m->ns;
+    ogm_run(m, ogm_job_rights, j, g_free, on_rights, NULL);
 }
 
 static void on_refresh(GSimpleAction *a, GVariant *v, gpointer data) {
@@ -498,7 +517,7 @@ static void on_event(OguiSession *s, OguiEvent *e, gpointer data) {
             q->time = e->time;
             q->message = g_strdup(e->message);
             g_hash_table_insert(m->pending, q->conditionId, q);
-            if(m->roles & OGM_ROLE_RA_ADMIN)
+            if(m->may & OGM_MAY_READ_REQUEST)
                 fetch_detail(m, q);
             ogm_changed(m);
         } else if(!e->retain && q) {
@@ -516,26 +535,28 @@ static void on_event(OguiSession *s, OguiEvent *e, gpointer data) {
     }
 }
 
+/* The details of the waiting requests that have none yet, when the
+ * session may read them. */
+static void fetch_details(OgmManager *m) {
+    GHashTableIter it;
+    gpointer v;
+    if(!(m->may & OGM_MAY_READ_REQUEST))
+        return;
+    g_hash_table_iter_init(&it, m->pending);
+    while(g_hash_table_iter_next(&it, NULL, &v))
+        if(!((ogm_pending *)v)->detail)
+            fetch_detail(m, v);
+}
+
 /* ---- connection ---- */
 
-static void role_names(guint32 roles, GString *out) {
-    static const struct {
-        guint32 bit;
-        const char *name;
-    } names[] = {{OGM_ROLE_DISCOVERY_ADMIN, "DiscoveryAdmin"},
-                 {OGM_ROLE_RA_ADMIN, "RegistrationAuthorityAdmin"},
-                 {OGM_ROLE_CA_ADMIN, "CertificateAuthorityAdmin"},
-                 {OGM_ROLE_SECURITY_ADMIN, "SecurityAdmin"}};
-    gboolean first = TRUE;
-    for(size_t i = 0; i < G_N_ELEMENTS(names); i++) {
-        if(!(roles & names[i].bit))
-            continue;
-        g_string_append(out, first ? " (" : ", ");
-        g_string_append(out, names[i].name);
-        first = FALSE;
-    }
-    if(!first)
-        g_string_append_c(out, ')');
+/* The status bar's user (an embedder has its own status bar). */
+static void set_user_text(OgmManager *m) {
+    if(!m->stUser)
+        return;
+    char *t = ogm_user_text(ogui_session_user(m->session), m->may);
+    gtk_label_set_text(m->stUser, t);
+    g_free(t);
 }
 
 static void set_connected(OgmManager *m, gboolean on) {
@@ -553,23 +574,19 @@ static void set_connected(OgmManager *m, gboolean on) {
 static void on_server(OgmManager *m, UA_StatusCode status, gpointer job, gpointer data) {
     (void)data;
     ogm_server_job *j = job;
-    GHashTableIter it;
-    gpointer v;
     if(status != UA_STATUSCODE_GOOD) {
+        m->may = 0;
         ogm_error(m, "Reading the server", status);
         return;
     }
     m->ns = j->ns;
-    m->roles = j->roles;
+    m->may = j->roles;
     g_free(m->serverName);
     const char *name = ogui_session_server_name(m->session);
     m->serverName = g_strdup(name && *name ? name : j->serverName);
     if(m->embedded) {
         set_connected(m, TRUE);
-        g_hash_table_iter_init(&it, m->pending);
-        while(g_hash_table_iter_next(&it, NULL, &v))
-            if((m->roles & OGM_ROLE_RA_ADMIN) && !((ogm_pending *)v)->detail)
-                fetch_detail(m, v);
+        fetch_details(m);
         ogm_reload_apps(m);
         for(guint i = 0; i < m->pages->len; i++) {
             OgmPage *p = g_ptr_array_index(m->pages, i);
@@ -584,16 +601,10 @@ static void on_server(OgmManager *m, UA_StatusCode status, gpointer job, gpointe
     ogui_nav_item_set_label(ogui_nav_find(m->nav, "server"), root);
     g_free(root);
     ogui_shell_set_context(m->shell, m->serverName);
-    GString *u = g_string_new(ogui_session_user(m->session));
-    role_names(m->roles, u);
-    gtk_label_set_text(m->stUser, u->str);
-    g_string_free(u, TRUE);
+    set_user_text(m);
     set_connected(m, TRUE);
     /* requests the dialogs announced before the namespace was known */
-    g_hash_table_iter_init(&it, m->pending);
-    while(g_hash_table_iter_next(&it, NULL, &v))
-        if((m->roles & OGM_ROLE_RA_ADMIN) && !((ogm_pending *)v)->detail)
-            fetch_detail(m, v);
+    fetch_details(m);
     ogm_reload_apps(m);
     OgmPage *first = m->current ? m->current : ogm_find_page(m, "apps");
     for(guint i = 0; i < m->pages->len; i++) {
@@ -619,6 +630,7 @@ void ogm_manager_connected(OgmManager *m) {
     session_changed(m);
     m->ns = 0;
     m->appsStatus = UA_STATUSCODE_GOOD;
+    m->may = 0; /* the last user's answers are not this one's */
     g_hash_table_remove_all(m->pending);
     if(m->events)
         ogui_event_list_clear(m->events);
@@ -629,6 +641,7 @@ void ogm_manager_connected(OgmManager *m) {
 
 void ogm_manager_disconnected(OgmManager *m) {
     m->generation++;
+    m->may = 0;
     set_connected(m, FALSE);
     session_changed(m);
     if(m->apps)
@@ -668,7 +681,7 @@ gboolean ogm_manager_idle(OgmManager *m) {
     g_hash_table_iter_init(&it, m->pending);
     while(g_hash_table_iter_next(&it, NULL, &v)) {
         const ogm_pending *q = v;
-        if((m->roles & OGM_ROLE_RA_ADMIN) && !q->detail && q->detailStatus == UA_STATUSCODE_GOOD)
+        if((m->may & OGM_MAY_READ_REQUEST) && !q->detail && q->detailStatus == UA_STATUSCODE_GOOD)
             return FALSE;
     }
     return TRUE;

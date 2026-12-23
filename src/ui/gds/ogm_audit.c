@@ -195,7 +195,8 @@ static void fill(OgmPage *p) {
     else if(ap->loading && ap->records->len == 0)
         note = "Reading the audit log…";
     else if(g_list_model_get_n_items(G_LIST_MODEL(st)) == 0)
-        note = !(p->m->roles & OGM_ROLE_SECURITY_ADMIN)
+        /* the server's own answer to the HistoryRead */
+        note = ap->status == UA_STATUSCODE_BADUSERACCESSDENIED
                    ? "Only a SecurityAdmin sees the audit log."
                    : "No audit record in this range.";
     gtk_label_set_text(GTK_LABEL(ap->note), note ? note : "");
@@ -405,6 +406,7 @@ static void connected(OgmPage *p, gboolean on) {
         ap->fills = 0;
         ap->historyOk = TRUE;
         ap->more = FALSE;
+        ap->status = UA_STATUSCODE_GOOD; /* the last user's answer is not this one's */
     }
     ap->loading = FALSE;
     fill(p);

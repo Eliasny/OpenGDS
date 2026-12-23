@@ -1173,12 +1173,11 @@ static UA_StatusCode add_object(gds_server *s) {
     return r;
 }
 
+/* Every session may try: no Role is asked for, the methods check the
+ * requesting application and the user token it presents. */
 static UA_StatusCode bind(gds_server *s, UA_UInt32 id, UA_MethodCallback cb) {
     UA_NodeId n = UA_NODEID_NUMERIC(s->ns, id);
-    UA_StatusCode r = UA_Server_setMethodNodeCallback(s->ua, n, cb);
-    if(r == UA_STATUSCODE_GOOD)
-        r = UA_Server_setNodeContext(s->ua, n, s);
-    return r;
+    return gds_bind_method(s, &n, cb, GDS_CALLERS_ANY, 0);
 }
 
 /* The first certificate of a chain: its SHA-256 (x5t#S256) and notAfter. */
