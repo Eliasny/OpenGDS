@@ -572,6 +572,7 @@ void gds_server_delete(gds_server *s) {
     gds_kp_free(s);
     pthread_mutex_destroy(&s->kpLock);
     gds_keycred_free(s);
+    gds_methods_free(s);
     pthread_cond_destroy(&s->workCond);
     pthread_mutex_destroy(&s->roleLock);
     pthread_mutex_destroy(&s->workLock);

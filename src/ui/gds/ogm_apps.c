@@ -44,24 +44,25 @@ static GBytes *newest_cert(const ogm_app *a) {
     return best;
 }
 
+/* Each button by the method it calls (OGM_MAY_*). */
 static void update_actions(OgmPage *p) {
     OgmManager *m = p->m;
     const ogm_app *a = selected(p);
-    gboolean disc = (m->roles & OGM_ROLE_DISCOVERY_ADMIN) != 0;
-    ogm_action_enable(m, "app-register", disc);
-    ogm_action_enable(m, "app-edit", disc && a);
-    ogm_action_enable(m, "app-unregister", disc && a);
+    ogm_action_enable(m, "app-register", (m->may & OGM_MAY_REGISTER) != 0);
+    ogm_action_enable(m, "app-edit", (m->may & OGM_MAY_UPDATE) && a);
+    ogm_action_enable(m, "app-unregister", (m->may & OGM_MAY_UNREGISTER) && a);
     ogm_action_enable(m, "app-view-cert", a && newest_cert(a));
-    ogm_action_enable(m, "app-revoke", (m->roles & OGM_ROLE_CA_ADMIN) && a && newest_cert(a));
+    ogm_action_enable(m, "app-revoke", (m->may & OGM_MAY_REVOKE) && a && newest_cert(a));
 }
 
 static void show_props(OgmPage *p) {
     OgmManager *m = p->m;
+    /* also while another page is shown: the menu has these actions */
+    update_actions(p);
     if(m->current != p)
         return;
     ogm_props_begin(m, "Properties");
     const ogm_app *a = selected(p);
-    update_actions(p);
     if(!a)
         return;
     GtkWidget *g = m->props;
@@ -230,7 +231,7 @@ static void on_edit(GSimpleAction *a, GVariant *v, gpointer data) {
 static void on_activate(GtkWidget *t, OguiRow *r, gpointer data) {
     (void)t, (void)r;
     OgmPage *p = data;
-    if(p->m->roles & OGM_ROLE_DISCOVERY_ADMIN)
+    if(p->m->may & OGM_MAY_UPDATE)
         on_edit(NULL, NULL, p);
 }
 

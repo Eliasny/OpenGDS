@@ -787,16 +787,20 @@ static UA_StatusCode add_optional_nodes(gds_server *s) {
     return r;
 }
 
+/* The callers (gds_bind_method): every session may try, because the
+ * application itself and whoever the embedder's may_manage hook allows may
+ * call these for one ApplicationId (check_app, A14). */
 UA_StatusCode gds_certmgr_install(gds_server *s) {
     static const gds_method_entry m[] = {
-        {UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST, start_signing_request},
-        {UA_GDSID_DIRECTORY_STARTNEWKEYPAIRREQUEST, start_new_key_pair_request},
-        {UA_GDSID_DIRECTORY_FINISHREQUEST, finish_request},
-        {UA_GDSID_DIRECTORY_GETCERTIFICATEGROUPS, get_certificate_groups},
-        {UA_GDSID_DIRECTORY_GETTRUSTLIST, get_trust_list},
-        {UA_GDSID_DIRECTORY_GETCERTIFICATESTATUS, get_certificate_status},
-        {UA_GDSID_DIRECTORY_GETCERTIFICATES, get_certificates},
-        {UA_GDSID_DIRECTORY_CHECKREVOCATIONSTATUS, check_revocation_status},
+        {UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST, start_signing_request, GDS_CALLERS_ANY, 0},
+        {UA_GDSID_DIRECTORY_STARTNEWKEYPAIRREQUEST, start_new_key_pair_request, GDS_CALLERS_ANY,
+         0},
+        {UA_GDSID_DIRECTORY_FINISHREQUEST, finish_request, GDS_CALLERS_ANY, 0},
+        {UA_GDSID_DIRECTORY_GETCERTIFICATEGROUPS, get_certificate_groups, GDS_CALLERS_ANY, 0},
+        {UA_GDSID_DIRECTORY_GETTRUSTLIST, get_trust_list, GDS_CALLERS_ANY, 0},
+        {UA_GDSID_DIRECTORY_GETCERTIFICATESTATUS, get_certificate_status, GDS_CALLERS_ANY, 0},
+        {UA_GDSID_DIRECTORY_GETCERTIFICATES, get_certificates, GDS_CALLERS_ANY, 0},
+        {UA_GDSID_DIRECTORY_CHECKREVOCATIONSTATUS, check_revocation_status, GDS_CALLERS_ANY, 0},
     };
     UA_StatusCode r = add_optional_nodes(s);
     if(r == UA_STATUSCODE_GOOD)

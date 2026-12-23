@@ -6,8 +6,11 @@
 # and opens every item of the tree, then disconnects and signs in again
 # (--smoke); its Connect/Disconnect tool and File menu must follow the
 # session all the way. With a picture directory it also takes a picture of
-# each page (--screenshot). Last, the GDS is stopped under a signed-in
-# Manager (--lost), which must offer Connect again.
+# each page (--screenshot). The data behind the buttons is checked per user
+# (test_ogm_rights.c), and the buttons and the status bar for the
+# administrator and, in runs of their own, for the three other users. Last,
+# the GDS is stopped under a signed-in Manager (--lost), which must offer
+# Connect again.
 # Usage: run_manager.sh <build-dir> <work-dir> [picture-dir]
 # SPDX-License-Identifier: MPL-2.0
 set -u
@@ -21,6 +24,7 @@ SIGNER="$B/src/signer/opengds-signer"
 GDSADM="$B/src/daemon/gdsadm"
 PULL="$B/tools/auditor/pull_test_client"
 MANAGER="$B/src/ui/opengds-manager"
+RIGHTS="$B/tests/ui/test_ogm_rights"
 URL="opc.tcp://127.0.0.1:$PORT"
 P=urn:example:plant
 
@@ -133,9 +137,15 @@ pull "$P:hmi1" "$W/pki-hmi1" --break renew-always > "$W/wait-hmi1.log" 2>&1 \
 N=$("$GDSADM" approvals list --store "$W/data/opengds.db" | grep -c "$P:press2\|$P:hmi1")
 [ "$N" = 2 ] || fail "$N requests wait, not 2"
 
+# the data behind the buttons, per user
+XDG_CONFIG_HOME="$W/config" "$RIGHTS" "$URL" "$W/ca/ca.der" "$W/ca/ca.crl" "$W/admin.pw" \
+    > "$W/rights.log" 2>&1 || fail "test_ogm_rights"
+cat "$W/rights.log"
+
+USER_NAME=admin
 run_manager() {
     XDG_CONFIG_HOME="$W/config" GSETTINGS_BACKEND=memory GTK_A11Y=none NO_AT_BRIDGE=1 \
-        GSK_RENDERER=cairo "$MANAGER" --connect "$URL" --user admin --password-file "$W/admin.pw" \
+        GSK_RENDERER=cairo "$MANAGER" --connect "$URL" --user "$USER_NAME" --password-file "$W/admin.pw" \
         --trust "$W/ca/ca.der" --crl "$W/ca/ca.crl" "$@"
 }
 run_manager --smoke > "$W/smoke.log" 2>&1 || fail "opengds-manager --smoke"
@@ -145,6 +155,24 @@ for step in "at start: the first tool is Connect " "signed in: the first tool is
     "after Disconnect: the first tool is Connect " "signed in again: the first tool is Disconnect "; do
     grep -q "^$step" "$W/smoke.log" || fail "the smoke run did not get to \"$step\""
 done
+
+# works <log> <page> <actions>: the page has exactly these buttons on and off
+works() {
+    grep -qxF "page $2: $3" "$W/$1" || fail "$1: page $2 is not \"$3\""
+}
+# named <log> <user text>: the status bar's part for the user
+named() {
+    grep -q "^status: " "$W/$1" || fail "$1: no status bar"
+    grep "^status: " "$W/$1" | grep -qF " | $2 | " || fail "$1: the status bar does not say \"$2\""
+}
+# the administrator: no application and no user is selected in this run
+named smoke.log "admin (DiscoveryAdmin, RegistrationAuthorityAdmin, CertificateAuthorityAdmin, SecurityAdmin)"
+works smoke.log apps "app-register=1 app-edit=0 app-unregister=0 app-view-cert=0 app-revoke=0"
+works smoke.log requests "req-approve=1 req-reject=1 req-view=1 req-goto-app=1"
+works smoke.log groups.app "tl-add-cert=1 tl-add-crl=1 tl-remove=1 tl-view=1 tl-export=1"
+works smoke.log access.users "user-add=1 user-password=0 user-disable=0 user-remove=0"
+works smoke.log audit "audit-export=1 audit-pause=1"
+
 if [ -n "$SHOTS" ]; then
     mkdir -p "$SHOTS"
     OGM_SELECT_APP=$P:press1 run_manager --screenshot "$SHOTS" > "$W/shots.log" 2>&1 \
@@ -154,6 +182,33 @@ if [ -n "$SHOTS" ]; then
         grep -q "wrote .*/$shot.png" "$W/shots.log" || fail "the picture $shot.png was not written"
     done
 fi
+
+# the other users: what works on each page, and the status bar
+for USER_NAME in registrar approver operator; do
+    mkdir -p "$W/shots-$USER_NAME"
+    OGM_SELECT_APP=$P:press1 run_manager --screenshot "$W/shots-$USER_NAME" \
+        > "$W/user-$USER_NAME.log" 2>&1 || fail "opengds-manager --screenshot as $USER_NAME"
+    cat "$W/user-$USER_NAME.log"
+    # no user is selected, and only a SecurityAdmin reads the audit log
+    works "user-$USER_NAME.log" access.users "user-add=0 user-password=0 user-disable=0 user-remove=0"
+    works "user-$USER_NAME.log" audit "audit-export=0 audit-pause=1"
+done
+USER_NAME=admin
+# press1 is selected, and it has a certificate
+named user-registrar.log "registrar (DiscoveryAdmin, CertificateAuthorityAdmin)"
+works user-registrar.log apps "app-register=1 app-edit=1 app-unregister=1 app-view-cert=1 app-revoke=1"
+works user-registrar.log requests "req-approve=0 req-reject=0 req-view=0 req-goto-app=0"
+works user-registrar.log groups.app "tl-add-cert=1 tl-add-crl=1 tl-remove=1 tl-view=1 tl-export=1"
+# (GetApplication refuses an approver, so there is no application to go to
+# and no certificate of press1)
+named user-approver.log "approver (RegistrationAuthorityAdmin)"
+works user-approver.log apps "app-register=0 app-edit=0 app-unregister=0 app-view-cert=0 app-revoke=0"
+works user-approver.log requests "req-approve=1 req-reject=1 req-view=1 req-goto-app=0"
+works user-approver.log groups.app "tl-add-cert=0 tl-add-crl=0 tl-remove=0 tl-view=1 tl-export=1"
+named user-operator.log "operator"
+works user-operator.log apps "app-register=0 app-edit=0 app-unregister=0 app-view-cert=0 app-revoke=0"
+works user-operator.log requests "req-approve=0 req-reject=0 req-view=0 req-goto-app=0"
+works user-operator.log groups.app "tl-add-cert=0 tl-add-crl=0 tl-remove=0 tl-view=1 tl-export=1"
 
 # a lost connection: the GDS goes away under the signed-in Manager
 run_manager --lost > "$W/lost.log" 2>&1 &

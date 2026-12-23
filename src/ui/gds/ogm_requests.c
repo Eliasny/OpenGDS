@@ -280,9 +280,10 @@ static void cmp_row(GListStore *st, const char *field, const char *reg, const ch
 
 static void update_actions(OgmPage *p) {
     ogm_pending *q = selected(p);
-    gboolean ra = (p->m->roles & OGM_ROLE_RA_ADMIN) != 0;
-    ogm_action_enable(p->m, "req-approve", ra && q);
-    ogm_action_enable(p->m, "req-reject", ra && q);
+    /* Approve and Reject are Respond2 */
+    gboolean respond = (p->m->may & OGM_MAY_RESPOND) != 0;
+    ogm_action_enable(p->m, "req-approve", respond && q);
+    ogm_action_enable(p->m, "req-reject", respond && q);
     ogm_action_enable(p->m, "req-view", q && q->detail && q->detail->csr);
     ogm_action_enable(p->m, "req-goto-app", q && q->detail && q->detail->hasRec);
 }
@@ -311,7 +312,8 @@ static void show_detail(OgmPage *p) {
     g_free(head);
     if(!d) {
         char line[512] = "Reading the request…";
-        if(!(m->roles & OGM_ROLE_RA_ADMIN))
+        /* the server does not let this session read it (GetCertificateRequest) */
+        if(!(m->may & OGM_MAY_READ_REQUEST))
             (void)g_strlcpy(line, "Only a RegistrationAuthorityAdmin can see and decide requests.", sizeof(line));
         else if(q->detailStatus != UA_STATUSCODE_GOOD)
             ogui_status_line(q->detailStatus, "Reading the request", line, sizeof(line));

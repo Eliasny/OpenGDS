@@ -13,7 +13,10 @@
 #include "common/banned.h"
 
 #define APP_NS 1 /* the server's own namespace: Approvals */
+#define GET_REQUEST "Approvals.GetCertificateRequest"
 #define QUERY_PAGE 200u
+#define MAX_PROBES 16 /* UserExecutable attributes in one Read */
+#define TL_METHOD(ns, m) UA_NODEID_NUMERIC(ns, UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_##m)
 
 static char *ua_strdup(const UA_String *s) {
     return s && s->data ? g_strndup((const char *)s->data, s->length) : g_strdup("");
@@ -41,28 +44,81 @@ static GPtrArray *bytes_array(void) {
 
 /* ---- the server ---- */
 
-/* The session's administrator Roles, as the server applies them: a
- * method's UserExecutable is TRUE only for the Roles that may call it
- * (OPC 10000-3 §5.7, OpenGDS docs/opengdsd.md "Roles"). */
-static guint32 read_roles(UA_Client *c, UA_UInt16 ns) {
-    static const struct {
-        int gdsNs;
-        UA_UInt32 method;
-        guint32 role;
-    } probes[] = {
-        {1, UA_GDSID_DIRECTORY_REGISTERAPPLICATION, OGM_ROLE_DISCOVERY_ADMIN},
-        {1, UA_GDSID_DIRECTORY_REVOKECERTIFICATE, OGM_ROLE_CA_ADMIN},
-        {0, UA_NS0ID_DIALOGCONDITIONTYPE_RESPOND2, OGM_ROLE_RA_ADMIN},
-        {0, UA_NS0ID_USERMANAGEMENT_ADDUSER, OGM_ROLE_SECURITY_ADMIN},
-    };
-    guint32 roles = 0;
-    for(size_t i = 0; i < G_N_ELEMENTS(probes); i++) {
-        UA_Boolean exec = false;
-        UA_NodeId m = UA_NODEID_NUMERIC(probes[i].gdsNs ? ns : 0, probes[i].method);
-        if(UA_Client_readUserExecutableAttribute(c, m, &exec) == UA_STATUSCODE_GOOD && exec)
-            roles |= probes[i].role;
+/* One Read of the UserExecutable attribute of n methods (n <= MAX_PROBES):
+ * out[i] is TRUE only when the server answered TRUE for ids[i]. */
+static UA_StatusCode read_some(UA_Client *c, const UA_NodeId *ids, size_t n, gboolean *out) {
+    UA_ReadValueId rv[MAX_PROBES];
+    for(size_t i = 0; i < n; i++) {
+        UA_ReadValueId_init(&rv[i]);
+        rv[i].nodeId = ids[i]; /* borrowed */
+        rv[i].attributeId = UA_ATTRIBUTEID_USEREXECUTABLE;
     }
-    return roles;
+    UA_ReadRequest req;
+    UA_ReadRequest_init(&req);
+    req.timestampsToReturn = UA_TIMESTAMPSTORETURN_NEITHER;
+    req.nodesToRead = rv;
+    req.nodesToReadSize = n;
+    UA_ReadResponse res = UA_Client_Service_read(c, req);
+    UA_StatusCode r = res.responseHeader.serviceResult;
+    if(r == UA_STATUSCODE_GOOD && res.resultsSize != n)
+        r = UA_STATUSCODE_BADUNEXPECTEDERROR;
+    for(size_t i = 0; r == UA_STATUSCODE_GOOD && i < n; i++) {
+        const UA_DataValue *dv = &res.results[i];
+        out[i] = (!dv->hasStatus || dv->status == UA_STATUSCODE_GOOD) && dv->hasValue &&
+                 UA_Variant_hasScalarType(&dv->value, &UA_TYPES[UA_TYPES_BOOLEAN]) &&
+                 *(const UA_Boolean *)dv->value.data;
+    }
+    UA_ReadResponse_clear(&res);
+    return r;
+}
+
+/* The same, also for a server that takes fewer nodes in one Read
+ * (Bad_TooManyOperations, its MaxNodesPerRead): one at a time then. */
+static UA_StatusCode read_user_executable(UA_Client *c, const UA_NodeId *ids, size_t n,
+                                          gboolean *out) {
+    for(size_t i = 0; i < n; i++)
+        out[i] = FALSE;
+    if(n == 0 || n > MAX_PROBES)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    UA_StatusCode r = read_some(c, ids, n, out);
+    if(r != UA_STATUSCODE_BADTOOMANYOPERATIONS)
+        return r;
+    r = UA_STATUSCODE_GOOD;
+    for(size_t i = 0; i < n && r == UA_STATUSCODE_GOOD; i++)
+        r = read_some(c, &ids[i], 1, &out[i]);
+    return r;
+}
+
+/* What the session may call (OGM_MAY_*): the methods behind the buttons,
+ * each asked for itself. On failure nothing is proven and *may is 0. */
+static UA_StatusCode read_rights(UA_Client *c, UA_UInt16 ns, guint32 *may) {
+    const struct {
+        UA_NodeId method;
+        guint32 bit;
+    } probes[] = {
+        {UA_NODEID_NUMERIC(ns, UA_GDSID_DIRECTORY_REGISTERAPPLICATION), OGM_MAY_REGISTER},
+        {UA_NODEID_NUMERIC(ns, UA_GDSID_DIRECTORY_UPDATEAPPLICATION), OGM_MAY_UPDATE},
+        {UA_NODEID_NUMERIC(ns, UA_GDSID_DIRECTORY_UNREGISTERAPPLICATION), OGM_MAY_UNREGISTER},
+        {UA_NODEID_NUMERIC(ns, UA_GDSID_DIRECTORY_REVOKECERTIFICATE), OGM_MAY_REVOKE},
+        {TL_METHOD(ns, ADDCERTIFICATE), OGM_MAY_TL_ADD},
+        {TL_METHOD(ns, REMOVECERTIFICATE), OGM_MAY_TL_REMOVE},
+        {TL_METHOD(ns, CLOSEANDUPDATE), OGM_MAY_TL_UPDATE},
+        {UA_NODEID_NUMERIC(0, UA_NS0ID_DIALOGCONDITIONTYPE_RESPOND2), OGM_MAY_RESPOND},
+        {UA_NODEID_STRING(APP_NS, GET_REQUEST), OGM_MAY_READ_REQUEST},
+        {UA_NODEID_NUMERIC(0, UA_NS0ID_USERMANAGEMENT_ADDUSER), OGM_MAY_ADD_USER},
+        {UA_NODEID_NUMERIC(0, UA_NS0ID_USERMANAGEMENT_MODIFYUSER), OGM_MAY_MODIFY_USER},
+        {UA_NODEID_NUMERIC(0, UA_NS0ID_USERMANAGEMENT_REMOVEUSER), OGM_MAY_REMOVE_USER},
+    };
+    UA_NodeId ids[G_N_ELEMENTS(probes)];
+    gboolean yes[G_N_ELEMENTS(probes)];
+    for(size_t i = 0; i < G_N_ELEMENTS(probes); i++)
+        ids[i] = probes[i].method;
+    *may = 0;
+    UA_StatusCode r = read_user_executable(c, ids, G_N_ELEMENTS(probes), yes);
+    for(size_t i = 0; r == UA_STATUSCODE_GOOD && i < G_N_ELEMENTS(probes); i++)
+        if(yes[i])
+            *may |= probes[i].bit;
+    return r;
 }
 
 UA_StatusCode ogm_job_server(UA_Client *c, gpointer data) {
@@ -77,8 +133,36 @@ UA_StatusCode ogm_job_server(UA_Client *c, gpointer data) {
        UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_STRING]))
         j->serverName = ua_strdup(v.data);
     UA_Variant_clear(&v);
-    j->roles = read_roles(c, j->ns);
+    if(read_rights(c, j->ns, &j->roles) != UA_STATUSCODE_GOOD)
+        j->roles = 0; /* nothing proven: no button until a Refresh answers */
     return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode ogm_job_rights(UA_Client *c, gpointer data) {
+    ogm_rights_job *j = data;
+    return read_rights(c, j->ns, &j->may);
+}
+
+char *ogm_user_text(const char *user, guint32 may) {
+    static const struct {
+        guint32 bit;
+        const char *role;
+    } proves[] = {{OGM_MAY_REGISTER, "DiscoveryAdmin"},
+                  {OGM_MAY_RESPOND, "RegistrationAuthorityAdmin"},
+                  {OGM_MAY_REVOKE, "CertificateAuthorityAdmin"},
+                  {OGM_MAY_ADD_USER, "SecurityAdmin"}};
+    const char *roles[G_N_ELEMENTS(proves) + 1] = {NULL};
+    size_t n = 0;
+    for(size_t i = 0; i < G_N_ELEMENTS(proves); i++)
+        if(may & proves[i].bit)
+            roles[n++] = proves[i].role;
+    const char *name = user ? user : "";
+    if(n == 0)
+        return g_strdup(name);
+    char *list = g_strjoinv(", ", (char **)(uintptr_t)roles);
+    char *t = g_strdup_printf("%s (%s)", name, list);
+    g_free(list);
+    return t;
 }
 
 /* ---- applications ---- */
@@ -336,8 +420,7 @@ UA_StatusCode ogm_job_request(UA_Client *c, gpointer data) {
     size_t outN = 0;
     UA_Variant_setScalar(&in, &j->requestId, &UA_TYPES[UA_TYPES_NODEID]);
     UA_StatusCode r = UA_Client_call(c, UA_NODEID_STRING(APP_NS, "Approvals"),
-                                     UA_NODEID_STRING(APP_NS, "Approvals.GetCertificateRequest"),
-                                     1, &in, &outN, &out);
+                                     UA_NODEID_STRING(APP_NS, GET_REQUEST), 1, &in, &outN, &out);
     if(r == UA_STATUSCODE_GOOD && outN < 4)
         r = UA_STATUSCODE_BADUNEXPECTEDERROR;
     if(r == UA_STATUSCODE_GOOD)
@@ -424,8 +507,6 @@ void ogm_respond_job_free(gpointer p) {
 UA_NodeId ogm_trust_list_id(UA_UInt16 ns) {
     return UA_NODEID_NUMERIC(ns, UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST);
 }
-
-#define TL_METHOD(ns, m) UA_NODEID_NUMERIC(ns, UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_##m)
 
 static UA_StatusCode tl_call(UA_Client *c, UA_UInt16 ns, UA_NodeId method, size_t inN,
                              UA_Variant *in, UA_Variant **out, size_t *outN) {
@@ -585,6 +666,59 @@ static UA_StatusCode read_identities(UA_Client *c, ogm_role *role) {
     return r;
 }
 
+/* The children of `node` with these BrowseNames (namespace 0), in one
+ * request (n <= MAX_PROBES); out[i] stays null for one it does not have. */
+static UA_StatusCode children(UA_Client *c, const UA_NodeId *node, const char *const *names,
+                              size_t n, UA_NodeId *out) {
+    UA_RelativePathElement el[MAX_PROBES];
+    UA_BrowsePath bp[MAX_PROBES];
+    for(size_t i = 0; i < n; i++)
+        UA_NodeId_init(&out[i]);
+    if(n == 0 || n > MAX_PROBES)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    for(size_t i = 0; i < n; i++) {
+        UA_RelativePathElement_init(&el[i]);
+        el[i].referenceTypeId = UA_NODEID_NUMERIC(0, UA_NS0ID_HIERARCHICALREFERENCES);
+        el[i].includeSubtypes = true;
+        el[i].targetName = UA_QUALIFIEDNAME(0, (char *)(uintptr_t)names[i]);
+        UA_BrowsePath_init(&bp[i]);
+        bp[i].startingNode = *node; /* borrowed */
+        bp[i].relativePath.elements = &el[i];
+        bp[i].relativePath.elementsSize = 1;
+    }
+    UA_TranslateBrowsePathsToNodeIdsRequest req;
+    UA_TranslateBrowsePathsToNodeIdsRequest_init(&req);
+    req.browsePaths = bp;
+    req.browsePathsSize = n;
+    UA_TranslateBrowsePathsToNodeIdsResponse res = UA_Client_Service_translateBrowsePathsToNodeIds(c, req);
+    UA_StatusCode r = res.responseHeader.serviceResult;
+    if(r == UA_STATUSCODE_GOOD && res.resultsSize != n)
+        r = UA_STATUSCODE_BADUNEXPECTEDERROR;
+    for(size_t i = 0; r == UA_STATUSCODE_GOOD && i < n; i++) {
+        const UA_BrowsePathResult *b = &res.results[i];
+        if(b->statusCode == UA_STATUSCODE_GOOD && b->targetsSize >= 1)
+            r = UA_NodeId_copy(&b->targets[0].targetId.nodeId, &out[i]);
+    }
+    UA_TranslateBrowsePathsToNodeIdsResponse_clear(&res);
+    return r;
+}
+
+/* May the session change the Role's Identities? The UserExecutable of its
+ * AddIdentity and RemoveIdentity (OPC 10000-18 §4.4.5, §4.4.6); FALSE for
+ * a method the Role does not offer. */
+static void read_identity_rights(UA_Client *c, ogm_role *role) {
+    static const char *const names[2] = {"AddIdentity", "RemoveIdentity"};
+    UA_NodeId m[2];
+    gboolean yes[2] = {FALSE, FALSE};
+    if(children(c, &role->id, names, 2, m) == UA_STATUSCODE_GOOD &&
+       read_user_executable(c, m, 2, yes) == UA_STATUSCODE_GOOD) {
+        role->mayAdd = yes[0];
+        role->mayRemove = yes[1];
+    }
+    UA_NodeId_clear(&m[0]);
+    UA_NodeId_clear(&m[1]);
+}
+
 static gint role_order(gconstpointer a, gconstpointer b) {
     return g_strcmp0((*(ogm_role *const *)a)->name, (*(ogm_role *const *)b)->name);
 }
@@ -630,6 +764,7 @@ UA_StatusCode ogm_job_load_access(UA_Client *c, gpointer data) {
         (void)UA_NodeId_copy(&rd->nodeId.nodeId, &role->id);
         role->name = ua_strdup(&rd->browseName.name);
         role->idsStatus = read_identities(c, role);
+        read_identity_rights(c, role);
         g_ptr_array_add(j->roles, role);
     }
     UA_BrowseResponse_clear(&res);

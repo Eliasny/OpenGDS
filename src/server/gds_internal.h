@@ -61,6 +61,14 @@ typedef struct {
 /* An entry not collected by FinishRequest within a day is dropped. */
 #define GDS_KEYPAIR_TTL ((UA_DateTime)24 * 3600 * UA_DATETIME_SEC)
 
+/* A method of the GDS namespace that only some Roles may call
+ * (gds_bind_method). */
+#define GDS_MAX_ROLE_METHODS 32
+typedef struct {
+    UA_NodeId id;
+    unsigned roles; /* GDS_ROLE_* bits */
+} gds_role_method;
+
 struct gds_server {
     UA_Server *ua;
     UA_UInt16 ns;
@@ -172,6 +180,10 @@ struct gds_server {
     /* OPC 10000-18 (gds_roles.c, gds_users.c); fixed at gds_server_new */
     unsigned passwordMinLength;
     bool singleAdmin;
+    /* the GDS methods that only Roles may call, for the UserExecutable
+     * attribute (gds_bind_method); fixed before the server runs */
+    gds_role_method roleMethods[GDS_MAX_ROLE_METHODS];
+    size_t nRoleMethods;
 };
 
 /* ---- caller views (gds_caller.c, issue #17) ---- */
@@ -492,10 +504,34 @@ GDS_MUST_CHECK gds_status gds_worker_start(gds_server *s);
 void gds_worker_stop(gds_server *s);
 void gds_worker_kick(gds_server *s);
 
+/* Who may call a method of the GDS namespace. The UserExecutable attribute
+ * answers from it (gds_method_user_executable); the method still checks
+ * its caller itself. */
+typedef enum {
+    GDS_CALLERS_UNSTATED = 0, /* refused: every binding says who */
+    /* every session may try: the arguments, the application's own
+     * certificate, a hook or the node role decide */
+    GDS_CALLERS_ANY,
+    GDS_CALLERS_ROLES /* only a session that holds one of the Roles */
+} gds_callers;
+
+/* Binds cb to a method node of the GDS namespace (the node context becomes
+ * s) and records its callers; roles are GDS_ROLE_* bits, with
+ * GDS_CALLERS_ROLES only. Every GDS method is bound here, so none is left
+ * without an answer. Before the server runs. */
+GDS_MUST_CHECK UA_StatusCode gds_bind_method(gds_server *s, const UA_NodeId *method,
+                                             UA_MethodCallback cb, gds_callers callers,
+                                             unsigned roles);
+/* After UA_Server_delete. */
+void gds_methods_free(gds_server *s);
+
 typedef struct {
     UA_UInt32 id;
     UA_MethodCallback cb;
+    gds_callers callers;
+    unsigned roles;
 } gds_method_entry;
+/* gds_bind_method for each entry (numeric ids in the GDS namespace). */
 GDS_MUST_CHECK UA_StatusCode gds_install_methods(gds_server *s, const gds_method_entry *m,
                                                  size_t n);
 /* An argument of a method node: name, ns 0 DataType id, scalar or array */

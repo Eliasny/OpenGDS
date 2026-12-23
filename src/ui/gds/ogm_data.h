@@ -31,19 +31,55 @@ G_BEGIN_DECLS
 typedef struct {
     UA_UInt16 ns;        /* the GDS namespace (http://opcfoundation.org/UA/GDS/) */
     char *serverName;    /* the GDS's ApplicationName, for the tree */
-    guint32 roles;       /* OGM_ROLE_* of the session */
+    guint32 roles;       /* OGM_MAY_*: what the session may call (the field keeps its first name) */
 } ogm_server_job;
 
-/* Roles a session may hold, from the session's own read of RoleSet
- * (only the Roles the server lets this session see). */
-#define OGM_ROLE_DISCOVERY_ADMIN (1u << 0)
-#define OGM_ROLE_CA_ADMIN (1u << 1)
-#define OGM_ROLE_RA_ADMIN (1u << 2)
-#define OGM_ROLE_SECURITY_ADMIN (1u << 3)
+/* What the session may call: one bit per method, TRUE when the server
+ * answers TRUE for the method's UserExecutable attribute (OPC 10000-3
+ * §5.7.1: "currently executable taking user access rights into account").
+ * A bit says that and no more: a button is enabled by the bit of the
+ * method it calls, and no Role is read from a bit except by
+ * ogm_user_text. A node the server does not have leaves its bit clear. */
+#define OGM_MAY_REGISTER (1u << 0)     /* Directory RegisterApplication */
+#define OGM_MAY_REVOKE (1u << 1)       /* Directory RevokeCertificate */
+#define OGM_MAY_RESPOND (1u << 2)      /* DialogConditionType Respond2 */
+#define OGM_MAY_ADD_USER (1u << 3)     /* UserManagement AddUser */
+#define OGM_MAY_UPDATE (1u << 4)       /* Directory UpdateApplication */
+#define OGM_MAY_UNREGISTER (1u << 5)   /* Directory UnregisterApplication */
+#define OGM_MAY_TL_ADD (1u << 6)       /* TrustList AddCertificate */
+#define OGM_MAY_TL_REMOVE (1u << 7)    /* TrustList RemoveCertificate */
+#define OGM_MAY_TL_UPDATE (1u << 8)    /* TrustList CloseAndUpdate */
+#define OGM_MAY_READ_REQUEST (1u << 9) /* Approvals GetCertificateRequest */
+#define OGM_MAY_MODIFY_USER (1u << 10) /* UserManagement ModifyUser */
+#define OGM_MAY_REMOVE_USER (1u << 11) /* UserManagement RemoveUser */
+/* The first names of four of the bits, for programs that still use them. */
+#define OGM_ROLE_DISCOVERY_ADMIN OGM_MAY_REGISTER
+#define OGM_ROLE_CA_ADMIN OGM_MAY_REVOKE
+#define OGM_ROLE_RA_ADMIN OGM_MAY_RESPOND
+#define OGM_ROLE_SECURITY_ADMIN OGM_MAY_ADD_USER
 
-/* Bind the GDS namespace and its DataTypes to the client and read the
- * GDS's name. First job after connecting. */
+/* Bind the GDS namespace and its DataTypes to the client, read the GDS's
+ * name and what the session may call. First job after connecting. */
 UA_StatusCode ogm_job_server(UA_Client *c, gpointer job);
+
+typedef struct {
+    UA_UInt16 ns;  /* the GDS namespace */
+    guint32 may;   /* OGM_MAY_*, out */
+} ogm_rights_job;
+
+/* What the session may call, read again (Refresh): a session's Roles can
+ * change while it is open (OPC 10000-18 §4.4.1). */
+UA_StatusCode ogm_job_rights(UA_Client *c, gpointer job);
+
+/* The status bar's text for the user: the name and, in brackets, the
+ * administrator Roles the bits prove, "dana (DiscoveryAdmin,
+ * SecurityAdmin)". An OpenGDS server that answers per session
+ * (docs/opengds-manager.md) lets only one Role call each of these:
+ * RegisterApplication DiscoveryAdmin, Respond2 on a certificate request
+ * RegistrationAuthorityAdmin, RevokeCertificate CertificateAuthorityAdmin,
+ * AddUser SecurityAdmin. No method proves another Role, so no other is
+ * named. Free the text with g_free. */
+char *ogm_user_text(const char *user, guint32 may);
 
 /* ---- applications ---- */
 
@@ -150,6 +186,9 @@ typedef struct {
     UA_IdentityMappingRuleType *ids;  /* Identities */
     size_t idsN;
     UA_StatusCode idsStatus;
+    /* may the session call the Role's AddIdentity, RemoveIdentity (their
+     * UserExecutable attribute)? */
+    gboolean mayAdd, mayRemove;
 } ogm_role;
 
 void ogm_role_free(gpointer role);

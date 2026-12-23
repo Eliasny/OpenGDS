@@ -99,6 +99,24 @@ bool gds_roles_is_method(const UA_NodeId *methodId) {
     return in_list(bound, nBound, methodId);
 }
 
+int gds_roles_user_executable(const void *sessionContext, const UA_NodeId *methodId) {
+    if(!gds_roles_is_method(methodId))
+        return -1;
+    /* not over an encrypted channel: each of them answers
+     * Bad_SecurityModeInsufficient (§4.4.1, §5.2.5, §5.2.8) */
+    const gds_session *s = sessionContext;
+    if(!s || s->securityMode != UA_MESSAGESECURITYMODE_SIGNANDENCRYPT)
+        return 0;
+    /* §5.2.8: ChangePassword is for the Session's own user, whatever its
+     * Roles. A token that is not USERNAME is Bad_InvalidState and a
+     * users-file user Bad_NotSupported: neither is a matter of rights. */
+    const UA_NodeId changePassword = UA_NODEID_NUMERIC(0, UA_NS0ID_USERMANAGEMENT_CHANGEPASSWORD);
+    if(UA_NodeId_equal(methodId, &changePassword))
+        return 1;
+    /* the others start with gds_roles_check_admin */
+    return gds_roles_admin(s) ? 1 : 0;
+}
+
 bool gds_roles_is_secret(const UA_NodeId *nodeId) {
     return in_list(secret, nSecret, nodeId);
 }

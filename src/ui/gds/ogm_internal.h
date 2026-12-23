@@ -49,7 +49,9 @@ struct _OgmManager {
     gboolean connected;
     gboolean embedded;          /* ogm_manager_embed: the frame is the embedder's */
     UA_UInt16 ns;
-    guint32 roles;              /* OGM_ROLE_* */
+    /* OGM_MAY_*: what the server lets this session call. 0 until the
+     * server answered, after a disconnect and when it did not answer. */
+    guint32 may;
     char *serverName;
     GPtrArray *pages;           /* OgmPage */
     OgmPage *current;

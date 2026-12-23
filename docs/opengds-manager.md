@@ -24,7 +24,7 @@ server), **Certificate groups** (DefaultApplicationGroup's trust list),
 **Access** (Users, Roles) and **Audit log**. Each opens a tab; the
 properties of the selected row are on the right, the server's events at
 the bottom. The status bar shows the endpoint, the security, the user with
-the Roles the session holds, the number of applications and of waiting
+their administrator Roles, the number of applications and of waiting
 requests.
 
 The first button on the toolbar is **Connect** while there is no session;
@@ -33,10 +33,27 @@ the connection is lost it is Connect again. In the File menu the one of the
 two that does not apply is greyed out. Ctrl+F finds, F5 refreshes and
 Ctrl+Q quits (`docs/ui-base.md`, "Keyboard shortcuts").
 
-What the session may do decides which buttons work: the program reads the
-UserExecutable attribute of the methods (RegisterApplication,
-RevokeCertificate, Respond2, AddUser) to learn the session's Roles.
-A button the user may not use is greyed out.
+## What the user may do
+
+Each button follows the method it calls: the program reads the
+UserExecutable attribute of that method (OPC 10000-3 §5.7.1) after signing
+in and again on Refresh, and greys out a button whose method the session may
+not call. A Role given or taken away while the window is open therefore
+shows after a Refresh.
+
+In brackets after the user name stand only the administrator Roles that
+these answers prove, such as `dana (DiscoveryAdmin, SecurityAdmin)`:
+DiscoveryAdmin from RegisterApplication, RegistrationAuthorityAdmin from
+Respond2, CertificateAuthorityAdmin from RevokeCertificate and SecurityAdmin
+from AddUser. Each of these methods is for one Role alone
+(`docs/opengdsd.md`, "What UserExecutable answers"). No method proves
+another Role, so no other is named.
+
+This needs a server that answers the attribute for each session: OpenGDS
+from the change of December 2026. A server that answers TRUE to everybody
+leaves the buttons enabled and decides at the call, and the status bar then
+names Roles the user may not have. An older OpenGDS does so for all but
+Approve and Reject.
 
 ## Pages
 
@@ -111,3 +128,10 @@ it also writes `applications.png`, `certificate-request.png`,
 `--screenshot`. Last it stops the server under a signed-in Manager
 (`--lost`). The first toolbar button and the File menu must fit the session
 at every step.
+
+It also runs the window as a user with DiscoveryAdmin and
+CertificateAuthorityAdmin, one with RegistrationAuthorityAdmin and one with
+Observer, and checks which buttons work and what the status bar says.
+`test_ogm_rights` (`tests/ui/test_ogm_rights.c`), which the script runs,
+checks the same data without the window, and that a Role given to an open
+session and taken away again is read again.

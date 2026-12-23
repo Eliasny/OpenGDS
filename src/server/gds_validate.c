@@ -1,5 +1,6 @@
 /* OpenGDS - method input checks and the ApplicationRecord rules
- * (OPC 10000-12 §6.5.6 RegisterApplication, §6.5.7 UpdateApplication).
+ * (OPC 10000-12 §6.5.6 RegisterApplication, §6.5.7 UpdateApplication),
+ * and the wiring of the GDS methods with their callers.
  * SPDX-License-Identifier: MPL-2.0 */
 #include <string.h>
 
@@ -120,12 +121,72 @@ UA_StatusCode gds_load_app(gds_server *s, const UA_Guid *id, UA_ApplicationRecor
     return UA_STATUSCODE_GOOD;
 }
 
+/* ---- method wiring ---- */
+
+/* The place of a method only Roles may call; s->nRoleMethods if it is none. */
+static size_t role_method(const gds_server *s, const UA_NodeId *method) {
+    for(size_t i = 0; i < s->nRoleMethods; i++)
+        if(UA_NodeId_equal(&s->roleMethods[i].id, method))
+            return i;
+    return s->nRoleMethods;
+}
+
+UA_StatusCode gds_bind_method(gds_server *s, const UA_NodeId *method, UA_MethodCallback cb,
+                              gds_callers callers, unsigned roles) {
+    bool forRoles = callers == GDS_CALLERS_ROLES;
+    /* the callers are not stated, or the Roles do not fit them */
+    if((!forRoles && callers != GDS_CALLERS_ANY) || forRoles != (roles != 0) ||
+       method->namespaceIndex != s->ns)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    /* the table is read without a lock once the server runs */
+    if(__atomic_load_n(&s->started, __ATOMIC_ACQUIRE))
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    size_t i = role_method(s, method);
+    if(forRoles && i == s->nRoleMethods && i == GDS_MAX_ROLE_METHODS)
+        return UA_STATUSCODE_BADINTERNALERROR; /* raise GDS_MAX_ROLE_METHODS */
+    UA_StatusCode r = UA_Server_setMethodNodeCallback(s->ua, *method, cb);
+    if(r == UA_STATUSCODE_GOOD)
+        r = UA_Server_setNodeContext(s->ua, *method, s);
+    if(r != UA_STATUSCODE_GOOD)
+        return r;
+    if(!forRoles) {
+        if(i < s->nRoleMethods) { /* bound again, now for every session */
+            UA_NodeId_clear(&s->roleMethods[i].id);
+            s->roleMethods[i] = s->roleMethods[--s->nRoleMethods];
+            memset(&s->roleMethods[s->nRoleMethods], 0, sizeof(s->roleMethods[0]));
+        }
+        return UA_STATUSCODE_GOOD;
+    }
+    if(i == s->nRoleMethods) {
+        r = UA_NodeId_copy(method, &s->roleMethods[i].id);
+        if(r != UA_STATUSCODE_GOOD)
+            return r;
+        s->nRoleMethods++;
+    }
+    s->roleMethods[i].roles = roles;
+    return UA_STATUSCODE_GOOD;
+}
+
+int gds_own_user_executable(const gds_server *s, const void *sessionContext,
+                            const UA_NodeId *methodId) {
+    if(!s)
+        return -1;
+    size_t i = role_method(s, methodId);
+    if(i == s->nRoleMethods)
+        return -1;
+    return gds_session_has(sessionContext, s->roleMethods[i].roles) ? 1 : 0;
+}
+
+void gds_methods_free(gds_server *s) {
+    for(size_t i = 0; i < s->nRoleMethods; i++)
+        UA_NodeId_clear(&s->roleMethods[i].id);
+    s->nRoleMethods = 0;
+}
+
 UA_StatusCode gds_install_methods(gds_server *s, const gds_method_entry *m, size_t n) {
     for(size_t i = 0; i < n; i++) {
         UA_NodeId id = UA_NODEID_NUMERIC(s->ns, m[i].id);
-        UA_StatusCode r = UA_Server_setMethodNodeCallback(s->ua, id, m[i].cb);
-        if(r == UA_STATUSCODE_GOOD)
-            r = UA_Server_setNodeContext(s->ua, id, s);
+        UA_StatusCode r = gds_bind_method(s, &id, m[i].cb, m[i].callers, m[i].roles);
         if(r != UA_STATUSCODE_GOOD)
             return r;
     }

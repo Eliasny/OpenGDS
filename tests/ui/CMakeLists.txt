@@ -28,6 +28,13 @@ if(TARGET ogui_net)
         set_tests_properties(integration_ui_session PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE)
     endif()
 
+    # The Manager's data per user; run_manager.sh runs it
+    if(TARGET ogui_gds)
+        add_executable(test_ogm_rights test_ogm_rights.c)
+        target_include_directories(test_ogm_rights PRIVATE "${PROJECT_SOURCE_DIR}/tests/unit")
+        target_link_libraries(test_ogm_rights PRIVATE ogui_gds)
+    endif()
+
     # The sign-in dialog against a real opengdsd; it needs a display (below)
     add_executable(test_ogui_signin test_ogui_signin.c)
     target_include_directories(test_ogui_signin PRIVATE "${PROJECT_SOURCE_DIR}/tests/unit"

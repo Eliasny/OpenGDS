@@ -958,9 +958,10 @@ static UA_StatusCode child(gds_server *s, const UA_NodeId *parent, const char *n
     return r;
 }
 
+/* Every session may try: the application itself and whoever the embedder
+ * allows may call these for one application (may). */
 static UA_StatusCode bind(gds_server *s, const UA_NodeId *method, UA_MethodCallback cb) {
-    UA_StatusCode r = UA_Server_setMethodNodeCallback(s->ua, *method, cb);
-    return r == UA_STATUSCODE_GOOD ? UA_Server_setNodeContext(s->ua, *method, s) : r;
+    return gds_bind_method(s, method, cb, GDS_CALLERS_ANY, 0);
 }
 
 static UA_StatusCode write_prop(gds_server *s, const UA_NodeId *obj, const char *name,
