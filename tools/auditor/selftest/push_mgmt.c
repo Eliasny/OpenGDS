@@ -236,6 +236,7 @@ static struct {
 } P;
 
 static bool acceptKeys; /* set before pm_install */
+static unsigned slowCsr;
 static void (*onListInstalled)(void);
 static void (*onApplied)(void);
 
@@ -251,6 +252,10 @@ static bool hasStartupPki;
 
 void pm_accept_keys(bool on) {
     acceptKeys = on;
+}
+
+void pm_slow_csr(unsigned seconds) {
+    slowCsr = seconds;
 }
 
 const UA_ByteString *pm_own_key(void) {
@@ -896,6 +901,8 @@ static UA_StatusCode scCreateSigningRequest(METHOD_ARGS) {
         return UA_STATUSCODE_BADINTERNALERROR;
     if((r = csr_args(inputSize, input)) != UA_STATUSCODE_GOOD)
         return r;
+    if(slowCsr)
+        (void)sleep(slowCsr);
     bool regen = *(const UA_Boolean *)input[3].data;
     if(breaking("csr-new-key-always"))
         regen = true;

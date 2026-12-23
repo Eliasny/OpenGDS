@@ -34,6 +34,9 @@ void pm_store(const char *pki);
 /* --accept-keys: advertise SupportedPrivateKeyFormats ["PEM"] and take a
  * pushed private key (12 §7.10.5). Call before pm_install. */
 void pm_accept_keys(bool on);
+/* --slow-csr: CreateSigningRequest takes this long before it answers, like a
+ * device that makes a key pair slowly. */
+void pm_slow_csr(unsigned seconds);
 /* True if mutant `name` is active (push_test_server's own mutants). */
 bool pm_breaking(const char *name);
 /* A Session ended: its transaction and file handles are discarded (§7.10.2). */

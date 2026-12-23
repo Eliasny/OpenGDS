@@ -67,7 +67,16 @@ UA_Client *st_new_client(const srv_target *t, st_role role, bool withPinned,
                                policyUri ? policyUri : POLICY_RSAPSS, mode);
 }
 
-UA_StatusCode st_connect(const srv_target *t, st_role role, UA_Client *c) {
+/* Connected: from here on c waits --request-timeout for each answer
+ * (open62541 reads config.timeout for every request and sends it as the
+ * request's timeoutHint). r is passed through. */
+static UA_StatusCode request_limit(const srv_target *t, UA_Client *c, UA_StatusCode r) {
+    if(r == UA_STATUSCODE_GOOD)
+        UA_Client_getConfig(c)->timeout = (UA_UInt32)t->requestSec * 1000u;
+    return r;
+}
+
+static UA_StatusCode connect_as(const srv_target *t, st_role role, UA_Client *c) {
     if(role == ST_ADMIN && t->adminUser)
         return UA_Client_connectUsername(c, t->url, t->adminUser, t->adminPassword);
     if(role == ST_USER) {
@@ -76,6 +85,10 @@ UA_StatusCode st_connect(const srv_target *t, st_role role, UA_Client *c) {
         return UA_Client_connectUsername(c, t->url, t->userName, t->userPassword);
     }
     return UA_Client_connect(c, t->url); /* anonymous token */
+}
+
+UA_StatusCode st_connect(const srv_target *t, st_role role, UA_Client *c) {
+    return request_limit(t, c, connect_as(t, role, c));
 }
 
 UA_StatusCode st_open(const srv_target *t, st_role role, const char *policyUri,
@@ -219,6 +232,7 @@ UA_StatusCode st_endpoints(const srv_target *t, UA_EndpointDescription **eps, si
         UA_ClientConfig_clear(&cfg);
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }
+    cfg.timeout = UAC_CONNECT_TIMEOUT_MS;
     UA_Client *c = UA_Client_newWithConfig(&cfg);
     if(!c) {
         UA_ClientConfig_clear(&cfg);
@@ -1044,7 +1058,7 @@ UA_StatusCode st_peer_connect(const srv_target *t, const gds_buf *cert, const gd
                                        UA_MESSAGESECURITYMODE_SIGNANDENCRYPT);
     if(!c)
         return UA_STATUSCODE_BADOUTOFMEMORY;
-    UA_StatusCode r = UA_Client_connect(c, t->url);
+    UA_StatusCode r = request_limit(t, c, UA_Client_connect(c, t->url));
     if(r == UA_STATUSCODE_GOOD)
         *out = c;
     else

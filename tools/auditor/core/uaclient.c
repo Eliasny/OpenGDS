@@ -89,6 +89,7 @@ UA_Client *uac_new_secure_mode(const gds_buf *cert, const gds_buf *key, const gd
     free(tl);
     free(rl);
     if(r == UA_STATUSCODE_GOOD) {
+        cfg.timeout = UAC_CONNECT_TIMEOUT_MS;
         cfg.securityMode = mode;
         UA_String_clear(&cfg.securityPolicyUri);
         cfg.securityPolicyUri = UA_STRING_ALLOC(policyUri);
@@ -117,6 +118,7 @@ UA_StatusCode uac_fetch_server_cert(const char *url, UA_ByteString *out) {
         UA_ClientConfig_clear(&cfg);
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }
+    cfg.timeout = UAC_CONNECT_TIMEOUT_MS;
     UA_Client *c = UA_Client_newWithConfig(&cfg);
     if(!c) {
         UA_ClientConfig_clear(&cfg);

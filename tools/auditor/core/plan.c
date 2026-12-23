@@ -60,6 +60,7 @@ static const key_row keys[] = {
     {"tests.expect", ALL("--expect"), GA_PLAN_PATH},
     {"tests.stop_after", {"--stop-after", NULL, NULL}, GA_PLAN_STRING},
     {"tests.settle_timeout", {"--settle-timeout", NULL, NULL}, GA_PLAN_INT},
+    {"tests.request_timeout", {"--request-timeout", NULL, NULL}, GA_PLAN_INT},
     {"tests.poll_seconds", {NULL, NULL, "--poll-seconds"}, GA_PLAN_INT},
     {"tests.cycle_timeout", {NULL, "--cycle-timeout", NULL}, GA_PLAN_INT},
     {"tests.cycle_period", {NULL, "--cycle-period", NULL}, GA_PLAN_INT},

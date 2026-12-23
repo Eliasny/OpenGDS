@@ -80,6 +80,7 @@ user names, test prefixes, the trigger's arguments) are passed as written.
 | `tests.expect` | path | `--expect` | `--expect` | `--expect` |
 | `tests.stop_after` | string | `--stop-after` | | |
 | `tests.settle_timeout` | integer | `--settle-timeout` | | |
+| `tests.request_timeout` | integer | `--request-timeout` | | |
 | `tests.poll_seconds` | integer | | | `--poll-seconds` |
 | `tests.cycle_timeout` | integer | | `--cycle-timeout` | |
 | `tests.cycle_period` | integer | | `--cycle-period` | |

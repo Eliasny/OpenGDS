@@ -142,6 +142,12 @@ otherwise), and `--slow` for tests that take more than a minute.
 `--settle-timeout S` (default 300) is how long the Auditor waits for the
 target to re-key channels and close sessions after a change; past 30 s it
 warns, past S it fails.
+`--request-timeout S` (default 30, 1 to 600) is how long the Auditor waits
+for the answer to one request. The target learns the limit: it is the
+request's timeoutHint (OPC 10000-4 v1.05.07 §7.32), and the target may cancel
+the operation after it. OPC 10000-12 sets no time limit for a Method. Raise
+the value for a device that needs longer, for example to make an RSA key pair
+for CreateSigningRequest, or for ApplyChanges with a shutdown notice.
 
 ## 5. Client profile
 

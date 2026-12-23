@@ -15,6 +15,7 @@
  *                [--admin-cert C --admin-key K | --admin-user U --admin-password-file F]
  *                [--user U --user-password-file F] [--work DIR]
  *                [--allow-changes] [--only PREFIX[,PREFIX...]] [--expect FILE.csv] [--list|--list-tsv]
+ *                [--settle-timeout S] [--request-timeout S]
  *                [--restart-cmd CMD] [--setup-cmd CMD] [--allow-reset]
  *
  * Every subcommand also takes, before any "--":
@@ -74,7 +75,8 @@ static int usage(const char *argv0) {
             "       [--user U --user-password-file F] [--work DIR] [--allow-changes] [--only PREFIX[,PREFIX...]]\n"
             "       [--target-trust CA.der]... [--target-crl CRL]...\n"
             "       [--expect FILE.csv] [--list|--list-tsv] [--init-only] [--slow] [--stop-after ID]\n"
-            "       [--settle-timeout S] [--restart-cmd CMD] [--setup-cmd CMD] [--allow-reset]\n"
+            "       [--settle-timeout S] [--request-timeout S] [--restart-cmd CMD]\n"
+            "       [--setup-cmd CMD] [--allow-reset]\n"
             "       %s client --help\n"
             "       %s discover --url URL [--network] [--certs DIR]\n"
             "       %s run PLAN.toml [options]   (docs/auditor/plan-files.md)\n"
@@ -366,12 +368,20 @@ static int server_main(int argc, char **argv) {
             if(!end || *end || sec < 1 || sec > 3600)
                 return usage(argv[0]);
             t.settleSec = sec;
+        } else if(!strcmp(a, "--request-timeout")) {
+            char *end = NULL;
+            long sec = strtol(v, &end, 10);
+            if(!end || *end || sec < 1 || sec > 600)
+                return usage(argv[0]);
+            t.requestSec = sec;
         } else if(!strcmp(a, "--restart-cmd")) t.restartCmd = v; /* SRV-PER-* */
         else if(!strcmp(a, "--setup-cmd")) t.setupCmd = v; /* SRV-SET-* */
         else return usage(argv[0]);
     }
     if(t.settleSec == 0)
         t.settleSec = 300;
+    if(t.requestSec == 0)
+        t.requestSec = 30;
     /* the setup tests (O) need the target reset: by --setup-cmd or a person */
     opt.operatorAvailable = t.setupCmd || isatty(STDIN_FILENO);
     if(!initOnly && (!t.url || (!serverCert == !tofu))) {

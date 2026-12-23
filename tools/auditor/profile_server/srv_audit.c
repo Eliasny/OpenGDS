@@ -103,12 +103,17 @@ static void applied(UA_Client *client, void *userdata, UA_UInt32 requestId, UA_C
 /* ApplyChanges on c while the watcher keeps reading, so it gets the events
  * the change raises before the server closes the channels (§7.10.9). */
 static UA_StatusCode apply_watching(UA_Client *c, watcher *w) {
-    apply_wait a = {false, UA_STATUSCODE_GOOD};
+    /* static: the callback of a call that got no answer may run later */
+    static apply_wait a;
+    a = (apply_wait){false, UA_STATUSCODE_GOOD};
+    /* the client ends the call after its request limit */
+    UA_DateTime end = UA_DateTime_nowMonotonic() +
+                      (UA_DateTime)(UA_Client_getConfig(c)->timeout + 1000u) * UA_DATETIME_MSEC;
     UA_UInt32 id = 0;
     UA_StatusCode r = UA_Client_call_async(c, ns0(UA_NS0ID_SERVERCONFIGURATION),
                                            ns0(UA_NS0ID_SERVERCONFIGURATION_APPLYCHANGES), 0, NULL,
                                            applied, &a, &id);
-    for(long waited = 0; r == UA_STATUSCODE_GOOD && !a.done && waited < APPLY_WAIT_MS; waited += 40) {
+    while(r == UA_STATUSCODE_GOOD && !a.done && UA_DateTime_nowMonotonic() < end) {
         if(UA_Client_run_iterate(c, 20) != UA_STATUSCODE_GOOD && !a.done)
             r = UA_STATUSCODE_BADCONNECTIONCLOSED;
         pump(w, 20);

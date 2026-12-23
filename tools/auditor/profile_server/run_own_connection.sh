@@ -8,7 +8,9 @@
 #   closed   the target ends the session
 #   hanging  the target answers no more (about 100 s: each test waits for its
 #            own timeout)
-# The last run writes to the target (--allow-changes):
+# The last runs write to the target (--allow-changes):
+#   slow     CreateSigningRequest takes 7 s: within --request-timeout (30 s),
+#            so SRV-CSR-01 passes
 #   few      the target allows two Sessions, and the one that ApplyChanges cut
 #            off still counts: SRV-TXN-11 gets no second one. It is Not tested,
 #            and the target gets its snapshot back
@@ -107,10 +109,17 @@ not_tested closed SRV-REJ-03 "GetRejectedList -> BadSession[A-Za-z]* (no answer"
 
 echo "=== hanging: the target answers no more"
 start_losing hanging hang
-audit hanging 0 --expect "$E/own_connection_lost.csv"
+# 5 s for each answer that never comes, not 30
+audit hanging 0 --request-timeout 5 --expect "$E/own_connection_lost.csv"
 stop
 # still on the first session: each test made its own call and got no answer
 not_tested hanging SRV-REJ-04 "DefaultApplicationGroup GetRejectedList -> BadTimeout (no answer"
+
+echo "=== slow: CreateSigningRequest takes 7 s"
+start slow --trust "$W/auditor-admin.der" --admin-cert "$W/auditor-admin.der" --slow-csr 7
+audit slow 0 --allow-changes --only SRV-CSR-01
+stop
+grep -q "^ok [0-9]* - SRV-CSR-01 " "$W/slow.tap" || failed slow "SRV-CSR-01 did not pass"
 
 echo "=== few: the target allows two sessions"
 start few --trust "$W/auditor-admin.der" --admin-cert "$W/auditor-admin.der" --max-sessions 2

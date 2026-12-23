@@ -55,6 +55,7 @@ typedef struct {
     bool keyReplaced;          /* SRV-UPD-09 put a key of the Auditor's in use */
     bool slow;                 /* --slow: run the tests flagged slow */
     long settleSec;            /* --settle-timeout (catalogue Fixtures), default 300 */
+    long requestSec;           /* --request-timeout, default 30 */
     const char *restartCmd;    /* --restart-cmd: restarts the target (SRV-PER-*) */
     bool restarted;            /* SRV-PER-01 restarted the target */
     bool lutKnown;             /* lutBefore/lutAfter read around that restart */

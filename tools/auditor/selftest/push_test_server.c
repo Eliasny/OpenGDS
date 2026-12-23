@@ -26,7 +26,7 @@
  *       [--admin user:password]... [--user user:password]...
  *       [--admin-cert gds.der]... [--no-anonymous] [--accept-keys] [--setup]
  *       [--reverse-connect opc.tcp://host:port]...
- *       [--lose-admin kill|hang|close] [--max-sessions N]
+ *       [--lose-admin kill|hang|close] [--max-sessions N] [--slow-csr SECONDS]
  *       [--break <mutant>] [--list-mutants]
  * --setup: start in the application setup state until the SecurityAdmin
  * Role has an identity (push_setup.h).
@@ -38,6 +38,8 @@
  * is killed or stopped (a stopped one ends only with SIGKILL), or it closes
  * them. No fault of the target: the Auditor must report Not tested
  * (profile_server/run_own_connection.sh).
+ * --slow-csr: CreateSigningRequest answers only after SECONDS. The server has
+ * one thread, so it answers nothing else meanwhile.
  * --max-sessions: refuse another Session with Bad_TooManySessions, as a
  * small device does.
  */
@@ -499,7 +501,7 @@ static int usage(const char *argv0) {
             "          [--admin user:password]... [--user user:password]...\n"
             "          [--admin-cert gds.der]... [--no-anonymous] [--accept-keys] [--setup]\n"
             "          [--reverse-connect URL]... [--lose-admin kill|hang|close]\n"
-            "          [--max-sessions N] [--break MUTANT] [--list-mutants]\n",
+            "          [--max-sessions N] [--slow-csr S] [--break MUTANT] [--list-mutants]\n",
             argv0);
     return 2;
 }
@@ -509,6 +511,7 @@ static int usage(const char *argv0) {
 int main(int argc, char **argv) {
     long port = 4841;
     long maxSessions = 0; /* 0: the library's default */
+    long slowCsr = 0;
     const char *pki = "./pki-push";
     const char *trust[MAX_SEED], *crls[MAX_SEED], *reverse[MAX_SEED];
     size_t trustN = 0, crlN = 0, reverseN = 0;
@@ -542,6 +545,10 @@ int main(int argc, char **argv) {
         } else if(!strcmp(a, "--max-sessions")) {
             if(!gds_parse_long(v, 1, 1000, &maxSessions))
                 return usage(argv[0]);
+        } else if(!strcmp(a, "--slow-csr")) {
+            if(!gds_parse_long(v, 1, 600, &slowCsr))
+                return usage(argv[0]);
+            pm_slow_csr((unsigned)slowCsr);
         } else if(!strcmp(a, "--break")) {
             if(!pm_mutant_known(v)) {
                 fprintf(stderr, "unknown mutant '%s' (see --list-mutants)\n", v);
