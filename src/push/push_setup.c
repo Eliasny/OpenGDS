@@ -21,7 +21,7 @@ static UA_NodeId ns0(UA_UInt32 id) {
 }
 
 bool push_setup_in_setup(const push_setup_state *st) {
-    return st->state == UA_SERVERSTATE_NOCONFIGURATION && st->hasInSetup && st->inSetup;
+    return st->hasInSetup ? st->inSetup : st->state == UA_SERVERSTATE_NOCONFIGURATION;
 }
 
 /* ServerStatus.State is a ServerState enumeration; on the wire an Int32 */
@@ -46,16 +46,11 @@ static UA_StatusCode read_state(UA_Client *c, UA_ServerState *out) {
     return r;
 }
 
-UA_StatusCode push_setup_probe(UA_Client *c, push_setup_state *out) {
-    memset(out, 0, sizeof(*out));
-    out->state = UA_SERVERSTATE_UNKNOWN;
-    UA_StatusCode r = read_state(c, &out->state);
-    if(r != UA_STATUSCODE_GOOD)
-        return r;
+static UA_StatusCode read_in_setup(UA_Client *c, push_setup_state *out) {
     /* By browse path: the Property is Optional and not every Server has it
      * at the standard NodeId */
     UA_NodeId sc = ns0(UA_NS0ID_SERVERCONFIGURATION), prop;
-    r = gdsc_find_child(c, &sc, "InApplicationSetup", &prop);
+    UA_StatusCode r = gdsc_find_child(c, &sc, "InApplicationSetup", &prop);
     if(r == UA_STATUSCODE_BADNOMATCH || r == UA_STATUSCODE_BADNODEIDUNKNOWN ||
        r == UA_STATUSCODE_BADNOTFOUND)
         return UA_STATUSCODE_GOOD; /* absent */
@@ -75,6 +70,14 @@ UA_StatusCode push_setup_probe(UA_Client *c, push_setup_state *out) {
     UA_Variant_clear(&v);
     UA_NodeId_clear(&prop);
     return r;
+}
+
+UA_StatusCode push_setup_probe(UA_Client *c, push_setup_state *out) {
+    memset(out, 0, sizeof(*out));
+    out->state = UA_SERVERSTATE_UNKNOWN;
+    UA_StatusCode state = read_state(c, &out->state);
+    UA_StatusCode inSetup = read_in_setup(c, out);
+    return state != UA_STATUSCODE_GOOD ? state : inSetup;
 }
 
 /* ---- the SecurityAdmin Role (OPC 10000-18 §4.4) ---- */
@@ -235,11 +238,12 @@ static gds_status setup_and_push(const push_setup_job *j, push_setup_report *rep
         return fail(rep, PUSH_SETUP_STEP_CONNECT, r);
     gds_status st = GDS_OK;
     UA_Client *cl = gdsc_session_client(s);
+    /* What could be read decides, as in push now, which sends the operator
+     * here: InApplicationSetup TRUE is enough without the State (§7.10.3) */
     r = push_setup_probe(cl, &rep->before);
-    if(r != UA_STATUSCODE_GOOD)
-        st = fail(rep, PUSH_SETUP_STEP_STATE, r);
-    else if(!push_setup_in_setup(&rep->before))
-        st = fail(rep, PUSH_SETUP_STEP_STATE, UA_STATUSCODE_BADINVALIDSTATE);
+    if(!push_setup_in_setup(&rep->before))
+        st = fail(rep, PUSH_SETUP_STEP_STATE,
+                  r != UA_STATUSCODE_GOOD ? r : UA_STATUSCODE_BADINVALIDSTATE);
     UA_ApplicationDescription ad;
     UA_ApplicationDescription_init(&ad);
     UA_TrustListDataType tl;

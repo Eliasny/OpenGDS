@@ -129,9 +129,27 @@ static void test_escaping(void) {
     free(j);
 }
 
+/* The C1 control characters U+0080..U+009F are escaped like ESC (U+009B is
+ * CSI, "ESC ["); U+00A0 and other characters that end in such a byte are not */
+static void test_c1(void) {
+    static const char in[] = "a\xc2\x80\xc2\x9b" "2J\xc2\x9f\xc2\xa0\xc3\x9b\xe2\x82\xac";
+    static const char want[] =
+        "a\\xc2\\x80\\xc2\\x9b2J\\xc2\\x9f\xc2\xa0\xc3\x9b\xe2\x82\xac";
+    char *buf = NULL;
+    size_t len = 0;
+    FILE *o = open_memstream(&buf, &len);
+    if(!CHECK(o != NULL))
+        return;
+    gdsadm_put_text(o, (const UA_Byte *)in, sizeof(in) - 1);
+    fclose(o);
+    CHECK(buf && strcmp(buf, want) == 0);
+    free(buf);
+}
+
 int main(void) {
     test_audit();
     test_condition();
     test_escaping();
+    test_c1();
     return CHECK_DONE();
 }

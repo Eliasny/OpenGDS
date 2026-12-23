@@ -4,15 +4,23 @@
  * SPDX-License-Identifier: MPL-2.0
  *
  * Usage: test_push_engine <push_test_server> <work-dir> <port>
- * (port: the device; port + 1: the GDS)
+ * (port: the device; port + 1: the GDS; port + 2: nobody; port + 3: a device
+ * in the application setup state)
  *
- * The device is first set up as `gdsadm push now --server-cert` would: its
- * self-signed certificate pinned, the GDS's trust list written and a
- * certificate from ANOTHER CA (the Auditor's test CA, which the GDS trust
- * list also trusts). Then, with the push engine running:
- *   renew-foreign  the engine replaces a certificate the GDS CA did not
- *                  issue at once (CreateSigningRequest, the GDS CA,
- *                  UpdateCertificate, ApplyChanges, §7.7.2) and leaves the
+ * Besides its own CA the GDS trust list holds the Auditor's test CA
+ * (trusted), an intermediate CA of it and an unrelated CA (both only in
+ * IssuerCertificates). The device is first set up as `gdsadm push now
+ * --server-cert` would: its self-signed certificate pinned, the GDS's trust
+ * list written and a certificate from the unrelated CA. Then, with the push
+ * engine running:
+ *   issuer-only    the engine refuses the device: a CA in the issuer list
+ *                  only completes chains and is not trusted (§7.8.2.8).
+ *                  Nothing is pushed
+ *   renew-foreign  with a certificate of the intermediate CA the chain
+ *                  reaches the trusted test CA: the engine connects and
+ *                  replaces the certificate, which the GDS CA did not issue,
+ *                  at once (CreateSigningRequest, the GDS CA,
+ *                  UpdateCertificate, ApplyChanges, §7.7.2). It leaves the
  *                  trust list alone: the device holds it already
  *   trust-list     a certificate added to the GDS trust list reaches the
  *                  device without anyone asking (§7.7.3)
@@ -20,10 +28,21 @@
  *                  trust?" DialogCondition (GetRejectedList, §7.10.12;
  *                  Part 9 §5.6); a DiscoveryAdmin's Respond2 registers it
  *                  and trusts it, and the new list is pushed
+ *   rejected-target  a refused client whose certificate has the device's own
+ *                  ApplicationUri, a push target's: no dialog, because the
+ *                  engine would take it for the device once it is trusted
+ *   rejected-issuer-only  a refused client of the unrelated CA is as unknown
+ *                  as a self-signed one: a dialog
+ *   rejected-target-later  its application becomes a push target before the
+ *                  answer: "Register and trust" is refused and trusts nothing,
+ *                  "Ignore" closes the dialog
  *   back-off       an unreachable target fails with growing delays and
  *                  nothing is pushed
  *   standby        a STANDBY node runs no jobs; back to primary, the engine
  *                  looks at the device again and finds nothing to push
+ *   setup-state    a device whose self-signed certificate the GDS trusts,
+ *                  but which is in the application setup state (Annex G.2):
+ *                  the job fails and nothing is pushed
  *   slot           the jobs went through a replaced scheduler (next_jobs,
  *                  job_done) */
 #include <open62541/client_config_default.h>
@@ -50,6 +69,7 @@
 #include "common/limits.h"
 #include "common/safeint.h"
 #include "gds_access.h"
+#include "gds_internal.h" /* gds_lock */
 #include "gds_plugin.h"
 #include "gds_server.h"
 #include "own_cert.h"
@@ -66,6 +86,7 @@ extern char **environ;
 #define SERVER_URI "urn:opengds:test:pushserver" /* push_test_server's own */
 #define DEAD_URI "urn:opengds:test:engine-dead"
 #define STRANGER_URI "urn:opengds:test:engine-stranger"
+#define OUTSIDER_URI "urn:opengds:test:engine-outsider"
 #define FRIEND_URI "urn:opengds:test:engine-friend"
 #define CLIENT_URI "urn:opengds:test:engine-admin"
 #define PASSWORD "engine-test-password"
@@ -83,10 +104,10 @@ static bool result(const char *name, bool ok, const char *detail) {
 
 static struct {
     const char *work;
-    char devUrl[64], gdsUrl[64];
+    char devUrl[64], gdsUrl[64], setupUrl[64];
     UA_UInt16 gdsPort;
-    pid_t device;
-    testca_t testca;
+    pid_t device, setupDevice;
+    testca_t testca, subca, outca; /* trusted; its intermediate; unrelated */
     gds_store *store;
     gds_ca *ca;
     gds_users users;
@@ -95,7 +116,8 @@ static struct {
     bool serverStarted;
     UA_Boolean running; /* written by the server thread's stop callback */
     push_engine *engine;
-    gds_buf gdsCert, gdsKey, caDer, crlDer, testcaDer, testcaCrl, devSelf;
+    gds_buf gdsCert, gdsKey, caDer, crlDer, testcaDer, testcaCrl, devSelf, setupSelf;
+    gds_buf subDer, subCrl, outDer, outCrl;
     /* the scheduler slot */
     unsigned long nextCalls, doneCalls;
 } F;
@@ -158,12 +180,15 @@ static bool self_signed(const char *cn, const char *uri, UA_ByteString *cert,
 
 /* ---- the device ---- */
 
-static gds_status start_device(const char *bin, const char *port) {
+/* <work>/pki-<name>, <work>/<name>.log; setup: --setup, Annex G.2 */
+static gds_status start_device(const char *bin, long portNo, const char *name, bool setup,
+                               pid_t *pid) {
     char pki[GDS_MAX_PATH], caf[GDS_MAX_PATH], crlf[GDS_MAX_PATH], gdsf[GDS_MAX_PATH],
-        log[GDS_MAX_PATH];
+        log[GDS_MAX_PATH], port[16];
     gds_status s;
-    if((s = gds_path(pki, sizeof(pki), "%s/pki-dev", F.work)) != GDS_OK ||
-       (s = gds_path(log, sizeof(log), "%s/device.log", F.work)) != GDS_OK ||
+    if((s = gds_path(pki, sizeof(pki), "%s/pki-%s", F.work, name)) != GDS_OK ||
+       (s = gds_path(log, sizeof(log), "%s/%s.log", F.work, name)) != GDS_OK ||
+       (s = gds_path(port, sizeof(port), "%ld", portNo)) != GDS_OK ||
        (s = write_file("gdsca.der", &F.caDer, caf, sizeof(caf))) != GDS_OK ||
        (s = write_file("gdsca.crl", &F.crlDer, crlf, sizeof(crlf))) != GDS_OK ||
        (s = write_file("gds.der", &F.gdsCert, gdsf, sizeof(gdsf))) != GDS_OK)
@@ -174,17 +199,17 @@ static gds_status start_device(const char *bin, const char *port) {
     int rc = posix_spawn_file_actions_addopen(&fa, 1, log, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if(rc == 0)
         rc = posix_spawn_file_actions_adddup2(&fa, 1, 2);
-    char *argv[] = {(char *)(uintptr_t)bin, "--port", (char *)(uintptr_t)port, "--pki", pki,
-                    "--trust", caf, "--crl", crlf, "--admin-cert", gdsf, NULL};
+    char *argv[] = {(char *)(uintptr_t)bin, "--port", port, "--pki", pki, "--trust", caf, "--crl",
+                    crlf, "--admin-cert", gdsf, setup ? "--setup" : NULL, NULL};
     if(rc == 0)
-        rc = posix_spawn(&F.device, bin, &fa, NULL, argv, environ);
+        rc = posix_spawn(pid, bin, &fa, NULL, argv, environ);
     posix_spawn_file_actions_destroy(&fa);
     return rc == 0 ? GDS_OK : GDS_EIO;
 }
 
-static gds_status read_self_signed(void) {
+static gds_status read_self_signed(const char *name, gds_buf *out) {
     char dir[GDS_MAX_PATH], p[GDS_MAX_PATH];
-    gds_status s = gds_path(dir, sizeof(dir), "%s/pki-dev/ApplCerts/own/certs", F.work);
+    gds_status s = gds_path(dir, sizeof(dir), "%s/pki-%s/ApplCerts/own/certs", F.work, name);
     DIR *d = s == GDS_OK ? opendir(dir) : NULL;
     if(!d)
         return GDS_ENOTFOUND;
@@ -193,7 +218,7 @@ static gds_status read_self_signed(void) {
     while(s == GDS_ENOTFOUND && (e = readdir(d)))
         if(strncmp(e->d_name, "selfsigned", 10) == 0 &&
            gds_path(p, sizeof(p), "%s/%s", dir, e->d_name) == GDS_OK)
-            s = gds_file_read(p, GDS_MAX_CERT_SIZE, &F.devSelf);
+            s = gds_file_read(p, GDS_MAX_CERT_SIZE, out);
     closedir(d);
     return s;
 }
@@ -204,12 +229,13 @@ static const UA_NodeId *rsa_type(void) {
     return &t;
 }
 
-static bool wait_device(void) {
+/* It presents its first, self-signed certificate: self */
+static bool wait_device(const char *name, const char *url, gds_buf *self) {
     for(int i = 0; i < 100; i++) {
-        if(read_self_signed() == GDS_OK &&
-           gdsc_wait_presents(F.devUrl, rsa_type(), &F.devSelf, 0) == UA_STATUSCODE_GOOD)
+        if(read_self_signed(name, self) == GDS_OK &&
+           gdsc_wait_presents(url, rsa_type(), self, 0) == UA_STATUSCODE_GOOD)
             return true;
-        gds_buf_free(&F.devSelf);
+        gds_buf_free(self);
         nap_ms(100);
     }
     return false;
@@ -225,9 +251,9 @@ static gdsc_session *open_device(const gds_buf *trust, size_t trustN) {
     c.key = &F.gdsKey;
     c.trust = trust;
     c.trustN = trustN;
-    gds_buf crls[2] = {F.crlDer, F.testcaCrl};
+    gds_buf crls[4] = {F.crlDer, F.testcaCrl, F.subCrl, F.outCrl};
     c.crls = crls;
-    c.crlN = 2;
+    c.crlN = 4;
     c.identity = GDSC_IDENTITY_APP_CERT;
     gdsc_session *s = NULL;
     UA_StatusCode r = gdsc_session_open(&c, &s);
@@ -236,22 +262,23 @@ static gdsc_session *open_device(const gds_buf *trust, size_t trustN) {
     return s;
 }
 
-static gds_status sign_testca(void *ctx, const gds_buf *csr, gds_buf *out, gds_buf *iss,
-                              size_t *issN) {
-    (void)ctx;
-    gds_status s = testca_sign_csr(&F.testca, csr, SERVER_URI, TESTCA_MAX_DAYS, out);
+static gds_status sign_by(void *ctx, const gds_buf *csr, gds_buf *out, gds_buf *iss,
+                          size_t *issN) {
+    const testca_t *ca = ctx;
+    gds_status s = testca_sign_csr(ca, csr, SERVER_URI, TESTCA_MAX_DAYS, out);
     *issN = 0;
-    if(s == GDS_OK && (s = testca_cert_der(&F.testca, &iss[0])) == GDS_OK)
+    if(s == GDS_OK && (s = testca_cert_der(ca, &iss[0])) == GDS_OK)
         *issN = 1;
     return s;
 }
 
-/* What `gdsadm push now --server-cert` does, with another CA's certificate */
-static bool first_push(void) {
+/* What `gdsadm push now --server-cert` does, with a certificate of ca. now
+ * vouches for the certificate the device presents */
+static bool push_cert_of(testca_t *ca, const gds_buf *now) {
     UA_TrustListDataType tl;
     if(gds_server_get_trust_list(F.server, NULL, &tl) != GDS_OK)
         return false;
-    gdsc_session *dev = open_device(&F.devSelf, 1);
+    gdsc_session *dev = open_device(now, 1);
     bool ok = false;
     if(dev) {
         push_job j;
@@ -260,7 +287,8 @@ static bool first_push(void) {
         j.trustListNode = GDSC_DEFAULT_APP_TRUSTLIST;
         j.certificateType = GDSC_RSA_SHA256_APP_CERT;
         j.trustList = &tl;
-        j.sign = sign_testca;
+        j.sign = sign_by;
+        j.signCtx = ca;
         push_report rep;
         ok = push_run(gdsc_session_client(dev), &j, &rep) == GDS_OK && rep.certificateUpdated;
         gdsc_session_close(dev);
@@ -301,7 +329,7 @@ static bool gds_trusts(const UA_ByteString *cert) {
 
 /* ---- a client of the device that the device refuses ---- */
 
-static void knock(const UA_ByteString *cert, const UA_ByteString *key) {
+static void knock(const char *uri, const UA_ByteString *cert, const UA_ByteString *key) {
     UA_ClientConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.logging = UA_Log_Stdout_new(UA_LOGLEVEL_FATAL);
@@ -314,7 +342,7 @@ static void knock(const UA_ByteString *cert, const UA_ByteString *key) {
         cfg.securityPolicyUri =
             UA_STRING_ALLOC("http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256");
         UA_String_clear(&cfg.clientDescription.applicationUri);
-        cfg.clientDescription.applicationUri = UA_STRING_ALLOC(STRANGER_URI);
+        cfg.clientDescription.applicationUri = UA_STRING_ALLOC(uri);
         c = UA_Client_newWithConfig(&cfg);
     }
     if(!c) {
@@ -408,13 +436,29 @@ static UA_StatusCode respond2(UA_Client *c, const UA_NodeId *d, UA_Int32 resp) {
 
 /* ---- the cases ---- */
 
+static bool refused_twice(void) {
+    return status_of(SERVER_URI).failures >= 2;
+}
+
+static void case_issuer_only(void) {
+    bool ok = wait_for(refused_twice, WAIT_S);
+    push_target_status s = status_of(SERVER_URI);
+    char d[160];
+    (void)snprintf(d, sizeof(d), "failures %u, certificate pushes %llu, trust list pushes %llu, %s",
+                   s.failures, (unsigned long long)s.certificatePushes,
+                   (unsigned long long)s.trustListPushes, UA_StatusCode_name(s.lastResult));
+    result("issuer-only", ok && !s.known && s.certificatePushes == 0 && s.trustListPushes == 0 &&
+                              s.lastResult == UA_STATUSCODE_BADCERTIFICATEUNTRUSTED,
+           d);
+}
+
 static bool renewed(void) {
     push_target_status s = status_of(SERVER_URI);
     return s.certificatePushes >= 1 && s.certOurs && s.lastResult == UA_STATUSCODE_GOOD;
 }
 
 static void case_renew_foreign(void) {
-    bool ok = wait_for(renewed, WAIT_S);
+    bool ok = push_cert_of(&F.subca, &F.outDer) && wait_for(renewed, WAIT_S);
     push_target_status s = status_of(SERVER_URI);
     char d[160];
     (void)snprintf(d, sizeof(d), "jobs %llu, certificate pushes %llu, trust list pushes %llu, %s",
@@ -460,7 +504,7 @@ static void case_rejected(void) {
     if(!result("rejected-setup", self_signed("engine test stranger", STRANGER_URI, &cert, &key),
                NULL))
         return;
-    knock(&cert, &key);
+    knock(STRANGER_URI, &cert, &key);
     bool opened = wait_for(dialog_open, WAIT_S);
     result("rejected-dialog", opened, NULL);
     UA_Client *c = opened ? connect_disco() : NULL;
@@ -494,6 +538,80 @@ static void case_rejected(void) {
     }
     UA_ByteString_clear(&cert);
     UA_ByteString_clear(&key);
+}
+
+/* The device's own list of refused certificates holds cert */
+static bool device_rejected(const UA_ByteString *cert) {
+    gdsc_session *dev = open_device(&F.caDer, 1);
+    if(!dev)
+        return false;
+    UA_ByteString *certs = NULL;
+    size_t n = 0;
+    bool found = false;
+    if(gdsc_get_rejected_list(gdsc_session_client(dev), &certs, &n) == UA_STATUSCODE_GOOD) {
+        for(size_t i = 0; i < n; i++)
+            found = found || UA_ByteString_equal(&certs[i], cert);
+        UA_Array_delete(certs, n, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    }
+    gdsc_session_close(dev);
+    return found;
+}
+
+static unsigned long long harvestsWanted;
+
+static bool harvested(void) {
+    return status_of(SERVER_URI).rejectedHarvests >= harvestsWanted;
+}
+
+static void case_rejected_target(void) {
+    UA_ByteString cert = UA_BYTESTRING_NULL, key = UA_BYTESTRING_NULL;
+    bool ok = self_signed("engine test impostor", SERVER_URI, &cert, &key);
+    if(ok)
+        knock(SERVER_URI, &cert, &key);
+    ok = ok && device_rejected(&cert);
+    /* the first may have started before the knock, the second did not */
+    harvestsWanted = status_of(SERVER_URI).rejectedHarvests + 2;
+    ok = ok && wait_for(harvested, WAIT_S);
+    char d[64];
+    (void)snprintf(d, sizeof(d), "open dialogs %zu", push_engine_open_dialogs(F.engine));
+    result("rejected-target", ok && dialog_gone() && !gds_trusts(&cert), d);
+    UA_ByteString_clear(&cert);
+    UA_ByteString_clear(&key);
+}
+
+static bool put_target(const char *uri, const char *url, bool enabled);
+
+/* The dialog for cert (OUTSIDER_URI) is open; a disabled target counts too */
+static void case_rejected_target_later(const UA_ByteString *cert) {
+    bool ok = put_target(OUTSIDER_URI, "opc.tcp://outsider.invalid:4840", false);
+    UA_Client *c = ok ? connect_disco() : NULL;
+    UA_NodeId d = UA_NODEID_NULL;
+    ok = c && find_dialog(c, &d);
+    UA_StatusCode r = ok ? respond2(c, &d, 0) : UA_STATUSCODE_BADNOTFOUND;
+    result("rejected-target-later",
+           r == UA_STATUSCODE_BADREQUESTNOTALLOWED && !gds_trusts(cert) && dialog_open(),
+           UA_StatusCode_name(r));
+    r = ok ? respond2(c, &d, 1) : UA_STATUSCODE_BADNOTFOUND;
+    result("rejected-target-ignore", r == UA_STATUSCODE_GOOD && dialog_gone() && !gds_trusts(cert),
+           UA_StatusCode_name(r));
+    UA_NodeId_clear(&d);
+    if(c) {
+        (void)UA_Client_disconnect(c);
+        UA_Client_delete(c);
+    }
+}
+
+static void case_rejected_issuer_only(void) {
+    gds_buf cert = {0}, key = {0};
+    bool ok = testca_issue(&F.outca, "OpenGDS Auditor TEST outsider", OUTSIDER_URI, "localhost",
+                           TESTCA_MAX_DAYS, &cert, &key) == GDS_OK;
+    UA_ByteString c = {cert.len, cert.data}, k = {key.len, key.data};
+    if(ok)
+        knock(OUTSIDER_URI, &c, &k);
+    if(result("rejected-issuer-only", ok && wait_for(dialog_open, WAIT_S), NULL))
+        case_rejected_target_later(&c);
+    gds_buf_free(&cert);
+    gds_buf_free_secret(&key);
 }
 
 static bool dead_failed_twice(void) {
@@ -549,6 +667,39 @@ static void case_standby(void) {
            NULL);
 }
 
+static UA_StatusCode resultWanted;
+
+static bool has_result(void) {
+    return status_of(SERVER_URI).lastResult == resultWanted;
+}
+
+static bool target(const char *uri, const char *url);
+
+/* The target moves to a second device, in setup. Its self-signed certificate
+ * is refused until the GDS trusts it: a trusted certificate need not be a CA */
+static void case_setup_state(const char *bin, long port) {
+    bool ok = start_device(bin, port, "setup", true, &F.setupDevice) == GDS_OK &&
+              wait_device("setup", F.setupUrl, &F.setupSelf) && target(SERVER_URI, F.setupUrl);
+    resultWanted = UA_STATUSCODE_BADCERTIFICATEUNTRUSTED;
+    ok = ok && wait_for(has_result, WAIT_S);
+    push_target_status before = status_of(SERVER_URI);
+    result("setup-untrusted", ok, UA_StatusCode_name(before.lastResult));
+    const UA_ByteString self = {F.setupSelf.len, F.setupSelf.data};
+    resultWanted = UA_STATUSCODE_BADINVALIDSTATE;
+    ok = ok && gds_server_trust_certificate(F.server, "test", &self, 10000) == GDS_OK &&
+         wait_for(has_result, WAIT_S);
+    push_target_status after = status_of(SERVER_URI);
+    char d[160];
+    (void)snprintf(d, sizeof(d), "certificate pushes %llu, trust list pushes %llu, %s",
+                   (unsigned long long)(after.certificatePushes - before.certificatePushes),
+                   (unsigned long long)(after.trustListPushes - before.trustListPushes),
+                   UA_StatusCode_name(after.lastResult));
+    result("setup-state", ok && !after.known &&
+                              after.certificatePushes == before.certificatePushes &&
+                              after.trustListPushes == before.trustListPushes,
+           d);
+}
+
 /* ---- set-up ---- */
 
 static bool write_users(void) {
@@ -563,10 +714,16 @@ static bool write_users(void) {
            gds_users_load(path, &F.users) == GDS_OK;
 }
 
-/* The GDS trust list also trusts the Auditor's test CA */
+static UA_ByteString view(const gds_buf *b) {
+    return (UA_ByteString){b->len, b->data};
+}
+
+/* The GDS trust list also trusts the Auditor's test CA. Its intermediate and
+ * the unrelated CA are issuers only. */
 static bool seed_trust_list(void) {
-    UA_ByteString certs[1] = {{F.testcaDer.len, F.testcaDer.data}};
-    UA_ByteString crls[1] = {{F.testcaCrl.len, F.testcaCrl.data}};
+    UA_ByteString certs[1] = {view(&F.testcaDer)}, crls[1] = {view(&F.testcaCrl)};
+    UA_ByteString issuers[2] = {view(&F.subDer), view(&F.outDer)};
+    UA_ByteString issuerCrls[2] = {view(&F.subCrl), view(&F.outCrl)};
     UA_TrustListDataType tl;
     UA_TrustListDataType_init(&tl);
     tl.specifiedLists = UA_TRUSTLISTMASKS_ALL;
@@ -574,6 +731,10 @@ static bool seed_trust_list(void) {
     tl.trustedCertificatesSize = 1;
     tl.trustedCrls = crls;
     tl.trustedCrlsSize = 1;
+    tl.issuerCertificates = issuers;
+    tl.issuerCertificatesSize = 2;
+    tl.issuerCrls = issuerCrls;
+    tl.issuerCrlsSize = 2;
     UA_ByteString enc = UA_BYTESTRING_NULL;
     if(UA_encodeBinary(&tl, &UA_TYPES[UA_TYPES_TRUSTLISTDATATYPE], &enc, NULL) !=
        UA_STATUSCODE_GOOD)
@@ -585,7 +746,7 @@ static bool seed_trust_list(void) {
     return ok;
 }
 
-static bool target(const char *uri, const char *url) {
+static bool put_target(const char *uri, const char *url, bool enabled) {
     UA_LocalizedText name = UA_LOCALIZEDTEXT("en", "Engine test device");
     UA_String disc = UA_STRING((char *)(uintptr_t)url);
     UA_ApplicationRecordDataType rec;
@@ -599,10 +760,16 @@ static bool target(const char *uri, const char *url) {
     rec.discoveryUrlsSize = 1;
     UA_NodeId id = UA_NODEID_NULL;
     bool created = false;
-    bool ok = gds_server_register_application(F.server, "test", &rec, &id, &created) == GDS_OK &&
-              gds_store_push_target_put(F.store, &id.identifier.guid, url, true) == GDS_OK;
+    bool ok = gds_server_register_application(F.server, "test", &rec, &id, &created) == GDS_OK;
+    gds_lock(F.server);
+    ok = ok && gds_store_push_target_put(F.store, &id.identifier.guid, url, enabled) == GDS_OK;
+    gds_unlock(F.server);
     UA_NodeId_clear(&id);
     return ok;
+}
+
+static bool target(const char *uri, const char *url) {
+    return put_target(uri, url, true);
 }
 
 static void *server_main(void *p) {
@@ -617,12 +784,29 @@ static void stop_cb(UA_Server *ua, void *data) {
     *(UA_Boolean *)data = false;
 }
 
-static bool setup(const char *bin, const char *devPort) {
-    char db[GDS_MAX_PATH], caDir[GDS_MAX_PATH], tcaDir[GDS_MAX_PATH], data[GDS_MAX_PATH];
+static bool make_test_cas(const char *dir) {
+    return testca_load_or_create(&F.testca, dir, "OpenGDS Auditor TEST engine CA") == GDS_OK &&
+           testca_cert_der(&F.testca, &F.testcaDer) == GDS_OK &&
+           testca_crl_der(&F.testca, &F.testcaCrl) == GDS_OK &&
+           testca_create_sub(&F.subca, &F.testca, "OpenGDS Auditor TEST engine sub CA") == GDS_OK &&
+           testca_cert_der(&F.subca, &F.subDer) == GDS_OK &&
+           testca_crl_der(&F.subca, &F.subCrl) == GDS_OK;
+}
+
+static bool make_unrelated_ca(const char *dir) {
+    return testca_load_or_create(&F.outca, dir, "OpenGDS Auditor TEST unrelated CA") == GDS_OK &&
+           testca_cert_der(&F.outca, &F.outDer) == GDS_OK &&
+           testca_crl_der(&F.outca, &F.outCrl) == GDS_OK;
+}
+
+static bool setup(const char *bin, long devPort) {
+    char db[GDS_MAX_PATH], caDir[GDS_MAX_PATH], tcaDir[GDS_MAX_PATH], ucaDir[GDS_MAX_PATH],
+        data[GDS_MAX_PATH];
     if(gds_mkdirs(F.work, 0700) != GDS_OK ||
        gds_path(db, sizeof(db), "%s/store.db", F.work) != GDS_OK ||
        gds_path(caDir, sizeof(caDir), "%s/ca", F.work) != GDS_OK ||
        gds_path(tcaDir, sizeof(tcaDir), "%s/testca", F.work) != GDS_OK ||
+       gds_path(ucaDir, sizeof(ucaDir), "%s/unrelatedca", F.work) != GDS_OK ||
        gds_path(data, sizeof(data), "%s/gds-data", F.work) != GDS_OK)
         return false;
     (void)unlink(db);
@@ -640,10 +824,7 @@ static bool setup(const char *bin, const char *devPort) {
                    gds_ca_get_ca_cert(F.ca, &F.caDer) == GDS_OK &&
                    gds_ca_get_crl(F.ca, &F.crlDer) == GDS_OK &&
                    gdsd_own_cert(&op, F.store, F.ca, &F.gdsCert, &F.gdsKey) == GDS_OK &&
-                   testca_load_or_create(&F.testca, tcaDir, "OpenGDS Auditor TEST engine CA") ==
-                       GDS_OK &&
-                   testca_cert_der(&F.testca, &F.testcaDer) == GDS_OK &&
-                   testca_crl_der(&F.testca, &F.testcaCrl) == GDS_OK && seed_trust_list() &&
+                   make_test_cas(tcaDir) && make_unrelated_ca(ucaDir) && seed_trust_list() &&
                    write_users(),
                NULL))
         return false;
@@ -675,7 +856,9 @@ static bool setup(const char *bin, const char *devPort) {
                NULL))
         return false;
     if(!result("setup-device",
-               start_device(bin, devPort) == GDS_OK && wait_device() && first_push(), NULL))
+               start_device(bin, devPort, "dev", false, &F.device) == GDS_OK &&
+                   wait_device("dev", F.devUrl, &F.devSelf) && push_cert_of(&F.outca, &F.devSelf),
+               NULL))
         return false;
     F.running = true;
     if(pthread_create(&F.serverThread, NULL, server_main, NULL) != 0)
@@ -707,12 +890,17 @@ static void teardown(void) {
         (void)pthread_join(F.serverThread, NULL);
     }
     gds_server_delete(F.server);
-    if(F.device > 0) {
-        kill(F.device, SIGTERM);
-        waitpid(F.device, NULL, 0);
+    const pid_t devices[2] = {F.device, F.setupDevice};
+    for(size_t i = 0; i < 2; i++) {
+        if(devices[i] > 0) {
+            kill(devices[i], SIGTERM);
+            waitpid(devices[i], NULL, 0);
+        }
     }
     gds_store_close(F.store);
     gds_ca_close(F.ca);
+    testca_free(&F.subca);
+    testca_free(&F.outca);
     testca_free(&F.testca);
     gds_buf_free(&F.gdsCert);
     gds_buf_free_secret(&F.gdsKey);
@@ -720,7 +908,12 @@ static void teardown(void) {
     gds_buf_free(&F.crlDer);
     gds_buf_free(&F.testcaDer);
     gds_buf_free(&F.testcaCrl);
+    gds_buf_free(&F.subDer);
+    gds_buf_free(&F.subCrl);
+    gds_buf_free(&F.outDer);
+    gds_buf_free(&F.outCrl);
     gds_buf_free(&F.devSelf);
+    gds_buf_free(&F.setupSelf);
 }
 
 int main(int argc, char **argv) {
@@ -733,17 +926,22 @@ int main(int argc, char **argv) {
     tzset();
     F.work = argv[2];
     long port = 0;
-    if(!gds_parse_long(argv[3], 1, 65533, &port))
+    if(!gds_parse_long(argv[3], 1, 65532, &port))
         return 2;
     F.gdsPort = (UA_UInt16)(port + 1);
     (void)snprintf(F.devUrl, sizeof(F.devUrl), "opc.tcp://localhost:%ld", port);
     (void)snprintf(F.gdsUrl, sizeof(F.gdsUrl), "opc.tcp://127.0.0.1:%u", (unsigned)F.gdsPort);
-    if(setup(argv[1], argv[3])) {
+    (void)snprintf(F.setupUrl, sizeof(F.setupUrl), "opc.tcp://localhost:%ld", port + 3);
+    if(setup(argv[1], port)) {
+        case_issuer_only();
         case_renew_foreign();
         case_trust_list();
         case_rejected();
+        case_rejected_target();
+        case_rejected_issuer_only();
         case_backoff();
         case_standby();
+        case_setup_state(argv[1], port + 3);
         result("slot", __atomic_load_n(&F.nextCalls, __ATOMIC_RELAXED) > 0 &&
                            __atomic_load_n(&F.doneCalls, __ATOMIC_RELAXED) > 0,
                NULL);

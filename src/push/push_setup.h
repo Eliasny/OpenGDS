@@ -11,10 +11,10 @@
  *      SecurityAdmin credentials"). The device is trusted only through the
  *      certificate the installer registered for it beforehand (Annex G.2,
  *      last paragraph: the CertificateManager checks the device is one of
- *      the pre-authorized devices); no trust on first use. Check the state:
- *      State NoConfiguration, confirmed by InApplicationSetup TRUE (Annex
- *      G.2, "it is good practice for a Client to always check the
- *      ServerState after creating a Session").
+ *      the pre-authorized devices); no trust on first use. Check that the
+ *      device is in the setup state (push_setup_in_setup; Annex G.2, "it is
+ *      good practice for a Client to always check the ServerState after
+ *      creating a Session").
  *   2. Register the device with the GDS from the ApplicationDescription it
  *      gives, and get its trust list (the enroll callback). Registration
  *      comes before the certificate because StartSigningRequest names the
@@ -56,12 +56,16 @@ typedef struct {
     bool inSetup;           /* its value */
 } push_setup_state;
 
-/* State NoConfiguration confirmed by InApplicationSetup TRUE (Annex G.2) */
+/* The device is in the application setup state: InApplicationSetup is TRUE
+ * (§7.10.3). It decides over the State, which it is there to "confirm" (Annex
+ * G.2). A device without this Optional Property is in setup when its State
+ * is NoConfiguration, as Annex G.2 requires of a Server in setup. */
 bool push_setup_in_setup(const push_setup_state *st);
 
 /* Read ServerStatus.State and ServerConfiguration.InApplicationSetup on an
  * open session. An absent InApplicationSetup is not an error (the Property is
- * Optional, §7.10.3): hasInSetup is false. */
+ * Optional, §7.10.3): hasInSetup is false. After an error *out holds what
+ * could be read (State Unknown when that could not). */
 GDS_MUST_CHECK UA_StatusCode push_setup_probe(UA_Client *c, push_setup_state *out);
 
 /* The SecurityAdmin Role's Identities (OPC 10000-18 §4.4.1), at most

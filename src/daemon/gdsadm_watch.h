@@ -37,6 +37,10 @@ typedef enum {
 void gdsadm_watch_print(FILE *out, bool json, const UA_Variant *fields, const char *typeName,
                         bool refresh);
 
+/* Text from a GDS or a device for the terminal: printable UTF-8 as is,
+ * anything else (control characters, a backslash, malformed bytes) as \xNN */
+void gdsadm_put_text(FILE *out, const UA_Byte *d, size_t n);
+
 /* gdsadm watch --url URL --user NAME --password-file F --trust CA.der
  *              [--trust DER]... [--crl DER]... [--json] [--count N] [--seconds N] */
 int gdsadm_watch(int argc, char **argv);

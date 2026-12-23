@@ -86,11 +86,11 @@ static void put_json_str(FILE *o, const UA_Byte *d, size_t n) {
     fputc('"', o);
 }
 
-/* Text: printable UTF-8 as is, anything else as \xNN. */
-static void put_text(FILE *o, const UA_Byte *d, size_t n) {
+void gdsadm_put_text(FILE *o, const UA_Byte *d, size_t n) {
     for(size_t i = 0; i < n;) {
         size_t len = utf8_len(d + i, n - i);
-        if(len > 1) {
+        /* U+0080..U+009F are control characters too (C1: CSI, OSC) */
+        if(len > 1 && !(d[i] == 0xc2 && d[i + 1] < 0xa0)) {
             (void)fwrite(d + i, 1, len, o);
             i += len;
             continue;
@@ -233,27 +233,27 @@ static void print_text(FILE *o, const UA_Variant *f, const char *typeName, bool 
     fputs("  ", o);
     UA_String id = UA_STRING_NULL;
     if(typeName)
-        put_text(o, (const UA_Byte *)typeName, strlen(typeName));
+        gdsadm_put_text(o, (const UA_Byte *)typeName, strlen(typeName));
     else if(node_text(&f[GW_EVENT_TYPE], &id))
-        put_text(o, id.data, id.length);
+        gdsadm_put_text(o, id.data, id.length);
     else
         fputc('-', o);
     UA_String_clear(&id);
     const UA_String *src = as_string(&f[GW_SOURCE_NAME]);
     fputs("  ", o);
     if(src && src->length)
-        put_text(o, src->data, src->length);
+        gdsadm_put_text(o, src->data, src->length);
     else
         fputc('-', o);
     const UA_String *msg = as_string(&f[GW_MESSAGE]);
     if(msg && msg->length) {
         fputs(": ", o);
-        put_text(o, msg->data, msg->length);
+        gdsadm_put_text(o, msg->data, msg->length);
     }
     const UA_String *cn = as_string(&f[GW_CONDITION_NAME]);
     if(cn && cn->length) {
         fputs("  [condition ", o);
-        put_text(o, cn->data, cn->length);
+        gdsadm_put_text(o, cn->data, cn->length);
         text_flag(o, "enabled", &f[GW_ENABLED], "disabled");
         text_flag(o, "active", &f[GW_ACTIVE], "inactive");
         text_flag(o, "acked", &f[GW_ACKED], "unacked");
@@ -263,7 +263,7 @@ static void print_text(FILE *o, const UA_Variant *f, const char *typeName, bool 
     const UA_String *user = as_string(&f[GW_CLIENT_USER]);
     if(user && user->length) {
         fputs("  user=", o);
-        put_text(o, user->data, user->length);
+        gdsadm_put_text(o, user->data, user->length);
     }
     bool ok;
     if(as_bool(&f[GW_STATUS], &ok))

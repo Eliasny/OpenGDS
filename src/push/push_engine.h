@@ -5,9 +5,12 @@
  * opengdsd, as the CertificateManager:
  *   - connects with the GDS's own application instance certificate, which
  *     the Server maps to SecurityAdmin (Annex G.3), over SignAndEncrypt
- *     (§7.4); the Server must present a certificate a CA in the GDS's
- *     trust list issued (no trust on first use: the first push to a
- *     self-signed device is `gdsadm push now --server-cert`);
+ *     (§7.4); the TrustedCertificates of the GDS's trust list must vouch
+ *     for the Server's certificate, the IssuerCertificates only complete its
+ *     chain (§7.8.2.8, push_trust.h). No trust on first use: the first push
+ *     to a self-signed device is `gdsadm push now --server-cert`, and a
+ *     Server in the application setup state (Annex G.2) gets nothing until
+ *     `gdsadm push setup` took it out of it;
  *   - renews the Server's certificate (CreateSigningRequest, signed by the
  *     GDS CA through gds_server_sign_request, UpdateCertificate,
  *     ApplyChanges, §7.7.2, §7.7.4) when a third of its lifetime is left,

@@ -17,9 +17,18 @@
  *   1 "Ignore": nothing changes.
  * Either way the certificate is not offered again while opengdsd runs.
  * Unknown means: an application instance certificate (not a CA) with an
- * ApplicationUri, not already in the trust list and not issued by a CA in
- * it. At most maxOpen dialogs are open at once; later ones wait for the
- * next harvest.
+ * ApplicationUri, which the TrustedCertificates do not vouch for: it is not
+ * one of them, and no CA among them issued it, directly or through CAs of
+ * the IssuerCertificates, which are not trusted themselves (push_trust.h).
+ * A certificate with a push target's ApplicationUri gets no dialog, and
+ * answer 0 is refused with Bad_RequestNotAllowed if the target was added
+ * since: whoever holds a trusted certificate can stand in for the Server with
+ * its ApplicationUri, and the engine has the GDS CA sign what a target asks
+ * for. Requesting certificates is CertificateAuthorityAdmin's right, not
+ * DiscoveryAdmin's (§7.2 Table 18). A target gets its certificate from gdsadm
+ * push setup or push now.
+ * At most maxOpen dialogs are open at once; later ones wait for the next
+ * harvest.
  * SPDX-License-Identifier: MPL-2.0 */
 #ifndef OPENGDS_PUSH_REJECTED_H
 #define OPENGDS_PUSH_REJECTED_H
@@ -41,6 +50,10 @@ typedef struct {
     gds_server *server;
     uint32_t maxOpen;        /* open dialogs at once; 0: 64 */
     uint32_t trustTimeoutMs; /* gds_server_trust_certificate; 0: 10 s */
+    /* uri is the ApplicationUri of a push target, enabled or not. Asked for
+     * every certificate offered, so from memory; answer 0 asks the store */
+    bool (*isTarget)(void *ctx, const char *uri);
+    void *ctx;
 } push_rejected_cfg;
 
 /* Adds the namespace and the Push object (once per server). */

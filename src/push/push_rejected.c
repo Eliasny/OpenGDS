@@ -16,6 +16,7 @@
 
 #include "common/limits.h"
 #include "gds_plugin.h"
+#include "push_trust.h"
 #include "common/banned.h"
 
 #define DEFAULT_OPEN 64u
@@ -49,22 +50,6 @@ struct push_rejected {
 };
 
 /* ---- certificates ---- */
-
-static X509 *parse(const UA_ByteString *der) {
-    if(!der || der->length == 0 || der->length > GDS_MAX_CERT_SIZE)
-        return NULL;
-    const unsigned char *p = der->data;
-    X509 *x = d2i_X509(NULL, &p, (long)der->length);
-    if(x && p != der->data + der->length) { /* trailing bytes */
-        X509_free(x);
-        x = NULL;
-    }
-    return x;
-}
-
-static bool is_ca(X509 *x) {
-    return X509_check_ca(x) != 0;
-}
 
 /* The URI SubjectAltName (the ApplicationUri, OPC 10000-6 §6.2.2) */
 static bool uri_of(X509 *x, char *out, size_t len) {
@@ -111,34 +96,6 @@ static bool thumb_of(const UA_ByteString *der, uint8_t out[SHA256_LEN]) {
     unsigned int n = 0;
     return EVP_Digest(der->data, der->length, out, &n, EVP_sha256(), NULL) == 1 &&
            n == SHA256_LEN;
-}
-
-/* Signed by one of the trust list's CA certificates (trusted or issuer):
- * the client is trusted already; the Server refused it for another
- * reason, such as a stale trust list, which the push fixes. */
-static bool issued_by_list(X509 *x, const UA_ByteString *cas, size_t n) {
-    for(size_t i = 0; i < n; i++) {
-        X509 *ca = parse(&cas[i]);
-        bool hit = false;
-        if(ca && is_ca(ca) && X509_check_issued(ca, x) == X509_V_OK) {
-            EVP_PKEY *k = X509_get0_pubkey(ca);
-            hit = k && X509_verify(x, k) == 1;
-        }
-        X509_free(ca);
-        if(hit)
-            return true;
-    }
-    return false;
-}
-
-static bool known_to(const UA_TrustListDataType *tl, const UA_ByteString *der, X509 *x) {
-    if(!tl)
-        return false;
-    for(size_t i = 0; i < tl->trustedCertificatesSize; i++)
-        if(UA_ByteString_equal(&tl->trustedCertificates[i], der))
-            return true;
-    return issued_by_list(x, tl->trustedCertificates, tl->trustedCertificatesSize) ||
-           issued_by_list(x, tl->issuerCertificates, tl->issuerCertificatesSize);
 }
 
 /* ---- entries (lock held) ---- */
@@ -193,8 +150,39 @@ static entry *slot(push_rejected *r) {
 
 /* ---- the answer ---- */
 
+typedef struct {
+    const char *uri;
+    bool found;
+} target_query;
+
+static bool match_target(void *ctx, const UA_NodeId *id, const char *uri, const char *endpoint,
+                         bool enabled) {
+    (void)id, (void)endpoint, (void)enabled;
+    target_query *q = ctx;
+    q->found = strcmp(uri, q->uri) == 0;
+    return !q->found;
+}
+
+/* Good when uri is not the ApplicationUri of a push target now */
+static UA_StatusCode check_no_target(push_rejected *r, const char *uri) {
+    target_query q = {uri, false};
+    gds_status st = gds_server_push_targets(r->cfg.server, match_target, &q);
+    if(q.found) {
+        fprintf(stderr, "opengds: push: %s is a push target: no certificate is trusted for it "
+                        "through a dialog, use gdsadm push setup or push now\n", uri);
+        return UA_STATUSCODE_BADREQUESTNOTALLOWED;
+    }
+    if(st == GDS_OK || st == GDS_EUNSUPPORTED) /* a store without push targets */
+        return UA_STATUSCODE_GOOD;
+    fprintf(stderr, "opengds: push: target list: %s\n", gds_status_name(st));
+    return UA_STATUSCODE_BADINTERNALERROR;
+}
+
 static UA_StatusCode register_and_trust(push_rejected *r, const gds_caller *caller,
                                         const entry *e) {
+    UA_StatusCode res = check_no_target(r, e->uri);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
     const char *actor = caller && caller->userName && caller->userName[0] ? caller->userName
                                                                           : PUSH_REJECTED_ACTOR;
     UA_LocalizedText name = UA_LOCALIZEDTEXT("", (char *)(uintptr_t)(e->name[0] ? e->name : e->uri));
@@ -298,14 +286,16 @@ static gds_status open_dialog(push_rejected *r, const char *serverUri, entry *e)
     return gds_server_add_dialog(r->cfg.server, &d, &e->dialogId);
 }
 
-/* An application instance certificate not yet in tl: e (uri, name) and
- * its thumbprint t are filled in */
+/* An application instance certificate tl does not vouch for: e (uri, name)
+ * and its thumbprint t are filled in */
 static bool candidate(const UA_ByteString *cert, const UA_TrustListDataType *tl, entry *e,
                       uint8_t t[SHA256_LEN]) {
-    X509 *x = parse(cert);
+    X509 *x = push_cert_parse(cert);
     memset(e, 0, sizeof(*e));
-    bool offer = x && !is_ca(x) && uri_of(x, e->uri, sizeof(e->uri)) && thumb_of(cert, t) &&
-                 !known_to(tl, cert, x);
+    /* A client the list vouches for is trusted already: the Server refused it
+     * for another reason, such as a stale trust list, which the push fixes */
+    bool offer = x && X509_check_ca(x) == 0 && uri_of(x, e->uri, sizeof(e->uri)) &&
+                 thumb_of(cert, t) && !(tl && push_trust_vouches(tl, cert, x));
     if(offer)
         cn_of(x, e->name, sizeof(e->name));
     X509_free(x);
@@ -318,7 +308,7 @@ size_t push_rejected_offer(push_rejected *r, const char *serverUri, const UA_Byt
     for(size_t i = 0; r && serverUri && i < n; i++) {
         uint8_t t[SHA256_LEN];
         entry e;
-        if(!candidate(&certs[i], tl, &e, t))
+        if(!candidate(&certs[i], tl, &e, t) || r->cfg.isTarget(r->cfg.ctx, e.uri))
             continue;
         pthread_mutex_lock(&r->lock);
         bool seen = find_thumb(r, t) != NULL;
@@ -419,7 +409,7 @@ static gds_status setup_nodes(push_rejected *r) {
 
 gds_status push_rejected_new(const push_rejected_cfg *cfg, push_rejected **out) {
     *out = NULL;
-    if(!cfg || !cfg->server)
+    if(!cfg || !cfg->server || !cfg->isTarget)
         return GDS_EINVAL;
     push_rejected *r = calloc(1, sizeof(*r));
     if(!r)

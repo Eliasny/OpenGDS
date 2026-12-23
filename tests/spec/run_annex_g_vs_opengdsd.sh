@@ -11,9 +11,13 @@
 #   4. gdsadm push now without device credentials: gdsadm's certificate is
 #      SecurityAdmin on the device now (Annex G.3)
 #   5. gdsadm push setup again is refused: the device is configured
-#   6. a device behind a firewall: push_test_server --setup
-#      --reverse-connect; gdsadm push setup --reverse-port, then push now
-#      --reverse-port (the existing record is reused)
+#   6. a second device with the same ApplicationUri, in the setup state and
+#      behind a firewall: push_test_server --setup --reverse-connect. Refused
+#      before anything is written to it: gdsadm push now (it does not configure
+#      the SecurityAdmin Role, G.2), and gdsadm push setup with a --cert the
+#      GDS's trust list does not vouch for (12 §7.7.2 Table 22). Then gdsadm push
+#      setup --reverse-port (the existing record is reused, and what differs
+#      from it is printed) and push now --reverse-port
 #   7. examples/pull_agent: first run registers with ApplicationAdmin
 #      credentials and gets a certificate and the trust list; the second
 #      run uses the certificate alone, finds nothing to update and does not
@@ -94,6 +98,27 @@ ADM_KEY="$W/pki-adm/own/private/key.der"
 CONN="--gds $GDS --cert $ADM_CERT --key $ADM_KEY --trust $W/ca/ca.der --crl $W/ca/ca.crl \
 --user admin --password-file $W/admin.pw"
 SETUP="--setup-user setup --setup-password-file $W/setup.pw"
+# A certificate from elsewhere (step 6): self-signed, unknown to the GDS
+cat > "$W/foreign.cnf" <<'CNF'
+[req]
+distinguished_name = dn
+x509_extensions = ext
+prompt = no
+[dn]
+O = OpenGDS Annex G
+CN = gdsadm from elsewhere
+[ext]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature,nonRepudiation,keyEncipherment,dataEncipherment,keyCertSign
+extendedKeyUsage = clientAuth,serverAuth
+subjectAltName = URI:urn:opengds:annex-g:foreign,DNS:localhost
+CNF
+openssl req -x509 -config "$W/foreign.cnf" -newkey rsa:2048 -nodes -sha256 -days 30 \
+    -keyout "$W/foreign.pem" -outform DER -out "$W/foreign.der" > "$W/openssl.txt" 2>&1 \
+    || { cat "$W/openssl.txt"; fail "openssl req"; }
+openssl pkey -in "$W/foreign.pem" -outform DER -out "$W/foreign.key" || fail "openssl pkey"
+FOREIGN="--gds $GDS --cert $W/foreign.der --key $W/foreign.key --trust $W/ca/ca.der \
+--crl $W/ca/ca.crl --user admin --password-file $W/admin.pw"
 
 echo "=============== 2. a new device in the application setup state ==============="
 "$DEV" --port "$DEV_PORT" --pki "$W/pki-dev" --setup --admin setup:secret > "$W/device.log" 2>&1 &
@@ -137,11 +162,34 @@ wait_log "$D2PID" "$W/device2.log" "push_test_server (reverse)"
 DEV2_CERT=$(ls "$W"/pki-dev2/ApplCerts/own/certs/selfsigned*.der 2>/dev/null | head -1)
 [ -n "$DEV2_CERT" ] || fail "device 2 has no self-signed certificate"
 # shellcheck disable=SC2086
+if "$GDSADM" push now "$DEV_URI" --server-url "opc.tcp://127.0.0.1:$DEV2_PORT" \
+    --server-cert "$DEV2_CERT" --device-user setup --device-password-file "$W/setup.pw" $CONN \
+    > "$W/push3.txt" 2>&1; then
+    cat "$W/push3.txt"; fail "push now to a device in the application setup state succeeded"
+fi
+cat "$W/push3.txt"
+expect "in the application setup state (State NoConfiguration, InApplicationSetup TRUE)" "$W/push3.txt"
+expect "nothing was changed on it. Use gdsadm push setup" "$W/push3.txt"
+# shellcheck disable=SC2086
+if "$GDSADM" push setup --server-url "opc.tcp://127.0.0.1:$DEV2_PORT" --server-uri "$DEV_URI" \
+    --server-cert "$DEV2_CERT" $SETUP $FOREIGN > "$W/setup4.txt" 2>&1; then
+    cat "$W/setup4.txt"; fail "push setup with a certificate from elsewhere succeeded"
+fi
+cat "$W/setup4.txt"
+expect "does not vouch for --cert: BadCertificateUntrusted" "$W/setup4.txt"
+expect "push setup stopped because of --cert; $DEV_URI stays registered with the GDS" "$W/setup4.txt"
+grep -q "push setup failed at" "$W/setup4.txt" && fail "the registration did not fail, --cert did"
+[ -z "$(find "$W"/pki-dev2/ApplCerts/trusted "$W"/pki-dev2/ApplCerts/issuer -type f 2>/dev/null)" ] \
+    || fail "a refused push wrote to the trust list of device 2"
+# shellcheck disable=SC2086
 "$GDSADM" push setup --reverse-port "$REV_PORT" --server-uri "$DEV_URI" \
     --server-cert "$DEV2_CERT" $SETUP $CONN > "$W/setup3.txt" 2>&1 \
     || { cat "$W/setup3.txt"; fail "push setup over Reverse Connect"; }
 cat "$W/setup3.txt"
+expect "before: State NoConfiguration, InApplicationSetup TRUE" "$W/setup3.txt"
 expect "registered already; using that record" "$W/setup3.txt"
+expect "^the GDS's record differs: DiscoveryUrls .*:$DEV_PORT.* (device: .*:$DEV2_PORT.*)$" "$W/setup3.txt"
+[ "$(grep -c "record differs" "$W/setup3.txt")" = 1 ] || fail "only the DiscoveryUrls of device 2 differ"
 expect "after: State Running; the device left the application setup state" "$W/setup3.txt"
 grep -q "Reverse Connect to opc.tcp://127.0.0.1:$REV_PORT" "$W/device2.log" || fail "device 2 did not reverse connect"
 # shellcheck disable=SC2086
