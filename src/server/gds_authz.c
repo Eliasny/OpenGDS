@@ -3,7 +3,7 @@
  *
  * Address space. One AuthorizationServiceType object, "OpenGDS", organized
  * by the AuthorizationServices folder (§9.6.2, §9.6.3). The GDS NodeSet of
- * open62541 v1.5.10 predates v1.05: its AuthorizationServiceType has no
+ * open62541 1.5 predates v1.05: its AuthorizationServiceType has no
  * StartRequestToken, FinishRequestToken, RefreshToken or SupportedRoles,
  * and AccessTokenRequestedAuditEventType is missing. They are added here
  * with the NodeIds of the v1.05.07 NodeSet (Opc.Ua.Gds.NodeIds.csv: 95, 98,

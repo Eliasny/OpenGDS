@@ -21,7 +21,7 @@
 #define POLICY_PREFIX "http://opcfoundation.org/UA/SecurityPolicy#"
 
 /* The Server certificate as the client verified it on the SecureChannel.
- * open62541 v1.5.10 checks the chain but not that the certificate names the
+ * open62541 1.5 checks the chain but not that the certificate names the
  * Server's ApplicationUri, which OPC 10000-4 §6.1.3 (Table 100, "URI": "This
  * error may not be suppressed") and §5.7.2.1 require of a Client. So the
  * session wraps the client's CertificateGroup to record the certificate, and

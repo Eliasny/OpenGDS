@@ -1,7 +1,7 @@
 # OpenGDS
 
 OpenGDS is an open-source OPC UA Global Discovery Server (OPC 10000-12) written in C on
-[open62541](https://github.com/open62541/open62541) v1.5.10. It covers the application
+[open62541](https://github.com/open62541/open62541) v1.5.11. It covers the application
 directory, pull and push certificate management, trust lists, a built-in CA, roles,
 approvals and audit, using only standard OPC UA. A stable C plugin API lets other
 products extend it without forking.

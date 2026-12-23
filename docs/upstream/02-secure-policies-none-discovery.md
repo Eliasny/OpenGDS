@@ -11,7 +11,7 @@ that. The `server_encryption` example adds #None by hand behind an
 `--allowDiscovery` flag.
 
 **Patch:** [patches/master/0002-secure-policies-none-discovery.patch](patches/master/0002-secure-policies-none-discovery.patch)
-(backport, library part only: [patches/v1.5.10/0002-secure-policies-none-discovery.patch](patches/v1.5.10/0002-secure-policies-none-discovery.patch)).
+(backport, library part only: [patches/v1.5.11/0002-secure-policies-none-discovery.patch](patches/v1.5.11/0002-secure-policies-none-discovery.patch)).
 
 ## What goes wrong
 

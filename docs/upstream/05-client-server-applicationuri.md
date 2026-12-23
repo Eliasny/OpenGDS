@@ -2,7 +2,7 @@
 
 **Status (2026-11-06):** found by the Auditor client profile (CLI-TRU-05, OpenGDS PR #54): a GDS whose certificate is issued by a trusted CA but names another ApplicationUri than the GDS describes itself with is accepted by an open62541 client. **Fixed on master** by [open62541#8478](https://github.com/open62541/open62541/pull/8478) ("fix(client): validate server certificate ApplicationUri", merged 2026-09-22, commit `980fe5866`). **Not on the `1.5` branch** (`9a3f02a6d`, checked 2026-11-06) and not in any release, so our pinned v1.5.10 has the gap. No upstream issue or backport PR exists. The ask upstream is a backport to `1.5`, not a new fix. Elias posts it (O5).
 
-**Patch:** [patches/1.5/0001-client-validate-server-applicationuri.patch](patches/1.5/0001-client-validate-server-applicationuri.patch): `git cherry-pick -x 980fe5866` onto `origin/1.5`, with one conflict resolved in the test file (1.5 has no `UA_atomic_store`, so the test keeps `running = true`). The commit keeps its upstream author. It is **not carried** on our v1.5.10 build (there is no `patches/v1.5.10/` copy); see "OpenGDS" below.
+**Patch:** [patches/1.5/0001-client-validate-server-applicationuri.patch](patches/1.5/0001-client-validate-server-applicationuri.patch): `git cherry-pick -x 980fe5866` onto `origin/1.5`, with one conflict resolved in the test file (1.5 has no `UA_atomic_store`, so the test keeps `running = true`). The commit keeps its upstream author. It is **not carried** on our build (there is no `patches/v1.5.11/` copy); see "OpenGDS" below.
 
 ## What the spec requires
 

@@ -6,7 +6,7 @@
 #
 # scripts/release/build-release.sh drives this for releases; docs/packaging.md
 # lists what goes where. The packages only depend on glibc and SQLite:
-# OpenSSL 3.5 and open62541 v1.5.10 are linked statically (decision G2).
+# OpenSSL 3.5 and open62541 v1.5.11 are linked statically (decision G2).
 include(GNUInstallDirs)
 
 # Components:

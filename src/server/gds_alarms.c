@@ -85,7 +85,7 @@ UA_StatusCode gds_cond_set_two_state(UA_Server *ua, UA_NodeId c, const char *fie
     return r;
 }
 
-/* UA_Server_setConditionField refuses arrays in v1.5.10: write the
+/* UA_Server_setConditionField refuses arrays in open62541 1.5: write the
  * variable directly (spike workaround 2). */
 UA_StatusCode gds_cond_set_array(UA_Server *ua, UA_NodeId c, const char *field, const void *v,
                                  size_t n, const UA_DataType *t) {

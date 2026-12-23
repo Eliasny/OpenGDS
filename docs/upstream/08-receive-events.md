@@ -2,7 +2,7 @@
 
 **Status (2026-11-07):** found while adding plugin dialogs (UASM ask A19). Fleet discovery opens dialogs that name servers not yet registered, with their URLs, so only some Roles should see them. The gap is present on our pinned v1.5.10. It has not been searched upstream yet; do that before posting. Elias posts it (O5).
 
-**Patch:** [patches/v1.5.10/0006-access-control-receive-event.patch](patches/v1.5.10/0006-access-control-receive-event.patch). It is authored by Elias (O4) and is **carried** on our build (A19).
+**Patch:** [patches/v1.5.11/0006-access-control-receive-event.patch](patches/v1.5.11/0006-access-control-receive-event.patch). It is authored by Elias (O4) and is **carried** on our build (A19).
 
 ## What the spec requires
 

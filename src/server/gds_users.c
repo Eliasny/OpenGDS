@@ -537,7 +537,7 @@ static UA_StatusCode bind(gds_server *s, UA_UInt32 id, UA_MethodCallback cb) {
     return r;
 }
 
-/* open62541 v1.5.10 deletes ServerConfiguration/UserManagement at start
+/* open62541 1.5 deletes ServerConfiguration/UserManagement at start
  * (ua_server_ns0.c). §5.2.8 wants it under its well-known NodeIds, so it is
  * added again with them; addNode_finish then leaves out the type's
  * children that are already there. */

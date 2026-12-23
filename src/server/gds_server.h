@@ -1,6 +1,6 @@
 /* OpenGDS - the GDS server: Directory, CertificateManager and the
  * DefaultApplicationGroup trust list on the standard GDS nodes of
- * open62541 v1.5.10 (OPC 10000-12 §6, §7).
+ * open62541 1.5 (OPC 10000-12 §6, §7).
  * SPDX-License-Identifier: MPL-2.0 */
 #ifndef OPENGDS_GDS_SERVER_H
 #define OPENGDS_GDS_SERVER_H

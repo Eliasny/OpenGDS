@@ -9,7 +9,7 @@ current key (`regeneratePrivateKey = false`). Our patch covers that case and
 works with or without #8681 (tested both ways, see below).
 
 **Patches:** the small fix [patches/master/0001-filestore-store-key-in-use.patch](patches/master/0001-filestore-store-key-in-use.patch), and on top of it the public API proposal [patches/master/0004-filestore-keep-key-in-use-api.patch](patches/master/0004-filestore-keep-key-in-use-api.patch)
-(backport for our pinned build: [patches/v1.5.10/0001-filestore-store-key-in-use.patch](patches/v1.5.10/0001-filestore-store-key-in-use.patch)).
+(backport for our pinned build: [patches/v1.5.11/0001-filestore-store-key-in-use.patch](patches/v1.5.11/0001-filestore-store-key-in-use.patch)).
 
 ## What goes wrong
 

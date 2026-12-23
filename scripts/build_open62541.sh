@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the pinned open62541 v1.5.10 into a prefix, with only the features
+# Build the pinned open62541 v1.5.11 into a prefix, with only the features
 # OpenGDS uses and the OpenGDS hardening flags (docs/architecture.md, F2/F6).
 #   TARGET=musl     for musl-gcc (MUSL_KINC: kernel headers), packaging/static/
 #   TARGET=mingw64  cross-build for 64-bit Windows with MinGW-w64
@@ -23,8 +23,8 @@
 #                               to call FindServersOnNetwork).
 set -eu
 
-TAG=v1.5.10
-COMMIT=93c3bdfc9ea4718b503c6cbf57876237addd0f2c
+TAG=v1.5.11
+COMMIT=0efcedd79fde32de822acac48d1fc38007cea9ea
 
 PREFIX=${1:?usage: build_open62541.sh <prefix> [<src-dir>]}
 SRC=${2:-$PREFIX/src/open62541}
@@ -54,7 +54,7 @@ if [ "$GOT" != "$COMMIT" ]; then
     exit 1
 fi
 
-# Carry our fixes for the open62541 v1.5.10 gaps until upstream releases them
+# Carry our fixes for the open62541 v1.5.11 gaps until upstream releases them
 # (docs/upstream/README.md): key file after a key-kept CSR push, #None for
 # discovery in the secure-only config, GDS headers installed with AUTOLOAD,
 # ConditionRefresh keeping the original EventId (Part 9, 5.5.7), FindServers
@@ -62,7 +62,7 @@ fi
 # DER CRLs shorter than 256 bytes (ECC CAs),
 # ConditionRefresh before the first Condition (Part 9, 5.5.7).
 # A cached source tree may already have them; apply each patch only once.
-PATCHES="$(cd "$(dirname "$0")/.." && pwd)/docs/upstream/patches/v1.5.10"
+PATCHES="$(cd "$(dirname "$0")/.." && pwd)/docs/upstream/patches/v1.5.11"
 for p in "$PATCHES"/*.patch; do
     if git -C "$SRC" apply --reverse --check "$p" 2>/dev/null; then
         continue
@@ -83,13 +83,13 @@ if [ -n "$SANITIZE" ]; then
     HARDEN="-O1 -g -fno-omit-frame-pointer -fsanitize=$SANITIZE"
     LDHARDEN="-fsanitize=$SANITIZE"
     # Clang's UBSan "function" check fires on open62541's own EventLoop
-    # function-pointer casts (v1.5.10); every other UBSan check stays on.
+    # function-pointer casts (v1.5.11); every other UBSan check stays on.
     case "$SANITIZE" in
         *undefined*) "${CC:-cc}" --version | grep -q clang && HARDEN="$HARDEN -fno-sanitize=function" ;;
     esac
 fi
 
-# JSON stays on: v1.5.10 needs it for event filter parsing (events, A&C).
+# JSON stays on: v1.5.11 needs it for event filter parsing (events, A&C).
 # LTO off: a static library of LTO bitcode links only with the same compiler.
 # XML stays on: without it the generated GDS nodeset has no Value attributes,
 # so methods lose their InputArguments and every call fails BadTooManyArguments.
@@ -142,7 +142,7 @@ cmake --install "$BUILD"
 for h in types_gds_generated.h nodeids_gds.h; do
     [ -f "$PREFIX/include/open62541/$h" ] || { echo "missing installed $h" >&2; exit 1; }
 done
-# The patched tree reports itself as v1.5.10-dirty. Record which patches
+# The patched tree reports itself as v1.5.11-dirty. Record which patches
 # were applied so cmake/open62541.cmake can check them against the repository.
 mkdir -p "$PREFIX/share/opengds"
 : > "$PREFIX/share/opengds/open62541-patches.sha256"

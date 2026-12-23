@@ -1,6 +1,6 @@
 # OpenGDS: notes for Claude Code
 
-OpenGDS is an open-source OPC 10000-12 Global Discovery Server in C, built on open62541 v1.5.10 (MPL 2.0). The OpenGDS Auditor (`tools/auditor`) and the desktop frontends (`src/ui`) are in the same repository. Start with [docs/HANDOVER.md](docs/HANDOVER.md): it covers the state as of 22 Dec 2026, open items, decisions already made, and the local build and test steps.
+OpenGDS is an open-source OPC 10000-12 Global Discovery Server in C, built on open62541 v1.5.11 (MPL 2.0). The OpenGDS Auditor (`tools/auditor`) and the desktop frontends (`src/ui`) are in the same repository. Start with [docs/HANDOVER.md](docs/HANDOVER.md): it covers the state as of 22 Dec 2026, open items, decisions already made, and the local build and test steps.
 
 ## Rules
 

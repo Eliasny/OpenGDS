@@ -816,7 +816,7 @@ static UA_StatusCode tlSetPosition(METHOD_ARGS) {
 }
 
 /* ---------------- CreateSigningRequest (12 §7.10.10) ----------------
- * This target's own implementation: open62541 v1.5.10 throws the
+ * This target's own implementation: open62541 1.5 throws the
  * regenerated key away. The new key pair is kept (one at a time, any later
  * call discards it) and usable from any Session until a certificate for it
  * is applied. */

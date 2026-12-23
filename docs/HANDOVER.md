@@ -16,7 +16,7 @@ Written on 22 December 2026, when the work moved from Claude project threads to 
 
 ## What is on main (dd35588, 22 Dec 2026)
 
-- **opengdsd**: an OPC 10000-12 GDS on open62541 v1.5.10. It includes:
+- **opengdsd**: an OPC 10000-12 GDS on open62541 v1.5.11. It includes:
   - Directory and pull certificate management, with RSA, NIST P-256 and P-384 (one issuing CA per curve).
   - Push management with a scheduler (`gdsctl push-targets`).
   - Trust lists and revocation.
@@ -59,7 +59,7 @@ The last merges are #170 (GetCertificateRequest, dialog Time), #171 (HistoryRead
 
   These screens are not drawn yet: first-run setup, key credentials, authorization service, reports, backup restore and settings.
 - **Spec finding not yet handled**: the Directory methods check only DiscoveryAdmin, not the ApplicationAdmin privilege (OPC 10000-12 §6.5.6, §6.2 Table 2). This would be a new plugin-API hook.
-- **open62541 upstream texts** in `docs/upstream/` are waiting for Elias to post them. When a fixed open62541 release is pinned, drop the matching patch from `docs/upstream/patches/v1.5.10/`.
+- **open62541 upstream texts** in `docs/upstream/` are waiting for Elias to post them. When a fixed open62541 release is pinned, drop the matching patch from `docs/upstream/patches/v1.5.11/`.
 
 ## Decisions already made (don't ask again)
 
@@ -111,7 +111,7 @@ The steps below were used in the project containers (Ubuntu 24.04, clang 18, gcc
 
 ```sh
 scripts/build_openssl.sh ~/deps/ossl                         # OpenSSL 3.5, static
-OPENSSL_ROOT=~/deps/ossl CC=clang scripts/build_open62541.sh ~/deps/o62   # v1.5.10 + every patch, historizing ON
+OPENSSL_ROOT=~/deps/ossl CC=clang scripts/build_open62541.sh ~/deps/o62   # v1.5.11 + every patch, historizing ON
 cmake -S . -B ~/b-clang -G Ninja -DOPEN62541_PREFIX=~/deps/o62 -DOPENSSL_ROOT_DIR=~/deps/ossl
 ninja -C ~/b-clang && (cd ~/b-clang && ctest -j2)
 CC=gcc cmake -S . -B ~/b-gcc -G Ninja -DOPEN62541_PREFIX=~/deps/o62 -DOPENSSL_ROOT_DIR=~/deps/ossl
@@ -119,7 +119,7 @@ ninja -C ~/b-gcc && (cd ~/b-gcc && ctest -j2)
 ```
 
 - The UI tests need GTK 4.12 or newer (`libgtk-4-dev`) and `xvfb-run`; `ui_shell_keys` also needs `xdotool` and is left out without it. The packages and the Auditor GUI need GLib 2.76 or newer.
-- **Rebuild the open62541 prefix** whenever `docs/upstream/patches/v1.5.10/` or `scripts/build_open62541.sh` changes. `cmake/open62541.cmake` checks the patch hashes, and historizing must be on (#171). After changing the prefix, use a fresh build directory: CMake caches the library path, and new headers with an old library crash.
+- **Rebuild the open62541 prefix** whenever `docs/upstream/patches/v1.5.11/` or `scripts/build_open62541.sh` changes. `cmake/open62541.cmake` checks the patch hashes, and historizing must be on (#171). After changing the prefix, use a fresh build directory: CMake caches the library path, and new headers with an old library crash.
 - **Parallel runs**: under `ctest -j2` or more, no two tests that run at the same time listen on the same TCP port. A test has ports of its own, or it is `RUN_SERIAL` (the tests against `opengdsd`). The ports in use are 4841 to 5902 and, for the unit tests, 14000 to 31001 (listed in `tests/unit/CMakeLists.txt`). Give a new test ports outside these ranges and below 32768, because Linux gives clients the ports from there up. Don't run two suites (for example release and ASan) at the same time, because their tests share ports. On a busy machine tests can still time out: run such a test again alone before reporting a failure.
 - **Leftover servers**: a `push_test_server`, `mock_gds` or `opengdsd` left over from a killed run, or from a test that ctest stopped at its timeout, shares its port silently with the next run's server (SO_REUSEPORT). Run `pkill opengdsd; pkill mock_gds; pkill -f push_test_server` after either. The `-f` is needed because Linux cuts a process name to 15 characters and `push_test_server` has 16. With `-f`, `pkill` compares the whole command line, so it also ends a shell or an editor that has the name in its command.
 - **Waiting for a server** in a test script: `until listening "$LOG"; do sleep 0.1; done`, with `listening` from `tests/listening.sh`, and a new or emptied log for every start. The library logs "Creating listen socket" before the port is open, so a client that starts on that line is refused now and then.
