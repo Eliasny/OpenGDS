@@ -8,6 +8,7 @@
 #   SHARD      k/n: run every n-th mutant from the k-th (the good runs are in 1/n)
 # SPDX-License-Identifier: MPL-2.0
 set -u
+. "$(dirname "$0")/../../../tests/listening.sh" # listening()
 B=$(cd "$1" && pwd)
 rm -rf "$2"
 mkdir -p "$2"
@@ -98,7 +99,7 @@ start_server() {
     SRV=$!
     echo "$SRV" > "$W/server.pid"
     i=0
-    until grep -q "Creating listen socket" "$W/server-$name.log" 2>/dev/null; do
+    until listening "$W/server-$name.log"; do
         i=$((i + 1))
         if [ $i -gt 100 ]; then echo "push_test_server did not start:"; cat "$W/server-$name.log"; exit 2; fi
         sleep 0.1

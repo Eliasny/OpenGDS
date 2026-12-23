@@ -5,6 +5,10 @@
 # "slow" runs the slow tests (the client's own schedule, a 20 s cycle
 # period) for the good client and their mutants, from slow.csv.
 # Usage: run_client_profile.sh <bindir> <workdir> <expected-dir> [good|mutants|slow]
+#   GDS_PORT   port of the Auditor's GDS (default 4853). The next one is the
+#              probe server's, and the one after it the client's own
+#              (@CLIENT_PORT@ in mutants.csv)
+#   SHARD      k/n: run every n-th line of mutants.csv or slow.csv from the k-th
 # SPDX-License-Identifier: MPL-2.0
 set -u
 B=$(cd "$1" && pwd)
@@ -12,6 +16,9 @@ W=$2
 E=$(cd "$3" && pwd)
 WHAT=${4:-good}
 PORT=${GDS_PORT:-4853}
+SHARD=${SHARD:-1/1}
+SK=${SHARD%/*}
+SN=${SHARD#*/}
 rm -rf "$W"
 mkdir -p "$W"
 W=$(cd "$W" && pwd)
@@ -42,10 +49,14 @@ if [ "$WHAT" = slow ]; then
     CSV=$E/slow.csv
     SLOW="--slow --cycle-period 20"
 fi
+IDX=0
 grep -v '^#' "$CSV" | while IFS=, read -r mutant test verdict extra; do
     [ -z "$mutant" ] && continue
+    IDX=$((IDX + 1))
+    [ $(( (IDX - 1) % SN + 1 )) -ne "$SK" ] && continue
     printf '%s,%s\n' "$test" "$verdict" > "$W/$test-$mutant.csv"
     if [ "$mutant" = - ]; then brk=""; else brk="--break $mutant"; fi
+    extra=$(printf '%s' "$extra" | sed "s/@CLIENT_PORT@/$((PORT + 2))/")
     echo "# mutant $mutant: $test must be $verdict"
     # shellcheck disable=SC2086 # brk and extra are option lists
     run "$W/$mutant-$test" $SLOW --only "$test" --expect "$W/$test-$mutant.csv" -- \

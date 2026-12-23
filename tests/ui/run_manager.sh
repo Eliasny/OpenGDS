@@ -8,6 +8,7 @@
 # Usage: run_manager.sh <build-dir> <work-dir> [picture-dir]
 # SPDX-License-Identifier: MPL-2.0
 set -u
+. "$(dirname "$0")/../listening.sh" # listening()
 B=$(cd "${1:?build dir}" && pwd)
 W=${2:?work dir}
 SHOTS=${3:-}
@@ -70,7 +71,7 @@ start_gds() {
     "$GDSD" --config "$W/opengds.conf" >> "$W/gds.log" 2>&1 &
     PID=$!
     i=0
-    until grep -q "listening at\|Creating listen socket" "$W/gds.log" 2>/dev/null; do
+    until listening "$W/gds.log"; do
         i=$((i + 1))
         kill -0 "$PID" 2>/dev/null || fail "opengdsd exited during start"
         [ $i -gt 300 ] && fail "opengdsd did not start in 30 s"
@@ -139,7 +140,9 @@ if [ -n "$SHOTS" ]; then
     OGM_SELECT_APP=$P:press1 run_manager --screenshot "$SHOTS" > "$W/shots.log" 2>&1 \
         || fail "opengds-manager --screenshot"
     cat "$W/shots.log"
-    grep -q "wrote .*audit-log.png" "$W/shots.log" || fail "not every picture was written"
+    for shot in applications certificate-request trust-list users roles audit-log; do
+        grep -q "wrote .*/$shot.png" "$W/shots.log" || fail "the picture $shot.png was not written"
+    done
 fi
 stop_gds
 echo "MANAGER TEST PASSED"

@@ -3,16 +3,17 @@
 # does (avm_selftest: child process, event stream on fd 3) and check the
 # verdicts against the file the headless run is pinned to.
 # Usage: run_avm_vs_push.sh <bindir> <workdir> <expected.csv>
-#   PUSH_PORT  port (default 4881)
+#   PUSH_PORT  port (default 4985)
 # SPDX-License-Identifier: MPL-2.0
 set -u
+. "$(dirname "$0")/../../../tests/listening.sh" # listening()
 B=$(cd "$1" && pwd)
 EXPECT=$3
 rm -rf "$2"
 mkdir -p "$2"
 chmod 700 "$2"
 W=$(cd "$2" && pwd)
-PORT=${PUSH_PORT:-4881}
+PORT=${PUSH_PORT:-4985}
 # the server's pid is in $W/server.pid: --restart-cmd (SRV-PER-*) replaces it
 trap '[ -f "$W/server.pid" ] && kill "$(cat "$W/server.pid")" 2>/dev/null; true' EXIT INT TERM
 
@@ -38,7 +39,7 @@ set -- --port "$PORT" --pki "$W/pki" \
 "$B/push_test_server" "$@" > "$W/server.log" 2>&1 &
 echo $! > "$W/server.pid"
 i=0
-until grep -q "Creating listen socket" "$W/server.log" 2>/dev/null; do
+until listening "$W/server.log"; do
     i=$((i + 1))
     if [ $i -gt 100 ]; then echo "push_test_server did not start:"; cat "$W/server.log"; exit 2; fi
     sleep 0.1

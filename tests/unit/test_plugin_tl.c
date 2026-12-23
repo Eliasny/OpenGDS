@@ -526,7 +526,7 @@ static bool write_users(const char *dir, gds_users *u) {
 }
 
 static void served(fixture *f, gds_users *users, bool first) {
-    UA_UInt16 port = (UA_UInt16)(46000 + getpid() % 1000 + (first ? 0 : 1));
+    UA_UInt16 port = (UA_UInt16)(19000 + getpid() % 1000 + (first ? 0 : 1));
     gds_server *s = new_server(f, users, port);
     if(!s)
         return;
@@ -563,7 +563,7 @@ static void damaged(fixture *f, gds_users *users) {
     CHECK(gds_file_read(file, 1u << 22, &saved) == GDS_OK && saved.len > 0);
     gds_buf_free(&saved);
     CHECK(gds_file_write_atomic(file, "junk", 4, 0600) == GDS_OK);
-    gds_server *s = new_server(f, users, (UA_UInt16)(46000 + getpid() % 1000 + 2));
+    gds_server *s = new_server(f, users, (UA_UInt16)(19000 + getpid() % 1000 + 2));
     if(!s)
         return;
     CHECK(gds_server_add_namespace(s, PLUGIN_NS, &ns) == GDS_OK);

@@ -7,6 +7,7 @@
 # Usage: run_demo.sh <bin-dir> [<work-dir>]
 #   PULL_PORT, PUSH_PORT  override the ports (defaults 4850, 4841)
 set -eu
+. "$(dirname "$0")/../../../tests/listening.sh" # listening()
 
 B=${1:?usage: run_demo.sh <bin-dir> [<work-dir>]}
 W=${2:-./demo-run}
@@ -21,10 +22,10 @@ SRV=""
 cleanup() { [ -n "$GDS" ] && kill "$GDS" 2>/dev/null; [ -n "$SRV" ] && kill "$SRV" 2>/dev/null; true; }
 trap cleanup EXIT INT TERM
 
-# Wait for the "Creating listen socket" log line, at most 10 s
+# Wait until the server that writes this log takes connections, at most 10 s
 wait_listen() {
     i=0
-    until grep -q "Creating listen socket" "$1" 2>/dev/null; do
+    until listening "$1"; do
         i=$((i + 1))
         if [ $i -gt 100 ]; then echo "server did not start:"; cat "$1"; exit 1; fi
         sleep 0.1

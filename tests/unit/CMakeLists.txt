@@ -1,5 +1,21 @@
 # OpenGDS unit tests
 # SPDX-License-Identifier: MPL-2.0
+#
+# TCP ports. open62541 listens with SO_REUSEPORT: two servers on one port both
+# start, and each gets part of the other's connections. So a test that serves
+# OPC UA clients has 1000 ports of its own and listens on the first one plus
+# its process id modulo 1000. All are below 32768: Linux gives clients the ports
+# from there up, and a server cannot listen on a port that a client holds.
+# (unit_approvals serves no client and lets the system choose its port.)
+# A new test takes 1000 ports that are not in this list:
+#   14000 unit_embed             22000 unit_dca_rights
+#   15000 unit_audit             23000 unit_disc_mdns
+#   16000 unit_history           24000 unit_dialogs
+#   17000 unit_runtime_nodes     25000, 26000 unit_embed_roles
+#   18000 unit_keycred_source    27000 unit_peers
+#   19000 unit_plugin_tl         28000, 29000 unit_x509_users
+#         (up to 20001)          30000 unit_authz
+#   21000 unit_alarms            31000 unit_sandbox (31000 and 31001 only)
 add_executable(test_store test_store.c)
 target_link_libraries(test_store PRIVATE gds_store)
 add_test(NAME unit_store COMMAND test_store "${CMAKE_CURRENT_BINARY_DIR}/store-run")

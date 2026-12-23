@@ -57,7 +57,8 @@ add_test(NAME avm_run_vs_push_test_server
          COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_avm_vs_push.sh"
                  "$<TARGET_FILE_DIR:push_test_server>" "${CMAKE_CURRENT_BINARY_DIR}/avm-run"
                  "${CMAKE_CURRENT_SOURCE_DIR}/../profile_server/expected/push_test_server.csv")
-set_tests_properties(avm_run_vs_push_test_server PROPERTIES TIMEOUT 300)
+set_tests_properties(avm_run_vs_push_test_server PROPERTIES TIMEOUT 300
+                     ENVIRONMENT "PUSH_PORT=4985")
 
 # Plan files (AT5 gate): a plan opened in the UI runs to the verdicts of the
 # same plan run headless with gdsaudit run.

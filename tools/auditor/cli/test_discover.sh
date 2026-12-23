@@ -8,6 +8,7 @@
 #   PUSH_PORT  port (default 4993)
 # SPDX-License-Identifier: MPL-2.0
 set -u
+. "$(dirname "$0")/../../../tests/listening.sh" # listening()
 B=$(cd "$1" && pwd)
 mkdir -p "$2"
 W=$(cd "$2" && pwd)
@@ -22,7 +23,7 @@ fail() { echo "FAIL: $*"; echo "--- discover output"; cat "$W/out.tsv"; exit 1; 
 "$B/push_test_server" --port "$PORT" --pki "$W/pki" > "$W/server.log" 2>&1 &
 SRV=$!
 i=0
-until grep -q "Creating listen socket" "$W/server.log" 2>/dev/null; do
+until listening "$W/server.log"; do
     i=$((i + 1))
     [ $i -gt 100 ] && { echo "push_test_server did not start"; cat "$W/server.log"; exit 2; }
     sleep 0.1

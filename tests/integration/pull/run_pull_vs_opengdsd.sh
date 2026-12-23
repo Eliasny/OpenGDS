@@ -16,6 +16,7 @@
 # Usage: run_pull_vs_opengdsd.sh <build-dir> <work-dir> <expected.csv>
 # SPDX-License-Identifier: MPL-2.0
 set -u
+. "$(dirname "$0")/../../listening.sh" # listening(), listening_unix()
 B=$(cd "${1:?build dir}" && pwd)
 W=${2:?work dir}
 EXPECT=${3:?expected csv}
@@ -45,7 +46,7 @@ start_gds() { # start_gds <log>
     "$GDSD" --config "$W/opengds.conf" > "$1" 2>&1 &
     PID=$!
     i=0
-    until grep -q "listening at\|Creating listen socket" "$1" 2>/dev/null; do
+    until listening "$1"; do
         i=$((i + 1))
         kill -0 "$PID" 2>/dev/null || fail "opengdsd exited during start"
         [ $i -gt 300 ] && fail "opengdsd did not start in 30 s"
@@ -126,7 +127,7 @@ if command -v systemd-socket-activate > /dev/null 2>&1; then
     ACT=$!
     trap 'cleanup; kill "$ACT" 2>/dev/null; rm -rf "$SOCKDIR"; true' EXIT INT TERM
     i=0
-    until [ -S "$SOCK" ]; do
+    until listening_unix "$SOCK"; do
         i=$((i + 1)); [ $i -gt 100 ] && fail "socket activation did not listen"; sleep 0.1
     done
     sed -e '/^signer = /d' -e '/^ca_passphrase_file = /d' "$W/opengds.conf" > "$W/socket.conf"
@@ -177,7 +178,7 @@ else
     LST=$!
 fi
 i=0
-until [ -S "$LSOCK" ]; do
+until listening_unix "$LSOCK"; do
     i=$((i + 1)); kill -0 "$LST" 2>/dev/null || { cat "$W/listen.log"; fail "signer --listen exited"; }
     [ $i -gt 100 ] && fail "signer --listen did not listen"; sleep 0.1
 done

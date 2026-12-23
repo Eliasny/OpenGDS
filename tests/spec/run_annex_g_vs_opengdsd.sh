@@ -21,6 +21,7 @@
 # Usage: run_annex_g_vs_opengdsd.sh <build-dir> <work-dir>
 # SPDX-License-Identifier: MPL-2.0
 set -u
+. "$(dirname "$0")/../listening.sh" # listening()
 B=$(cd "${1:?build dir}" && pwd)
 W=${2:?work dir}
 PORT=${OPENGDS_PORT:-4905}
@@ -51,7 +52,7 @@ fail() {
 expect() { grep -q "$1" "$2" || { cat "$2"; fail "'$1' not found in $2"; }; }
 wait_log() { # wait_log <pid> <log> <what>
     i=0
-    until grep -q "listening at\|Creating listen socket" "$2" 2>/dev/null; do
+    until listening "$2"; do
         i=$((i + 1))
         kill -0 "$1" 2>/dev/null || fail "$3 exited during start"
         [ $i -gt 300 ] && fail "$3 did not start in 30 s"

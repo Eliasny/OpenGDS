@@ -25,7 +25,8 @@ static struct {
     gboolean smoke;
     const char *shotDir, *plan, *run, *cmpA, *cmpB, *select;
     int result;
-    int step;
+    int step, tries;
+    gboolean noPicture;
     GtkWindow *win;
 } opt = {.result = 1};
 
@@ -87,16 +88,19 @@ static gboolean smoke_check(gpointer data) {
 
 /* ---- screenshots ---- */
 
-static void snap(GtkWidget *w, const char *name) {
+/* FALSE: the window waits for its next frame and has nothing to show yet.
+ * The caller tries again at its next step. */
+static gboolean snap(GtkWidget *w, const char *name) {
     int W = gtk_widget_get_width(w), H = gtk_widget_get_height(w);
     if(W <= 0 || H <= 0)
-        return;
+        return FALSE;
     GdkPaintable *p = gtk_widget_paintable_new(w);
     GtkSnapshot *s = gtk_snapshot_new();
     gdk_paintable_snapshot(p, s, W, H);
     GskRenderNode *node = gtk_snapshot_free_to_node(s);
     GskRenderer *r = gtk_native_get_renderer(gtk_widget_get_native(w));
-    if(node && r) {
+    gboolean drawn = node && r;
+    if(drawn) {
         graphene_rect_t rect = GRAPHENE_RECT_INIT(0, 0, (float)W, (float)H);
         GdkTexture *t = gsk_renderer_render_texture(r, node, &rect);
         char *path = g_build_filename(opt.shotDir, name, NULL);
@@ -110,6 +114,24 @@ static void snap(GtkWidget *w, const char *name) {
     if(node)
         gsk_render_node_unref(node);
     g_object_unref(p);
+    return drawn;
+}
+
+/* The picture of what the last step opened. FALSE: w is not there or not
+ * drawn yet, and this step comes again. */
+static gboolean shot(GtkWindow *w, const char *name) {
+    if(w && snap(GTK_WIDGET(w), name)) {
+        opt.tries = 0;
+        return TRUE;
+    }
+    if(++opt.tries <= 60) {
+        opt.step--;
+        return FALSE;
+    }
+    g_printerr("gdsaudit-gui: no picture %s: the window is not drawn\n", name);
+    opt.tries = 0;
+    opt.noPicture = TRUE;
+    return TRUE;
 }
 
 static GtkWindow *top_dialog(GtkWindow *main) {
@@ -127,20 +149,23 @@ static GtkWindow *top_dialog(GtkWindow *main) {
 static gboolean shot_step(gpointer data) {
     (void)data;
     GtkWindow *w = opt.win;
-    GtkWindow *d;
     GError *e = NULL;
     switch(opt.step++) {
     case 0: win_main_show_tab(w, 0); return G_SOURCE_CONTINUE;
-    case 1: snap(GTK_WIDGET(w), "target.png"); win_main_show_tab(w, 1); return G_SOURCE_CONTINUE;
+    case 1:
+        if(shot(w, "target.png"))
+            win_main_show_tab(w, 1);
+        return G_SOURCE_CONTINUE;
     case 2:
-        snap(GTK_WIDGET(w), "tests.png");
+        if(!shot(w, "tests.png"))
+            return G_SOURCE_CONTINUE;
         dlg_allow_changes_run(w, "PLC 7", "opc.tcp://plc7.bench:4840",
                               "9E4107B8532CD06F11A4C2D3E4F5061728394A5B", FALSE, ignore_allow,
                               NULL);
         return G_SOURCE_CONTINUE;
     case 3:
-        if((d = top_dialog(w)))
-            snap(GTK_WIDGET(d), "allow.png");
+        if(!shot(top_dialog(w), "allow.png"))
+            return G_SOURCE_CONTINUE;
         close_others(w);
         if(opt.run && !win_main_show_run(w, opt.run, &e)) {
             g_printerr("gdsaudit-gui: %s: %s\n", opt.run, e ? e->message : "");
@@ -151,22 +176,24 @@ static gboolean shot_step(gpointer data) {
         win_main_show_tab(w, 2);
         return G_SOURCE_CONTINUE;
     case 5:
-        snap(GTK_WIDGET(w), "run.png");
+        if(!shot(w, "run.png"))
+            return G_SOURCE_CONTINUE;
         (void)dlg_prompt_present(w, 1, "SRV-PER-01", "Applied changes survive a restart",
                                  "Restart the device: switch its power off and on. The test goes "
                                  "on when the device answers again.",
                                  ignore_answer, NULL);
         return G_SOURCE_CONTINUE;
     case 6:
-        if((d = top_dialog(w)))
-            snap(GTK_WIDGET(d), "prompt.png");
+        if(!shot(top_dialog(w), "prompt.png"))
+            return G_SOURCE_CONTINUE;
         close_others(w);
         win_main_show_tab(w, 3);
         if(opt.select)
             win_main_select_test(w, opt.select);
         return G_SOURCE_CONTINUE;
     case 7:
-        snap(GTK_WIDGET(w), "results.png");
+        if(!shot(w, "results.png"))
+            return G_SOURCE_CONTINUE;
         if(opt.cmpA && opt.cmpB && !win_main_compare(w, opt.cmpA, opt.cmpB, &e)) {
             g_printerr("gdsaudit-gui: compare: %s\n", e ? e->message : "");
             g_clear_error(&e);
@@ -175,8 +202,9 @@ static gboolean shot_step(gpointer data) {
         }
         return G_SOURCE_CONTINUE;
     case 8:
-        snap(GTK_WIDGET(w), "compare.png");
-        opt.result = 0;
+        if(!shot(w, "compare.png"))
+            return G_SOURCE_CONTINUE;
+        opt.result = opt.noPicture ? 1 : 0;
         gtk_window_destroy(w);
         return G_SOURCE_REMOVE;
     default: return G_SOURCE_REMOVE;

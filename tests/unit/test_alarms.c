@@ -549,7 +549,7 @@ int main(int argc, char **argv) {
     outsider.securityMode = UA_MESSAGESECURITYMODE_SIGNANDENCRYPT;
 
     static gds_users users;
-    UA_UInt16 port = (UA_UInt16)(47000 + getpid() % 1000);
+    UA_UInt16 port = (UA_UInt16)(21000 + getpid() % 1000);
     gds_server_config cfg = {0};
     cfg.port = port;
     cfg.loopbackOnly = true;

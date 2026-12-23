@@ -4,6 +4,7 @@
 #   PLAN=1  run it from a plan file written to <workdir>/plan.toml
 # SPDX-License-Identifier: MPL-2.0
 set -u
+. "$(dirname "$0")/../../../tests/listening.sh" # listening()
 B=$1
 W=$2
 EXPECT=${3:-}
@@ -24,7 +25,7 @@ chmod 600 "$W/registrar.pw"
     > "$W/mock_gds.log" 2>&1 &
 GDS=$!
 i=0
-until grep -q "Creating listen socket" "$W/mock_gds.log" 2>/dev/null; do
+until listening "$W/mock_gds.log"; do
     i=$((i + 1))
     if [ $i -gt 100 ]; then echo "mock GDS did not start:"; cat "$W/mock_gds.log"; exit 2; fi
     sleep 0.1

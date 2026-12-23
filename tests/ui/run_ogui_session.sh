@@ -6,6 +6,7 @@
 # Usage: run_ogui_session.sh <build-dir> <work-dir>
 # SPDX-License-Identifier: MPL-2.0
 set -u
+. "$(dirname "$0")/../listening.sh" # listening()
 B=$(cd "${1:?build dir}" && pwd)
 W=${2:?work dir}
 PORT=${OPENGDS_PORT:-4858}
@@ -57,7 +58,7 @@ CONF
 "$GDSD" --config "$W/opengds.conf" > "$W/gds.log" 2>&1 &
 PID=$!
 i=0
-until grep -q "listening at\|Creating listen socket" "$W/gds.log" 2>/dev/null; do
+until listening "$W/gds.log"; do
     i=$((i + 1))
     kill -0 "$PID" 2>/dev/null || fail "opengdsd exited during start"
     [ $i -gt 300 ] && fail "opengdsd did not start in 30 s"

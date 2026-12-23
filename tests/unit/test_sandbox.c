@@ -27,7 +27,7 @@ static char roDir[1024], rwDir[1024], outside[1024];
 
 typedef enum { FILES, SOCKET, EXEC, DAEMON, DAEMON_EXEC } action;
 
-#define BIND_PORT 47101 /* the daemon profile's port */
+#define BIND_PORT 31000 /* the daemon profile's port */
 
 static bool can_open(const char *path, int flags) {
     int fd = open(path, flags | O_CLOEXEC, 0600);

@@ -384,12 +384,12 @@ static void test_served(fixture *f, const char *dir) {
        !write_file(path, text) || !CHECK(gds_users_load(path, &users) == GDS_OK) ||
        !CHECK(gds_path(pki, sizeof(pki), "%s/pki", dir) == GDS_OK) || !trust(pki, f))
         return;
-    UA_UInt16 port = (UA_UInt16)(50000 + getpid() % 1000);
+    UA_UInt16 port = (UA_UInt16)(28000 + getpid() % 1000);
     gds_server *s = new_server(f, &users, port, pki);
     if(s)
         serve(f, s, port, true);
     gds_server_delete(s);
-    port = (UA_UInt16)(51000 + getpid() % 1000);
+    port = (UA_UInt16)(29000 + getpid() % 1000);
     s = new_server(f, &users, port, NULL);
     if(s)
         serve(f, s, port, false);

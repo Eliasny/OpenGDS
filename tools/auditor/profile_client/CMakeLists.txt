@@ -21,22 +21,31 @@ if(NOT GDSAUDIT_SELFTESTS) # tests and self-test targets: full Linux builds only
 endif()
 
 # The client profile against the good pull test client (pinned verdicts) and
-# against each of its --break mutants (each must trip its own test).
+# against each of its --break mutants (each must trip its own test). The
+# mutants and the slow tests run in shards, side by side under ctest -j;
+# each has three ports of its own.
 add_test(NAME client_profile_vs_pull_test_client
          COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_client_profile.sh"
                  "$<TARGET_FILE_DIR:gdsaudit>" "${CMAKE_CURRENT_BINARY_DIR}/good-run"
                  "${CMAKE_CURRENT_SOURCE_DIR}/expected" good)
-add_test(NAME client_profile_mutants
-         COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_client_profile.sh"
-                 "$<TARGET_FILE_DIR:gdsaudit>" "${CMAKE_CURRENT_BINARY_DIR}/mutant-run"
-                 "${CMAKE_CURRENT_SOURCE_DIR}/expected" mutants)
-# The slow tests (about 6 minutes): ctest -L slow
-add_test(NAME client_profile_slow
-         COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_client_profile.sh"
-                 "$<TARGET_FILE_DIR:gdsaudit>" "${CMAKE_CURRENT_BINARY_DIR}/slow-run"
-                 "${CMAKE_CURRENT_SOURCE_DIR}/expected" slow)
-set_tests_properties(client_profile_vs_pull_test_client client_profile_mutants client_profile_slow
-                     PROPERTIES TIMEOUT 1500)
-set_tests_properties(client_profile_slow PROPERTIES ENVIRONMENT GDS_PORT=4861 LABELS slow)
-set_tests_properties(client_profile_vs_pull_test_client PROPERTIES ENVIRONMENT GDS_PORT=4853)
-set_tests_properties(client_profile_mutants PROPERTIES ENVIRONMENT GDS_PORT=4855)
+set_tests_properties(client_profile_vs_pull_test_client PROPERTIES
+                     TIMEOUT 1500 ENVIRONMENT GDS_PORT=4853)
+foreach(k RANGE 1 4)
+  math(EXPR port "5878 + 3 * ${k}")
+  add_test(NAME client_profile_mutants_${k}
+           COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_client_profile.sh"
+                   "$<TARGET_FILE_DIR:gdsaudit>" "${CMAKE_CURRENT_BINARY_DIR}/mutant-run-${k}"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/expected" mutants)
+  set_tests_properties(client_profile_mutants_${k} PROPERTIES
+                       TIMEOUT 1500 ENVIRONMENT "SHARD=${k}/4;GDS_PORT=${port}")
+endforeach()
+# The slow tests (about 6 minutes one after the other): ctest -L slow
+foreach(k RANGE 1 3)
+  math(EXPR port "5890 + 3 * ${k}")
+  add_test(NAME client_profile_slow_${k}
+           COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_client_profile.sh"
+                   "$<TARGET_FILE_DIR:gdsaudit>" "${CMAKE_CURRENT_BINARY_DIR}/slow-run-${k}"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/expected" slow)
+  set_tests_properties(client_profile_slow_${k} PROPERTIES
+                       TIMEOUT 1500 ENVIRONMENT "SHARD=${k}/3;GDS_PORT=${port}" LABELS slow)
+endforeach()

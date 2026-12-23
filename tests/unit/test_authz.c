@@ -732,7 +732,7 @@ static void test_served(fixture *f, const char *dir) {
     az.alg = alg;
     az.accessLifetime = 3600;
     az.refreshLifetime = 86400;
-    UA_UInt16 port = (UA_UInt16)(52000 + getpid() % 1000);
+    UA_UInt16 port = (UA_UInt16)(30000 + getpid() % 1000);
     gds_server_config cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.port = port;

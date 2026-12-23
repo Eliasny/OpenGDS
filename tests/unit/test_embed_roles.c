@@ -291,7 +291,7 @@ static void test_served(fixture *f, const char *dir) {
                                         "plain Operator"};
     if(!write_users(dir, lines, 3, &users))
         return;
-    UA_UInt16 port = (UA_UInt16)(48000 + getpid() % 1000);
+    UA_UInt16 port = (UA_UInt16)(25000 + getpid() % 1000);
     gds_server *s = new_server(f, &users, port);
     if(!s)
         return;
@@ -316,7 +316,7 @@ static void test_unknown_role(fixture *f, const char *dir) {
     static const char *const lines[] = {"x Operator,RegistrarAdmin"};
     if(!write_users(dir, lines, 1, &users))
         return;
-    gds_server *s = new_server(f, &users, (UA_UInt16)(49000 + getpid() % 1000));
+    gds_server *s = new_server(f, &users, (UA_UInt16)(26000 + getpid() % 1000));
     UA_Boolean run = true;
     if(s)
         CHECK(gds_server_run(s, &run) == GDS_EINVAL);

@@ -53,4 +53,4 @@ add_test(NAME gds_spec_vs_mock_gds_plan
                  "$<TARGET_FILE_DIR:gdsaudit>" "${CMAKE_CURRENT_BINARY_DIR}/mock-plan-run"
                  "${CMAKE_CURRENT_SOURCE_DIR}/expected/mock_gds.csv")
 set_tests_properties(gds_spec_vs_mock_gds_plan PROPERTIES TIMEOUT 180
-                     ENVIRONMENT "PLAN=1;GDS_PORT=4997")
+                     ENVIRONMENT "PLAN=1;GDS_PORT=4983")

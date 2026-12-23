@@ -5,6 +5,7 @@
 # Usage: run_ca_issued.sh <bindir> <workdir> <port>
 # SPDX-License-Identifier: MPL-2.0
 set -u
+. "$(dirname "$0")/../../../tests/listening.sh" # listening()
 B=$(cd "$1" && pwd)
 rm -rf "$2"
 mkdir -p "$2"
@@ -61,7 +62,7 @@ mkdir -p pki/ApplCerts/own/certs pki/ApplCerts/own/private
     --trust "$W/aud/admin/own/cert.der" --admin-cert "$W/aud/admin/own/cert.der" > server.log 2>&1 &
 SRV=$!
 i=0
-until grep -q "Creating listen socket" server.log 2>/dev/null; do
+until listening server.log; do
     i=$((i + 1))
     if [ $i -gt 100 ]; then echo "push_test_server did not start:"; cat server.log; exit 2; fi
     sleep 0.1

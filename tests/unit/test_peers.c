@@ -203,7 +203,7 @@ int main(int argc, char **argv) {
         return CHECK_DONE();
 
     static gds_users users;
-    UA_UInt16 port = (UA_UInt16)(49000 + getpid() % 1000);
+    UA_UInt16 port = (UA_UInt16)(27000 + getpid() % 1000);
     gds_server_config cfg = {0};
     cfg.port = port;
     cfg.loopbackOnly = true;

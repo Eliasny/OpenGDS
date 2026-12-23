@@ -12,6 +12,7 @@
 # Usage: run_perf.sh <build-dir> <work-dir>
 # SPDX-License-Identifier: MPL-2.0
 set -u
+. "$(dirname "$0")/../listening.sh" # listening()
 B=$(cd "${1:?build dir}" && pwd)
 W=${2:?work dir}
 APPS=${APPS:-50000}
@@ -68,9 +69,12 @@ run() {
 }
 result() { echo "RESULT $1 $2 $3" | tee -a "$R"; }
 now_ms() { date +%s%3N; }
-wait_listen() { # wait_listen <pid> <log> <what>
+wait_listen() { # wait_listen <pid> <log> <what>; OPEN_MS: first seen open
     w=0
-    until grep -q "listening at\|Creating listen socket" "$2" 2>/dev/null; do
+    OPEN_MS=""
+    until listening "$2"; do
+        # it wants to see the same twice
+        [ "$listening_was" = 0 ] || OPEN_MS=${OPEN_MS:-$(now_ms)}
         w=$((w + 1))
         kill -0 "$1" 2>/dev/null || fail "$3 exited during start"
         [ $w -gt 6000 ] && fail "$3 did not start in 60 s"
@@ -151,7 +155,7 @@ echo "=============== 5. cold start on the full store ==============="
 stop_gds
 T0=$(now_ms)
 start_gds
-T1=$(now_ms)
+T1=${OPEN_MS:-$(now_ms)}
 result cold_start "$(echo "$T0 $T1" | awk '{printf "%.3f", ($2 - $1) / 1000}')" s
 result gds_rss_idle_after_restart "$(($(rss_kib "$PID") / 1024))" MiB
 
@@ -167,7 +171,7 @@ dev_up() { # dev_up <i>: 0 when the device listens
         --crl "$W/ca/ca.crl" --admin-cert "$CERT" > "$W/dev$1.log" 2>&1 &
     DPID=$!
     w=0
-    until grep -q "Creating listen socket" "$W/dev$1.log" 2>/dev/null; do
+    until listening "$W/dev$1.log"; do
         w=$((w + 1))
         kill -0 "$DPID" 2>/dev/null || return 1
         [ $w -gt 3000 ] && return 1
