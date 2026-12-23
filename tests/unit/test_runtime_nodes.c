@@ -282,7 +282,7 @@ int main(int argc, char **argv) {
 
     static gds_users users;
     gds_server_config cfg = {0};
-    cfg.port = (UA_UInt16)(46000 + getpid() % 2000);
+    cfg.port = (UA_UInt16)(17000 + getpid() % 1000);
     cfg.loopbackOnly = true;
     cfg.applicationUri = TEST_URI;
     cfg.productUri = "urn:opengds:test";
