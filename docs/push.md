@@ -174,8 +174,26 @@ makes a new key pair and CSR when an update is due, finishes the request
 list when its LastUpdateTime moved. The new certificate, key and trust list
 reach the application's persist callback together. The GDS must be trusted
 beforehand; user credentials are used only until the first certificate is
-issued and are never stored. `examples/pull_agent.c` is a small command-line
-application built on it:
+issued and are never stored.
+
+- **Names in the CSR.** The CSR of a Server names the hosts of its
+  DiscoveryUrls (§7.9.3), that of a Client only the ApplicationUri.
+- **An answer that gets lost.** When FinishRequest fails without an answer
+  of the GDS (a timeout, a lost connection), the agent keeps the RequestId
+  and the key, and the next run asks again. When the GDS does not know the
+  request any more, the agent takes the certificate for its key from
+  GetCertificates (§7.9.5, §7.9.8). A request that the GDS refuses is
+  dropped, and the next run sends a new one (§7.6 Table 21).
+- **A certificate that never arrived.** When no update is required and the
+  GDS holds a certificate for the application that the application does not
+  have, the agent requests a new one. The GDS knows an application by its
+  ApplicationUri, so every installation needs one of its own: two with the
+  same ApplicationUri would replace each other's certificate in turn.
+- **A trust list without a time.** A GDS that does not know when the list
+  changed reports DateTime.MinValue (§7.8.2.1). The agent then reads the list
+  in every run and passes it on only when its content is new.
+
+`examples/pull_agent.c` is a small command-line application built on it:
 
 ```sh
 pull_agent --gds opc.tcp://gds.example:4840 --trust ca.der --crl ca.crl \
@@ -184,6 +202,10 @@ pull_agent --gds opc.tcp://gds.example:4840 --trust ca.der --crl ca.crl \
 pull_agent --gds opc.tcp://gds.example:4840 --trust ca.der --crl ca.crl \
     --app-uri urn:example:hmi3 --name "HMI 3" --dir /var/lib/hmi3/pki   # renewals
 ```
+
+It registers a Client. `--type Server` or `--type ClientAndServer` makes it a
+Server, which needs its DiscoveryUrls as well: `--discovery-url
+opc.tcp://hmi3.example:4840`, once for each.
 
 ## KeyCredentials to a device (§8.4, §8.6)
 
@@ -243,12 +265,15 @@ its own issue callback.
 | `src/gdsctl/push_targets.c` | `gdsctl push-targets` |
 | `src/push/push_setup.c` | Annex G.2 setup: state check, register, push, SecurityAdmin Role |
 | `src/client/gdsc_pull_agent.c` | Annex G.1 pull agent for applications |
+| `src/common/url_host.c` | The host in a URL, for the names in a CSR and in a certificate |
 | `src/client/gdsc_keycred.c` | KeyCredential methods: the GDS's service (§8.5) and the device's Objects (§8.6) |
 | `src/push/push_keycred.c` | §8.4 KeyCredential push: find or create, issue, encrypt, UpdateCredential |
 | `src/daemon/gdsadm_push.c` | `gdsadm apps register`, `gdsadm push now`, `gdsadm push setup` |
 | `examples/pull_agent.c` | An application that embeds the pull agent |
 | `tests/spec/test_spec_annex_g.c` | Annex G and Reverse Connect spec tests |
 | `tests/spec/run_annex_g_vs_opengdsd.sh` | The same end to end with opengdsd |
+| `tests/unit/test_pull_agent.c` | The pull agent against a GDS with faults (`fault_gds.c`): lost answers, refused requests, missing chains, short Reads |
+| `tests/integration/pull/run_client_profile_agent.sh` | `examples/pull_agent` under the Auditor's client profile |
 | `tests/integration/test_push_flow.c` | Push engine against `push_test_server`: refusals, cancel, a full push |
 | `tests/integration/test_push_engine.c` | The scheduler against `push_test_server`: renewal, trust list, rejected dialog, back-off, standby, issuer list, setup state |
 | `tests/unit/test_push_trust.c` | Trusted and issuer lists, chains, CRLs, our own certificate |

@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: MPL-2.0
  *
  * Usage: test_spec_annex_g <push_test_server> <mock_gds> <work-dir> <port>
- * Ports port .. port+4 are used.
+ *        test_spec_annex_g --opengdsd <url> <ca.der> <ca.crl> <password-file>
+ * Ports port .. port+4 are used. The second form runs the last group below
+ * against the opengdsd of run_annex_g_vs_opengdsd.sh.
  *
  * G.2 PushManagement setup (src/push/push_setup.c) against the Auditor's
  * push_test_server --setup (setup credentials setup:secret):
@@ -42,9 +44,24 @@
  *   annexg.g1.pending           FinishRequest still pending after the repeat
  *                               count: the RequestId is persisted and the next
  *                               run finishes it (Table 21 SigningRequestPending)
+ * G.1 against opengdsd, when the agent did not get an answer: a session beside
+ * it, with the application's certificate, got it instead:
+ *   annexg.g1.lost-answer       FinishRequest again gives the certificate, and
+ *                               the key was kept
+ *   annexg.g1.recover           the GDS does not know the RequestId: the agent
+ *                               has that certificate from GetCertificates
+ *                               (§7.9.5, §7.9.8), its issuer from the TrustList
+ *   annexg.g1.missed-renewal    the GDS holds a newer certificate and requires
+ *                               no update (§7.9.10): one new request (Table 21),
+ *                               and none in the run after it
+ *   annexg.g1.list-unknown-time a LastUpdateTime that is not known
+ *                               (DateTime.MinValue, §7.8.2.1): the TrustList
+ *                               is read all the same, and only other content
+ *                               is a change
  */
 #include <open62541/plugin/create_certificate.h>
 #include <open62541/plugin/log_stdout.h>
+#include <open62541/util.h>
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -73,6 +90,7 @@ extern char **environ;
 #define SERVER_URI "urn:opengds:test:pushserver"
 #define APP_URI "urn:opengds:test:pull-agent"
 #define APP2_URI "urn:opengds:test:pull-agent-pending"
+#define APP3_URI "urn:opengds:test:pull-agent-lost"
 #define MAX_PROCS 4
 
 static int failures = 0;
@@ -94,7 +112,8 @@ static struct {
     testca_t ca, ca2;
     gds_buf caDer, crlDer, ca2Der, gdsCert, gdsKey;
     gds_buf setupDeviceCert, reverseDeviceCert, password;
-} F;
+    const char *pullUri, *pullUser; /* the GDS that the agent pulls from */
+} F = {.pullUri = "urn:opengds:test:mockgds", .pullUser = "registrar"};
 
 static void release(void) {
     for(size_t i = 0; i < F.procsN; i++) {
@@ -538,13 +557,13 @@ static gdsc_pull_cfg pull_cfg(const char *url, const UA_ApplicationRecordDataTyp
     gdsc_pull_cfg c;
     memset(&c, 0, sizeof(c));
     c.gdsUrl = url;
-    c.gdsUri = "urn:opengds:test:mockgds";
+    c.gdsUri = F.pullUri;
     c.trust = &F.caDer;
     c.trustN = 1;
     c.crls = &F.crlDer;
     c.crlN = 1;
     c.record = rec;
-    c.userName = "registrar";
+    c.userName = F.pullUser;
     c.password = &F.password;
     c.finishDelayMs = 100;
     c.persist = persist_stub;
@@ -662,10 +681,212 @@ static void case_g1_pending(void) {
     gdsc_pull_state_clear(&st);
 }
 
+/* ---------------- G.1 against opengdsd: answers that got lost ---------------- */
+
+/* What the session beside the agent's got */
+typedef struct {
+    UA_NodeId requestId;
+    gds_buf key, cert;
+} aside;
+
+static void aside_clear(aside *a) {
+    UA_NodeId_clear(&a->requestId);
+    gds_buf_free_secret(&a->key);
+    gds_buf_free(&a->cert);
+}
+
+/* StartSigningRequest, and FinishRequest until the certificate is there */
+static UA_StatusCode sign_aside(UA_Client *c, const gdsc_pull_state *st, aside *a) {
+    UA_UInt16 ns = 0;
+    UA_StatusCode r = gdsc_gds_bind(c, &ns);
+    if(r != UA_STATUSCODE_GOOD)
+        return r;
+    const UA_NodeId type = GDSC_RSA_SHA256_APP_CERT, group = gdsc_gds_default_group(ns);
+    gds_buf csr, issuers[GDS_MAX_CHAIN_LEN];
+    size_t issuersN = 0;
+    if(gdsc_make_csr(&type, APP3_URI, "OpenGDS TEST pull agent", &a->key, &csr) != GDS_OK)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    r = gdsc_start_signing_request(c, ns, &st->applicationId, &group, &type, &csr, &a->requestId);
+    gds_buf_free(&csr);
+    if(r != UA_STATUSCODE_GOOD)
+        return r;
+    const struct timespec step = {0, 100L * 1000L * 1000L};
+    r = UA_STATUSCODE_BADNOTHINGTODO;
+    for(int i = 0; r == UA_STATUSCODE_BADNOTHINGTODO && i < 100; i++) {
+        if(i > 0)
+            nanosleep(&step, NULL);
+        r = gdsc_finish_request(c, ns, &st->applicationId, &a->requestId, &a->cert, issuers,
+                                &issuersN);
+    }
+    for(size_t i = 0; i < issuersN; i++)
+        gds_buf_free(&issuers[i]);
+    return r;
+}
+
+/* The same in a session of its own, with the application's certificate */
+static UA_StatusCode aside_new(const gdsc_pull_cfg *cfg, const gdsc_pull_state *st, aside *a) {
+    memset(a, 0, sizeof(*a));
+    gdsc_session_cfg c;
+    memset(&c, 0, sizeof(c));
+    c.endpointUrl = cfg->gdsUrl;
+    c.serverUri = cfg->gdsUri;
+    c.applicationUri = APP3_URI;
+    c.cert = &st->cert;
+    c.key = &st->key;
+    c.trust = cfg->trust;
+    c.trustN = cfg->trustN;
+    c.crls = cfg->crls;
+    c.crlN = cfg->crlN;
+    c.identity = GDSC_IDENTITY_APP_CERT;
+    gdsc_session *s = NULL;
+    UA_StatusCode r = gdsc_session_open(&c, &s);
+    if(r == UA_STATUSCODE_GOOD)
+        r = sign_aside(gdsc_session_client(s), st, a);
+    gdsc_session_close(s);
+    return r;
+}
+
+static bool same_buf(const gds_buf *a, const gds_buf *b) {
+    return a->len == b->len && a->len > 0 && memcmp(a->data, b->data, a->len) == 0;
+}
+
+/* The agent sent the request and did not get the answer. With `forgotten` the
+ * GDS has no such RequestId. Either way it ends up with that certificate. */
+static void case_g1_lost(const char *name, const gdsc_pull_cfg *cfg, gdsc_pull_state *st,
+                         bool forgotten) {
+    aside a;
+    gdsc_pull_result res;
+    memset(&res, 0, sizeof(res));
+    UA_StatusCode r = aside_new(cfg, st, &a);
+    if(r == UA_STATUSCODE_GOOD) {
+        const UA_UInt16 ns = a.requestId.namespaceIndex;
+        st->pendingKey = a.key;
+        st->pendingRequest = forgotten ? UA_NODEID_GUID(ns, UA_Guid_random()) : a.requestId;
+        memset(&a.key, 0, sizeof(a.key));
+        if(!forgotten)
+            UA_NodeId_init(&a.requestId);
+        r = gdsc_pull_agent_run(cfg, st, &res);
+    }
+    char d[200];
+    snprintf(d, sizeof(d), "%s at %s issued=%d pending=%d that one=%d issuers=%zu",
+             UA_StatusCode_name(r), gdsc_pull_step_name(res.failedStep), res.certificateIssued,
+             res.pending, same_buf(&st->cert, &a.cert), st->issuersN);
+    result(name,
+           r == UA_STATUSCODE_GOOD && res.certificateIssued && !res.pending &&
+               same_buf(&st->cert, &a.cert) && cert_matches(st, APP3_URI) && st->issuersN == 1 &&
+               same_buf(&st->issuers[0], &F.caDer) && UA_NodeId_isNull(&st->pendingRequest) &&
+               st->pendingKey.len == 0,
+           d);
+    aside_clear(&a);
+}
+
+/* A renewal of which the agent knows nothing */
+static void case_g1_missed(const gdsc_pull_cfg *cfg, gdsc_pull_state *st, persist_rec *p) {
+    aside a;
+    gdsc_pull_result res1, res2;
+    memset(&res1, 0, sizeof(res1));
+    memset(&res2, 0, sizeof(res2));
+    gds_buf old = {0};
+    UA_StatusCode r1 = aside_new(cfg, st, &a), r2 = UA_STATUSCODE_BADINVALIDSTATE;
+    if(r1 == UA_STATUSCODE_GOOD && gds_buf_dup(st->cert.data, st->cert.len, &old) != GDS_OK)
+        r1 = UA_STATUSCODE_BADOUTOFMEMORY;
+    if(r1 == UA_STATUSCODE_GOOD)
+        r1 = gdsc_pull_agent_run(cfg, st, &res1);
+    const bool renewed = r1 == UA_STATUSCODE_GOOD && !res1.updateRequired &&
+                         res1.certificateIssued && !same_buf(&st->cert, &old) &&
+                         !same_buf(&st->cert, &a.cert) && cert_matches(st, APP3_URI);
+    p->calls = 0;
+    if(r1 == UA_STATUSCODE_GOOD)
+        r2 = gdsc_pull_agent_run(cfg, st, &res2);
+    char d[200];
+    snprintf(d, sizeof(d), "run1 %s update=%d issued=%d; run2 %s update=%d issued=%d persisted=%d",
+             UA_StatusCode_name(r1), res1.updateRequired, res1.certificateIssued,
+             UA_StatusCode_name(r2), res2.updateRequired, res2.certificateIssued, p->calls);
+    result("annexg.g1.missed-renewal",
+           renewed && r2 == UA_STATUSCODE_GOOD && !res2.updateRequired &&
+               !res2.certificateIssued && !res2.pending && p->calls == 0,
+           d);
+    gds_buf_free(&old);
+    aside_clear(&a);
+}
+
+/* The same list is no change, with or without a LastUpdateTime of opengdsd;
+ * an agent that does not know the time of its list reads the GDS's */
+static void case_g1_list(const gdsc_pull_cfg *cfg, gdsc_pull_state *st, persist_rec *p) {
+    gdsc_pull_result res1, res2;
+    p->calls = 0;
+    UA_StatusCode r1 = gdsc_pull_agent_run(cfg, st, &res1);
+    const int calls1 = p->calls;
+    /* as if the agent had the list from before the CRL */
+    UA_Array_delete(st->trustList.trustedCrls, st->trustList.trustedCrlsSize,
+                    &UA_TYPES[UA_TYPES_BYTESTRING]);
+    st->trustList.trustedCrls = NULL;
+    st->trustList.trustedCrlsSize = 0;
+    st->trustListTime = 0;
+    UA_StatusCode r2 = gdsc_pull_agent_run(cfg, st, &res2);
+    char d[200];
+    snprintf(d, sizeof(d), "same list %s new=%d persisted=%d; other list %s new=%d time=%lld",
+             UA_StatusCode_name(r1), res1.trustListDownloaded, calls1, UA_StatusCode_name(r2),
+             res2.trustListDownloaded, (long long)st->trustListTime);
+    result("annexg.g1.list-unknown-time",
+           r1 == UA_STATUSCODE_GOOD && !res1.trustListDownloaded && calls1 == 0 &&
+               r2 == UA_STATUSCODE_GOOD && res2.trustListDownloaded &&
+               st->trustList.trustedCrlsSize > 0,
+           d);
+}
+
+static void cases_g1_opengdsd(const char *gdsUrl) {
+    UA_ApplicationRecordDataType rec;
+    UA_LocalizedText name;
+    UA_String url;
+    record_for(APP3_URI, &rec, &name, &url);
+    gdsc_pull_state st;
+    gdsc_pull_result res;
+    memset(&res, 0, sizeof(res));
+    persist_rec p = {0, false};
+    gdsc_pull_cfg c = pull_cfg(gdsUrl, &rec, &p);
+    c.finishRepeat = 100; /* 10 s */
+    UA_StatusCode r = UA_STATUSCODE_BADINTERNALERROR;
+    if(new_app(APP3_URI, &st) == GDS_OK)
+        r = gdsc_pull_agent_run(&c, &st, &res);
+    if(r != UA_STATUSCODE_GOOD || !res.certificateIssued) {
+        result("annexg.g1.opengdsd", false, UA_StatusCode_name(r));
+    } else {
+        case_g1_lost("annexg.g1.lost-answer", &c, &st, false);
+        case_g1_lost("annexg.g1.recover", &c, &st, true);
+        case_g1_missed(&c, &st, &p);
+        case_g1_list(&c, &st, &p);
+    }
+    gdsc_pull_state_clear(&st);
+}
+
+/* --opengdsd <url> <ca.der> <ca.crl> <password-file> */
+static int main_opengdsd(char **arg) {
+    F.pullUri = "urn:opengds:annex-g:gds";
+    F.pullUser = "admin";
+    if(gds_file_read(arg[1], GDS_MAX_CERT_SIZE, &F.caDer) != GDS_OK ||
+       gds_file_read(arg[2], GDS_MAX_CRL_SIZE, &F.crlDer) != GDS_OK ||
+       gds_file_read(arg[3], GDS_MAX_STRING, &F.password) != GDS_OK) {
+        fprintf(stderr, "cannot read %s, %s or %s\n", arg[1], arg[2], arg[3]);
+        return 2;
+    }
+    while(F.password.len > 0 && F.password.data[F.password.len - 1] == '\n')
+        F.password.len--;
+    cases_g1_opengdsd(arg[0]);
+    return failures ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
+    if(argc == 6 && strcmp(argv[1], "--opengdsd") == 0) {
+        atexit(release);
+        return main_opengdsd(&argv[2]);
+    }
     F.port = argc == 5 ? strtol(argv[4], NULL, 10) : 0;
     if(argc != 5 || F.port <= 0 || F.port >= 65530) {
-        fprintf(stderr, "usage: %s <push_test_server> <mock_gds> <work-dir> <port>\n", argv[0]);
+        fprintf(stderr,
+                "usage: %s <push_test_server> <mock_gds> <work-dir> <port>\n"
+                "       %s --opengdsd <url> <ca.der> <ca.crl> <password-file>\n",
+                argv[0], argv[0]);
         return 2;
     }
     F.work = argv[3];

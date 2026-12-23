@@ -4,9 +4,14 @@
  *
  *   pull_agent --gds URL --trust CA.der [--crl CA.crl] [--gds-uri URI]
  *              --app-uri URI --name NAME --dir DIR
+ *              [--type Client|Server|ClientAndServer] [--discovery-url URL]...
  *              [--user NAME --password-file FILE]
  *
  * One run, as an application would do at start and then every UpdateFrequency.
+ * It registers the application as what --type says, a Client by default. A
+ * Server or ClientAndServer needs its DiscoveryUrls, one --discovery-url each;
+ * their hosts go into its certificate requests. The program itself serves
+ * nothing there: that is up to the application it stands for.
  * DIR keeps the state between runs, written all at once on change:
  *   cert.der, key.der        the ApplicationInstance Certificate and key (a
  *                            self-signed pair is made on the first run)
@@ -32,7 +37,9 @@
 #include "common/banned.h"
 
 typedef struct {
-    const char *gds, *trust, *crl, *gdsUri, *appUri, *name, *dir, *user, *passwordFile;
+    const char *gds, *trust, *crl, *gdsUri, *appUri, *name, *dir, *user, *passwordFile, *type;
+    UA_String urls[GDS_MAX_ARRAY_FIELD]; /* --discovery-url */
+    size_t urlsN;
 } args;
 
 static gds_status file_path(const char *dir, const char *name, char *out, size_t len) {
@@ -178,16 +185,40 @@ static gds_status load(const args *a, gdsc_pull_state *st) {
     return s;
 }
 
+/* --type and what goes with it: a Server has DiscoveryUrls, a Client that
+ * takes no reverse connections has none (§6.5.5) */
+static bool app_type(const args *a, UA_ApplicationType *type) {
+    static const struct {
+        const char *name;
+        UA_ApplicationType type;
+    } types[] = {{"Client", UA_APPLICATIONTYPE_CLIENT},
+                 {"Server", UA_APPLICATIONTYPE_SERVER},
+                 {"ClientAndServer", UA_APPLICATIONTYPE_CLIENTANDSERVER}};
+    size_t k = 0;
+    while(a->type && k < GDS_ARRAY_SIZE(types) && strcmp(a->type, types[k].name) != 0)
+        k++;
+    if(k == GDS_ARRAY_SIZE(types))
+        return false;
+    *type = types[k].type;
+    return (*type == UA_APPLICATIONTYPE_CLIENT) == (a->urlsN == 0);
+}
+
 static bool parse(int argc, char **argv, args *a) {
     memset(a, 0, sizeof(*a));
     for(int i = 1; i + 1 < argc; i += 2) {
+        if(strcmp(argv[i], "--discovery-url") == 0) {
+            if(a->urlsN == GDS_ARRAY_SIZE(a->urls))
+                return false;
+            a->urls[a->urlsN++] = UA_STRING(argv[i + 1]);
+            continue;
+        }
         const struct {
             const char *opt;
             const char **v;
         } o[] = {{"--gds", &a->gds},       {"--trust", &a->trust},   {"--crl", &a->crl},
                  {"--gds-uri", &a->gdsUri}, {"--app-uri", &a->appUri}, {"--name", &a->name},
                  {"--dir", &a->dir},       {"--user", &a->user},
-                 {"--password-file", &a->passwordFile}};
+                 {"--password-file", &a->passwordFile}, {"--type", &a->type}};
         size_t k = 0;
         while(k < GDS_ARRAY_SIZE(o) && strcmp(argv[i], o[k].opt) != 0)
             k++;
@@ -201,9 +232,12 @@ static bool parse(int argc, char **argv, args *a) {
 
 int main(int argc, char **argv) {
     args a;
-    if(!parse(argc, argv, &a)) {
+    UA_ApplicationType type = UA_APPLICATIONTYPE_CLIENT;
+    if(!parse(argc, argv, &a) || !app_type(&a, &type)) {
         fprintf(stderr, "usage: pull_agent --gds URL --trust CA.der [--crl CA.crl] [--gds-uri URI]\n"
                         "                  --app-uri URI --name NAME --dir DIR\n"
+                        "                  [--type Client|Server|ClientAndServer]\n"
+                        "                  [--discovery-url URL]...\n"
                         "                  [--user NAME --password-file FILE]\n");
         return 2;
     }
@@ -226,17 +260,16 @@ int main(int argc, char **argv) {
         fprintf(stderr, "pull_agent: reading the files: %s\n", gds_status_name(s));
         return 1;
     }
-    UA_String url = UA_STRING("opc.tcp://localhost:4840");
     UA_LocalizedText name = UA_LOCALIZEDTEXT("en", (char *)(uintptr_t)a.name);
     UA_ApplicationRecordDataType rec;
     UA_ApplicationRecordDataType_init(&rec);
     rec.applicationUri = UA_STRING((char *)(uintptr_t)a.appUri);
-    rec.applicationType = UA_APPLICATIONTYPE_SERVER;
+    rec.applicationType = type;
     rec.applicationNames = &name;
     rec.applicationNamesSize = 1;
     rec.productUri = UA_STRING("urn:opengds:example:pull-agent");
-    rec.discoveryUrls = &url;
-    rec.discoveryUrlsSize = 1;
+    rec.discoveryUrls = a.urls;
+    rec.discoveryUrlsSize = a.urlsN;
     gdsc_pull_cfg c;
     memset(&c, 0, sizeof(c));
     c.gdsUrl = a.gds;

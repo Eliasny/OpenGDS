@@ -89,6 +89,18 @@ GDS_MUST_CHECK UA_StatusCode gdsc_finish_request(UA_Client *c, UA_UInt16 ns,
                                                  const UA_NodeId *appId,
                                                  const UA_NodeId *requestId, gds_buf *certOut,
                                                  gds_buf *issuersOut, size_t *issuersN);
+/* The same, and *answered tells the GDS's answer from a call that got none. With
+ * true the status is FinishRequest's own result (or Bad_UnexpectedError for a
+ * Good answer that cannot be used). With false there was none (a timeout, a
+ * closed connection, a ServiceFault as for a lost session, an error in the
+ * client): the request may have been completed all the same, so keep the
+ * RequestId and the key and ask again. The status codes alone do not tell the
+ * two apart. */
+GDS_MUST_CHECK UA_StatusCode gdsc_finish_request_answer(UA_Client *c, UA_UInt16 ns,
+                                                        const UA_NodeId *appId,
+                                                        const UA_NodeId *requestId,
+                                                        gds_buf *certOut, gds_buf *issuersOut,
+                                                        size_t *issuersN, bool *answered);
 
 /* GetTrustList (12 v1.05.07 §7.9.9): the NodeId of the application's TrustList. */
 GDS_MUST_CHECK UA_StatusCode gdsc_get_trust_list_id(UA_Client *c, UA_UInt16 ns,
@@ -121,5 +133,12 @@ GDS_MUST_CHECK UA_StatusCode gdsc_get_certificates(UA_Client *c, UA_UInt16 ns,
                                                    const UA_NodeId *appId, const UA_NodeId *group,
                                                    UA_NodeId **types, UA_ByteString **certs,
                                                    size_t *n);
+/* The same, with *answered as in gdsc_finish_request_answer. The Method is
+ * Optional (§7.9.2 Table 74): a GDS without it answers with a Bad status. */
+GDS_MUST_CHECK UA_StatusCode gdsc_get_certificates_answer(UA_Client *c, UA_UInt16 ns,
+                                                          const UA_NodeId *appId,
+                                                          const UA_NodeId *group,
+                                                          UA_NodeId **types, UA_ByteString **certs,
+                                                          size_t *n, bool *answered);
 
 #endif

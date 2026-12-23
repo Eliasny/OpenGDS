@@ -50,7 +50,7 @@ typedef struct {
     const gds_buf *cert;        /* our ApplicationInstance Certificate (DER) */
     const gds_buf *key;         /* its private key (DER) */
     const gds_buf *trust;       /* certificates that may vouch for the Server: CA, or its pinned certificate */
-    size_t trustN;
+    size_t trustN;              /* at least 1: see gdsc_session_open */
     const gds_buf *crls;
     size_t crlN;
     gdsc_identity identity;
@@ -103,7 +103,9 @@ GDS_MUST_CHECK UA_StatusCode gdsc_select_endpoint(const UA_EndpointDescription *
                                                   gdsc_identity identity, size_t *idx);
 
 /* GetEndpoints, select, check the Server's ApplicationUri, connect and
- * activate the session. *out is freed with gdsc_session_close. */
+ * activate the session. *out is freed with gdsc_session_close. An empty trust
+ * list (trustN 0) is Bad_CertificateUntrusted before any connection is made:
+ * no Server can be trusted then, and issuers alone vouch for nothing. */
 GDS_MUST_CHECK UA_StatusCode gdsc_session_open(const gdsc_session_cfg *cfg, gdsc_session **out);
 UA_Client *gdsc_session_client(gdsc_session *s);
 /* SecurityPolicy URI of the open channel (borrowed) */

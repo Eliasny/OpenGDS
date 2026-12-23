@@ -16,7 +16,9 @@
 #define TL_MODE_READ ((UA_Byte)0x01)
 #define TL_MODE_WRITE_ERASE ((UA_Byte)0x06)
 
-#define TL_READ_BLOCK ((UA_Int32)16384)
+/* Reads of one TrustList: GDS_MAX_TRUSTLIST_SIZE in blocks of at least 1 KiB,
+ * so that a Server that hands out a byte at a time cannot hold us for ever */
+#define TL_MAX_READS (GDS_MAX_TRUSTLIST_SIZE / 1024u)
 
 static UA_NodeId ns0(UA_UInt32 id) {
     return UA_NODEID_NUMERIC(0, id);
@@ -164,17 +166,20 @@ static void tl_close(UA_Client *c, const UA_NodeId *tl, const tl_methods *m, UA_
     out_free(&out, &outN);
 }
 
-/* Block size for Write: GDSC_TL_BLOCK, or the TrustList's
- * MaxByteStringLength (OPC 10000-5 FileType, 12 §7.7.3) when lower. */
+/* Bytes per Read and Write: what the Server allows, at most GDSC_TL_BLOCK.
+ * The file's MaxByteStringLength, or when it has none the Server's (OPC
+ * 10000-20 §4.2.1; 12 §7.7.3); 0 says nothing. */
 static size_t tl_block_size(UA_Client *c, const UA_NodeId *tl) {
     UA_NodeId prop;
     UA_UInt32 max = 0;
-    size_t block = GDSC_TL_BLOCK;
-    if(gdsc_find_child(c, tl, "MaxByteStringLength", &prop) == UA_STATUSCODE_GOOD &&
-       read_uint32(c, &prop, &max) == UA_STATUSCODE_GOOD && max > 0 && max < block)
-        block = max;
+    if(gdsc_find_child(c, tl, "MaxByteStringLength", &prop) != UA_STATUSCODE_GOOD ||
+       read_uint32(c, &prop, &max) != UA_STATUSCODE_GOOD)
+        max = 0;
     UA_NodeId_clear(&prop);
-    return block;
+    const UA_NodeId cap = ns0(UA_NS0ID_SERVER_SERVERCAPABILITIES_MAXBYTESTRINGLENGTH);
+    if(max == 0 && read_uint32(c, &cap, &max) != UA_STATUSCODE_GOOD)
+        max = 0;
+    return max > 0 && max < GDSC_TL_BLOCK ? max : GDSC_TL_BLOCK;
 }
 
 static UA_StatusCode tl_write_blocks(UA_Client *c, const UA_NodeId *tl, const tl_methods *m,
@@ -235,32 +240,43 @@ UA_StatusCode gdsc_trustlist_write(UA_Client *c, const UA_NodeId *trustList,
     return r;
 }
 
-/* Read blocks until a short one; the file is bounded by GDS_MAX_TRUSTLIST_SIZE */
+/* One Read of at most `len` bytes, appended to acc. *end: it was empty. A
+ * shorter one than asked for is not the end of the file (OPC 10000-20
+ * §4.2.4), a longer one is an error. */
+static UA_StatusCode tl_read_block(UA_Client *c, const UA_NodeId *tl, const tl_methods *m,
+                                   UA_UInt32 handle, size_t len, gds_buf *acc, bool *end) {
+    UA_Int32 want = (UA_Int32)len;
+    UA_Variant in[2], *out = NULL;
+    size_t outN = 0;
+    UA_Variant_setScalar(&in[0], &handle, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_Variant_setScalar(&in[1], &want, &UA_TYPES[UA_TYPES_INT32]);
+    UA_StatusCode r = call(c, tl, &m->read, 2, in, 1, &out, &outN);
+    if(r != UA_STATUSCODE_GOOD)
+        return r;
+    const UA_ByteString *chunk = NULL;
+    if(gds_arg_bytes(&out[0], len, &chunk) != UA_STATUSCODE_GOOD) {
+        r = UA_STATUSCODE_BADUNEXPECTEDERROR;
+    } else {
+        *end = chunk->length == 0;
+        r = gds_status_to_ua(
+            gds_buf_append(acc, chunk->data, chunk->length, GDS_MAX_TRUSTLIST_SIZE));
+    }
+    out_free(&out, &outN);
+    return r;
+}
+
+/* Read to the end of the file, bounded by GDS_MAX_TRUSTLIST_SIZE and
+ * TL_MAX_READS (and the empty Read that ends it) */
 static UA_StatusCode tl_read_all(UA_Client *c, const UA_NodeId *tl, const tl_methods *m,
                                  UA_UInt32 handle, gds_buf *acc) {
-    for(;;) {
-        UA_Int32 len = TL_READ_BLOCK;
-        UA_Variant in[2], *out = NULL;
-        size_t outN = 0;
-        UA_Variant_setScalar(&in[0], &handle, &UA_TYPES[UA_TYPES_UINT32]);
-        UA_Variant_setScalar(&in[1], &len, &UA_TYPES[UA_TYPES_INT32]);
-        UA_StatusCode r = call(c, tl, &m->read, 2, in, 1, &out, &outN);
+    const size_t block = tl_block_size(c, tl);
+    bool end = false;
+    for(size_t i = 0; i <= TL_MAX_READS && !end; i++) {
+        UA_StatusCode r = tl_read_block(c, tl, m, handle, block, acc, &end);
         if(r != UA_STATUSCODE_GOOD)
             return r;
-        const UA_ByteString *chunk = NULL;
-        r = gds_arg_bytes(&out[0], (size_t)TL_READ_BLOCK, &chunk);
-        if(r != UA_STATUSCODE_GOOD) {
-            out_free(&out, &outN);
-            return UA_STATUSCODE_BADUNEXPECTEDERROR;
-        }
-        size_t got = chunk->length;
-        gds_status s = gds_buf_append(acc, chunk->data, got, GDS_MAX_TRUSTLIST_SIZE);
-        out_free(&out, &outN);
-        if(s != GDS_OK)
-            return gds_status_to_ua(s);
-        if(got < (size_t)TL_READ_BLOCK)
-            return UA_STATUSCODE_GOOD;
     }
+    return end ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
 }
 
 static bool tl_within_limits(const UA_TrustListDataType *t) {

@@ -21,10 +21,13 @@
 #   7. examples/pull_agent: first run registers with ApplicationAdmin
 #      credentials and gets a certificate and the trust list; the second
 #      run uses the certificate alone, finds nothing to update and does not
-#      read the unchanged trust list again
+#      take the unchanged trust list for a new one. Then a Server, whose
+#      DiscoveryUrl's host goes into the certificate request
 #   8. gdsadm certs revoke for another application: the agent's next run
 #      fetches the trust list with the new CRL, and the other application's
 #      certificate opens nothing at the GDS any more
+#   9. the pull agent after answers that got lost: the annexg.g1.* cases of
+#      test_spec_annex_g --opengdsd
 # Usage: run_annex_g_vs_opengdsd.sh <build-dir> <work-dir>
 # SPDX-License-Identifier: MPL-2.0
 set -u
@@ -41,6 +44,7 @@ GDSADM="$B/src/daemon/gdsadm"
 PULL="$B/tools/auditor/pull_test_client"
 DEV="$B/tools/auditor/push_test_server"
 AGENT="$B/examples/pull_agent"
+SPEC="$B/tests/spec/test_spec_annex_g"
 DEV_URI="urn:opengds:test:pushserver"
 
 rm -rf "$W"
@@ -217,11 +221,24 @@ grep -rq "secret" "$W/app" && fail "the agent stored the password"
 cat "$W/agent2.txt"
 expect "update required: no" "$W/agent2.txt"
 grep -q "registered\|certificate issued" "$W/agent2.txt" && fail "second run registered or renewed"
-# Table 21: LastUpdateTime did not move, so the TrustList is not read again
-grep -q "trust list updated" "$W/agent2.txt" && fail "second run downloaded an unchanged trust list"
+# Nothing changed the list in between. A LastUpdateTime of DateTime.MinValue
+# (§7.8.2.1) does not tell that: the list is read again, and the same content
+# is no update
+grep -q "trust list updated" "$W/agent2.txt" && fail "second run took the same trust list for a new one"
 "$GDSADM" certs status --store "$W/data/opengds.db" > "$W/certs.txt" || fail "certs status"
 grep "urn:opengds:annex-g:app" "$W/certs.txt" | grep -q "valid until" \
     || { cat "$W/certs.txt"; fail "no certificate for the pull agent's application"; }
+SERVER="--gds $GDS --gds-uri urn:opengds:annex-g:gds --trust $W/ca/ca.der --crl $W/ca/ca.crl \
+--app-uri urn:opengds:annex-g:server --name Server --dir $W/server --user admin \
+--password-file $W/admin.pw --type Server"
+# shellcheck disable=SC2086 # SERVER is words without spaces
+"$AGENT" $SERVER > "$W/server1.txt" 2>&1
+[ $? -eq 2 ] || { cat "$W/server1.txt"; fail "the pull agent took a Server without a DiscoveryUrl"; }
+# shellcheck disable=SC2086
+"$AGENT" $SERVER --discovery-url opc.tcp://press7.annex-g.example:4840 > "$W/server2.txt" 2>&1 \
+    || { cat "$W/server2.txt"; fail "pull agent, a Server"; }
+expect "certificate issued" "$W/server2.txt"
+grep -aq "press7.annex-g.example" "$W/server/cert.der" || fail "the Server's certificate does not name its host"
 
 echo "=============== 8. a revoked certificate (12 §7.9.6) ==============="
 agent() { # agent <name in the ApplicationUri> <output> [options]: its certificate alone
@@ -246,4 +263,9 @@ expect "update required: no" "$W/agent3.txt"
 expect "trust list updated" "$W/agent3.txt"
 agent app "$W/agent4.txt" || { cat "$W/agent4.txt"; fail "pull agent, last run"; }
 grep -q "trust list updated" "$W/agent4.txt" && fail "an unchanged trust list was downloaded again"
+
+echo "=============== 9. the pull agent after answers that got lost ==============="
+"$SPEC" --opengdsd "$GDS" "$W/ca/ca.der" "$W/ca/ca.crl" "$W/admin.pw" > "$W/lost.txt" 2>&1 \
+    || { cat "$W/lost.txt"; fail "the pull agent after answers that got lost"; }
+grep "^ok" "$W/lost.txt" || fail "no case ran"
 echo "ANNEX G PASSED"

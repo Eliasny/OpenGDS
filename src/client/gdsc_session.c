@@ -526,6 +526,10 @@ UA_StatusCode gdsc_session_open(const gdsc_session_cfg *pc, gdsc_session **out) 
     *out = NULL;
     if(!cfg_valid(pc))
         return UA_STATUSCODE_BADINVALIDARGUMENT;
+    /* Nothing vouches for the Server. open62541 takes an empty trust list for
+     * "accept every certificate", and a password would go to any Server. */
+    if(pc->trustN == 0)
+        return UA_STATUSCODE_BADCERTIFICATEUNTRUSTED;
     gdsc_session *s = calloc(1, sizeof(*s));
     if(!s)
         return UA_STATUSCODE_BADOUTOFMEMORY;
