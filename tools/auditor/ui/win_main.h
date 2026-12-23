@@ -27,7 +27,9 @@ void win_main_show_tab(GtkWindow *win, int tab);
 void win_main_select_test(GtkWindow *win, const char *id);
 
 /* For the smoke test: TRUE if every part of the window was built, every
- * tab opens, and the plan changes nothing until allowed. */
+ * tab opens, Ctrl+O, Ctrl+S, Ctrl+Shift+S, Ctrl+Q and Ctrl+F are the keys of
+ * Open plan, Save plan, Save plan as, Quit and Find, and the plan changes
+ * nothing until allowed. */
 gboolean win_main_check(GtkWindow *win);
 
 G_END_DECLS

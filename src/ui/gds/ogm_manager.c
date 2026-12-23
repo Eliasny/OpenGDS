@@ -99,11 +99,44 @@ static void on_tool_action(GSimpleAction *a, GVariant *v, gpointer data) {
     (void)a, (void)v, (void)data;
 }
 
+/* The session's tool, without a session and with one. */
+static const struct {
+    const char *icon, *label, *action, *tooltip;
+} sessionTools[2] = {{"plug-zap", "Connect", "app.connect", "Sign in to a server"},
+                     {"plug", "Disconnect", "app.disconnect", "Close the session"}};
+
 void ogm_tools_begin(OgmManager *m) {
     ogui_shell_clear_tools(m->shell);
-    ogui_shell_add_tool(m->shell, "plug", "Disconnect", "app.disconnect", "Close the session");
+    /* an embedder's Connect and Disconnect are its own: its tool stays */
+    size_t i = (m->embedded || ogui_session_is_connected(m->session)) ? 1 : 0;
+    GtkWidget *tool = ogui_shell_add_tool(m->shell, sessionTools[i].icon, sessionTools[i].label,
+                                          sessionTools[i].action, sessionTools[i].tooltip);
+    if(!m->embedded)
+        g_set_weak_pointer(&m->sessionTool, tool);
     ogui_shell_add_tool(m->shell, "refresh-cw", "Refresh", "win.refresh", "Read everything again");
     ogui_shell_add_tool_separator(m->shell);
+}
+
+static void app_action_enable(OgmManager *m, const char *name, gboolean enabled) {
+    GtkApplication *app = gtk_window_get_application(ogm_window(m));
+    GAction *a = app ? g_action_map_lookup_action(G_ACTION_MAP(app), name) : NULL;
+    if(a && G_IS_SIMPLE_ACTION(a))
+        g_simple_action_set_enabled(G_SIMPLE_ACTION(a), enabled);
+}
+
+/* The session opened or ended: the program's app.connect is on only
+ * without a session and app.disconnect only with one, so that the File
+ * menu follows, and the first tool is the one of the two that applies. */
+static void session_changed(OgmManager *m) {
+    if(m->embedded)
+        return;
+    gboolean on = ogui_session_is_connected(m->session);
+    app_action_enable(m, "connect", !on);
+    app_action_enable(m, "disconnect", on);
+    size_t i = on ? 1 : 0;
+    if(m->sessionTool)
+        ogui_shell_set_tool(m->sessionTool, sessionTools[i].icon, sessionTools[i].label,
+                            sessionTools[i].action, sessionTools[i].tooltip);
 }
 
 void ogm_props_begin(OgmManager *m, const char *title) {
@@ -403,6 +436,10 @@ void ogm_reload_apps(OgmManager *m) {
     if(!m->connected || m->appsLoading)
         return;
     m->appsLoading = TRUE;
+    if(m->appsStatus != UA_STATUSCODE_GOOD) {
+        m->appsStatus = UA_STATUSCODE_GOOD;
+        ogm_changed(m); /* the page said that the last reading failed */
+    }
     ogm_apps_job *j = g_new0(ogm_apps_job, 1);
     j->ns = m->ns;
     ogm_run(m, ogm_job_load_apps, j, ogm_apps_job_free, on_apps, NULL);
@@ -574,8 +611,14 @@ static void server_job_free(gpointer p) {
 }
 
 void ogm_manager_connected(OgmManager *m) {
+    /* the answer of a sign-in that a newer one has overtaken is Good, but
+     * the session is not connected */
+    if(!m->embedded && !ogui_session_is_connected(m->session))
+        return;
     m->generation++;
+    session_changed(m);
     m->ns = 0;
+    m->appsStatus = UA_STATUSCODE_GOOD;
     g_hash_table_remove_all(m->pending);
     if(m->events)
         ogui_event_list_clear(m->events);
@@ -587,10 +630,12 @@ void ogm_manager_connected(OgmManager *m) {
 void ogm_manager_disconnected(OgmManager *m) {
     m->generation++;
     set_connected(m, FALSE);
+    session_changed(m);
     if(m->apps)
         g_ptr_array_unref(m->apps);
     m->apps = NULL;
     m->appsLoading = FALSE;
+    m->appsStatus = UA_STATUSCODE_GOOD;
     g_hash_table_remove_all(m->pending);
     ogui_signin_status(m->session, m->stEndpoint, m->stSecurity, m->stUser);
     if(!m->embedded) {
@@ -600,6 +645,12 @@ void ogm_manager_disconnected(OgmManager *m) {
     ogm_changed(m);
     if(m->current)
         activate_page(m, m->current);
+}
+
+/* Another sign-in closes the session, and it may fail. */
+static void on_replaced(OguiSession *s, gpointer data) {
+    (void)s;
+    ogm_manager_disconnected(data);
 }
 
 static void on_lost(OguiSession *s, guint status, gpointer data) {
@@ -637,10 +688,13 @@ gboolean ogm_manager_select(OgmManager *m, const char *rowId) {
 
 static void manager_free(gpointer p) {
     OgmManager *m = p;
+    g_clear_weak_pointer(&m->sessionTool);
     if(m->eventHandler)
         g_signal_handler_disconnect(m->session, m->eventHandler);
     if(m->lostHandler)
         g_signal_handler_disconnect(m->session, m->lostHandler);
+    if(m->replacedHandler)
+        g_signal_handler_disconnect(m->session, m->replacedHandler);
     for(guint i = 0; i < m->pages->len; i++) {
         OgmPage *pg = g_ptr_array_index(m->pages, i);
         if(pg->free)
@@ -735,7 +789,10 @@ OgmManager *ogm_manager_new(GtkApplication *app, OguiShell *shell, OguiSession *
 
     add_pages(m);
     m->lostHandler = g_signal_connect(session, "connection-lost", G_CALLBACK(on_lost), m);
+    m->replacedHandler =
+        g_signal_connect(session, "connection-replaced", G_CALLBACK(on_replaced), m);
     ogm_open_page(m, ogm_find_page(m, "apps"));
     update_counts(m);
+    session_changed(m);
     return m;
 }

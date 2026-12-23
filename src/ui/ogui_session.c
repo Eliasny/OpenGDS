@@ -147,7 +147,7 @@ struct _OguiSession {
     size_t nTypes;
 };
 
-enum { SIG_EVENT, SIG_LOST, N_SIGS };
+enum { SIG_EVENT, SIG_LOST, SIG_REPLACED, N_SIGS };
 static guint sigs[N_SIGS];
 
 G_DEFINE_FINAL_TYPE(OguiSession, ogui_session, G_TYPE_OBJECT)
@@ -212,6 +212,8 @@ static void ogui_session_class_init(OguiSessionClass *k) {
                                    NULL, G_TYPE_NONE, 1, OGUI_TYPE_EVENT);
     sigs[SIG_LOST] = g_signal_new("connection-lost", G_TYPE_FROM_CLASS(k), G_SIGNAL_RUN_LAST, 0,
                                   NULL, NULL, NULL, G_TYPE_NONE, 1, G_TYPE_UINT);
+    sigs[SIG_REPLACED] = g_signal_new("connection-replaced", G_TYPE_FROM_CLASS(k), G_SIGNAL_RUN_LAST,
+                                      0, NULL, NULL, NULL, G_TYPE_NONE, 0);
 }
 
 static void ogui_session_init(OguiSession *s) {
@@ -679,6 +681,7 @@ static gpointer worker(gpointer data) {
 
 void ogui_session_connect(OguiSession *s, const OguiConnectParams *params, OguiDoneFunc done,
                           gpointer data) {
+    gboolean replaced = s->connected;
     s->connected = FALSE;
     cmd *c = g_new0(cmd, 1);
     c->kind = CMD_CONNECT;
@@ -687,6 +690,8 @@ void ogui_session_connect(OguiSession *s, const OguiConnectParams *params, OguiD
     c->done = done;
     c->data = data;
     push(s, c);
+    if(replaced)
+        g_signal_emit(s, sigs[SIG_REPLACED], 0);
 }
 
 void ogui_session_disconnect(OguiSession *s) {

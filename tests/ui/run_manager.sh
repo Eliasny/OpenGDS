@@ -3,8 +3,11 @@
 # opengdsd: a small plant is imported, four of its applications get
 # certificates, then the GDS restarts with approval = manual and two
 # requests wait (a first certificate and a renewal). The Manager signs in
-# and opens every item of the tree (--smoke); with a picture directory it
-# also takes a picture of each page (--screenshot).
+# and opens every item of the tree, then disconnects and signs in again
+# (--smoke); its Connect/Disconnect tool and File menu must follow the
+# session all the way. With a picture directory it also takes a picture of
+# each page (--screenshot). Last, the GDS is stopped under a signed-in
+# Manager (--lost), which must offer Connect again.
 # Usage: run_manager.sh <build-dir> <work-dir> [picture-dir]
 # SPDX-License-Identifier: MPL-2.0
 set -u
@@ -26,7 +29,9 @@ mkdir -p "$W"
 chmod 700 "$W"
 W=$(cd "$W" && pwd)
 PID=""
+MP=""
 cleanup() {
+    [ -n "$MP" ] && kill "$MP" 2>/dev/null
     [ -n "$PID" ] && kill "$PID" 2>/dev/null
     true
 }
@@ -135,6 +140,11 @@ run_manager() {
 }
 run_manager --smoke > "$W/smoke.log" 2>&1 || fail "opengds-manager --smoke"
 cat "$W/smoke.log"
+# without a session Connect, with one Disconnect, at every step
+for step in "at start: the first tool is Connect " "signed in: the first tool is Disconnect " \
+    "after Disconnect: the first tool is Connect " "signed in again: the first tool is Disconnect "; do
+    grep -q "^$step" "$W/smoke.log" || fail "the smoke run did not get to \"$step\""
+done
 if [ -n "$SHOTS" ]; then
     mkdir -p "$SHOTS"
     OGM_SELECT_APP=$P:press1 run_manager --screenshot "$SHOTS" > "$W/shots.log" 2>&1 \
@@ -144,5 +154,21 @@ if [ -n "$SHOTS" ]; then
         grep -q "wrote .*/$shot.png" "$W/shots.log" || fail "the picture $shot.png was not written"
     done
 fi
+
+# a lost connection: the GDS goes away under the signed-in Manager
+run_manager --lost > "$W/lost.log" 2>&1 &
+MP=$!
+i=0
+until grep -q "^waiting for the connection to end" "$W/lost.log" 2>/dev/null; do
+    i=$((i + 1))
+    kill -0 "$MP" 2>/dev/null || fail "opengds-manager --lost ended before it had signed in"
+    [ $i -gt 1200 ] && fail "opengds-manager --lost did not sign in in 120 s"
+    sleep 0.1
+done
 stop_gds
+wait "$MP" || fail "opengds-manager --lost"
+MP=""
+cat "$W/lost.log"
+grep -q "^connection lost: the first tool is Connect " "$W/lost.log" \
+    || fail "the Manager did not see the connection end"
 echo "MANAGER TEST PASSED"

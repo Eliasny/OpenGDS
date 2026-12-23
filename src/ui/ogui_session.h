@@ -94,6 +94,8 @@ void ogui_session_run(OguiSession *s, OguiJobFunc job, gpointer job_data,
  *   "event"            (OguiEvent *e)  every event of the Server object
  *   "connection-lost"  (guint status)  the session ended without
  *                                      ogui_session_disconnect
+ *   "connection-replaced"              ogui_session_connect closes the
+ *                                      session that was connected
  */
 
 /* Fetch the server's certificate without trusting it (GetEndpoints over a

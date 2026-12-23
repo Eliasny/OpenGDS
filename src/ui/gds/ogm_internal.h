@@ -58,16 +58,19 @@ struct _OgmManager {
     gboolean appsLoading;
     GHashTable *pending;        /* conditionId -> ogm_pending */
     GPtrArray *listeners;       /* OgmPage, told when apps or requests change */
-    gulong eventHandler, lostHandler;
+    gulong eventHandler, lostHandler, replacedHandler;
     guint generation;           /* bumped on every connect: late job results are dropped */
     guint busy;                 /* server calls not yet answered (ogm_manager_idle) */
+    GtkWidget *sessionTool;     /* the first tool, Connect or Disconnect; NULL when embedded */
 };
 
 /* ---- the manager (ogm_manager.c) ---- */
 void ogm_add_page(OgmManager *m, OgmPage *p);
 OgmPage *ogm_find_page(OgmManager *m, const char *id);
 void ogm_open_page(OgmManager *m, OgmPage *p);
-/* Tools of the current page: Disconnect and Refresh come first. */
+/* Tools of the current page: the session's tool and Refresh come first.
+ * The session's tool is Connect while there is no session and Disconnect
+ * while there is one; an embedder's is always its own Disconnect. */
 void ogm_tools_begin(OgmManager *m);
 GSimpleAction *ogm_action(OgmManager *m, const char *name, GCallback cb, gpointer data);
 void ogm_action_enable(OgmManager *m, const char *name, gboolean enabled);

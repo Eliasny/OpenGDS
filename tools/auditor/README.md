@@ -15,7 +15,7 @@ brought under the rules in `docs/architecture.md`.
 | `include/gdsaudit/engine.h` | The engine API the front ends use: the event stream (run started, test started, note, verdict, run finished), event sinks, abort, and the JSON Lines schema |
 | `report/` | Result list built from the event stream, the JSON Lines writer and parser, the HTML, JUnit XML, JSON and TAP reports (libc only). CTests `auditor_report_events` and `auditor_report_formats` (`cli/test_reports.sh`: the four reports of a real run agree with the engine) |
 | `avm/` | View-model of the desktop UI (GLib/GIO, no GTK): the plan form, presets and checks (`avm_plan.c`), the test list and choice (`avm_tests.c`), and a live run of the headless engine (`avm_run.c`). CTests `avm_plan` and `avm_run_vs_push_test_server` (the UI's way of running gives the verdicts pinned for the headless run) |
-| `ui/` | `gdsaudit-gui`, the GTK4 desktop app on the frontends' shared base (`src/ui`): one file per tab (`page_target.c`, `page_tests.c`, `page_results.c` for Run and Results, `page_compare.c`), the window in `win_main.c`. CTest `gui_smoke` (every tab and dialog on a virtual display) |
+| `ui/` | `gdsaudit-gui`, the GTK4 desktop app on the frontends' shared base (`src/ui`): one file per tab (`page_target.c`, `page_tests.c`, `page_results.c` for Run and Results, `page_compare.c`), the window in `win_main.c`. CTest `gui_smoke` (every tab and dialog, and the keyboard shortcuts, on a virtual display) |
 
 Build:
 
@@ -78,7 +78,8 @@ or It failed (which needs a note). Each run is kept in
 writes `report.html`, `junit.xml`, `report.json`, `report.tap` and
 `events.jsonl` to a folder. The plan is kept between sessions in
 `~/.config/gdsaudit/last-plan.toml` (no passwords: only the paths of password
-files). Open plan and Save read and write plan files
+files). Open plan (Ctrl+O), Save (Ctrl+S) and Save plan as (Ctrl+Shift+S)
+read and write plan files
 ([docs/auditor/plan-files.md](../../docs/auditor/plan-files.md)): a plan saved
 in the UI runs headless with `gdsaudit run PLAN.toml` with the same command
 line, and every UI run's command line is built from the plan; keys the window
