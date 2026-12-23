@@ -259,6 +259,34 @@ apply at once to every open session.
 - Every change raises an audit event (RoleMappingRuleChangedAuditEventType,
   or AuditUpdateMethodEventType for users; passwords are blanked).
 
+### What UserExecutable answers
+
+The UserExecutable attribute of a Method is read for the session that asks:
+it "indicates if the Method is currently executable taking user access
+rights into account" (OPC 10000-3 §5.7.1). It is FALSE when every call by
+that session would be refused for its rights:
+
+| Method | TRUE for |
+|---|---|
+| RegisterApplication, UpdateApplication, UnregisterApplication | DiscoveryAdmin |
+| RevokeCertificate; TrustList AddCertificate, RemoveCertificate, Write, CloseAndUpdate | CertificateAuthorityAdmin |
+| Respond and Respond2 of a waiting request, GetCertificateRequest | RegistrationAuthorityAdmin |
+| The Role and user methods of OPC 10000-18 | SecurityAdmin over SignAndEncrypt |
+| `ServerConfiguration`: ApplyChanges, GetRejectedList and the user certificate list (only with `userPkiDir`) | SecurityAdmin |
+| ChangePassword | every session over SignAndEncrypt |
+| Every other method of the `Directory`, its trust list, the KeyCredential services and the AuthorizationService | every session |
+
+The last row is for methods where the arguments decide: an application may
+call them for itself. A method that an application embedding OpenGDS bound
+answers by its Roles and security mode, and the RolePermissions of a Method
+node count as they do for a Call. Methods of a plugin's dialogs, alarms and
+trust lists are decided for each Object, which the attribute does not name,
+so they can read FALSE for a session that may call them.
+
+A Client may not take TRUE as a promise: the arguments, a hook or the node
+role (a standby) can still refuse the call. FALSE changes nothing about a
+Call: the method answers with its own StatusCode and audits the refusal.
+
 ```sh
 gdsadm roles list CONNECTION
 gdsadm roles add-identity DiscoveryAdmin UserName alice CONNECTION
