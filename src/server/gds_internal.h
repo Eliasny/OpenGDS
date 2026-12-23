@@ -69,6 +69,16 @@ typedef struct {
     unsigned roles; /* GDS_ROLE_* bits */
 } gds_role_method;
 
+/* An issuing CA's CRL as the CA slot last gave it (gds_crl.c). */
+typedef struct {
+    X509_CRL *crl; /* NULL: none, st says why */
+    gds_status st;
+    UA_DateTime from;  /* the later of its thisUpdate and the CA certificate's notBefore */
+    UA_DateTime ticks; /* its number, modulo the ticks of a second */
+    uint64_t gen;      /* crlGen when it was asked for */
+    UA_DateTime until; /* monotonic: asked for again from then on */
+} gds_crl;
+
 struct gds_server {
     UA_Server *ua;
     UA_UInt16 ns;
@@ -162,9 +172,19 @@ struct gds_server {
     /* KeyCredentials from a source instead of the core (gds_keycred.c);
      * hasKcSource is below, next to pushSchedSet (padding) */
     gds_keycred_source kcSource;
-    /* DefaultApplicationGroup TrustList LastUpdateTime (gds_trustlist.c);
-     * server thread only */
-    UA_DateTime tlLastUpdate;
+    /* The issuing CAs' CRLs (gds_crl.c) and the LastUpdateTime of the
+     * DefaultApplicationGroup TrustList made from them (gds_trustlist.c), as
+     * last asked for; crlLock is a leaf lock. What this node changes in the
+     * CAs or in the list raises crlGen, and nothing older is used. */
+    pthread_mutex_t crlLock;
+    uint64_t crlGen; /* from 1 */
+    gds_crl crls[GDS_CA_ISSUERS];
+    UA_DateTime crlLogged; /* monotonic */
+    UA_DateTime tlTime, tlTimeUntil; /* tlTimeUntil: monotonic */
+    uint64_t tlTimeGen;
+    /* The stored entries of that TrustList, from loading to saving them:
+     * taken before storeLock, never held across a call into open62541 */
+    pthread_mutex_t tlLock;
     /* push scheduler (gds_push_slot.c, OpenGDS W3); fixed before run */
     gds_push_scheduler pushSched;
     bool pushSchedSet;
@@ -297,8 +317,6 @@ void gds_nodes_free(gds_server *s);
  * AuthenticatedUser; GDS_EINVAL for a Role no session can hold. */
 GDS_MUST_CHECK gds_status gds_role_bits(const gds_server *s, const UA_NodeId *roles, size_t n,
                                         unsigned *bits, bool *anonymous, bool *authenticated);
-/* The session-level part of the access check (Roles, security mode). */
-bool gds_embed_executable(const gds_binding *b, const void *sessionContext);
 
 #define GDS_METHOD(name)                                                                 \
     UA_StatusCode name(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext, \
@@ -354,6 +372,41 @@ GDS_MUST_CHECK UA_StatusCode gds_trustlist_install(gds_server *s);
  * in masks only; *out is a deep copy. Any thread; takes storeLock. */
 GDS_MUST_CHECK UA_StatusCode gds_trustlist_data(gds_server *s, UA_UInt32 masks,
                                                 UA_TrustListDataType *out);
+/* Its LastUpdateTime; DateTime.MinValue as long as it could not be
+ * determined. Any thread; takes storeLock and may ask the CA. */
+UA_DateTime gds_trustlist_time(gds_server *s);
+/* After a revocation: takes every revoked certificate out of the stored
+ * entries and out of the plugins' trust lists (§7.9.6). before: the
+ * LastUpdateTime as it was, which it moves past; 0: nothing was revoked just
+ * now. A failure is logged and made good by the next call: the revocation
+ * stands, and the CRL is in the list. Not on a STANDBY node. Any thread,
+ * without a lock. */
+void gds_trustlists_clean(gds_server *s, UA_DateTime before);
+/* The same from the server thread as soon as it runs, unless the node is a
+ * STANDBY by then. */
+void gds_trustlists_clean_soon(gds_server *s);
+
+/* What the issuing CAs revoked (gds_crl.c). Any thread; those that look
+ * something up take storeLock and may ask the CA, so hold no lock but
+ * tlLock. */
+/* This node changed what the CAs or the trust list hold. */
+void gds_crl_changed(gds_server *s);
+/* The newest thisUpdate of the CAs' CRLs and notBefore of their
+ * certificates, and the sum of the CRL numbers modulo the ticks of a second. */
+GDS_MUST_CHECK gds_status gds_crl_times(gds_server *s, UA_DateTime *from, UA_DateTime *ticks);
+/* Did one of the GDS's CAs issue this certificate and revoke it? */
+GDS_MUST_CHECK gds_status gds_cert_revoked(gds_server *s, const UA_ByteString *der, bool *revoked);
+/* Takes such certificates out of both certificate lists of t; an error can
+ * leave some in. */
+GDS_MUST_CHECK gds_status gds_drop_revoked(gds_server *s, UA_TrustListDataType *t,
+                                           size_t *dropped);
+/* The serial as the store keeps it, big-endian without leading zeros: its
+ * length, 0 if there is none that fits. */
+size_t gds_cert_serial(const X509 *x, uint8_t out[GDS_MAX_SERIAL_SIZE]);
+/* "opengds: <what>: <st>" on stderr, not more than once in a while. */
+void gds_crl_complain(gds_server *s, const char *what, gds_status st);
+/* After UA_Server_delete. */
+void gds_crl_free(gds_server *s);
 /* Issuance holds (gds_registrar.c, UASM ask A13): is this application's
  * issuance held back? Any thread; holdLock is a leaf lock. */
 bool gds_issuance_held(gds_server *s, const UA_Guid *appId);
@@ -469,6 +522,9 @@ GDS_MUST_CHECK UA_StatusCode gds_own_config_install(gds_server *s);
  * has this group. Thread safe. */
 GDS_MUST_CHECK gds_status gds_ptl_get(gds_server *s, const UA_NodeId *groupId,
                                       UA_TrustListDataType *out, bool *found);
+/* gds_trustlists_clean for the plugins' lists; those that hold a CA of the
+ * GDS get its current CRL (§7.9.6). Failures are logged. */
+void gds_ptls_clean(gds_server *s);
 /* After UA_Server_delete. */
 void gds_ptl_free(gds_server *s);
 /* Policy (gds_policy.c): Received (approved) or Pending for a request made

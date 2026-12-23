@@ -114,21 +114,23 @@ gds_status gds_caller_build(gds_server *s, const UA_NodeId *sessionId, const voi
         memcpy(b->user, ss->user, sizeof(b->user));
         b->user[sizeof(b->user) - 1] = '\0';
     }
+    unsigned roles = gds_session_roles(ss);
     for(size_t i = 0; i < gds_role_count(); i++) {
         UA_NodeId id;
         unsigned bit = 0;
         const char *name = NULL;
         gds_role_at(i, s->ns, &id, &bit, &name);
-        if(gds_session_roles(ss) & bit)
+        if(roles & bit)
             add_role(b, id);
     }
 
+    const UA_String *app = gds_session_app_uri(ss);
     if(st == GDS_OK)
-        st = cstr(&ss->clientAppUri, &b->appUri);
+        st = cstr(app, &b->appUri);
     if(st == GDS_OK)
         st = cstr(&ss->securityPolicyUri, &b->policyUri);
     if(st == GDS_OK && b->appUri)
-        st = find_app(s, &ss->clientAppUri, &b->applicationId);
+        st = find_app(s, app, &b->applicationId);
     /* OPC 10000-12 §6.2 Table 2: the channel's certificate names the
      * application, which may administer its own registration. */
     if(st == GDS_OK && b->appUri)

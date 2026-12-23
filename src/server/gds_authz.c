@@ -32,10 +32,10 @@
  *
  * Every method needs an encrypted SecureChannel (Bad_SecurityModeInsufficient
  * first). The AccessTokenRequestor Privilege (§9.2) is held by a client whose
- * SecureChannel certificate the GDS CA issued (the application's identity,
- * gds_session.clientAppUri). ResourceIds are the ApplicationUris of Server
- * applications in the directory (OPC 10000-6 Table 55: "The default value
- * is the Server's ApplicationUri").
+ * SecureChannel certificate the GDS CA issued and has not revoked (the
+ * application's identity, gds_session_app_uri). ResourceIds are the
+ * ApplicationUris of Server applications in the directory (OPC 10000-6 Table
+ * 55: "The default value is the Server's ApplicationUri").
  *
  * Requests (StartRequestToken) live in memory for REQ_TTL and only for
  * their Session (§9.6.6). RefreshTokens are random 32-byte values; only
@@ -195,10 +195,11 @@ static UA_StatusCode channel_ok(const void *sessionContext) {
 }
 
 /* The AccessTokenRequestor Privilege (§9.2): the SecureChannel certificate
- * names an application, which only a certificate of the GDS CA does. */
+ * names an application, which only a certificate of the GDS CA does, as
+ * long as it is not revoked. */
 static bool requestor(const void *sessionContext) {
     const gds_session *ss = session_of(sessionContext);
-    return ss && ss->clientAppUri.length > 0 && ss->clientCert.length > 0;
+    return ss && ss->clientCert.length > 0 && gds_session_app_uri(ss) != NULL;
 }
 
 static gds_status client_thumb(const void *sessionContext, uint8_t out[32]) {
@@ -707,7 +708,8 @@ static UA_StatusCode identity_session(const void *sessionContext, az_identity *w
         who->roles = gds_session_roles(ss);
         return UA_STATUSCODE_GOOD;
     }
-    if(ss && copy_str(who->subject, sizeof(who->subject), &ss->clientAppUri)) {
+    const UA_String *app = gds_session_app_uri(ss);
+    if(app && copy_str(who->subject, sizeof(who->subject), app)) {
         who->user = false;
         who->roles = 0;
         return UA_STATUSCODE_GOOD;

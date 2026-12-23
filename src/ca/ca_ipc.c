@@ -22,6 +22,7 @@ typedef struct {
     int fd;
     int timeoutMs;
     pthread_mutex_t lock;
+    bool owed; /* a request went out and its reply was not read yet */
     uint8_t *rx;
 } ipc_ca;
 
@@ -36,22 +37,40 @@ static gds_status recv_reply(ipc_ca *c, size_t *len) {
     if(pr < 0)
         return GDS_EIO;
     ssize_t n = recv(c->fd, c->rx, GDS_SIGP_MAX_MSG, MSG_TRUNC);
-    if(n <= 0 || (size_t)n > GDS_SIGP_MAX_MSG)
+    if(n <= 0)
+        return GDS_EREMOTE;
+    c->owed = false;
+    if((size_t)n > GDS_SIGP_MAX_MSG)
         return GDS_EREMOTE;
     *len = (size_t)n;
     return GDS_OK;
 }
 
+/* Send one request and read its reply (lock held). The signer answers every
+ * request, in order, and a reply names no request. So the late reply to a
+ * request that was given up is taken off first: it would pass for the answer
+ * to this one, and every later answer would be off by one. Until it comes the
+ * signer is busy, and nothing more is sent to it. */
+static gds_status round_trip(ipc_ca *c, const gds_buf *req, size_t *len) {
+    if(c->owed) {
+        gds_status late = recv_reply(c, len);
+        OPENSSL_cleanse(c->rx, *len); /* it may carry a private key */
+        *len = 0;
+        if(late != GDS_OK && c->owed)
+            return late;
+    }
+    if(send(c->fd, req->data, req->len, MSG_NOSIGNAL) != (ssize_t)req->len)
+        return GDS_EREMOTE;
+    c->owed = true;
+    return recv_reply(c, len);
+}
+
 /* Send one encoded request (taken) and decode its reply into issued or der. */
 static gds_status exchange(ipc_ca *c, gds_sigp_op op, gds_buf req, gds_ca_issued *issued,
                            gds_buf *der) {
-    gds_status r = GDS_OK;
-    pthread_mutex_lock(&c->lock);
     size_t len = 0;
-    if(send(c->fd, req.data, req.len, MSG_NOSIGNAL) != (ssize_t)req.len)
-        r = GDS_EREMOTE;
-    if(r == GDS_OK)
-        r = recv_reply(c, &len);
+    pthread_mutex_lock(&c->lock);
+    gds_status r = round_trip(c, &req, &len);
     gds_status remote = GDS_EREMOTE;
     if(r == GDS_OK)
         r = gds_sigp_decode_reply(op, c->rx, len, &remote, issued, der);
@@ -82,12 +101,9 @@ static gds_status ipc_new_key_pair(void *ctx, const gds_ca_subject *subj, const 
     gds_status r = gds_sigp_encode_new_key_pair(subj->requestId, kr->format, kr->password, &req);
     if(r != GDS_OK)
         return r;
-    pthread_mutex_lock(&c->lock);
     size_t len = 0;
-    if(send(c->fd, req.data, req.len, MSG_NOSIGNAL) != (ssize_t)req.len)
-        r = GDS_EREMOTE;
-    if(r == GDS_OK)
-        r = recv_reply(c, &len);
+    pthread_mutex_lock(&c->lock);
+    r = round_trip(c, &req, &len);
     gds_status remote = GDS_EREMOTE;
     if(r == GDS_OK)
         r = gds_sigp_decode_key_reply(c->rx, len, &remote, out, key);

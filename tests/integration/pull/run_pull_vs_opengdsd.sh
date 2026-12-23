@@ -15,6 +15,9 @@
 #      answers its dialog as a RegistrationAuthorityAdmin
 #   8. gdsctl backup while opengdsd runs, gdsctl restore to new places:
 #      opengdsd goes on from there with the same CAs, token key and clients
+#   9. a client that follows the TrustList's LastUpdateTime (OPC 10000-12
+#      §7.6) leaves an unchanged list alone, and fetches the new CRL in its
+#      first run after `gdsadm certs revoke`
 # Usage: run_pull_vs_opengdsd.sh <build-dir> <work-dir> <expected.csv>
 # SPDX-License-Identifier: MPL-2.0
 set -u
@@ -260,4 +263,29 @@ stop_gds
 for f in ca.der nistP256/ca.der nistP384/ca.der token/token.der; do
     cmp "$W/ca/$f" "$R/ca/$f" || fail "opengdsd made a new $f after the restore"
 done
+echo "=============== 9. a revocation reaches the next pull run ==============="
+cp "$W/base.conf" "$W/opengds.conf"
+start_gds "$W/gds-revoke.log"
+pull_run() { # pull_run <pki> <name in the ApplicationUri> <log>
+    "$PULL" --gds "opc.tcp://127.0.0.1:$PORT" --pki "$1" --trust "$W/ca/ca.der" \
+        --crl "$W/ca/ca.crl" --user registrar --password-file "$W/registrar.pw" \
+        --app-uri "urn:opengds:pull-tracer:$2" > "$3" 2>&1 || { cat "$3"; fail "pull run of $2"; }
+}
+pull_run "$W/pki-revoked" revoked "$W/pull-revoked.log"
+# another certificate issued, and a restart: the list is still the same
+pull_run "$W/pki-manual" manual "$W/pull-same.log"
+expect "trust list unchanged since the last download: skipped" "$W/pull-same.log"
+"$GDSADM" certs revoke urn:opengds:pull-tracer:revoked --revoke-cert "$W/pki-revoked/own/cert.der" \
+    --gds "opc.tcp://127.0.0.1:$PORT" --cert "$W/pki-manual/own/cert.der" \
+    --key "$W/pki-manual/own/private/key.der" --trust "$W/ca/ca.der" --crl "$W/ca/ca.crl" \
+    --user registrar --password-file "$W/registrar.pw" > "$W/revoke.log" 2>&1 \
+    || { cat "$W/revoke.log"; fail "gdsadm certs revoke"; }
+pull_run "$W/pki-manual" manual "$W/pull-changed.log"
+grep -q "skipped" "$W/pull-changed.log" && fail "the trust list was not fetched after a revocation"
+FOUND=no
+for f in "$W/pki-manual/trusted/crl/"*; do cmp -s "$f" "$W/ca/ca.crl" && FOUND=yes; done
+[ "$FOUND" = yes ] || fail "the client does not have the CA's new CRL"
+pull_run "$W/pki-manual" manual "$W/pull-same2.log"
+expect "trust list unchanged since the last download: skipped" "$W/pull-same2.log"
+stop_gds
 echo "PULL TRACER PASSED"

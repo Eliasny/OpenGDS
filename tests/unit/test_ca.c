@@ -335,6 +335,73 @@ static void test_reopen(const gds_ca_config *cfg, const gds_buf *firstCa) {
     CHECK(gds_ca_openssl_open(cfg, &ca) == GDS_ESTATE && ca == NULL);
 }
 
+/* The number of the CA's CRL; -1 unless the CA's certificate (*caDer) is its
+ * issuer, verifies it, and it has one entry. */
+static long number_of_crl(gds_ca *ca, gds_buf *caDer) {
+    gds_buf der = {0};
+    CHECK(gds_ca_get_ca_cert(ca, caDer) == GDS_OK && gds_ca_get_crl(ca, &der) == GDS_OK);
+    const unsigned char *p = der.data;
+    X509 *x = parse_cert(caDer);
+    X509_CRL *crl = d2i_X509_CRL(NULL, &p, (long)der.len);
+    long number = -1;
+    if(CHECK(x && crl) && X509_CRL_verify(crl, X509_get0_pubkey(x)) == 1 &&
+       X509_NAME_cmp(X509_CRL_get_issuer(crl), X509_get_subject_name(x)) == 0 &&
+       crl_count(crl) == 1) {
+        ASN1_INTEGER *n = X509_CRL_get_ext_d2i(crl, NID_crl_number, NULL, NULL);
+        number = n ? ASN1_INTEGER_get(n) : -1;
+        ASN1_INTEGER_free(n);
+    }
+    X509_CRL_free(crl);
+    X509_free(x);
+    gds_buf_free(&der);
+    return number;
+}
+
+/* Without ca.der a start makes another certificate for the CA's key. With it
+ * comes a new CRL: it carries the certificate's subject, and a trust list
+ * that has both shows by its LastUpdateTime that it changed. Any other start
+ * leaves the CRL as it is. */
+static void test_new_ca_cert(const gds_ca_config *cfg, const char *base) {
+    static const struct {
+        const char *org;
+        bool newCert;
+        long number;
+    } starts[] = {{"OpenGDS Test", true, 2}, /* CRL 1, then the revocation */
+                  {"OpenGDS Test", false, 2},
+                  {"OpenGDS Test", true, 3},
+                  {"OpenGDS Renamed", true, 4},
+                  {"OpenGDS Renamed", false, 4}};
+    static const char *const files[] = {"ca.key.pem", "ca.crl", "ca.der"};
+    char dir[1024], der[1100] = {0};
+    CHECK(gds_path(dir, sizeof(dir), "%s/ca-renewed", base) == GDS_OK);
+    for(size_t i = 0; i < GDS_ARRAY_SIZE(files); i++) {
+        CHECK(gds_path(der, sizeof(der), "%s/%s", dir, files[i]) == GDS_OK);
+        (void)unlink(der);
+    }
+    gds_ca_config c = *cfg;
+    c.dir = dir;
+    uint8_t sn[] = {0x12, 0x34};
+    gds_buf serial = {sn, sizeof(sn)}, last = {0};
+    for(size_t i = 0; i < GDS_ARRAY_SIZE(starts); i++) {
+        gds_ca *ca = NULL;
+        gds_buf cert = {0};
+        c.organization = starts[i].org;
+        if(starts[i].newCert)
+            (void)unlink(der);
+        if(!CHECK(gds_ca_openssl_open(&c, &ca) == GDS_OK) || !ca)
+            break;
+        CHECK(i > 0 || gds_ca_revoke(ca, &serial) == GDS_OK);
+        CHECK_EQ_INT(number_of_crl(ca, &cert), starts[i].number);
+        bool same = cert.len == last.len && cert.data && last.data &&
+                    memcmp(cert.data, last.data, last.len) == 0;
+        CHECK(same == !starts[i].newCert);
+        gds_buf_free(&last);
+        last = cert;
+        gds_ca_close(ca);
+    }
+    gds_buf_free(&last);
+}
+
 /* ECC (docs/ca.md "ECC: one issuing CA per curve"): a P-256 or P-384 CSR is
  * signed by the CA on its own curve with ECDSA, keyUsage digitalSignature
  * only (OPC 10000-6 §6.2.2), and verifies against that issuer and its CRL.
@@ -480,6 +547,7 @@ int main(int argc, char **argv) {
     gds_ca_close(ca);
     test_revoke(&cfg, &subj, &csr);
     test_reopen(&cfg, &first);
+    test_new_ca_cert(&cfg, argv[1]);
 
     gds_buf_free(&first);
     gds_buf_free(&csr);

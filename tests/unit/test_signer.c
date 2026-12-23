@@ -650,6 +650,49 @@ static void test_token_proto(void) {
     CHECK(gds_sigp_encode_token(GDS_SIGP_TOKEN_SIGN, &tooBig, &msg) == GDS_EINVAL && !msg.data);
 }
 
+/* ---- a reply that comes too late (src/ca/ca_ipc.c) ---- */
+
+/* How many requests came in since the last call */
+static int requests(int fd) {
+    uint8_t msg[64];
+    int n = 0;
+    while(recv(fd, msg, sizeof(msg), MSG_DONTWAIT) > 0)
+        n++;
+    return n;
+}
+
+static bool answer(int fd, const char *crl) {
+    gds_buf der = {(uint8_t *)(uintptr_t)crl, strlen(crl)}, msg = {0};
+    bool ok = gds_sigp_encode_reply(GDS_SIGP_ISSUE_CRL, GDS_OK, NULL, &der, &msg) == GDS_OK &&
+              send(fd, msg.data, msg.len, MSG_NOSIGNAL) == (ssize_t)msg.len;
+    gds_buf_free(&msg);
+    return ok;
+}
+
+/* The signer answers in order and a reply names no request: one that comes
+ * after its caller gave up is not the answer to the next request. Here the
+ * test is the signer. */
+static void test_late_reply(void) {
+    int sv[2];
+    if(!CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0))
+        return;
+    gds_ca *ipc = NULL;
+    gds_buf got = {0};
+    if(CHECK(gds_ca_ipc_open(sv[0], 50, &ipc) == GDS_OK)) {
+        CHECK(gds_ca_get_crl(ipc, &got) == GDS_EREMOTE);
+        CHECK_EQ_INT(requests(sv[1]), 1);
+        CHECK(gds_ca_get_crl(ipc, &got) == GDS_EREMOTE);
+        CHECK_EQ_INT(requests(sv[1]), 0); /* nothing while it owes a reply */
+        CHECK(answer(sv[1], "old") && answer(sv[1], "new"));
+        CHECK(gds_ca_get_crl(ipc, &got) == GDS_OK && got.len == 3 &&
+              memcmp(got.data, "new", 3) == 0);
+        CHECK_EQ_INT(requests(sv[1]), 1);
+    }
+    gds_buf_free(&got);
+    gds_ca_close(ipc);
+    close(sv[1]);
+}
+
 int main(int argc, char **argv) {
     if(argc < 2) {
         fprintf(stderr, "usage: %s <dir>\n", argv[0]);
@@ -710,6 +753,7 @@ int main(int argc, char **argv) {
     test_issuer_proto();
     test_jws_input();
     test_token_proto();
+    test_late_reply();
     gds_journal_close(s.journal);
     gds_ca_close(s.ca);
     gds_store_close(s.store);

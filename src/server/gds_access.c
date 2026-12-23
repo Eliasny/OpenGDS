@@ -20,6 +20,7 @@
 #include <limits.h>
 
 #include "common/safeint.h"
+#include "gds_internal.h"
 #include "common/banned.h"
 
 #define MAX_USERS_FILE ((size_t)64 * 1024)
@@ -477,7 +478,8 @@ bool gds_password_verify(const char *credential, const UA_ByteString *pw) {
 typedef struct {
     UA_NodeId id;
     bool anonymous;
-    unsigned roles;
+    unsigned roles, appRoles;
+    gds_app_cert appCert;
     UA_DateTime notAfter;
     gds_session *ctx; /* server thread only */
 } live_session;
@@ -504,6 +506,8 @@ static void live_set(const UA_NodeId *id, const gds_session *s) {
     if(nLive < MAX_LIVE_SESSIONS && UA_NodeId_copy(id, &live[nLive].id) == UA_STATUSCODE_GOOD) {
         live[nLive].anonymous = s->anonymous;
         live[nLive].roles = s->roles;
+        live[nLive].appRoles = s->appRoles;
+        live[nLive].appCert = s->appCert;
         live[nLive].notAfter = s->notAfter;
         live[nLive].ctx = (gds_session *)(uintptr_t)s;
         nLive++;
@@ -511,20 +515,48 @@ static void live_set(const UA_NodeId *id, const gds_session *s) {
     pthread_mutex_unlock(&sessLock);
 }
 
+/* Drops the ids whose certificate no longer counts; ids[i] hangs on
+ * certs[i]. Returns how many are left. */
+static size_t keep_in_force(UA_NodeId *ids, const gds_app_cert *certs, size_t n) {
+    size_t k = 0;
+    for(size_t i = 0; i < n; i++) {
+        UA_NodeId id = ids[i];
+        UA_NodeId_init(&ids[i]);
+        if(gds_app_cert_ok(&certs[i]))
+            ids[k++] = id;
+        else
+            UA_NodeId_clear(&id);
+    }
+    return k;
+}
+
 size_t gds_access_sessions_with(unsigned roles, bool anonymous, bool authenticated,
                                 UA_NodeId *out, size_t max) {
     size_t n = 0;
     UA_DateTime now = UA_DateTime_now();
+    /* of the matches that only an application's certificate makes: looked up
+     * after sessLock; without memory for them they do not match */
+    gds_app_cert *certs = NULL;
     pthread_mutex_lock(&sessLock);
     for(size_t i = 0; i < nLive && n < max; i++) {
         const live_session *l = &live[i];
         bool expired = l->notAfter != 0 && now > l->notAfter;
         bool anon = l->anonymous || expired;
-        bool match = anonymous || (authenticated && !anon) || (!expired && (l->roles & roles) != 0);
-        if(match && UA_NodeId_copy(&l->id, &out[n]) == UA_STATUSCODE_GOOD)
+        unsigned hit = expired ? 0u : l->roles & roles;
+        bool match = anonymous || (authenticated && !anon) || (hit & ~l->appRoles) != 0;
+        bool byCert = !match && hit != 0;
+        if(byCert && !certs)
+            certs = calloc(max, sizeof(*certs));
+        if((match || (byCert && certs)) && UA_NodeId_copy(&l->id, &out[n]) == UA_STATUSCODE_GOOD) {
+            if(byCert)
+                certs[n] = l->appCert;
             n++;
+        }
     }
     pthread_mutex_unlock(&sessLock);
+    if(certs)
+        n = keep_in_force(out, certs, n);
+    free(certs);
     return n;
 }
 
@@ -539,7 +571,24 @@ bool gds_access_session_live(const UA_NodeId *sessionId) {
 
 /* Roles of a session: the users file's and the mapping rules' */
 static void evaluate(gds_session *s) {
-    s->roles = gds_roles_evaluate(s, s->fileRoles);
+    unsigned without = gds_roles_evaluate(s, s->fileRoles, NULL);
+    s->roles = s->clientAppUri.length > 0
+                   ? gds_roles_evaluate(s, s->fileRoles, &s->clientAppUri)
+                   : without;
+    s->appRoles = s->roles & ~without;
+}
+
+unsigned gds_session_roles(const gds_session *s) {
+    if(!s || gds_session_expired(s))
+        return 0;
+    return s->appRoles == 0 || gds_app_cert_ok(&s->appCert) ? s->roles : s->roles & ~s->appRoles;
+}
+
+bool gds_session_has(const void *sessionContext, unsigned roles) {
+    const gds_session *s = sessionContext;
+    if(!s || gds_session_expired(s) || !(s->roles & roles))
+        return false;
+    return (s->roles & ~s->appRoles & roles) != 0 || gds_app_cert_ok(&s->appCert);
 }
 
 void gds_access_reevaluate(void) {
@@ -549,6 +598,7 @@ void gds_access_reevaluate(void) {
             continue;
         evaluate(live[i].ctx);
         live[i].roles = live[i].ctx->roles;
+        live[i].appRoles = live[i].ctx->appRoles;
     }
     pthread_mutex_unlock(&sessLock);
 }
@@ -621,8 +671,9 @@ static bool issued_by_ca(X509 *x) {
 
 /* SAN URI of a DER certificate that the GDS CA issued, or an empty string:
  * the channel accepts any certificate (applications come for their first
- * one), so a self-made certificate must not claim an application. */
-static UA_String cert_app_uri(const UA_ByteString *der) {
+ * one), so a self-made certificate must not claim an application. *which
+ * gets the serial: a revoked one gives no rights either (gds_app_cert_ok). */
+static UA_String cert_app_uri(const UA_ByteString *der, gds_app_cert *which) {
     UA_String out = UA_STRING_NULL;
     if(!der || der->length == 0 || der->length > GDS_MAX_CERT_SIZE)
         return out;
@@ -632,6 +683,7 @@ static UA_String cert_app_uri(const UA_ByteString *der) {
         X509_free(x);
         x = NULL;
     }
+    which->serialLen = x ? gds_cert_serial(x, which->serial) : 0;
     GENERAL_NAMES *gens = x ? X509_get_ext_d2i(x, NID_subject_alt_name, NULL, NULL) : NULL;
     for(int i = 0; gens && i < sk_GENERAL_NAME_num(gens) && out.length == 0; i++) {
         const GENERAL_NAME *g = sk_GENERAL_NAME_value(gens, i);
@@ -647,15 +699,22 @@ static UA_String cert_app_uri(const UA_ByteString *der) {
     return out;
 }
 
+const UA_String *gds_session_app_uri(const gds_session *s) {
+    return s && s->clientAppUri.length > 0 && gds_app_cert_ok(&s->appCert) ? &s->clientAppUri
+                                                                            : NULL;
+}
+
 bool gds_session_is_app(const void *sessionContext, const UA_String *applicationUri) {
     const gds_session *s = sessionContext;
-    return s && s->clientAppUri.length > 0 && UA_String_equal(&s->clientAppUri, applicationUri);
+    return s && s->clientAppUri.length > 0 && UA_String_equal(&s->clientAppUri, applicationUri) &&
+           gds_app_cert_ok(&s->appCert);
 }
 
 bool gds_session_holds_cert(const void *sessionContext, const gds_buf *der) {
     const gds_session *s = sessionContext;
     return s && der && s->clientAppUri.length > 0 && s->clientCert.length > 0 &&
-           s->clientCert.length == der->len && memcmp(s->clientCert.data, der->data, der->len) == 0;
+           s->clientCert.length == der->len &&
+           memcmp(s->clientCert.data, der->data, der->len) == 0 && gds_app_cert_ok(&s->appCert);
 }
 
 static UA_StatusCode login_cb(const UA_String *userName, const UA_ByteString *password,
@@ -781,8 +840,9 @@ static UA_StatusCode activate(UA_Server *server, UA_AccessControl *ac,
     }
     if(s->clientCert.length == 0 && cert && cert->length > 0) {
         /* any issuer (A14); only a GDS-CA certificate names an application */
+        s->appCert.gds = UA_Server_getConfig(server)->context;
         if(UA_ByteString_copy(cert, &s->clientCert) == UA_STATUSCODE_GOOD)
-            s->clientAppUri = cert_app_uri(cert);
+            s->clientAppUri = cert_app_uri(cert, &s->appCert);
     }
     if(ep) {
         s->securityMode = ep->securityMode;
@@ -794,7 +854,7 @@ static UA_StatusCode activate(UA_Server *server, UA_AccessControl *ac,
                   &ep->transportProfileUri);
     }
     evaluate(s);
-    if(s->ruleOnly && s->roles == 0) {
+    if(s->ruleOnly && gds_session_roles(s) == 0) {
         /* a certificate that neither the users file nor a rule names */
         if(s != old)
             session_free(s);

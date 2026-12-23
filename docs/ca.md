@@ -38,10 +38,10 @@ The CSR's subject, its SAN (including any ApplicationUri it names) and its reque
   - basicConstraints cA TRUE (critical); keyUsage keyCertSign, cRLSign and digitalSignature (critical).
 - **CRL:** `ca.crl`, v2, with a CRL number and the authority key id.
   - Valid for `crlLifetimeDays` (default 30).
-  - Reissued with the next number when it is within a day of nextUpdate.
+  - Reissued with the next number when it is within a day of nextUpdate, and when `ca.der` is new.
   - A CRL on disk is used only if this CA signed it.
 - **Recovery:**
-  - A key without a certificate (a crash between the two writes) gets a new certificate.
+  - A key without a certificate (a crash between the two writes) gets a new certificate. The CRL is then issued again with the same entries: its issuer is the subject of the new certificate, and its new number tells the clients of the trust list that the list has changed (docs/opengdsd.md, "The application trust list").
   - A certificate without its key is refused (`GDS_ESTATE`), never replaced by a new CA.
 
 The defaults are Elias's decision G6: CA RSA 3072 with SHA-256 for 10 years, application certificates for 1 year, all configurable. They are not values the specification requires.
@@ -86,4 +86,4 @@ An embedder's backups contain the CA private keys, encrypted by the signer itsel
 - `pre_sign` (issue #13): optional. It is called right before every signature with the operation, the store's request id and a borrowed view of the record. A refusal leaves no certificate and no store change, and `GDS_ESTATE` maps to Bad_InvalidState.
 - `pluginFd` (issue #12): an optional pre-connected socket that the signer hands to its CA plugin. The signer never reads from it.
 - `gds_store_cert_issue` (A24, store ABI minor 7): the GDS stores an issued certificate and moves its request from Received to Issued in one transaction. A request that is not Received any more is refused (`GDS_ESTATE`) and nothing is stored. On a replicated store a primary can lose its leadership between the two writes, or during a commit whose outcome it never learns. With two transactions, the request then stayed Received and the next primary signed it again, so one request ended up with two certificates. UASM's chaos test found this. With one transaction, a request that is Issued has its certificate, and a request that is Received has none. Backends before minor 7 still get the two separate writes.
-- `gds_server_revoke_serial` (A23, `gds_plugin.h`): puts a serial that the store already marks revoked on the issuing CA's CRL, chosen by the certificate's issuer name, by its certificate type, or, with neither, on every issuer's CRL. UASM uses it for certificates that old nodes issued after a forced new primary and that the new primary never recorded. The signer still revokes only what the store marks revoked.
+- `gds_server_revoke_serial` (A23, `gds_plugin.h`): puts a serial that the store already marks revoked on the issuing CA's CRL, chosen by the certificate's issuer name, by its certificate type, or, with neither, on every issuer's CRL. UASM uses it for certificates that old nodes issued after a forced new primary and that the new primary never recorded. The signer still revokes only what the store marks revoked. As after RevokeCertificate, the certificate then leaves the trust lists and their LastUpdateTime moves.

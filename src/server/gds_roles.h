@@ -15,8 +15,10 @@
 /* The Roles of a session (OPC 10000-18 §4.4.1): fileRoles (users file)
  * plus every Role whose Identities match the session's identity, each
  * kept only if the session's client application and Endpoint pass the
- * Role's Applications and Endpoints lists. Any thread. */
-unsigned gds_roles_evaluate(const gds_session *s, unsigned fileRoles);
+ * Role's Applications and Endpoints lists. appUri is that application, NULL
+ * for none; without it a session never has a Role that it lacks with it.
+ * Any thread. */
+unsigned gds_roles_evaluate(const gds_session *s, unsigned fileRoles, const UA_String *appUri);
 /* Fill the X.509 user facts of s (thumbprints, X509Subject criteria of
  * the subject and of the issuer, §4.4.3) from a DER certificate. */
 void gds_roles_cert_facts(const UA_ByteString *der, gds_session *s);

@@ -185,8 +185,9 @@ static bool key_fits(EVP_PKEY *k, gds_ca_issuer issuer) {
     return strcmp(group, issuer == GDS_CA_ISSUER_P256 ? "prime256v1" : "secp384r1") == 0;
 }
 
+/* *newCert: ca.der was missing and is new. */
 static gds_status load_or_create(ossl_ca *c, const gds_ca_config *cfg, const char *dir,
-                                 const char *cn) {
+                                 const char *cn, bool *newCert) {
     char keyPath[GDS_MAX_PATH], certPath[GDS_MAX_PATH];
     gds_status r = gds_path(keyPath, sizeof(keyPath), "%s/ca.key.pem", dir);
     if(r == GDS_OK)
@@ -196,6 +197,7 @@ static gds_status load_or_create(ossl_ca *c, const gds_ca_config *cfg, const cha
     if(r != GDS_OK)
         return r;
     bool haveKey = file_exists(keyPath), haveCert = file_exists(certPath);
+    *newCert = !haveCert;
     if(!haveKey && haveCert)
         return GDS_ESTATE;
     if(haveKey) {
@@ -358,6 +360,7 @@ static void issuer_free(ossl_ca *c) {
     EVP_PKEY_free(c->key);
     X509_free(c->cert);
     X509_CRL_free(c->crl);
+    pthread_mutex_destroy(&c->crlLock);
     free(c->org);
     free(c);
 }
@@ -694,18 +697,21 @@ static gds_status open_issuer(const gds_ca_config *cfg, gds_ca_issuer issuer, os
     if(r != GDS_OK)
         return r;
     ossl_ca *c = calloc(1, sizeof(*c));
-    if(!c)
+    if(!c || pthread_mutex_init(&c->crlLock, NULL) != 0) {
+        free(c);
         return GDS_ENOMEM;
+    }
     c->issuer = issuer;
     c->md = issuer == GDS_CA_ISSUER_P384 ? EVP_sha384() : EVP_sha256();
     c->leafDays = cfg->leafLifetimeDays;
     c->crlDays = cfg->crlLifetimeDays;
     if(cfg->organization && !(c->org = strdup(cfg->organization)))
         r = GDS_ENOMEM;
+    bool newCert = false;
     if(r == GDS_OK)
-        r = load_or_create(c, cfg, dir, cn);
+        r = load_or_create(c, cfg, dir, cn, &newCert);
     if(r == GDS_OK)
-        r = ca_ossl_load_or_issue_crl(c);
+        r = ca_ossl_load_or_issue_crl(c, newCert);
     if(r != GDS_OK) {
         issuer_free(c);
         return r;

@@ -27,6 +27,9 @@
  * - On a STANDBY node the writing calls answer Bad_InvalidState; the
  *   embedder keeps the lists in line with gds_server_set_trust_list (A20),
  *   which also makes a writer opened before it fail at CloseAndUpdate.
+ * A certificate that the GDS revoked is refused (Bad_CertificateRevoked)
+ * and taken out of every list, and a list that holds the CA's certificate
+ * gets the CA's new CRL (§7.9.6, gds_ptls_clean).
  * Handles belong to the session that opened them; a handle of a session
  * that has closed is dropped when it is in the way. Only sessions with
  * one of the group's Roles over SignAndEncrypt may call the methods
@@ -49,9 +52,11 @@
 #include "common/buf.h"
 #include "common/limits.h"
 #include "gds_internal.h"
+#include "gds_tlcheck.h"
 #include "common/banned.h"
 
 #define PTL_HANDLES 8
+#define CLEAN_TRIES 3
 #define PTL_MAX_FILE GDS_MAX_TRUSTLIST_SIZE
 #define MODE_READ 0x01u
 #define MODE_WRITE 0x02u
@@ -70,7 +75,7 @@ struct gds_ptl {
     UA_NodeId group, tl;
     UA_NodeId sizeNode, openCountNode, lastUpdateNode;
     UA_CertificateGroup cg; /* under ptlLock */
-    UA_UInt64 gen;          /* replacements by the embedder (A20), ptlLock */
+    UA_UInt64 gen;          /* the changes so far, ptlLock */
     unsigned roleBits;
     bool anon, auth;
     ptl_handle h[PTL_HANDLES]; /* server thread only */
@@ -161,6 +166,11 @@ static bool crl_ok(const UA_ByteString *der) {
     return ok;
 }
 
+static UA_StatusCode drop_revoked(gds_server *s, UA_TrustListDataType *tl, size_t *dropped) {
+    gds_status st = gds_drop_revoked(s, tl, dropped);
+    return st == GDS_OK ? UA_STATUSCODE_GOOD : gds_status_to_ua(st);
+}
+
 static bool list_ok(const UA_TrustListDataType *tl) {
     for(size_t i = 0; i < tl->trustedCertificatesSize; i++)
         if(!cert_ok(&tl->trustedCertificates[i], false))
@@ -185,6 +195,7 @@ static bool list_ok(const UA_TrustListDataType *tl) {
 static UA_StatusCode persist(gds_ptl *p, UA_StatusCode changed) {
     if(changed != UA_STATUSCODE_GOOD)
         return changed;
+    p->gen++;
     UA_TrustListDataType tl;
     UA_TrustListDataType_init(&tl);
     UA_ByteString enc = UA_BYTESTRING_NULL;
@@ -489,9 +500,15 @@ static UA_StatusCode m_close_and_update(gds_server *s, gds_ptl *p, ptl_handle *h
         r = UA_STATUSCODE_BADCERTIFICATEINVALID;
     else if(gds_refuse_on_standby(s) != UA_STATUSCODE_GOOD)
         r = UA_STATUSCODE_BADINVALIDSTATE;
+    size_t revoked = 0;
+    if(r == UA_STATUSCODE_GOOD)
+        r = drop_revoked(s, &tl, &revoked);
+    if(r == UA_STATUSCODE_GOOD && revoked > 0)
+        r = UA_STATUSCODE_BADCERTIFICATEREVOKED;
     if(r == UA_STATUSCODE_GOOD) {
         pthread_mutex_lock(&s->ptlLock);
-        /* replaced by the embedder since this writer opened (A20) */
+        /* replaced by the embedder (A20) or changed by a revocation since
+         * this writer opened */
         r = h->gen == p->gen ? persist(p, p->cg.setTrustList(&p->cg, &tl))
                              : UA_STATUSCODE_BADINVALIDSTATE;
         pthread_mutex_unlock(&s->ptlLock);
@@ -519,6 +536,12 @@ static UA_StatusCode m_add(gds_server *s, gds_ptl *p, size_t n, const UA_Variant
     bool trusted = *(UA_Boolean *)in[1].data;
     if(!cert_ok(cert, !trusted))
         return UA_STATUSCODE_BADCERTIFICATEINVALID;
+    bool revoked = false;
+    gds_status st = gds_cert_revoked(s, cert, &revoked);
+    if(st != GDS_OK)
+        return gds_status_to_ua(st);
+    if(revoked)
+        return UA_STATUSCODE_BADCERTIFICATEREVOKED;
     UA_TrustListDataType tl;
     UA_TrustListDataType_init(&tl);
     if(trusted) {
@@ -610,6 +633,115 @@ static UA_StatusCode m_remove(gds_server *s, gds_ptl *p, size_t n, const UA_Vari
     if(r == UA_STATUSCODE_GOOD)
         update_size(s, p, true);
     return r;
+}
+
+/* ---- after a revocation (Part 12 §7.9.6) ---- */
+
+static bool crl_of(const UA_ByteString *der, X509 *ca) {
+    X509_CRL *c = gds_tl_parse_crl(der);
+    EVP_PKEY *k = X509_get0_pubkey(ca);
+    bool r = c && k && X509_NAME_cmp(X509_CRL_get_issuer(c), X509_get_subject_name(ca)) == 0 &&
+             X509_CRL_verify(c, k) == 1;
+    X509_CRL_free(c);
+    return r;
+}
+
+/* "TrustLists with the issuer Certificate shall be updated with the new
+ * CRL": if ca is among certs, crl takes the place of its CRLs in *crls. */
+static UA_StatusCode renew_crl(const gds_buf *ca, const gds_buf *crl, const UA_ByteString *certs,
+                               size_t nCerts, UA_ByteString **crls, size_t *nCrls, bool *changed) {
+    UA_ByteString caDer = {ca->len, ca->data}, now = {crl->len, crl->data};
+    size_t at = 0;
+    while(at < nCerts && !UA_ByteString_equal(&certs[at], &caDer))
+        at++;
+    X509 *x = ca->len && at < nCerts ? gds_tl_parse_cert(&caDer) : NULL;
+    if(!x)
+        return UA_STATUSCODE_GOOD;
+    bool present = false;
+    for(size_t i = *nCrls; i-- > 0;) {
+        UA_ByteString *a = *crls;
+        bool same = UA_ByteString_equal(&a[i], &now);
+        present = present || same;
+        if(same || !crl_of(&a[i], x))
+            continue;
+        UA_ByteString_clear(&a[i]);
+        memmove(&a[i], &a[i + 1], (*nCrls - i - 1) * sizeof(*a));
+        if(--*nCrls == 0) {
+            UA_free(a);
+            *crls = NULL;
+        }
+        *changed = true;
+    }
+    X509_free(x);
+    if(present)
+        return UA_STATUSCODE_GOOD;
+    *changed = true;
+    return UA_Array_appendCopy((void **)crls, nCrls, &now, &UA_TYPES[UA_TYPES_BYTESTRING]);
+}
+
+/* Changes a copy, because the lookups may ask the signer, and puts it back
+ * unless the list has changed in between (*raced). */
+static UA_StatusCode clean_list(gds_server *s, gds_ptl *p, const gds_buf crls[GDS_CA_ISSUERS],
+                                bool *raced) {
+    UA_TrustListDataType tl;
+    UA_TrustListDataType_init(&tl);
+    pthread_mutex_lock(&s->ptlLock);
+    UA_UInt64 gen = p->gen;
+    UA_StatusCode r = p->cg.getTrustList(&p->cg, &tl);
+    pthread_mutex_unlock(&s->ptlLock);
+    size_t dropped = 0;
+    bool renewed = false, live = false;
+    if(r == UA_STATUSCODE_GOOD)
+        r = drop_revoked(s, &tl, &dropped);
+    for(size_t i = 0; r == UA_STATUSCODE_GOOD && i < GDS_CA_ISSUERS; i++) {
+        r = renew_crl(&s->issuerCert[i], &crls[i], tl.trustedCertificates,
+                      tl.trustedCertificatesSize, &tl.trustedCrls, &tl.trustedCrlsSize, &renewed);
+        if(r == UA_STATUSCODE_GOOD)
+            r = renew_crl(&s->issuerCert[i], &crls[i], tl.issuerCertificates,
+                          tl.issuerCertificatesSize, &tl.issuerCrls, &tl.issuerCrlsSize, &renewed);
+    }
+    *raced = false;
+    if(r == UA_STATUSCODE_GOOD && (dropped > 0 || renewed)) {
+        tl.specifiedLists = UA_TRUSTLISTMASKS_ALL;
+        pthread_mutex_lock(&s->ptlLock);
+        *raced = p->gen != gen;
+        if(!*raced) {
+            r = p->cg.setTrustList(&p->cg, &tl);
+            live = r == UA_STATUSCODE_GOOD;
+            r = persist(p, r);
+        }
+        pthread_mutex_unlock(&s->ptlLock);
+    }
+    UA_TrustListDataType_clear(&tl);
+    if(live) /* also when it could not be saved */
+        update_size(s, p, true);
+    return r;
+}
+
+void gds_ptls_clean(gds_server *s) {
+    gds_ptl *lists[GDS_MAX_PLUGIN_TRUST_LISTS];
+    pthread_mutex_lock(&s->ptlLock);
+    size_t n = s->nPtls;
+    for(size_t i = 0; i < n; i++)
+        lists[i] = s->ptls[i]; /* they live as long as the server */
+    pthread_mutex_unlock(&s->ptlLock);
+    gds_buf crls[GDS_CA_ISSUERS];
+    memset(crls, 0, sizeof(crls));
+    gds_status st = GDS_OK;
+    for(unsigned i = 0; n > 0 && st == GDS_OK && i < GDS_CA_ISSUERS; i++)
+        if(s->issuerCert[i].len)
+            st = gds_ca_get_issuer_crl(s->ca, (gds_ca_issuer)i, &crls[i]); // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange): i < GDS_CA_ISSUERS
+    for(size_t i = 0; i < n; i++) {
+        UA_StatusCode r = st == GDS_OK ? UA_STATUSCODE_GOOD : gds_status_to_ua(st);
+        bool raced = r == UA_STATUSCODE_GOOD;
+        for(unsigned k = 0; raced && k < CLEAN_TRIES; k++)
+            r = clean_list(s, lists[i], crls, &raced);
+        if(r != UA_STATUSCODE_GOOD || raced)
+            fprintf(stderr, "opengds: taking revoked certificates out of %s: %s\n", lists[i]->file,
+                    raced ? "it keeps changing" : UA_StatusCode_name(r));
+    }
+    for(size_t i = 0; i < GDS_CA_ISSUERS; i++)
+        gds_buf_free(&crls[i]);
 }
 
 /* Calls that name a file handle (input 0). */
@@ -833,6 +965,7 @@ gds_status gds_server_add_trust_list(gds_server *s, const gds_trust_list_def *de
     }
     update_open_count(s, p);
     update_size(s, p, false);
+    gds_trustlists_clean_soon(s); /* revoked while this list was not loaded */
     return GDS_OK;
 }
 

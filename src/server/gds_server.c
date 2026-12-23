@@ -54,6 +54,7 @@ gds_status gds_server_set_role(gds_server *s, gds_node_role role, UA_Byte level,
     if(changed) { /* a STANDBY shows no approvals; a new PRIMARY shows the store's */
         gds_approvals_role_changed(s);
         gds_roles_reload(s); /* the rules and users a new PRIMARY's store holds */
+        gds_trustlists_clean_soon(s); /* what the last PRIMARY may not have finished */
     }
     return GDS_OK;
 }
@@ -426,6 +427,8 @@ gds_status gds_server_new(const gds_server_config *cfg, gds_server **out) {
     pthread_mutex_init(&s->holdLock, NULL);
     pthread_mutex_init(&s->peerLock, NULL);
     pthread_mutex_init(&s->kpLock, NULL);
+    pthread_mutex_init(&s->crlLock, NULL);
+    pthread_mutex_init(&s->tlLock, NULL);
     pthread_cond_init(&s->plugCond, NULL);
     s->store = cfg->store;
     s->ca = cfg->ca;
@@ -435,6 +438,7 @@ gds_status gds_server_new(const gds_server_config *cfg, gds_server **out) {
     s->counterReset = UA_DateTime_now();
     s->role = GDS_NODE_STANDALONE;
     s->serviceLevel = 255;
+    s->crlGen = 1;
 
     gds_status st = gds_keycred_copy(s, cfg->keyCredServices, cfg->keyCredServicesSize);
     if(st != GDS_OK) {
@@ -571,6 +575,9 @@ void gds_server_delete(gds_server *s) {
     pthread_mutex_destroy(&s->peerLock);
     gds_kp_free(s);
     pthread_mutex_destroy(&s->kpLock);
+    gds_crl_free(s);
+    pthread_mutex_destroy(&s->crlLock);
+    pthread_mutex_destroy(&s->tlLock);
     gds_keycred_free(s);
     gds_methods_free(s);
     pthread_cond_destroy(&s->workCond);
