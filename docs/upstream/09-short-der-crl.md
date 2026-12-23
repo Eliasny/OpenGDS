@@ -2,7 +2,7 @@
 
 **Status (2026-11-09):** found when OpenGDS began publishing ECC issuing CAs (#135). The `gcc asan-ubsan` and `clang asan-ubsan` CI jobs failed `integration_push_vs_opengdsd`: the push test server, which keeps its trust list in open62541's file store, aborted in `getCertFileName` (`ua_certificategroup_filestore.c:157`, memcpy from NULL) while writing the pushed trust list. The gap is present on our pinned v1.5.10 and on master `24fc6b296` (same code). It has not been searched upstream yet; do that before posting. Elias posts it (O5).
 
-**Patch:** [patches/v1.5.10/0007-load-short-der-crl.patch](patches/v1.5.10/0007-load-short-der-crl.patch). It is authored by Elias (O4) and is **carried** on our build.
+**Patch:** [patches/v1.5.11/0007-load-short-der-crl.patch](patches/v1.5.11/0007-load-short-der-crl.patch). It is authored by Elias (O4) and is **carried** on our build.
 
 ## What goes wrong
 

@@ -2,7 +2,7 @@
 
 **Status (2026-11-09):** found while building `gdsadm watch` (OpenGDS plan W5). Present on our pinned v1.5.10. open62541 master no longer has `src/server/ua_subscription_alarms_conditions.c` (checked at `09df022`, 2026-11-08), so the fix is offered for the `1.5` branch. Elias decided on 2026-11-09 to **carry** it; he posts it upstream himself (O5).
 
-**Patch:** [patches/v1.5.10/0008-condition-refresh-before-first-condition.patch](patches/v1.5.10/0008-condition-refresh-before-first-condition.patch) (library only, carried on our build) and [patches/1.5/0003-condition-refresh-before-first-condition.patch](patches/1.5/0003-condition-refresh-before-first-condition.patch) (the same commit with its test, made on v1.5.10 plus 0001 to 0006; check it against the `1.5` head before posting). Authored by Elias (O4).
+**Patch:** [patches/v1.5.11/0008-condition-refresh-before-first-condition.patch](patches/v1.5.11/0008-condition-refresh-before-first-condition.patch) (library only, carried on our build) and [patches/1.5/0003-condition-refresh-before-first-condition.patch](patches/1.5/0003-condition-refresh-before-first-condition.patch) (the same commit with its test, made on v1.5.10 plus 0001 to 0006; check it against the `1.5` head before posting). Authored by Elias (O4).
 
 ## What the spec requires
 

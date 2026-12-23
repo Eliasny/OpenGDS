@@ -8,7 +8,7 @@
 #   flatpak build-bundle repo gdsaudit.flatpak org.opengds.Auditor
 #
 # The pins (OpenSSL version and SHA-256, open62541 tag and commit, the
-# patches in docs/upstream/patches/v1.5.10) must match scripts/build_openssl.sh
+# patches in docs/upstream/patches/v1.5.11) must match scripts/build_openssl.sh
 # and scripts/build_open62541.sh: CTest packaging_flatpak_pins checks them.
 #
 # In the sandbox the Auditor reaches the network and opens files through the
@@ -65,31 +65,31 @@ modules:
     sources:
       - type: git
         url: https://github.com/open62541/open62541.git
-        tag: v1.5.10
-        commit: 93c3bdfc9ea4718b503c6cbf57876237addd0f2c
+        tag: v1.5.11
+        commit: 0efcedd79fde32de822acac48d1fc38007cea9ea
       - type: file
-        path: ../../docs/upstream/patches/v1.5.10/0001-filestore-store-key-in-use.patch
+        path: ../../docs/upstream/patches/v1.5.11/0001-filestore-store-key-in-use.patch
         dest: opengds-patches
       - type: file
-        path: ../../docs/upstream/patches/v1.5.10/0002-secure-policies-none-discovery.patch
+        path: ../../docs/upstream/patches/v1.5.11/0002-secure-policies-none-discovery.patch
         dest: opengds-patches
       - type: file
-        path: ../../docs/upstream/patches/v1.5.10/0003-install-autoload-headers.patch
+        path: ../../docs/upstream/patches/v1.5.11/0003-install-autoload-headers.patch
         dest: opengds-patches
       - type: file
-        path: ../../docs/upstream/patches/v1.5.10/0004-condition-refresh-keep-eventid.patch
+        path: ../../docs/upstream/patches/v1.5.11/0004-condition-refresh-keep-eventid.patch
         dest: opengds-patches
       - type: file
-        path: ../../docs/upstream/patches/v1.5.10/0005-findservers-peers.patch
+        path: ../../docs/upstream/patches/v1.5.11/0005-findservers-peers.patch
         dest: opengds-patches
       - type: file
-        path: ../../docs/upstream/patches/v1.5.10/0006-access-control-receive-event.patch
+        path: ../../docs/upstream/patches/v1.5.11/0006-access-control-receive-event.patch
         dest: opengds-patches
       - type: file
-        path: ../../docs/upstream/patches/v1.5.10/0007-load-short-der-crl.patch
+        path: ../../docs/upstream/patches/v1.5.11/0007-load-short-der-crl.patch
           dest: opengds-patches
         - type: file
-        path: ../../docs/upstream/patches/v1.5.10/0008-condition-refresh-before-first-condition.patch
+        path: ../../docs/upstream/patches/v1.5.11/0008-condition-refresh-before-first-condition.patch
         dest: opengds-patches
 
   - name: gdsaudit

@@ -3,7 +3,7 @@
 **Status (2026-11-06):** found by the week 1 approvals spike ([docs/spikes/01-dialog-condition-approvals.md](../spikes/01-dialog-condition-approvals.md), finding 5). Present on our pinned v1.5.10 and on master `24fc6b296`. Not yet searched for in upstream issues and PRs: search for "ConditionRefresh EventId" and "lastEventId refresh" before posting. Elias decided (2026-11-06) to carry the fix now and to offer it upstream later, together with the A&C improvements (G12). Elias posts it (O5).
 
 **Patch:** [patches/master/0005-condition-refresh-keep-eventid.patch](patches/master/0005-condition-refresh-keep-eventid.patch)
-(backport, library part only: [patches/v1.5.10/0004-condition-refresh-keep-eventid.patch](patches/v1.5.10/0004-condition-refresh-keep-eventid.patch)). The numbers differ because master 0004 is the filestore API proposal, which is not carried.
+(backport, library part only: [patches/v1.5.11/0004-condition-refresh-keep-eventid.patch](patches/v1.5.11/0004-condition-refresh-keep-eventid.patch)). The numbers differ because master 0004 is the filestore API proposal, which is not carried.
 
 ## What goes wrong
 

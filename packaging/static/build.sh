@@ -37,7 +37,7 @@ if [ ! -f "$CACHE/openssl/lib/libcrypto.a" ]; then
     TARGET=musl "$ROOT/scripts/build_openssl.sh" "$CACHE/openssl" "$CACHE/openssl-src"
 fi
 # rebuild when the patch set in docs/upstream/patches changed (cmake checks it)
-want=$(for p in "$ROOT"/docs/upstream/patches/v1.5.10/*.patch; do sha256sum "$p" | cut -d' ' -f1; done)
+want=$(for p in "$ROOT"/docs/upstream/patches/v1.5.11/*.patch; do sha256sum "$p" | cut -d' ' -f1; done)
 have=$(cat "$CACHE/open62541/share/opengds/open62541-patches.sha256" 2>/dev/null || true)
 if [ ! -f "$CACHE/open62541/lib/libopen62541.a" ] || [ "$want" != "$have" ]; then
     TARGET=musl OPENSSL_ROOT="$CACHE/openssl" \

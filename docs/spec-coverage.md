@@ -154,7 +154,7 @@ These items have no test yet, and each needs work before it can have one:
 - Writing MulticastDnsEnabled on the GDS's own ServerConfiguration
   (§7.10.3: "It can be changed by writing to the Variable"). opengdsd
   reads it from `mdns` in its configuration and refuses the write (every
-  Variable is read-only to sessions): open62541 v1.5.10 has no public call
+  Variable is read-only to sessions): open62541 1.5 has no public call
   to start or stop the announce at run time.
 - Push management of the GDS itself: not supported (§7.10.1). `opengdsd`
   renews its own certificate when it starts (`docs/opengdsd.md`, "The GDS's

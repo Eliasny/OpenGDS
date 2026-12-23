@@ -7,7 +7,7 @@
  * (TrustListType, §7.8.2.1) is kept in an open62541 memory store and
  * saved after every change, as one encoded TrustListDataType, to
  * pkiDir/trustlist.bin (written atomically, mode 0600), so it survives
- * restarts. (open62541 v1.5.10's file store appends the group NodeId to
+ * restarts. (open62541 1.5's file store appends the group NodeId to
  * its directory without terminating the string, so its directory name
  * changes from run to run and the lists were lost.) The TrustList methods
  * are OpenGDS's:

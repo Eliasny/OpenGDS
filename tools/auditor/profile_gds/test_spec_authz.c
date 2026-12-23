@@ -27,7 +27,7 @@
 #define NO_RESOURCE "urn:opengds:auditor:no-such-resource"
 #define URI_LEN (GDS_MAX_APPLICATION_URI + 1)
 /* OPC 10000-12 v1.05.07 (Opc.Ua.Gds.NodeIds.csv); the pinned NodeSet of
- * open62541 v1.5.10 predates it */
+ * open62541 1.5 predates it */
 #define ID_ACCESSTOKENREQUESTEDAUDITEVENTTYPE 111
 #define EV_WAIT 3000 /* ms */
 

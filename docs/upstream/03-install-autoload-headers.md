@@ -7,7 +7,7 @@ build with `-DUA_INFORMATION_MODEL_AUTOLOAD=GDS`, `include/open62541/` has no
 `*gds*` header.
 
 **Patch:** [patches/master/0003-install-autoload-headers.patch](patches/master/0003-install-autoload-headers.patch)
-(backport, CMake part only: [patches/v1.5.10/0003-install-autoload-headers.patch](patches/v1.5.10/0003-install-autoload-headers.patch)).
+(backport, CMake part only: [patches/v1.5.11/0003-install-autoload-headers.patch](patches/v1.5.11/0003-install-autoload-headers.patch)).
 
 ## What goes wrong
 

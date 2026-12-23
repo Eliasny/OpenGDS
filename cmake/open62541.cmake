@@ -1,4 +1,4 @@
-# OpenGDS - the pinned open62541 v1.5.10 (decision: pinned; F2 in docs/architecture.md).
+# OpenGDS - the pinned open62541 v1.5.11 (decision: pinned; F2 in docs/architecture.md).
 # SPDX-License-Identifier: MPL-2.0
 #
 # The library is built once by scripts/build_open62541.sh into a prefix (CI
@@ -23,11 +23,11 @@ endif()
 
 file(READ "${_o6_cfg}" _o6_config)
 string(REGEX MATCH "#define UA_OPEN62541_VERSION \"([^\"]+)\"" _ "${_o6_config}")
-if(CMAKE_MATCH_1 STREQUAL "v1.5.10-dirty")
-    # Pinned v1.5.10 plus our carried patches (docs/upstream/README.md). Accept
+if(CMAKE_MATCH_1 STREQUAL "v1.5.11-dirty")
+    # Pinned v1.5.11 plus our carried patches (docs/upstream/README.md). Accept
     # it only if exactly the patches in this repository were applied.
     set(_o6_want "")
-    file(GLOB _o6_patches "${CMAKE_CURRENT_LIST_DIR}/../docs/upstream/patches/v1.5.10/*.patch")
+    file(GLOB _o6_patches "${CMAKE_CURRENT_LIST_DIR}/../docs/upstream/patches/v1.5.11/*.patch")
     list(SORT _o6_patches)
     foreach(p ${_o6_patches})
         file(SHA256 "${p}" _h)
@@ -35,14 +35,14 @@ if(CMAKE_MATCH_1 STREQUAL "v1.5.10-dirty")
     endforeach()
     set(_o6_marker "${OPEN62541_PREFIX}/share/opengds/open62541-patches.sha256")
     if(NOT EXISTS "${_o6_marker}")
-        message(FATAL_ERROR "open62541 v1.5.10-dirty without ${_o6_marker}: rebuild with scripts/build_open62541.sh")
+        message(FATAL_ERROR "open62541 v1.5.11-dirty without ${_o6_marker}: rebuild with scripts/build_open62541.sh")
     endif()
     file(READ "${_o6_marker}" _o6_have)
     if(NOT _o6_have STREQUAL _o6_want)
-        message(FATAL_ERROR "open62541 was built with other patches than docs/upstream/patches/v1.5.10: rebuild with scripts/build_open62541.sh")
+        message(FATAL_ERROR "open62541 was built with other patches than docs/upstream/patches/v1.5.11: rebuild with scripts/build_open62541.sh")
     endif()
-elseif(NOT CMAKE_MATCH_1 STREQUAL "v1.5.10")
-    message(FATAL_ERROR "open62541 must be v1.5.10 (pinned), found '${CMAKE_MATCH_1}'")
+elseif(NOT CMAKE_MATCH_1 STREQUAL "v1.5.11")
+    message(FATAL_ERROR "open62541 must be v1.5.11 (pinned), found '${CMAKE_MATCH_1}'")
 endif()
 foreach(feature UA_ENABLE_ENCRYPTION_OPENSSL UA_ENABLE_GDS_PUSHMANAGEMENT)
     if(NOT _o6_config MATCHES "#define ${feature}")
@@ -79,4 +79,4 @@ if(WIN32)
     set_property(TARGET open62541::open62541 APPEND PROPERTY INTERFACE_LINK_LIBRARIES
         ws2_32 iphlpapi crypt32 bcrypt advapi32 user32)
 endif()
-message(STATUS "open62541 v1.5.10 from ${OPEN62541_PREFIX}")
+message(STATUS "open62541 v1.5.11 from ${OPEN62541_PREFIX}")

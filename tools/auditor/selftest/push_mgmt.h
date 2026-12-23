@@ -3,7 +3,7 @@
  * ServerConfigurationType), written to the catalogue in
  * docs/auditor/server-profile.md. TEST TARGET, NOT A PRODUCT.
  *
- * It replaces open62541 v1.5.10's method callbacks on the
+ * It replaces open62541 1.5's method callbacks on the
  * DefaultApplicationGroup and ServerConfiguration, because the library's
  * transaction rules differ from the spec (for example a Session cannot
  * continue its own transaction, §7.8.2.2). Applying still goes through the

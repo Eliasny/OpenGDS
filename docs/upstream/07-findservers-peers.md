@@ -2,7 +2,7 @@
 
 **Status (2026-11-06):** found by the UASM spec tests (RED-002), which drive FindServers on one node of a non-transparent redundant server set. This is present on our pinned v1.5.10. It has not been searched upstream yet; do that before posting. Elias posts it (O5).
 
-**Patch:** [patches/v1.5.10/0005-findservers-peers.patch](patches/v1.5.10/0005-findservers-peers.patch). It is authored by Elias (O4) and is **carried** on our build (UASM ask A15).
+**Patch:** [patches/v1.5.11/0005-findservers-peers.patch](patches/v1.5.11/0005-findservers-peers.patch). It is authored by Elias (O4) and is **carried** on our build (UASM ask A15).
 
 ## What the spec requires
 

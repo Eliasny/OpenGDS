@@ -16,7 +16,7 @@ OpenGDS ships as:
 
 Architectures: amd64 (x86_64) and arm64 (aarch64). Each binary artifact has an SPDX 2.3 SBOM next to it (`<artifact>.spdx.json`).
 
-OpenSSL 3.5 (decision G2) and open62541 v1.5.10 are linked statically, so the packages depend only on glibc, SQLite, libseccomp 2.5 or newer (the signer's seccomp filter, src/common/sandbox.c; release builds set `-DOPENGDS_SECCOMP=ON` so it is never left out) and systemd 252 or newer. On EL 9, whose SQLite 3.34 is older than the store needs (3.37), SQLite is linked statically as well, from the version pinned in `scripts/build_sqlite.sh`.
+OpenSSL 3.5 (decision G2) and open62541 v1.5.11 are linked statically, so the packages depend only on glibc, SQLite, libseccomp 2.5 or newer (the signer's seccomp filter, src/common/sandbox.c; release builds set `-DOPENGDS_SECCOMP=ON` so it is never left out) and systemd 252 or newer. On EL 9, whose SQLite 3.34 is older than the store needs (3.37), SQLite is linked statically as well, from the version pinned in `scripts/build_sqlite.sh`.
 
 ## Installed files
 
