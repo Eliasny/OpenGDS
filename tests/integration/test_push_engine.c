@@ -28,8 +28,14 @@
  *                  trust?" DialogCondition (GetRejectedList, §7.10.12;
  *                  Part 9 §5.6); a DiscoveryAdmin's Respond2 registers it
  *                  and trusts it, and the new list is pushed
+ *   rejected-target  a refused client whose certificate has the device's own
+ *                  ApplicationUri, a push target's: no dialog, because the
+ *                  engine would take it for the device once it is trusted
  *   rejected-issuer-only  a refused client of the unrelated CA is as unknown
  *                  as a self-signed one: a dialog
+ *   rejected-target-later  its application becomes a push target before the
+ *                  answer: "Register and trust" is refused and trusts nothing,
+ *                  "Ignore" closes the dialog
  *   back-off       an unreachable target fails with growing delays and
  *                  nothing is pushed
  *   standby        a STANDBY node runs no jobs; back to primary, the engine
@@ -534,6 +540,67 @@ static void case_rejected(void) {
     UA_ByteString_clear(&key);
 }
 
+/* The device's own list of refused certificates holds cert */
+static bool device_rejected(const UA_ByteString *cert) {
+    gdsc_session *dev = open_device(&F.caDer, 1);
+    if(!dev)
+        return false;
+    UA_ByteString *certs = NULL;
+    size_t n = 0;
+    bool found = false;
+    if(gdsc_get_rejected_list(gdsc_session_client(dev), &certs, &n) == UA_STATUSCODE_GOOD) {
+        for(size_t i = 0; i < n; i++)
+            found = found || UA_ByteString_equal(&certs[i], cert);
+        UA_Array_delete(certs, n, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    }
+    gdsc_session_close(dev);
+    return found;
+}
+
+static unsigned long long harvestsWanted;
+
+static bool harvested(void) {
+    return status_of(SERVER_URI).rejectedHarvests >= harvestsWanted;
+}
+
+static void case_rejected_target(void) {
+    UA_ByteString cert = UA_BYTESTRING_NULL, key = UA_BYTESTRING_NULL;
+    bool ok = self_signed("engine test impostor", SERVER_URI, &cert, &key);
+    if(ok)
+        knock(SERVER_URI, &cert, &key);
+    ok = ok && device_rejected(&cert);
+    /* the first may have started before the knock, the second did not */
+    harvestsWanted = status_of(SERVER_URI).rejectedHarvests + 2;
+    ok = ok && wait_for(harvested, WAIT_S);
+    char d[64];
+    (void)snprintf(d, sizeof(d), "open dialogs %zu", push_engine_open_dialogs(F.engine));
+    result("rejected-target", ok && dialog_gone() && !gds_trusts(&cert), d);
+    UA_ByteString_clear(&cert);
+    UA_ByteString_clear(&key);
+}
+
+static bool put_target(const char *uri, const char *url, bool enabled);
+
+/* The dialog for cert (OUTSIDER_URI) is open; a disabled target counts too */
+static void case_rejected_target_later(const UA_ByteString *cert) {
+    bool ok = put_target(OUTSIDER_URI, "opc.tcp://outsider.invalid:4840", false);
+    UA_Client *c = ok ? connect_disco() : NULL;
+    UA_NodeId d = UA_NODEID_NULL;
+    ok = c && find_dialog(c, &d);
+    UA_StatusCode r = ok ? respond2(c, &d, 0) : UA_STATUSCODE_BADNOTFOUND;
+    result("rejected-target-later",
+           r == UA_STATUSCODE_BADREQUESTNOTALLOWED && !gds_trusts(cert) && dialog_open(),
+           UA_StatusCode_name(r));
+    r = ok ? respond2(c, &d, 1) : UA_STATUSCODE_BADNOTFOUND;
+    result("rejected-target-ignore", r == UA_STATUSCODE_GOOD && dialog_gone() && !gds_trusts(cert),
+           UA_StatusCode_name(r));
+    UA_NodeId_clear(&d);
+    if(c) {
+        (void)UA_Client_disconnect(c);
+        UA_Client_delete(c);
+    }
+}
+
 static void case_rejected_issuer_only(void) {
     gds_buf cert = {0}, key = {0};
     bool ok = testca_issue(&F.outca, "OpenGDS Auditor TEST outsider", OUTSIDER_URI, "localhost",
@@ -541,7 +608,8 @@ static void case_rejected_issuer_only(void) {
     UA_ByteString c = {cert.len, cert.data}, k = {key.len, key.data};
     if(ok)
         knock(OUTSIDER_URI, &c, &k);
-    result("rejected-issuer-only", ok && wait_for(dialog_open, WAIT_S), NULL);
+    if(result("rejected-issuer-only", ok && wait_for(dialog_open, WAIT_S), NULL))
+        case_rejected_target_later(&c);
     gds_buf_free(&cert);
     gds_buf_free_secret(&key);
 }
@@ -678,7 +746,7 @@ static bool seed_trust_list(void) {
     return ok;
 }
 
-static bool target(const char *uri, const char *url) {
+static bool put_target(const char *uri, const char *url, bool enabled) {
     UA_LocalizedText name = UA_LOCALIZEDTEXT("en", "Engine test device");
     UA_String disc = UA_STRING((char *)(uintptr_t)url);
     UA_ApplicationRecordDataType rec;
@@ -694,10 +762,14 @@ static bool target(const char *uri, const char *url) {
     bool created = false;
     bool ok = gds_server_register_application(F.server, "test", &rec, &id, &created) == GDS_OK;
     gds_lock(F.server);
-    ok = ok && gds_store_push_target_put(F.store, &id.identifier.guid, url, true) == GDS_OK;
+    ok = ok && gds_store_push_target_put(F.store, &id.identifier.guid, url, enabled) == GDS_OK;
     gds_unlock(F.server);
     UA_NodeId_clear(&id);
     return ok;
+}
+
+static bool target(const char *uri, const char *url) {
+    return put_target(uri, url, true);
 }
 
 static void *server_main(void *p) {
@@ -865,6 +937,7 @@ int main(int argc, char **argv) {
         case_renew_foreign();
         case_trust_list();
         case_rejected();
+        case_rejected_target();
         case_rejected_issuer_only();
         case_backoff();
         case_standby();

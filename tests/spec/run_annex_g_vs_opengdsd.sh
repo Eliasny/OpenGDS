@@ -177,6 +177,8 @@ if "$GDSADM" push setup --server-url "opc.tcp://127.0.0.1:$DEV2_PORT" --server-u
 fi
 cat "$W/setup4.txt"
 expect "does not vouch for --cert: BadCertificateUntrusted" "$W/setup4.txt"
+expect "push setup stopped because of --cert; $DEV_URI stays registered with the GDS" "$W/setup4.txt"
+grep -q "push setup failed at" "$W/setup4.txt" && fail "the registration did not fail, --cert did"
 [ -z "$(find "$W"/pki-dev2/ApplCerts/trusted "$W"/pki-dev2/ApplCerts/issuer -type f 2>/dev/null)" ] \
     || fail "a refused push wrote to the trust list of device 2"
 # shellcheck disable=SC2086

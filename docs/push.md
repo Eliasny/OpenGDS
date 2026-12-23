@@ -73,6 +73,10 @@ A device in the application setup state gets nothing from the engine, because a 
 
 GetRejectedList returns the certificates a device refused. For each client certificate that the trust list does not already vouch for (as above: a CA that is only an IssuerCertificate does not count), the engine opens a DialogCondition (OPC 10000-9 §5.6) named `Rejected_<hash>` on the object `Push` (namespace `urn:opengds:push`) with the options "Register and trust" and "Ignore". A user with DiscoveryAdmin answers it with Respond or Respond2. "Register and trust" registers the application as a Client from the certificate's application URI and adds the certificate to the DefaultApplicationGroup trusted list, which the engine then pushes to every target. At most 64 dialogs are open at a time.
 
+A certificate with the application URI of a push target, enabled or not, gets no dialog. If the target was added while the dialog was open, "Register and trust" is refused with Bad_RequestNotAllowed, and the log says why. The engine would take whoever holds the key of such a certificate for the device and have the GDS CA sign a certificate for it, but requesting certificates is a right of CertificateAuthorityAdmin, not of DiscoveryAdmin (§7.2 Table 18). A target gets its certificate from `gdsadm push setup` or `gdsadm push now`.
+
+A certificate that was trusted here before its application became a push target does count: the engine takes whoever holds its key for the device. Check that before you add such a target.
+
 ### Configuration
 
 | Key | Default | Range | What |
@@ -121,8 +125,9 @@ gdsadm push setup --server-url opc.tcp://press7.example:4840 \
    none (device: http://vendor.example/press)`. Registration comes first
    because StartSigningRequest names the ApplicationId (§7.9.3).
 4. Pushes the trust list and a certificate as `push now` does, also only if
-   the list vouches for `--cert`, then ApplyChanges. If a step fails,
-   CancelChanges discards everything and the device stays in setup.
+   the list vouches for `--cert` (if not, the device's record stays in the GDS
+   for the next run), then ApplyChanges. If a step fails, CancelChanges
+   discards everything and the device stays in setup.
 5. Connects again, now trusting the device through the GDS CA, and adds
    `gdsadm`'s ApplicationUri to the device's SecurityAdmin Role (OPC
    10000-18 AddIdentity with an Application rule). An Anonymous rule in that

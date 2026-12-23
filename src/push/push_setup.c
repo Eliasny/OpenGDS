@@ -238,11 +238,12 @@ static gds_status setup_and_push(const push_setup_job *j, push_setup_report *rep
         return fail(rep, PUSH_SETUP_STEP_CONNECT, r);
     gds_status st = GDS_OK;
     UA_Client *cl = gdsc_session_client(s);
+    /* What could be read decides, as in push now, which sends the operator
+     * here: InApplicationSetup TRUE is enough without the State (§7.10.3) */
     r = push_setup_probe(cl, &rep->before);
-    if(r != UA_STATUSCODE_GOOD)
-        st = fail(rep, PUSH_SETUP_STEP_STATE, r);
-    else if(!push_setup_in_setup(&rep->before))
-        st = fail(rep, PUSH_SETUP_STEP_STATE, UA_STATUSCODE_BADINVALIDSTATE);
+    if(!push_setup_in_setup(&rep->before))
+        st = fail(rep, PUSH_SETUP_STEP_STATE,
+                  r != UA_STATUSCODE_GOOD ? r : UA_STATUSCODE_BADINVALIDSTATE);
     UA_ApplicationDescription ad;
     UA_ApplicationDescription_init(&ad);
     UA_TrustListDataType tl;

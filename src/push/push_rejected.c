@@ -150,8 +150,39 @@ static entry *slot(push_rejected *r) {
 
 /* ---- the answer ---- */
 
+typedef struct {
+    const char *uri;
+    bool found;
+} target_query;
+
+static bool match_target(void *ctx, const UA_NodeId *id, const char *uri, const char *endpoint,
+                         bool enabled) {
+    (void)id, (void)endpoint, (void)enabled;
+    target_query *q = ctx;
+    q->found = strcmp(uri, q->uri) == 0;
+    return !q->found;
+}
+
+/* Good when uri is not the ApplicationUri of a push target now */
+static UA_StatusCode check_no_target(push_rejected *r, const char *uri) {
+    target_query q = {uri, false};
+    gds_status st = gds_server_push_targets(r->cfg.server, match_target, &q);
+    if(q.found) {
+        fprintf(stderr, "opengds: push: %s is a push target: no certificate is trusted for it "
+                        "through a dialog, use gdsadm push setup or push now\n", uri);
+        return UA_STATUSCODE_BADREQUESTNOTALLOWED;
+    }
+    if(st == GDS_OK || st == GDS_EUNSUPPORTED) /* a store without push targets */
+        return UA_STATUSCODE_GOOD;
+    fprintf(stderr, "opengds: push: target list: %s\n", gds_status_name(st));
+    return UA_STATUSCODE_BADINTERNALERROR;
+}
+
 static UA_StatusCode register_and_trust(push_rejected *r, const gds_caller *caller,
                                         const entry *e) {
+    UA_StatusCode res = check_no_target(r, e->uri);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
     const char *actor = caller && caller->userName && caller->userName[0] ? caller->userName
                                                                           : PUSH_REJECTED_ACTOR;
     UA_LocalizedText name = UA_LOCALIZEDTEXT("", (char *)(uintptr_t)(e->name[0] ? e->name : e->uri));
@@ -277,7 +308,7 @@ size_t push_rejected_offer(push_rejected *r, const char *serverUri, const UA_Byt
     for(size_t i = 0; r && serverUri && i < n; i++) {
         uint8_t t[SHA256_LEN];
         entry e;
-        if(!candidate(&certs[i], tl, &e, t))
+        if(!candidate(&certs[i], tl, &e, t) || r->cfg.isTarget(r->cfg.ctx, e.uri))
             continue;
         pthread_mutex_lock(&r->lock);
         bool seen = find_thumb(r, t) != NULL;
@@ -378,7 +409,7 @@ static gds_status setup_nodes(push_rejected *r) {
 
 gds_status push_rejected_new(const push_rejected_cfg *cfg, push_rejected **out) {
     *out = NULL;
-    if(!cfg || !cfg->server)
+    if(!cfg || !cfg->server || !cfg->isTarget)
         return GDS_EINVAL;
     push_rejected *r = calloc(1, sizeof(*r));
     if(!r)

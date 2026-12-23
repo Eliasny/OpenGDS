@@ -121,6 +121,7 @@ OpenGDS as the CertificateManager and Administration Component that pushes
 | Spec item | Clause | Tests |
 |---|---|---|
 | Only TrustedCertificates are trusted; IssuerCertificates complete a chain | 12 §7.8.2.8; 4 §6.1.3 | `unit_push_trust`; `integration_push_engine` cases `issuer-only`, `renew-foreign`, `rejected-issuer-only` |
+| DiscoveryAdmin has no right to request certificates: no "Register and trust" for the ApplicationUri of a push target | 12 §7.2 (Table 18), §7.8.2.8 | `integration_push_engine` cases `rejected-target`, `rejected-target-later` |
 | The pushed TrustList must trust the one who pushes it | 12 §7.7.2 (Table 22) | `unit_push_trust`; `integration_push_vs_opengdsd` step 3b; `spec_annex_g_vs_opengdsd` step 6 |
 | The session with the GDS ends with the last call to it | 12 §6.3 | `integration_push_vs_opengdsd` step 4 |
 | No push to a Server in the application setup state | 12 Annex G.2, §7.10.3 | `integration_push_engine` case `setup-state`; `spec_annex_g_vs_opengdsd` step 6 |

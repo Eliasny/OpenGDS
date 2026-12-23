@@ -7,6 +7,7 @@
  *   upper (issuer list)    -> mid (trusted)       -> byMid
  *   other (issuer list)    -> byOther
  *   pinned (trusted) and foreign (in no list) are self-signed, not CAs
+ *   forged (in no list) names root as its issuer, but foreign's key signed it
  * SPDX-License-Identifier: MPL-2.0 */
 #include <openssl/evp.h>
 #include <openssl/x509.h>
@@ -29,7 +30,7 @@ typedef struct {
 
 static struct {
     tcert root, inter, upper, mid, other;
-    tcert byRoot, byInter, byMid, byOther, pinned, foreign, expired;
+    tcert byRoot, byInter, byMid, byOther, pinned, foreign, forged, expired;
     UA_ByteString rootCrlRevoked; /* revokes byRoot */
 } P;
 
@@ -76,7 +77,8 @@ static bool make_crl(const tcert *ca, X509 *revoked, UA_ByteString *out) {
     return ok;
 }
 
-/* Signed by issuer (self-signed when NULL), valid until toDays from now */
+/* Signed by issuer (its name and key; self-signed when NULL), valid until
+ * toDays from now */
 static bool make(tcert *c, const tcert *issuer, const char *cn, bool ca, long toDays) {
     static long serial = 1000;
     c->key = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
@@ -110,6 +112,12 @@ static bool make(tcert *c, const tcert *issuer, const char *cn, bool ca, long to
     return ok && (!ca || make_crl(c, NULL, &c->crl));
 }
 
+/* root's name with a key that is not root's */
+static bool make_forged(void) {
+    const tcert claim = {.key = P.foreign.key, .x = P.root.x};
+    return make(&P.forged, &claim, "forged", false, 30);
+}
+
 static bool setup(void) {
     return make(&P.root, NULL, "root", true, 30) && make(&P.inter, &P.root, "inter", true, 30) &&
            make(&P.upper, NULL, "upper", true, 30) && make(&P.mid, &P.upper, "mid", true, 30) &&
@@ -119,14 +127,14 @@ static bool setup(void) {
            make(&P.byMid, &P.mid, "by mid", false, 30) &&
            make(&P.byOther, &P.other, "by other", false, 30) &&
            make(&P.pinned, NULL, "pinned", false, 30) &&
-           make(&P.foreign, NULL, "foreign", false, 30) &&
+           make(&P.foreign, NULL, "foreign", false, 30) && make_forged() &&
            make(&P.expired, &P.root, "expired", false, -1) &&
            make_crl(&P.root, P.byRoot.x, &P.rootCrlRevoked);
 }
 
 static void teardown(void) {
-    tcert *all[] = {&P.root,    &P.inter, &P.upper,   &P.mid,    &P.other,   &P.byRoot,
-                    &P.byInter, &P.byMid, &P.byOther, &P.pinned, &P.foreign, &P.expired};
+    tcert *all[] = {&P.root,  &P.inter,   &P.upper,  &P.mid,     &P.other,  &P.byRoot, &P.byInter,
+                    &P.byMid, &P.byOther, &P.pinned, &P.foreign, &P.forged, &P.expired};
     for(size_t i = 0; i < GDS_ARRAY_SIZE(all); i++)
         tcert_clear(all[i]);
     UA_ByteString_clear(&P.rootCrlRevoked);
@@ -179,6 +187,9 @@ static void test_vouches(void) {
     /* its CA is in the issuer list only: not trusted (§7.8.2.8) */
     CHECK(!vouches(&l.tl, &P.byOther));
     CHECK(!vouches(&l.tl, &P.foreign));
+    /* it names a trusted CA as its issuer, whose key did not sign it */
+    CHECK(X509_check_issued(P.root.x, P.forged.x) == X509_V_OK);
+    CHECK(!vouches(&l.tl, &P.forged));
     /* an empty list vouches for nobody */
     UA_TrustListDataType none;
     UA_TrustListDataType_init(&none);
@@ -328,6 +339,7 @@ static void test_accepts(void) {
     CHECK_EQ_INT(accepts(&l.tl, &P.pinned.der), UA_STATUSCODE_GOOD);
     CHECK_EQ_INT(accepts(&l.tl, &P.byOther.der), UA_STATUSCODE_BADCERTIFICATEUNTRUSTED);
     CHECK_EQ_INT(accepts(&l.tl, &P.foreign.der), UA_STATUSCODE_BADCERTIFICATEUNTRUSTED);
+    CHECK(accepts(&l.tl, &P.forged.der) != UA_STATUSCODE_GOOD);
     CHECK_EQ_INT(accepts(&l.tl, &P.expired.der), UA_STATUSCODE_BADCERTIFICATETIMEINVALID);
     const UA_ByteString none = UA_BYTESTRING_NULL;
     CHECK_EQ_INT(accepts(&l.tl, &none), UA_STATUSCODE_BADCERTIFICATEINVALID);

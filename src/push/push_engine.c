@@ -703,6 +703,17 @@ static void *worker_main(void *p) {
 
 /* ---- life cycle ---- */
 
+/* push_rejected_cfg.isTarget */
+static bool is_target(void *ctx, const char *uri) {
+    push_engine *e = ctx;
+    bool found = false;
+    pthread_mutex_lock(&e->lock);
+    for(size_t i = 0; !found && i < e->n; i++)
+        found = strcmp(e->targets[i]->uri, uri) == 0;
+    pthread_mutex_unlock(&e->lock);
+    return found;
+}
+
 static void defaults(push_engine_cfg *c) {
     if(!c->tickMs)
         c->tickMs = DEFAULT_TICK_MS;
@@ -748,7 +759,7 @@ gds_status push_engine_start(const push_engine_cfg *cfg, push_engine **out) {
     pthread_cond_init(&e->workCond, NULL);
     gds_status st = GDS_OK;
     if(e->cfg.rejectedS) {
-        push_rejected_cfg rc = {cfg->server, 0, 0};
+        push_rejected_cfg rc = {.server = cfg->server, .isTarget = is_target, .ctx = e};
         st = push_rejected_new(&rc, &e->rejected);
     }
     for(size_t i = 0; st == GDS_OK && i < e->cfg.concurrency; i++) {

@@ -93,6 +93,7 @@
 
 #include "gds_internal.h" /* gds_validate_record */
 #include "gdsadm_import.h"
+#include "gdsadm_watch.h" /* gdsadm_put_text */
 #include "client/gdsc_gds.h"
 #include "client/gdsc_push.h"
 #include "client/gdsc_session.h"
@@ -906,16 +907,28 @@ static int find_app_id(UA_Client *gds, UA_UInt16 ns, const char *uri, UA_NodeId 
     return rc;
 }
 
+/* The first MAX_PRINT bytes of s or a little less: whole UTF-8 characters */
+static size_t print_len(const UA_String *s) {
+    size_t len = s->length;
+    if(len <= MAX_PRINT)
+        return len;
+    len = MAX_PRINT;
+    for(int i = 0; i < 3 && (s->data[len] & 0xc0) == 0x80; i++)
+        len--;
+    return len;
+}
+
 /* Values from the GDS or a device on one report line: at most MAX_URLS of
- * them and MAX_PRINT bytes of each, no control characters */
+ * them and MAX_PRINT bytes of each, "..." where something is left out */
 static void print_values(const UA_String *v, size_t n) {
     size_t shown = 0;
     for(size_t i = 0; i < n && shown < MAX_URLS; i++) {
         if(v[i].length == 0)
             continue;
         printf("%s", shown++ ? ", " : "");
-        for(size_t k = 0; k < v[i].length && k < MAX_PRINT; k++)
-            putchar(v[i].data[k] < 0x20 || v[i].data[k] == 0x7f ? '?' : v[i].data[k]);
+        size_t len = print_len(&v[i]);
+        gdsadm_put_text(stdout, v[i].data, len);
+        printf("%s", len < v[i].length ? "..." : "");
     }
     printf("%s%s", shown ? "" : "none", n > MAX_URLS ? ", ..." : "");
 }
@@ -1025,6 +1038,8 @@ static gds_status register_device(sign_ctx *sc, const UA_ApplicationRecordDataTy
     return GDS_OK;
 }
 
+/* GDS_ESTATE: the device has its record, but the GDS's trust list does not
+ * vouch for --cert (check_own_cert said so) */
 static gds_status enroll_via_gds(void *ctx, const UA_ApplicationDescription *ad,
                                  const char *url, const UA_ByteString *serverCert,
                                  UA_TrustListDataType *tl) {
@@ -1049,6 +1064,24 @@ static gds_status enroll_via_gds(void *ctx, const UA_ApplicationDescription *ad,
         return GDS_EREMOTE;
     }
     return check_own_cert(ec->f, tl) == 0 ? GDS_OK : GDS_ESTATE;
+}
+
+static void print_setup_failure(const push_setup_report *rep, gds_status s, const char *uri) {
+    if(rep->failedStep == PUSH_SETUP_STEP_PUSH)
+        print_report(&rep->push, uri);
+    if(rep->failedStep == PUSH_SETUP_STEP_ENROLL && s == GDS_ESTATE) { /* enroll_via_gds */
+        fprintf(stderr, "gdsadm: push setup stopped because of --cert; %s stays registered with "
+                        "the GDS, and the next push setup uses that record\n", uri);
+        return;
+    }
+    fprintf(stderr, "gdsadm: push setup failed at '%s': %s%s\n",
+            push_setup_step_name(rep->failedStep),
+            rep->failedCode != UA_STATUSCODE_GOOD ? UA_StatusCode_name(rep->failedCode)
+                                                  : gds_status_name(s),
+            rep->failedStep == PUSH_SETUP_STEP_STATE &&
+                    rep->failedCode == UA_STATUSCODE_BADINVALIDSTATE
+                ? " (the device is not in the application setup state; use push now)"
+                : "");
 }
 
 static int setup_usage(void) {
@@ -1105,16 +1138,7 @@ int gdsadm_push_setup(int argc, char **argv) {
     printf("before: State %s, InApplicationSetup %s\n", state_name(rep.before.state),
            in_setup_name(&rep.before));
     if(rep.failedStep != PUSH_SETUP_STEP_NONE || s != GDS_OK) {
-        if(rep.failedStep == PUSH_SETUP_STEP_PUSH)
-            print_report(&rep.push, a.serverUri);
-        fprintf(stderr, "gdsadm: push setup failed at '%s': %s%s\n",
-                push_setup_step_name(rep.failedStep),
-                rep.failedCode != UA_STATUSCODE_GOOD ? UA_StatusCode_name(rep.failedCode)
-                                                     : gds_status_name(s),
-                rep.failedStep == PUSH_SETUP_STEP_STATE &&
-                        rep.failedCode == UA_STATUSCODE_BADINVALIDSTATE
-                    ? " (the device is not in the application setup state; use push now)"
-                    : "");
+        print_setup_failure(&rep, s, a.serverUri);
         rc = 1;
     } else {
         print_report(&rep.push, a.serverUri);

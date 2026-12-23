@@ -7,7 +7,8 @@
 #      already and succeeds
 #   3. gdsadm push setup of a device that the GDS has another record of: the
 #      record is used, and each field that differs from what the device says
-#      about itself is printed (§6.4 Table 3)
+#      about itself is printed (§6.4 Table 3), long values cut and control
+#      characters escaped
 # gdsaudit starts the fake GDS and runs this script again as its trigger hook
 # (docs/auditor/client-profile.md), with --hook and the GDS in the environment.
 # Usage: run_push_vs_fake_gds.sh <build-dir> <work-dir>
@@ -94,8 +95,11 @@ until grep -q "listening at\|Creating listen socket" "$W/device.log" 2>/dev/null
 done
 DEV_CERT=$(ls "$W"/pki-dev/ApplCerts/own/certs/selfsigned*.der 2>/dev/null | head -1)
 [ -n "$DEV_CERT" ] || fail "device has no self-signed certificate"
+# With "clear the screen" in it (CSI is U+009B), and a two-byte character that
+# starts at the last of the 200 bytes gdsadm prints
+NAME=$(printf 'Pump 7 \302\2332J %0187d\303\266 and more' 0 | tr 0 x)
 # shellcheck disable=SC2086
-"$GDSADM" apps register --uri "$DEV_URI" --name "Pump 7" --type ClientAndServer \
+"$GDSADM" apps register --uri "$DEV_URI" --name "$NAME" --type ClientAndServer \
     --discovery-url opc.tcp://pump7.invalid:4840 $CONN > "$W/register2.txt" 2>&1 \
     || { cat "$W/register2.txt"; fail "apps register"; }
 # shellcheck disable=SC2086
@@ -106,7 +110,8 @@ cat "$W/setup.txt"
 expect "^$DEV_URI is registered already; using that record" "$W/setup.txt"
 D="^the GDS's record differs:"
 expect "$D ApplicationType ClientAndServer (device: Server)$" "$W/setup.txt"
-expect "$D ApplicationName Pump 7 (device: OpenGDS Push Test Server)$" "$W/setup.txt"
+expect "$D ApplicationName Pump 7 \\\\xc2\\\\x9b2J x\{187\}\.\.\. (device: OpenGDS Push Test Server)$" \
+    "$W/setup.txt"
 expect "$D ProductUri none (device: http.*)$" "$W/setup.txt"
 expect "$D DiscoveryUrls opc.tcp://pump7.invalid:4840 (device: opc.tcp://.*:$DEV_PORT.*)$" "$W/setup.txt"
 expect "after: State Running; the device left the application setup state" "$W/setup.txt"
