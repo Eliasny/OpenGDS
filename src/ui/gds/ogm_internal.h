@@ -14,7 +14,8 @@ typedef struct OgmPage OgmPage;
 /* One page: a tab's content with its tools, properties and search. */
 struct OgmPage {
     OgmManager *m;
-    const char *id;     /* the navigation item that opens it */
+    const char *id;     /* the navigation item that opens it; never changes, ogm_find_page */
+    const char *nav;    /* the item below id that filters it now ("apps.clients"), or NULL */
     const char *icon;
     char *title;
     GtkWidget *widget;  /* kept while the manager lives: a closed tab can come back */

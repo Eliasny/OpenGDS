@@ -3,8 +3,8 @@
 # opengdsd: a small plant is imported, four of its applications get
 # certificates, then the GDS restarts with approval = manual and two
 # requests wait (a first certificate and a renewal). The Manager signs in
-# and opens every page (--smoke); with a picture directory it also takes
-# a picture of each page (--screenshot).
+# and opens every item of the tree (--smoke); with a picture directory it
+# also takes a picture of each page (--screenshot).
 # Usage: run_manager.sh <build-dir> <work-dir> [picture-dir]
 # SPDX-License-Identifier: MPL-2.0
 set -u

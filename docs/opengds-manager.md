@@ -95,7 +95,7 @@ chain is intact (`gdsctl verify-audit` on the server's host).
 `integration_ui_manager` (`tests/ui/run_manager.sh`) runs a real
 `opengdsd`, imports a small plant, gives four applications certificates,
 restarts with `approval = manual` so that a first certificate and a
-renewal wait, and opens every page with `--smoke`. With a picture
-directory as third argument it also writes `applications.png`,
+renewal wait, and opens every item of the tree with `--smoke`. With a
+picture directory as third argument it also writes `applications.png`,
 `certificate-request.png`, `trust-list.png`, `users.png`, `roles.png` and
 `audit-log.png` with `--screenshot`.
