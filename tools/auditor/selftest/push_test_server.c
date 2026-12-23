@@ -26,12 +26,25 @@
  *       [--admin user:password]... [--user user:password]...
  *       [--admin-cert gds.der]... [--no-anonymous] [--accept-keys] [--setup]
  *       [--reverse-connect opc.tcp://host:port]...
+ *       [--lose-admin kill|hang|close] [--max-sessions N] [--slow-csr SECONDS]
+ *       [--stall SECONDS]
  *       [--break <mutant>] [--list-mutants]
  * --setup: start in the application setup state until the SecurityAdmin
  * Role has an identity (push_setup.h).
  * --reverse-connect: also open connections to a Client that listens for
  * Reverse Connect (OPC 10000-6 §7.1.3), as a device behind a firewall does;
  * retried every second while no connection is open.
+ * --lose-admin: once, after the first session without SecurityAdmin has
+ * closed, the open SecurityAdmin sessions get no more answers: the process
+ * is killed or stopped (a stopped one ends only with SIGKILL), or it closes
+ * them. No fault of the target: the Auditor must report Not tested
+ * (profile_server/run_own_connection.sh).
+ * --slow-csr: CreateSigningRequest answers only after SECONDS. The server has
+ * one thread, so it answers nothing else meanwhile.
+ * --stall: once, one second after a RemoveCertificate was put in use, the
+ * whole process sleeps SECONDS, as a busy device may.
+ * --max-sessions: refuse another Session with Bad_TooManySessions, as a
+ * small device does.
  */
 #include <open62541/plugin/accesscontrol_default.h>
 #include <open62541/plugin/create_certificate.h>
@@ -40,6 +53,7 @@
 #include <open62541/server_config_default.h>
 
 #include <dirent.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -230,6 +244,14 @@ static void closeSession(UA_Server *server, UA_AccessControl *ac, const UA_NodeI
 static UA_Server *theServer;
 #define MAX_CLOSE 32
 
+/* Close the sessions and clear the ids; closeSession unlinks their flags */
+static void closeSessions(UA_NodeId *ids, size_t n) {
+    for(size_t i = 0; i < n; i++) {
+        (void)UA_Server_closeSession(theServer, &ids[i]);
+        UA_NodeId_clear(&ids[i]);
+    }
+}
+
 static void reevaluateSessions(void) {
     UA_CertificateGroup *g = &UA_Server_getConfig(theServer)->secureChannelPKI;
     UA_NodeId doomed[MAX_CLOSE];
@@ -250,10 +272,60 @@ static void reevaluateSessions(void) {
         if(UA_NodeId_copy(&s->sessionId, &doomed[n]) == UA_STATUSCODE_GOOD)
             n++;
     }
-    for(size_t i = 0; i < n; i++) { /* closeSession unlinks the flag */
-        (void)UA_Server_closeSession(theServer, &doomed[i]);
-        UA_NodeId_clear(&doomed[i]);
+    closeSessions(doomed, n);
+}
+
+/* --lose-admin: the Auditor's admin session is lost in the middle of a run */
+static const char *loseAdmin = NULL; /* kill, hang or close */
+
+static void lose_due(UA_Server *server, void *data) {
+    (void)server, (void)data;
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "--lose-admin %s", loseAdmin);
+    if(strcmp(loseAdmin, "close") != 0) {
+        if(raise(!strcmp(loseAdmin, "kill") ? SIGKILL : SIGSTOP) != 0)
+            UA_LOG_ERROR(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "cannot stop the server");
+        return;
     }
+    UA_NodeId ids[MAX_CLOSE];
+    size_t n = 0;
+    for(SessionFlag *s = sessionFlags; s && n < MAX_CLOSE; s = s->next)
+        if(s->admin && UA_NodeId_copy(&s->sessionId, &ids[n]) == UA_STATUSCODE_GOOD)
+            n++;
+    closeSessions(ids, n);
+}
+
+/* --stall: once, one second after RemoveCertificate, nothing is answered for
+ * stallSec seconds */
+static long stallSec;
+
+static void stall_due(UA_Server *server, void *data) {
+    (void)server, (void)data;
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "--stall %ld s", stallSec);
+    (void)sleep((unsigned)stallSec);
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "--stall over");
+}
+
+static void stall_after_removal(void) {
+    static bool done;
+    UA_EventLoop *el = UA_Server_getConfig(theServer)->eventLoop;
+    if(!done)
+        done = UA_Server_addTimedCallback(theServer, stall_due, NULL,
+                                          el->dateTime_nowMonotonic(el) + UA_DATETIME_SEC,
+                                          NULL) == UA_STATUSCODE_GOOD;
+}
+
+/* closeSession with --lose-admin. The loss runs from the event loop, so the
+ * CloseSession response still goes out before it. */
+static void closeSessionAndLose(UA_Server *server, UA_AccessControl *ac,
+                                const UA_NodeId *sessionId, void *sessionContext) {
+    static bool done;
+    bool admin = isAdminSession(sessionId);
+    closeSession(server, ac, sessionId, sessionContext);
+    if(admin || done)
+        return;
+    UA_EventLoop *el = UA_Server_getConfig(server)->eventLoop;
+    done = UA_Server_addTimedCallback(server, lose_due, NULL, el->dateTime_nowMonotonic(el),
+                                      NULL) == UA_STATUSCODE_GOOD;
 }
 
 static UA_Boolean isProtectedObject(const UA_NodeId *objectId) {
@@ -451,7 +523,9 @@ static int usage(const char *argv0) {
             "usage: %s [--port N] [--pki DIR] [--trust cert.der]... [--crl x.crl]...\n"
             "          [--admin user:password]... [--user user:password]...\n"
             "          [--admin-cert gds.der]... [--no-anonymous] [--accept-keys] [--setup]\n"
-            "          [--reverse-connect URL]... [--break MUTANT] [--list-mutants]\n",
+            "          [--reverse-connect URL]... [--lose-admin kill|hang|close]\n"
+            "          [--max-sessions N] [--slow-csr S] [--stall S] [--break MUTANT]\n"
+            "          [--list-mutants]\n",
             argv0);
     return 2;
 }
@@ -460,6 +534,8 @@ static int usage(const char *argv0) {
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 int main(int argc, char **argv) {
     long port = 4841;
+    long maxSessions = 0; /* 0: the library's default */
+    long slowCsr = 0;
     const char *pki = "./pki-push";
     const char *trust[MAX_SEED], *crls[MAX_SEED], *reverse[MAX_SEED];
     size_t trustN = 0, crlN = 0, reverseN = 0;
@@ -490,6 +566,16 @@ int main(int argc, char **argv) {
         if(!strcmp(a, "--port")) {
             if(!gds_parse_long(v, 1, 65535, &port))
                 return usage(argv[0]);
+        } else if(!strcmp(a, "--max-sessions")) {
+            if(!gds_parse_long(v, 1, 1000, &maxSessions))
+                return usage(argv[0]);
+        } else if(!strcmp(a, "--slow-csr")) {
+            if(!gds_parse_long(v, 1, 600, &slowCsr))
+                return usage(argv[0]);
+            pm_slow_csr((unsigned)slowCsr);
+        } else if(!strcmp(a, "--stall")) {
+            if(!gds_parse_long(v, 1, 600, &stallSec))
+                return usage(argv[0]);
         } else if(!strcmp(a, "--break")) {
             if(!pm_mutant_known(v)) {
                 fprintf(stderr, "unknown mutant '%s' (see --list-mutants)\n", v);
@@ -505,6 +591,9 @@ int main(int argc, char **argv) {
         } else if(!strcmp(a, "--reverse-connect") && reverseN < MAX_SEED &&
                   !strncmp(v, "opc.tcp://", 10)) {
             reverse[reverseN++] = v;
+        } else if(!strcmp(a, "--lose-admin") &&
+                  (!strcmp(v, "kill") || !strcmp(v, "hang") || !strcmp(v, "close"))) {
+            loseAdmin = v;
         } else if((!strcmp(a, "--admin") || !strcmp(a, "--user")) && adminUsersSize < MAX_ADMINS) {
             const char *c = strchr(v, ':');
             AdminUser *u = &adminUsers[adminUsersSize];
@@ -584,6 +673,8 @@ int main(int argc, char **argv) {
      * mutant keeps one in push_mgmt.c) */
     theServer = server;
     pm_on_list_installed(reevaluateSessions);
+    if(stallSec)
+        pm_on_removed(stall_after_removal);
     pm_store(pki);
     res |= pm_install(server, mutant, &key, sessionMode);
     if(res == UA_STATUSCODE_GOOD && setupMode)
@@ -632,6 +723,9 @@ int main(int argc, char **argv) {
     config->applicationDescription.applicationName =
         UA_LOCALIZEDTEXT_ALLOC("en", "OpenGDS Push Test Server");
 
+    if(maxSessions)
+        config->maxSessions = (UA_UInt16)maxSessions;
+
     /* Policy None only for discovery (GetEndpoints), never for sessions */
     config->securityPolicyNoneDiscoveryOnly = !pm_breaking("allow-none");
     /* No deprecated SecurityPolicy (OPC 10000-7; SRV-SEC-08) */
@@ -657,7 +751,7 @@ int main(int argc, char **argv) {
     origActivate = config->accessControl.activateSession;
     origClose = config->accessControl.closeSession;
     config->accessControl.activateSession = activateSession;
-    config->accessControl.closeSession = closeSession;
+    config->accessControl.closeSession = loseAdmin ? closeSessionAndLose : closeSession;
     config->accessControl.getUserExecutableOnObject = getUserExecutableOnObject;
     origAccessLevel = config->accessControl.getUserAccessLevel;
     config->accessControl.getUserAccessLevel = getUserAccessLevel;

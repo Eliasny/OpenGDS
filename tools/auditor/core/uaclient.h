@@ -15,6 +15,10 @@
 
 #define POLICY_RSAPSS "http://opcfoundation.org/UA/SecurityPolicy#Aes256_Sha256_RsaPss"
 
+/* config.timeout of the clients made here: the limit of a connect, and of a
+ * request unless the caller raises it (open62541's own is 5 s) */
+#define UAC_CONNECT_TIMEOUT_MS 10000
+
 /* Client with SignAndEncrypt, own certificate and an explicit trust list
  * (certificates and CRLs, DER). Inputs are borrowed (copied by open62541).
  * Returns NULL on error. */
@@ -30,6 +34,10 @@ UA_Client *uac_new_secure_mode(const gds_buf *cert, const gds_buf *key,
                                const gds_buf *crls, size_t crlN,
                                const char *applicationUri, const char *policyUri,
                                UA_MessageSecurityMode mode);
+
+/* One GetEndpoints: does anything answer at url? Good and a Bad code the
+ * target sent are answers. *status is the call's result. */
+GDS_MUST_CHECK bool uac_answers(const char *url, UA_StatusCode *status);
 
 /* GetEndpoints over the discovery-only None channel and return the server
  * certificate of the first SignAndEncrypt endpoint (trust on first use in

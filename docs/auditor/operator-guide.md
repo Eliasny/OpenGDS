@@ -27,7 +27,7 @@ verdict:
 | Fail | Behaviour contradicts the cited clause; evidence is attached | Run Failed, exit 1 |
 | Warn | Allowed by the spec but risky or ambiguous | Never fails a run |
 | Not supported | An Optional feature the target does not advertise | |
-| Not tested | A needed step did not happen (no `--allow-changes`, no hook, no operator) | Run Incomplete, exit 3 |
+| Not tested | A needed step did not happen (no `--allow-changes`, no hook, no operator, no session with the target) | Run Incomplete, exit 3 |
 
 The test catalogues in [README.md](README.md), [server-profile.md](server-profile.md)
 and [client-profile.md](client-profile.md) give, for each test, the check,
@@ -142,6 +142,12 @@ otherwise), and `--slow` for tests that take more than a minute.
 `--settle-timeout S` (default 300) is how long the Auditor waits for the
 target to re-key channels and close sessions after a change; past 30 s it
 warns, past S it fails.
+`--request-timeout S` (default 30, 1 to 600) is how long the Auditor waits
+for the answer to one request. The target learns the limit: it is the
+request's timeoutHint (OPC 10000-4 v1.05.07 §7.32), and the target may cancel
+the operation after it. OPC 10000-12 sets no time limit for a Method. Raise
+the value for a device that needs longer, for example to make an RSA key pair
+for CreateSigningRequest, or for ApplyChanges with a shutdown notice.
 
 ## 5. Client profile
 
@@ -209,6 +215,11 @@ Exit codes: 0 all passed (Warns allowed), 1 at least one Fail (or a failed
 restore), 2 the run could not be done (bad options, target unreachable,
 unreadable plan, report not written), 3 no Fail but some Not tested.
 
+Before a run, `server` and `gds` ask the target for its endpoints once.
+Without an answer they print the address and the status and run no test.
+`server` leaves this out with `--setup-cmd`, because that command may be what
+starts the target.
+
 When a test fails, start from its row in the catalogue: the Check column
 says what the Auditor did, the evidence line gives the status code or
 thumbprint it saw. To repeat one test, use `--only SRV-TL-02` (a prefix
@@ -240,7 +251,9 @@ gives the same verdicts, with these differences:
 
 | Symptom | Likely cause and fix |
 | --- | --- |
-| Every test Not tested with `setup: admin session -> BadSecurityChecksFailed` | The target does not trust `<work>/admin/own/cert.der`, or does not map it to SecurityAdmin |
+| Most tests Not tested with `setup: admin session -> BadSecurityChecksFailed` | The target does not trust `<work>/admin/own/cert.der` |
+| Most tests Not tested with `setup: admin session -> BadUserAccessDenied` | The target trusts `<work>/admin/own/cert.der` but does not map it to SecurityAdmin |
+| Tests Not tested with `(no answer: the Auditor's own session was lost or the call timed out)` | The target closed the connection or the session, or did not answer in time. Look in its log for a crash or a restart, then repeat the run |
 | Every session fails with Bad_CertificateChainIncomplete | The target's certificate is CA-issued: add `--target-trust` and `--target-crl` |
 | `BadCertificateUntrusted` on the plain identity | Trust `<work>/own/cert.der` on the target |
 | Tests needing `user` are Not tested | Give `--user` and `--user-password-file` |

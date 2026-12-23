@@ -527,10 +527,17 @@ static UA_StatusCode push_apply(srv_target *t, const UA_TrustListDataType *l, ga
     return r == UA_STATUSCODE_BADNOTHINGTODO ? UA_STATUSCODE_GOOD : r;
 }
 
-/* Read ServerStatus/State on c until the Read fails: the session is gone.
- * Within 30 s passes, within the settle timeout warns, else fails. */
+/* The request limit while watching: short, so that one Read that gets no
+ * answer does not use up the settle timeout */
+#define WATCH_REQUEST_MS 5000
+
+/* Read ServerStatus/State on c until the target refuses the Read: the session
+ * is gone. Within 30 s passes, within the settle timeout warns, else fails.
+ * A Read without an answer proves nothing either way: read again, and if it
+ * stays like that the test is Not tested. */
 static void watch_closed(ga_ctx *ctx, const srv_target *t, UA_Client *c, const char *what) {
-    time_t start = time(NULL);
+    UA_Client_getConfig(c)->timeout = WATCH_REQUEST_MS;
+    time_t start = time(NULL), answered = start;
     long waited = 0;
     UA_StatusCode r = UA_STATUSCODE_GOOD;
     while(waited <= t->settleSec) {
@@ -539,12 +546,20 @@ static void watch_closed(ga_ctx *ctx, const srv_target *t, UA_Client *c, const c
         r = UA_Client_readValueAttribute(c, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_STATE),
                                          &v);
         UA_Variant_clear(&v);
-        if(r != UA_STATUSCODE_GOOD)
+        if(r == UA_STATUSCODE_GOOD) {
+            answered = time(NULL);
+            nap_ms(500);
+        } else if(r != UA_STATUSCODE_BADTIMEOUT) {
+            waited = (long)(time(NULL) - start);
             break;
-        nap_ms(500);
+        }
         waited = (long)(time(NULL) - start);
     }
-    if(r == UA_STATUSCODE_GOOD)
+    if(r == UA_STATUSCODE_BADTIMEOUT)
+        ga_not_tested(ctx, "the session of %s: no answer to a Read for %ld s, past the settle "
+                           "timeout (%ld s): the session may be open or closed",
+                      what, (long)(time(NULL) - answered), t->settleSec);
+    else if(r == UA_STATUSCODE_GOOD)
         ga_fail(ctx, "the session of %s is still open after the settle timeout (%ld s)", what,
                 t->settleSec);
     else if(waited > WATCH_WARN_SEC)

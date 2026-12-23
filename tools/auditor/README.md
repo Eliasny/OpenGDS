@@ -7,8 +7,8 @@ brought under the rules in `docs/architecture.md`.
 | Path | Contents |
 | --- | --- |
 | `core/` | X.509 helpers, test CA (`TEST` subjects, 30-day validity), OPC UA client helpers with checked results; `plan.c`: plan files (libc only, CTests `auditor_plan_files` and `auditor_run_plan`) |
-| `selftest/` | Known-good targets: `push_test_server` (its PushManagement methods and `--break` mutants in `push_mgmt.c`), `pull_test_client`, and `run_demo.sh` (CTest `selftest_demo_flow`) |
-| `profile_server/` | `gdsaudit server`: the server profile of [docs/auditor/server-profile.md](../../docs/auditor/server-profile.md), with `run_vs_push.sh` (CTest `srv_profile_vs_push_test_server`: pinned verdicts against the good target, every mutant caught). `push_driver`: the demo's CertificateManager script |
+| `selftest/` | Known-good targets: `push_test_server` (its PushManagement methods and `--break` mutants in `push_mgmt.c`; `--lose-admin` ends the Auditor's admin session during a run, `--max-sessions` limits the Sessions), `pull_test_client`, and `run_demo.sh` (CTest `selftest_demo_flow`) |
+| `profile_server/` | `gdsaudit server`: the server profile of [docs/auditor/server-profile.md](../../docs/auditor/server-profile.md), with `run_vs_push.sh` (CTest `srv_profile_vs_push_test_server`: pinned verdicts against the good target, every mutant caught) and `run_own_connection.sh` (CTest `srv_profile_own_connection`: trouble with the Auditor's own connection, such as an admin session that is refused, lost or without SecurityAdmin, is Not tested, never a verdict about the target). `push_driver`: the demo's CertificateManager script |
 | `profile_client/` | `mock_gds`: plays a minimal GDS for pull clients, loopback only by default (seed of the client profile) |
 | `profile_gds/` | OpenGDS T0 spec test programs (week 1) |
 | `include/gdsaudit/plan.h` | Plan files: load, save, edit by `table.key`, and the command line a plan stands for ([docs/auditor/plan-files.md](../../docs/auditor/plan-files.md)) |

@@ -55,6 +55,9 @@ typedef struct {
     bool keyReplaced;          /* SRV-UPD-09 put a key of the Auditor's in use */
     bool slow;                 /* --slow: run the tests flagged slow */
     long settleSec;            /* --settle-timeout (catalogue Fixtures), default 300 */
+    long requestSec;           /* --request-timeout, default 30 */
+    bool roleKnown;            /* asked whether the admin identity has SecurityAdmin */
+    bool noRole;               /* it has not: st_admin fails */
     const char *restartCmd;    /* --restart-cmd: restarts the target (SRV-PER-*) */
     bool restarted;            /* SRV-PER-01 restarted the target */
     bool lutKnown;             /* lutBefore/lutAfter read around that restart */
@@ -95,14 +98,31 @@ GDS_MUST_CHECK UA_StatusCode st_connect(const srv_target *t, st_role role, UA_Cl
 /* st_new_client + st_connect; *out is NULL on error. */
 GDS_MUST_CHECK UA_StatusCode st_open(const srv_target *t, st_role role, const char *policyUri,
                                      UA_MessageSecurityMode mode, UA_Client **out);
-/* Connect as SecurityAdmin over SignAndEncrypt, or reuse the open session. */
+/* Connect as SecurityAdmin over SignAndEncrypt, or reuse the open session.
+ * Bad_UserAccessDenied for an identity found to lack the Role. */
 GDS_MUST_CHECK UA_StatusCode st_admin(srv_target *t);
+/* st_admin as the first step of a test. When the session does not open, the
+ * test is decided Not tested ("setup: admin session -> <status>") and false
+ * is returned: a session the Auditor could not open says nothing about the
+ * target. */
+GDS_MUST_CHECK bool st_admin_or_not_tested(ga_ctx *ctx, srv_target *t);
+/* After that gate: is r, the status of the last call on c, the target's
+ * answer, or did the Auditor get none because its connection or session is
+ * gone or no response came in time? A Bad code the target sent and a response
+ * the client cannot decode are answers. */
+GDS_MUST_CHECK bool st_no_answer(UA_Client *c, UA_StatusCode r);
+/* The same as a second gate, after the call `what` that gave r: without an
+ * answer the test is decided Not tested ("<what> -> <status> (no answer:
+ * ...)") and false is returned. */
+GDS_MUST_CHECK bool st_answered_or_not_tested(ga_ctx *ctx, UA_Client *c, UA_StatusCode r,
+                                              const char *what);
 /* A second admin session on its own connection (fresh read-back). */
 GDS_MUST_CHECK UA_StatusCode st_admin_fresh(const srv_target *t, bool withPinned, UA_Client **out);
 void st_close(srv_target *t);
 /* Undo what a probing session got accepted by mistake (CancelChanges, if the
  * target has it), then close the session, which discards its transaction
- * (12 §7.10.2), and free the client. */
+ * (12 §7.10.2), and free the client. NULL (the session did not open) is
+ * allowed, as for st_client_free. */
 void st_discard(UA_Client *c);
 void st_client_free(UA_Client *c);
 void st_clear(srv_target *t);

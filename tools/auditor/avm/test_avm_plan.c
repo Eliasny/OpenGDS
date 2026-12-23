@@ -274,7 +274,7 @@ static void test_plan_files(void) {
                        "preset = \"full\"\n[target]\nurl = \"opc.tcp://plc:4840\"\n"
                        "server_cert = \"certs/plc.der\"\ntrust = [\"certs/ca.der\"]\n"
                        "[identity]\nwork = \"work\"\n[tests]\nallow_changes = true\nslow = true\n"
-                       "only = \"SRV-TL\"\nsettle_timeout = 30\n"
+                       "only = \"SRV-TL\"\nsettle_timeout = 30\nrequest_timeout = 45\n"
                        "[hooks]\nrestart_cmd = \"sh restart.sh\"\nprompts = \"answers.txt\"\n"
                        "[report]\ndir = \"out\"\n";
     g_assert_true(g_file_set_contents(path, text, -1, NULL));
@@ -290,7 +290,8 @@ static void test_plan_files(void) {
     char *work = g_build_filename(sub, "work", NULL);
     char *want = g_strdup_printf("server --url opc.tcp://plc:4840 --server-cert %s "
                                  "--target-trust %s --work %s --allow-changes --only SRV-TL "
-                                 "--slow --settle-timeout 30 --restart-cmd sh restart.sh",
+                                 "--slow --settle-timeout 30 --request-timeout 45 "
+                                 "--restart-cmd sh restart.sh",
                                  cert, ca, work);
     eq_str(s, want);
     g_assert_null(strstr(s, "--prompts"));

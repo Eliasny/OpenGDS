@@ -36,7 +36,7 @@ The ConformanceUnit of each test, its flags and its verification state are also 
 | Fail | The target did what the clause forbids, or failed to do what it requires with "shall". Evidence (status codes, thumbprints, timestamps, the exchanges) is attached |
 | Warn | The clause allows the behaviour but it is risky, the clause says only "should" or "recommended", the spec text is ambiguous, or the check depends on timing a bench cannot control. A Warn never fails a run (exit code 0) |
 | Not supported | The target does not have an Optional feature the test needs (for example no CancelChanges, no TransactionDiagnostics, no KeyCredentialConfiguration) |
-| Not tested | A step did not happen: no `--allow-changes` for a `W` test, no hook or operator for an `O` test, no `user` identity, or an earlier test in the same group that this one builds on did not Pass |
+| Not tested | A step did not happen: no `--allow-changes` for a `W` test, no hook or operator for an `O` test, no `user` identity, the Auditor's own session with the target did not open or was lost, or an earlier test in the same group that this one builds on did not Pass |
 
 Two rules apply to every row:
 

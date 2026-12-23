@@ -47,13 +47,6 @@ static void list_add(char *list, size_t len, const char *item, size_t itemLen, b
                        (int)(itemLen < 64 ? itemLen : 64), item);
 }
 
-static bool admin_or_not_tested(ga_ctx *ctx, srv_target *t) {
-    UA_StatusCode r = st_admin(t);
-    if(r != UA_STATUSCODE_GOOD)
-        ga_not_tested(ctx, "setup: admin session -> %s", UA_StatusCode_name(r));
-    return r == UA_STATUSCODE_GOOD;
-}
-
 /* ---------------- SRV-CAP-01 ---------------- */
 
 static const char *const mandatoryMembers[] = {
@@ -63,7 +56,7 @@ static const char *const mandatoryMembers[] = {
 
 static void t_cap_members(ga_ctx *ctx, void *p) {
     srv_target *t = p;
-    if(!admin_or_not_tested(ctx, t))
+    if(!st_admin_or_not_tested(ctx, t))
         return;
     char missing[LIST_LEN] = "";
     size_t n = 0;
@@ -72,6 +65,8 @@ static void t_cap_members(ga_ctx *ctx, void *p) {
         UA_StatusCode r =
             uac_find_child(t->client, ns0(UA_NS0ID_SERVERCONFIGURATION), mandatoryMembers[i], &m);
         UA_NodeId_clear(&m);
+        if(!st_answered_or_not_tested(ctx, t->client, r, mandatoryMembers[i]))
+            return;
         if(r != UA_STATUSCODE_GOOD) {
             list_add(missing, sizeof(missing), mandatoryMembers[i], strlen(mandatoryMembers[i]),
                      false);
@@ -145,8 +140,11 @@ static UA_StatusCode find_groups(UA_Client *c, groups *g) {
         bool isGroup = UA_NodeId_equal(&rd->typeDefinition.nodeId, &groupType);
         if(!isGroup) {
             UA_NodeId tl;
-            isGroup = uac_find_child(c, rd->nodeId.nodeId, "TrustList", &tl) == UA_STATUSCODE_GOOD;
+            UA_StatusCode b = uac_find_child(c, rd->nodeId.nodeId, "TrustList", &tl);
             UA_NodeId_clear(&tl);
+            isGroup = b == UA_STATUSCODE_GOOD;
+            if(st_no_answer(c, b))
+                r = b; /* ends the loop */
         }
         if(!isGroup || UA_NodeId_copy(&rd->nodeId.nodeId, &g->id[g->n]) != UA_STATUSCODE_GOOD)
             continue;
@@ -164,7 +162,7 @@ static UA_StatusCode find_groups(UA_Client *c, groups *g) {
 
 static void t_cap_default_group(ga_ctx *ctx, void *p) {
     srv_target *t = p;
-    if(!admin_or_not_tested(ctx, t))
+    if(!st_admin_or_not_tested(ctx, t))
         return;
     UA_NodeId folder, dag;
     UA_NodeId_init(&dag);
@@ -174,6 +172,8 @@ static void t_cap_default_group(ga_ctx *ctx, void *p) {
         r = uac_find_child(t->client, folder, "DefaultApplicationGroup", &dag);
     UA_NodeId_clear(&folder);
     UA_NodeId_clear(&dag);
+    if(!st_answered_or_not_tested(ctx, t->client, r, "CertificateGroups/DefaultApplicationGroup"))
+        return;
     if(r == UA_STATUSCODE_GOOD)
         ga_pass(ctx, "CertificateGroups/DefaultApplicationGroup exists");
     else
@@ -263,18 +263,24 @@ static void id_text(const UA_NodeId *id, char *out, size_t len) {
     UA_String_clear(&s);
 }
 
-/* One group: problems are noted; the count is returned. */
+/* One group: problems are noted; the count is returned. A call without an
+ * answer ends the check and decides the test (Not tested). */
 static size_t check_group(ga_ctx *ctx, UA_Client *c, const UA_NodeId *g, const char *name) {
     size_t bad = 0;
     UA_NodeId x;
-    if(uac_find_child(c, *g, "TrustList", &x) != UA_STATUSCODE_GOOD) {
+    UA_StatusCode r = uac_find_child(c, *g, "TrustList", &x);
+    UA_NodeId_clear(&x);
+    if(!st_answered_or_not_tested(ctx, c, r, "TrustList"))
+        return 0;
+    if(r != UA_STATUSCODE_GOOD) {
         ga_note(ctx, "%s: no TrustList", name);
         bad++;
     }
-    UA_NodeId_clear(&x);
     UA_NodeId types[MAX_TYPES];
     size_t n = 0;
-    UA_StatusCode r = read_types(c, g, types, &n);
+    r = read_types(c, g, types, &n);
+    if(!st_answered_or_not_tested(ctx, c, r, "CertificateTypes"))
+        return 0;
     if(r != UA_STATUSCODE_GOOD) {
         ga_note(ctx, "%s: CertificateTypes -> %s", name, UA_StatusCode_name(r));
         bad++;
@@ -285,7 +291,10 @@ static size_t check_group(ga_ctx *ctx, UA_Client *c, const UA_NodeId *g, const c
         char tx[224];
         id_text(&types[i], tx, sizeof(tx));
         UA_NodeId fam;
-        if(family(c, &types[i], &fam) != UA_STATUSCODE_GOOD) {
+        r = family(c, &types[i], &fam);
+        if(!st_answered_or_not_tested(ctx, c, r, "CertificateType"))
+            break;
+        if(r != UA_STATUSCODE_GOOD) {
             ga_note(ctx, "%s: CertificateType %s is not a subtype of CertificateType", name, tx);
             bad++;
             continue;
@@ -306,18 +315,24 @@ static size_t check_group(ga_ctx *ctx, UA_Client *c, const UA_NodeId *g, const c
     }
     UA_NodeId_clear(&first);
     types_clear(types, n);
+    if(ga_decided(ctx))
+        return 0;
     /* Purpose (Optional): a direct subtype of CertificateType */
-    if(uac_find_child(c, *g, "Purpose", &x) == UA_STATUSCODE_GOOD) {
+    r = uac_find_child(c, *g, "Purpose", &x);
+    if(!st_answered_or_not_tested(ctx, c, r, "Purpose"))
+        return 0;
+    if(r == UA_STATUSCODE_GOOD) {
         UA_Variant v;
         UA_Variant_init(&v);
         UA_NodeId par;
         UA_NodeId_init(&par);
         const UA_NodeId root = ns0(UA_NS0ID_CERTIFICATETYPE);
-        bool ok = UA_Client_readValueAttribute(c, x, &v) == UA_STATUSCODE_GOOD &&
+        r = UA_Client_readValueAttribute(c, x, &v);
+        bool ok = r == UA_STATUSCODE_GOOD &&
                   UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_NODEID]) &&
-                  supertype(c, v.data, &par) == UA_STATUSCODE_GOOD &&
+                  (r = supertype(c, v.data, &par)) == UA_STATUSCODE_GOOD &&
                   UA_NodeId_equal(&par, &root);
-        if(!ok) {
+        if(!ok && st_answered_or_not_tested(ctx, c, r, "Purpose")) {
             ga_note(ctx, "%s: Purpose is not a direct subtype of CertificateType", name);
             bad++;
         }
@@ -330,17 +345,18 @@ static size_t check_group(ga_ctx *ctx, UA_Client *c, const UA_NodeId *g, const c
 
 static void t_cap_groups(ga_ctx *ctx, void *p) {
     srv_target *t = p;
-    if(!admin_or_not_tested(ctx, t))
+    if(!st_admin_or_not_tested(ctx, t))
         return;
     groups g;
     UA_StatusCode r = find_groups(t->client, &g);
     if(r != UA_STATUSCODE_GOOD || g.n == 0) {
         groups_clear(&g);
-        ga_fail(ctx, "no CertificateGroup found: %s", UA_StatusCode_name(r));
+        if(st_answered_or_not_tested(ctx, t->client, r, "CertificateGroups"))
+            ga_fail(ctx, "no CertificateGroup found: %s", UA_StatusCode_name(r));
         return;
     }
     size_t bad = 0;
-    for(size_t i = 0; i < g.n; i++)
+    for(size_t i = 0; i < g.n && !ga_decided(ctx); i++)
         bad += check_group(ctx, t->client, &g.id[i], g.name[i]);
     size_t n = g.n;
     groups_clear(&g);
@@ -369,7 +385,8 @@ static bool in_set(const UA_String *s, const char *const *set, size_t n) {
 }
 
 /* Read a String[] property of ServerConfiguration and list the entries not
- * in `set`. Returns the number of such entries, or -1 if it cannot be read. */
+ * in `set`. Returns the number of such entries, or -1 if it cannot be read
+ * (a Read without an answer has then decided the test: Not tested). */
 static long unknown_strings(ga_ctx *ctx, UA_Client *c, UA_UInt32 id, const char *const *set,
                             size_t setN, char *list, size_t listLen, size_t *total) {
     *total = 0;
@@ -377,6 +394,8 @@ static long unknown_strings(ga_ctx *ctx, UA_Client *c, UA_UInt32 id, const char 
     UA_Variant_init(&v);
     UA_StatusCode r = UA_Client_readValueAttribute(c, ns0(id), &v);
     long bad = -1;
+    if(!st_answered_or_not_tested(ctx, c, r, "Read"))
+        return bad;
     if(r != UA_STATUSCODE_GOOD)
         ga_note(ctx, "Read -> %s", UA_StatusCode_name(r));
     else if(!UA_Variant_isEmpty(&v) && !UA_Variant_hasArrayType(&v, &UA_TYPES[UA_TYPES_STRING]))
@@ -399,7 +418,7 @@ static long unknown_strings(ga_ctx *ctx, UA_Client *c, UA_UInt32 id, const char 
 
 static void t_cap_capabilities(ga_ctx *ctx, void *p) {
     srv_target *t = p;
-    if(!admin_or_not_tested(ctx, t))
+    if(!st_admin_or_not_tested(ctx, t))
         return;
     char list[LIST_LEN] = "";
     size_t n = 0;
@@ -416,7 +435,7 @@ static void t_cap_capabilities(ga_ctx *ctx, void *p) {
 
 static void t_cap_key_formats(ga_ctx *ctx, void *p) {
     srv_target *t = p;
-    if(!admin_or_not_tested(ctx, t))
+    if(!st_admin_or_not_tested(ctx, t))
         return;
     char list[LIST_LEN] = "";
     size_t n = 0;
@@ -436,7 +455,7 @@ static void t_cap_key_formats(ga_ctx *ctx, void *p) {
 
 static void t_cap_key_unadvertised(ga_ctx *ctx, void *p) {
     srv_target *t = p;
-    if(!admin_or_not_tested(ctx, t))
+    if(!st_admin_or_not_tested(ctx, t))
         return;
     char list[LIST_LEN] = "";
     size_t n = 0;
@@ -554,7 +573,7 @@ static gds_status big_list(const srv_target *t, size_t max, UA_TrustListDataType
 
 static void t_cap_max_size(ga_ctx *ctx, void *p) {
     srv_target *t = p;
-    if(!admin_or_not_tested(ctx, t))
+    if(!st_admin_or_not_tested(ctx, t))
         return;
     UA_Variant v;
     UA_Variant_init(&v);
@@ -633,19 +652,19 @@ static void t_cap_max_size(ga_ctx *ctx, void *p) {
 
 static void t_cap_cancel(ga_ctx *ctx, void *p) {
     srv_target *t = p;
-    if(!admin_or_not_tested(ctx, t))
+    if(!st_admin_or_not_tested(ctx, t))
         return;
-    bool present = false, txn = false;
-    st_supports_transactions(t->client, &present, &txn);
-    if(!present || !txn) {
-        ga_not_supported(ctx, "SupportsTransactions is %s", present ? "FALSE" : "absent");
-        return;
-    }
     UA_NodeId m;
     UA_StatusCode r =
         uac_find_child(t->client, ns0(UA_NS0ID_SERVERCONFIGURATION), "CancelChanges", &m);
     UA_NodeId_clear(&m);
-    if(r == UA_STATUSCODE_GOOD)
+    if(!st_answered_or_not_tested(ctx, t->client, r, "CancelChanges"))
+        return;
+    bool present = false, txn = false;
+    st_supports_transactions(t->client, &present, &txn);
+    if(!present || !txn)
+        ga_not_supported(ctx, "SupportsTransactions is %s", present ? "FALSE" : "absent");
+    else if(r == UA_STATUSCODE_GOOD)
         ga_pass(ctx, "SupportsTransactions TRUE and CancelChanges exists");
     else
         ga_fail(ctx, "SupportsTransactions is TRUE but CancelChanges is missing: %s",
@@ -656,7 +675,7 @@ static void t_cap_cancel(ga_ctx *ctx, void *p) {
 
 static void t_cap_csr_types(ga_ctx *ctx, void *p) {
     srv_target *t = p;
-    if(!admin_or_not_tested(ctx, t))
+    if(!st_admin_or_not_tested(ctx, t))
         return;
     groups g;
     UA_StatusCode r = find_groups(t->client, &g);

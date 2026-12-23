@@ -20,6 +20,13 @@ Spec: OPC 10000-12 v1.05.07 (2026-04-15) unless the clause names another Part. H
 | Peer certificates | `peer-good` (client certificate from `ca`), `peer-revoked` (from `ca`, listed in `ca`'s CRL), `peer-unknown` (self-signed, never trusted), `peer-int` (from `ca-int`), `peer-badsig` (self-signed, signature broken: a server can see the error without trusting any CA, so SRV-REJ-02 also works in a read-only run) |
 | Big list | A TrustListDataType one byte larger than MaxTrustListSize: the snapshot plus filler certificates from `ca` in TrustedCertificates (distinct, valid, sized with an nsComment padding so the encoding hits the size exactly). Built only for MaxTrustListSize below 4 MiB (`GDS_MAX_TRUSTLIST_SIZE`); above that SRV-CAP-07 is Not tested |
 | Settle timeout | `--settle-timeout`, default 300 s: how long the Auditor waits for asynchronous effects (channels re-keyed, sessions closed) before a Fail |
+| Request timeout | `--request-timeout`, default 30 s: how long the Auditor waits for the answer to one request of a connected client. It is sent as the request's timeoutHint (OPC 10000-4 v1.05.07 §7.32). Connecting and GetEndpoints have 10 s |
+
+## The Auditor's own connection
+
+A session the Auditor cannot open, a connection it loses during the run or a call that gets no answer within the request timeout says nothing about the target. Tests without the `W` flag are then Not tested, even where the row does not list it. The evidence names the step and the status: `setup: admin session -> BadSecurityChecksFailed`, or `GetRejectedList -> BadTimeout (no answer: ...)`. A Bad code that the target returns for a call is an answer, and the row judges it. SRV-SEC-06 and SRV-SEC-07 judge the identities that could connect. SRV-WIRE-06, SRV-REJ-01 and SRV-REJ-02 also connect with an identity the target must refuse; there the refusal is what the test looks for.
+
+After the first admin session of a run the Auditor makes two calls that change nothing and need the SecurityAdmin Role: GetRejectedList on ServerConfiguration (12 §7.10.12) and OpenWithMasks on the TrustList of the DefaultApplicationGroup (12 §7.8.2.3). If both return Bad_UserAccessDenied, the admin identity does not have the Role: tests that need the admin session are Not tested with `setup: admin session -> BadUserAccessDenied`. A target that refuses only one of them is tested as usual.
 
 ## Security (`srv_security.c`)
 
@@ -36,7 +43,7 @@ These tests call every method on ServerConfiguration and on each CertificateGrou
 | SRV-SEC-05 | 12 §7.4, §7.10.9, §7.10.12, §7.8.2.3 | W | As `admin` over `ch-sign`, call ApplyChanges, GetRejectedList and OpenWithMasks, which require only an authenticated channel | Refused, or no Sign endpoint is offered or allows a session | Warn: accepted (Good, or Bad_NothingToDo from ApplyChanges, which passed the channel check). The method clauses allow Sign; §7.4 says push management needs an encrypted channel | `sign-for-apply` |
 | SRV-SEC-06 | 12 §7.10.3 | — | As `user` and `anon`, browse and read TransactionDiagnostics | Not browsable, or every Read returns Bad_UserAccessDenied or Bad_NotReadable | Fail: a Read returns a value or another status (such as Bad_OutOfService before any transaction, which the access check let through). Not supported: TransactionDiagnostics absent | `diag-public` |
 | SRV-SEC-07 | 12 §7.8.2.1, §7.8.2.3 | — | As `user` and `anon`, OpenWithMasks(All) on each TrustList | Bad_UserAccessDenied | Fail: a file handle is returned | `trustlist-read-any` |
-| SRV-SEC-08 | OPC 10000-7 (security policy facets) | — | List the endpoints and their SecurityPolicyUris | No deprecated policy (Basic128Rsa15, Basic256) is offered | Warn: a deprecated policy is offered. Fail: SignAndEncrypt is only possible with a deprecated policy | `deprecated-policy` |
+| SRV-SEC-08 | OPC 10000-7 (security policy facets) | — | List the endpoints and their SecurityPolicyUris | No deprecated policy (Basic128Rsa15, Basic256) is offered | Warn: a deprecated policy is offered. Fail: SignAndEncrypt is only possible with a deprecated policy. Not tested: GetEndpoints fails | `deprecated-policy` |
 | SRV-SEC-09 | OPC 10000-6 v1.05.07 (SecureChannel enhancements) | — | Check whether the target negotiates the 1.05.07 SecureChannel enhancements | Enhancements in use | Warn: not in use (see architecture finding F4) | `no-sce` |
 
 ## Capabilities (`srv_capabilities.c`)
@@ -115,7 +122,7 @@ Before these tests the Auditor pushes a trust list that contains `ca`, so that `
 | SRV-UPD-08 | 12 §7.10.5; 4 §6.1.3 | W | UpdateCertificate with `t-expired` | Refused | Warn: accepted; Validity is suppressible in Part 4 and §7.10.5 says suppressible errors are ignored ([decision D2](README.md#decisions)) | `update-accept-expired` |
 | SRV-UPD-09 | 12 §7.10.5 | W | If SupportedPrivateKeyFormats is not empty, UpdateCertificate with `t-withkey` in the first advertised format; apply; connect. The target's own key cannot be restored afterwards, so the test runs only when selected by name (`--only SRV-UPD-09`) and the restore leaves `t-withkey` in place | Good; the endpoint presents `t-withkey` and the handshake proves the matching key | Fail: refused, or the endpoint does not use it. Not supported: no formats advertised | `update-ignore-key` |
 | SRV-UPD-10 | 12 §7.10.5 | W | As SRV-UPD-09 with a private key that does not match the certificate | Bad_NotSupported | Fail: Good. Warn: another Bad code. Not supported: no formats advertised | `update-accept-bad-key` |
-| SRV-UPD-11 | 12 §7.10.8 | — | GetCertificates(DefaultApplicationGroup) | CertificateTypeIds and Certificates have equal length and include the certificate the endpoint presents | Fail: lengths differ or the endpoint certificate is missing. Not supported: method absent | `getcerts-mismatched` |
+| SRV-UPD-11 | 12 §7.10.8 | — | GetCertificates(DefaultApplicationGroup) | CertificateTypeIds and Certificates have equal length and include the certificate the endpoint presents | Fail: Bad code, lengths differ or the endpoint certificate is missing. Not supported: method absent. Not tested: the endpoint certificate cannot be read | `getcerts-mismatched` |
 | SRV-UPD-12 | 12 §7.10.6 | W | CreateSelfSignedCertificate on the occupied DefaultApplicationGroup slot | Bad_InvalidState | Fail: Good. Warn: another Bad code. Not supported: method absent | `selfsigned-overwrite` |
 | SRV-UPD-13 | 12 §7.10.7 | W | DeleteCertificate on the slot whose certificate an endpoint uses | Refused (Bad_InvalidState expected) | Fail: Good. Warn: another Bad code. Not supported: method absent | `delete-in-use` |
 
@@ -151,8 +158,8 @@ ConformanceUnit: Push Model for Global Certificate and TrustList Management.
 | SRV-WIRE-04 | 12 §7.10.9; 4 §6.1.3 | W | With `ca` in the applied trust list, connect as `peer-good` | Session created | Fail: refused | `wire-trustlist-not-loaded` |
 | SRV-WIRE-05 | 12 §7.10.9; 4 §6.1.3 | W | With `ca`'s CRL in the applied trust list, connect as `peer-revoked` | Refused (Bad_CertificateRevoked, or Bad_SecurityChecksFailed which hides the reason) | Fail: session created | `wire-ignore-crl` |
 | SRV-WIRE-06 | 4 §6.1.3 | — | Connect as `peer-unknown` | Refused (Bad_CertificateUntrusted or Bad_SecurityChecksFailed) | Fail: session created | `wire-trust-all` |
-| SRV-WIRE-07 | 12 §7.8.2.5 | W | Open a session as `peer-good`; RemoveCertificate(`peer-good`); apply | The `peer-good` session is closed: a Read on it fails | Warn: still open after 30 s. Fail: still open after the settle timeout | `wire-keep-removed-sessions` |
-| SRV-WIRE-08 | 12 §7.8.2.5; 4 §6.1.3 | W | Open a session as `peer-good`; push a new CRL from `ca` that lists it; apply | The session is closed: a Read on it fails | Warn: still open after 30 s. Fail: still open after the settle timeout | `wire-crl-no-reeval` |
+| SRV-WIRE-07 | 12 §7.8.2.5 | W | Open a session as `peer-good`; RemoveCertificate(`peer-good`); apply | The `peer-good` session is closed: a Read on it fails, because the connection is closed or the target answers with a Bad code | Warn: still open after 30 s. Fail: still open after the settle timeout. Not tested: a Read gets no answer and the settle timeout is over, so the session may be open or closed | `wire-keep-removed-sessions` |
+| SRV-WIRE-08 | 12 §7.8.2.5; 4 §6.1.3 | W | Open a session as `peer-good`; push a new CRL from `ca` that lists it; apply | The session is closed: a Read on it fails, because the connection is closed or the target answers with a Bad code | Warn: still open after 30 s. Fail: still open after the settle timeout. Not tested: a Read gets no answer and the settle timeout is over, so the session may be open or closed | `wire-crl-no-reeval` |
 
 ## Restore (`srv_restore.c`)
 
@@ -183,7 +190,7 @@ ConformanceUnit: Push Model for Global Certificate and TrustList Management.
 | --- | --- | --- | --- | --- | --- | --- |
 | SRV-REJ-01 | 12 §7.10.12 | — | Connect as a fresh self-signed `peer-unknown` (refused, as in SRV-WIRE-06), then GetRejectedList as `admin` | `peer-unknown` is in the list | Warn: missing. Adding rejected certificates is only recommended | `rejected-not-recorded` |
 | SRV-REJ-02 | 12 §7.8.3.2, §7.10.12 | — | Connect with `peer-badsig`, a self-signed client certificate with one signature bit flipped (an unsuppressible error, 4 §6.1.3), then GetRejectedList | It is not in the list (only valid but untrusted certificates are added) | Fail: it is in the list | `rejected-records-invalid` |
-| SRV-REJ-03 | 12 §7.10.12 | — | Decode every entry GetRejectedList returns | Every entry is a DER certificate | Fail: an entry does not decode | `rejected-garbage` |
+| SRV-REJ-03 | 12 §7.10.12 | — | Decode every entry GetRejectedList returns | Every entry is a DER certificate | Fail: Bad code or an entry that does not decode. Not supported: method absent | `rejected-garbage` |
 | SRV-REJ-04 | 12 §7.8.3.1, §7.8.3.2 | — | If a CertificateGroup has its own GetRejectedList, call it as `admin` | Good, and every entry decodes | Fail: Bad code or an entry that does not decode. Not supported: no group-level method | `group-rejected-broken` |
 
 ## Push setup (`srv_setup.c`)

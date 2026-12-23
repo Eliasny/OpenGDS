@@ -89,6 +89,7 @@ UA_Client *uac_new_secure_mode(const gds_buf *cert, const gds_buf *key, const gd
     free(tl);
     free(rl);
     if(r == UA_STATUSCODE_GOOD) {
+        cfg.timeout = UAC_CONNECT_TIMEOUT_MS;
         cfg.securityMode = mode;
         UA_String_clear(&cfg.securityPolicyUri);
         cfg.securityPolicyUri = UA_STRING_ALLOC(policyUri);
@@ -108,8 +109,10 @@ UA_Client *uac_new_secure_mode(const gds_buf *cert, const gds_buf *key, const gd
     return c;
 }
 
-UA_StatusCode uac_fetch_server_cert(const char *url, UA_ByteString *out) {
-    UA_ByteString_init(out);
+/* GetEndpoints on a client of its own; the caller frees *eps */
+static UA_StatusCode get_endpoints(const char *url, size_t *n, UA_EndpointDescription **eps) {
+    *n = 0;
+    *eps = NULL;
     UA_ClientConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.logging = UA_Log_Stdout_new(uac_log_level());
@@ -117,14 +120,45 @@ UA_StatusCode uac_fetch_server_cert(const char *url, UA_ByteString *out) {
         UA_ClientConfig_clear(&cfg);
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }
+    cfg.timeout = UAC_CONNECT_TIMEOUT_MS;
     UA_Client *c = UA_Client_newWithConfig(&cfg);
     if(!c) {
         UA_ClientConfig_clear(&cfg);
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }
+    UA_StatusCode r = UA_Client_getEndpoints(c, url, n, eps);
+    UA_Client_delete(c);
+    return r;
+}
+
+bool uac_answers(const char *url, UA_StatusCode *status) {
     size_t n = 0;
     UA_EndpointDescription *eps = NULL;
-    UA_StatusCode r = UA_Client_getEndpoints(c, url, &n, &eps);
+    *status = get_endpoints(url, &n, &eps);
+    UA_Array_delete(eps, n, &UA_TYPES[UA_TYPES_ENDPOINTDESCRIPTION]);
+    switch(*status) {
+    /* what open62541's client gives by itself when nothing came back */
+    case UA_STATUSCODE_BADCONNECTIONREJECTED:
+    case UA_STATUSCODE_BADCONNECTIONCLOSED:
+    case UA_STATUSCODE_BADSECURECHANNELCLOSED:
+    case UA_STATUSCODE_BADDISCONNECT:
+    case UA_STATUSCODE_BADCOMMUNICATIONERROR:
+    case UA_STATUSCODE_BADNOTCONNECTED:
+    case UA_STATUSCODE_BADTIMEOUT:
+    case UA_STATUSCODE_BADTCPENDPOINTURLINVALID:
+    case UA_STATUSCODE_BADOUTOFMEMORY:
+    case UA_STATUSCODE_BADINTERNALERROR:
+        return false;
+    default:
+        return true;
+    }
+}
+
+UA_StatusCode uac_fetch_server_cert(const char *url, UA_ByteString *out) {
+    UA_ByteString_init(out);
+    size_t n = 0;
+    UA_EndpointDescription *eps = NULL;
+    UA_StatusCode r = get_endpoints(url, &n, &eps);
     if(r == UA_STATUSCODE_GOOD) {
         r = UA_STATUSCODE_BADNOTFOUND;
         for(size_t i = 0; i < n; i++) {
@@ -137,7 +171,6 @@ UA_StatusCode uac_fetch_server_cert(const char *url, UA_ByteString *out) {
         }
         UA_Array_delete(eps, n, &UA_TYPES[UA_TYPES_ENDPOINTDESCRIPTION]);
     }
-    UA_Client_delete(c);
     return r;
 }
 

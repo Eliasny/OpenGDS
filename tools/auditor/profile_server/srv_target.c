@@ -67,7 +67,16 @@ UA_Client *st_new_client(const srv_target *t, st_role role, bool withPinned,
                                policyUri ? policyUri : POLICY_RSAPSS, mode);
 }
 
-UA_StatusCode st_connect(const srv_target *t, st_role role, UA_Client *c) {
+/* Connected: from here on c waits --request-timeout for each answer
+ * (open62541 reads config.timeout for every request and sends it as the
+ * request's timeoutHint). r is passed through. */
+static UA_StatusCode request_limit(const srv_target *t, UA_Client *c, UA_StatusCode r) {
+    if(r == UA_STATUSCODE_GOOD)
+        UA_Client_getConfig(c)->timeout = (UA_UInt32)t->requestSec * 1000u;
+    return r;
+}
+
+static UA_StatusCode connect_as(const srv_target *t, st_role role, UA_Client *c) {
     if(role == ST_ADMIN && t->adminUser)
         return UA_Client_connectUsername(c, t->url, t->adminUser, t->adminPassword);
     if(role == ST_USER) {
@@ -76,6 +85,10 @@ UA_StatusCode st_connect(const srv_target *t, st_role role, UA_Client *c) {
         return UA_Client_connectUsername(c, t->url, t->userName, t->userPassword);
     }
     return UA_Client_connect(c, t->url); /* anonymous token */
+}
+
+UA_StatusCode st_connect(const srv_target *t, st_role role, UA_Client *c) {
+    return request_limit(t, c, connect_as(t, role, c));
 }
 
 UA_StatusCode st_open(const srv_target *t, st_role role, const char *policyUri,
@@ -98,7 +111,11 @@ void st_client_free(UA_Client *c) {
     UA_Client_delete(c);
 }
 
+static void ask_role(srv_target *t);
+
 UA_StatusCode st_admin(srv_target *t) {
+    if(t->noRole)
+        return UA_STATUSCODE_BADUSERACCESSDENIED;
     if(t->client) {
         UA_SecureChannelState cs;
         UA_SessionState ss;
@@ -112,9 +129,56 @@ UA_StatusCode st_admin(srv_target *t) {
     if(!t->client)
         return UA_STATUSCODE_BADOUTOFMEMORY;
     UA_StatusCode r = st_connect(t, ST_ADMIN, t->client);
+    if(r == UA_STATUSCODE_GOOD && !t->roleKnown)
+        ask_role(t);
+    if(r == UA_STATUSCODE_GOOD && t->noRole)
+        r = UA_STATUSCODE_BADUSERACCESSDENIED;
     if(r != UA_STATUSCODE_GOOD)
         st_close(t);
     return r;
+}
+
+bool st_admin_or_not_tested(ga_ctx *ctx, srv_target *t) {
+    UA_StatusCode r = st_admin(t);
+    if(r != UA_STATUSCODE_GOOD)
+        ga_not_tested(ctx, "setup: admin session -> %s", UA_StatusCode_name(r));
+    return r == UA_STATUSCODE_GOOD;
+}
+
+/* st_admin answers from the client's cached state, so a session can pass the
+ * gate above and be gone at the next call. These are the statuses that
+ * open62541's client then gives by itself; UA_Client_call returns them
+ * through the same value as a Method's result. */
+bool st_no_answer(UA_Client *c, UA_StatusCode r) {
+    UA_SessionState ss = UA_SESSIONSTATE_CLOSED;
+    UA_StatusCode conn = UA_STATUSCODE_GOOD;
+    if(c)
+        UA_Client_getState(c, NULL, &ss, &conn);
+    switch(r) {
+    case UA_STATUSCODE_GOOD:
+        return false;
+    case UA_STATUSCODE_BADCONNECTIONCLOSED:    /* the request could not be sent */
+    case UA_STATUSCODE_BADSECURECHANNELCLOSED: /* closed while the request waited */
+    case UA_STATUSCODE_BADTIMEOUT:             /* no response in time */
+        return true;
+    case UA_STATUSCODE_BADSESSIONIDINVALID:
+    case UA_STATUSCODE_BADSESSIONCLOSED:
+        /* The target had ended the session, for example after its timeout (4
+         * §5.7.2), and the client has dropped it. As a Method's result (12
+         * §7.10.9) the code leaves the session activated. */
+        return ss != UA_SESSIONSTATE_ACTIVATED;
+    default: /* why there is no connection: an ERR message, a failed reconnect */
+        return r == conn;
+    }
+}
+
+bool st_answered_or_not_tested(ga_ctx *ctx, UA_Client *c, UA_StatusCode r, const char *what) {
+    if(!st_no_answer(c, r))
+        return true;
+    ga_not_tested(ctx, "%s -> %s (no answer: the Auditor's own session was lost or the call "
+                       "timed out)",
+                  what, UA_StatusCode_name(r));
+    return false;
 }
 
 UA_StatusCode st_admin_fresh(const srv_target *t, bool withPinned, UA_Client **out) {
@@ -176,6 +240,7 @@ UA_StatusCode st_endpoints(const srv_target *t, UA_EndpointDescription **eps, si
         UA_ClientConfig_clear(&cfg);
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }
+    cfg.timeout = UAC_CONNECT_TIMEOUT_MS;
     UA_Client *c = UA_Client_newWithConfig(&cfg);
     if(!c) {
         UA_ClientConfig_clear(&cfg);
@@ -254,6 +319,39 @@ static void close_handle(UA_Client *c, UA_UInt32 h) {
     if(call(c, tl_node(), UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_CLOSE,
             1, &in, 0, &n, &o) == UA_STATUSCODE_GOOD)
         free_out(o, n);
+}
+
+/* Has the admin identity the SecurityAdmin Role? Two calls that change
+ * nothing and need it for PushManagement: GetRejectedList ("shall be called
+ * ... from a Client that has access to the SecurityAdmin Role", 12 §7.10.12)
+ * and OpenWithMasks on a TrustList (the same words, 12 §7.8.2.3; §7.8.2.2
+ * does not say them of Open). Only a refusal of both says it has not: a
+ * target that refuses one of them to an administrator is at fault, and the
+ * tests are there to find that. Without an answer the next session asks
+ * again. */
+static void ask_role(srv_target *t) {
+    size_t n = 0;
+    UA_Variant *out = NULL;
+    UA_StatusCode list =
+        call(t->client, ns0(UA_NS0ID_SERVERCONFIGURATION),
+             UA_NS0ID_SERVERCONFIGURATION_GETREJECTEDLIST, 0, NULL, 0, &n, &out);
+    free_out(out, n);
+    UA_UInt32 masks = ST_MASK_ALL;
+    UA_Variant in;
+    UA_Variant_setScalar(&in, &masks, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_StatusCode open = call(
+        t->client, tl_node(),
+        UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_OPENWITHMASKS,
+        1, &in, 1, &n, &out);
+    const UA_UInt32 *h = uac_out_scalar(out, n, 0, &UA_TYPES[UA_TYPES_UINT32]);
+    if(h)
+        close_handle(t->client, *h);
+    free_out(out, n);
+    bool listSaysYes = list != UA_STATUSCODE_BADUSERACCESSDENIED && !st_no_answer(t->client, list);
+    bool openSaysYes = open != UA_STATUSCODE_BADUSERACCESSDENIED && !st_no_answer(t->client, open);
+    t->noRole = list == UA_STATUSCODE_BADUSERACCESSDENIED &&
+                open == UA_STATUSCODE_BADUSERACCESSDENIED;
+    t->roleKnown = listSaysYes || openSaysYes || t->noRole;
 }
 
 UA_StatusCode st_write_trustlist(UA_Client *c, const UA_TrustListDataType *tl, size_t chunk,
@@ -894,6 +992,8 @@ gds_status st_make_leaf(const testca_t *issuer, EVP_PKEY *key, const char *cn, c
 }
 
 void st_discard(UA_Client *c) {
+    if(!c)
+        return;
     UA_NodeId m;
     if(uac_find_child(c, ns0(UA_NS0ID_SERVERCONFIGURATION), "CancelChanges", &m) ==
        UA_STATUSCODE_GOOD) {
@@ -999,7 +1099,7 @@ UA_StatusCode st_peer_connect(const srv_target *t, const gds_buf *cert, const gd
                                        UA_MESSAGESECURITYMODE_SIGNANDENCRYPT);
     if(!c)
         return UA_STATUSCODE_BADOUTOFMEMORY;
-    UA_StatusCode r = UA_Client_connect(c, t->url);
+    UA_StatusCode r = request_limit(t, c, UA_Client_connect(c, t->url));
     if(r == UA_STATUSCODE_GOOD)
         *out = c;
     else

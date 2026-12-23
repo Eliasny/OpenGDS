@@ -490,6 +490,8 @@ static void t_apply_open(ga_ctx *ctx, void *p) {
 
 static void t_nothing(ga_ctx *ctx, void *p) {
     srv_target *t = p;
+    if(!st_admin_or_not_tested(ctx, t))
+        return;
     UA_Client *c = NULL;
     UA_StatusCode r = st_admin_fresh(t, true, &c);
     if(r != UA_STATUSCODE_GOOD) {

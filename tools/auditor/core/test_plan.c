@@ -78,6 +78,7 @@ static const char serverPlan[] =
     "allow_changes = true\n"
     "only = \"SRV-TL\"\n"
     "settle_timeout = 30\n"
+    "request_timeout = 45\n"
     "slow = false\n"
     "\n"
     "[hooks]\n"
@@ -106,6 +107,7 @@ static void server_plan(void) {
     CHECK(ga_plan_get(p, "target.trust", 2) == NULL);
     CHECK(eq(ga_plan_get(p, "tests.allow_changes", 0), "true"));
     CHECK(eq(ga_plan_get(p, "tests.settle_timeout", 0), "30"));
+    CHECK(eq(ga_plan_get(p, "tests.request_timeout", 0), "45"));
     CHECK(ga_plan_count(p, "tests.stop_after") == 0);
 
     /* the command line, paths joined to the plan's folder; false bools
@@ -118,11 +120,11 @@ static void server_plan(void) {
                 "--target-crl /plans/certs/gds-ca.crl --work /plans/work "
                 "--admin-user sysadmin --admin-password-file /plans/secrets/admin.pw "
                 "--allow-changes --only SRV-TL --settle-timeout 30 "
-                "--restart-cmd ssh plc reboot --prompts /plans/answers.txt "
+                "--request-timeout 45 --restart-cmd ssh plc reboot --prompts /plans/answers.txt "
                 "--report /plans/out --events /plans/out/events.jsonl"));
     if(s && !strstr(s, "--allow-changes --only"))
         fprintf(stderr, "argv: %s\n", s);
-    CHECK(argc == 30);
+    CHECK(argc == 32);
     free(s);
     free((void *)argv);
     argv = ga_plan_argv(p, NULL, &argc);

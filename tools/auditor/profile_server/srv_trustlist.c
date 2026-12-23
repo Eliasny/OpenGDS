@@ -170,13 +170,12 @@ static void t_tl_write_readback(ga_ctx *ctx, void *p) {
 /* SRV-TL-03 (12 §7.8.2.1, §7.8.2.8): the file is one UA Binary TrustListDataType */
 static void t_tl_encoding(ga_ctx *ctx, void *p) {
     srv_target *t = p;
-    UA_StatusCode r = st_admin(t);
-    if(r != UA_STATUSCODE_GOOD) {
-        ga_not_tested(ctx, "setup: admin session -> %s", UA_StatusCode_name(r));
+    if(!st_admin_or_not_tested(ctx, t))
         return;
-    }
     gds_buf raw = {NULL, 0};
-    r = st_read_trustlist_raw(t->client, ST_MASK_ALL, &raw);
+    UA_StatusCode r = st_read_trustlist_raw(t->client, ST_MASK_ALL, &raw);
+    if(!st_answered_or_not_tested(ctx, t->client, r, "OpenWithMasks(All) and Read"))
+        return;
     if(r != UA_STATUSCODE_GOOD) {
         ga_fail(ctx, "OpenWithMasks(All) and Read -> %s", UA_StatusCode_name(r));
         return;
@@ -259,6 +258,8 @@ static void t_tl_masks_read(ga_ctx *ctx, void *p) {
         return;
     UA_TrustListDataType l;
     UA_StatusCode r = st_read_trustlist(t->client, UA_TRUSTLISTMASKS_TRUSTEDCERTIFICATES, &l);
+    if(!st_answered_or_not_tested(ctx, t->client, r, "OpenWithMasks(TrustedCertificates)"))
+        return;
     if(r != UA_STATUSCODE_GOOD) {
         ga_warn(ctx, "OpenWithMasks(TrustedCertificates) -> %s", UA_StatusCode_name(r));
         return;
@@ -898,13 +899,13 @@ static void t_tl_lastupdate(ga_ctx *ctx, void *p) {
 /* SRV-TL-19 (12 §7.8.2.1; OPC 10000-20 §4.2.1): Size has no meaning */
 static void t_tl_size(ga_ctx *ctx, void *p) {
     srv_target *t = p;
-    UA_StatusCode r = st_admin(t);
-    if(r != UA_STATUSCODE_GOOD) {
-        ga_not_tested(ctx, "setup: admin session -> %s", UA_StatusCode_name(r));
+    if(!st_admin_or_not_tested(ctx, t))
         return;
-    }
     UA_NodeId size;
-    if(uac_find_child(t->client, ns0(TLOBJ), "Size", &size) != UA_STATUSCODE_GOOD) {
+    UA_StatusCode r = uac_find_child(t->client, ns0(TLOBJ), "Size", &size);
+    if(!st_answered_or_not_tested(ctx, t->client, r, "Size"))
+        return;
+    if(r != UA_STATUSCODE_GOOD) {
         ga_pass(ctx, "the TrustList exposes no Size");
         return;
     }
@@ -915,6 +916,8 @@ static void t_tl_size(ga_ctx *ctx, void *p) {
     bool num = UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_UINT64]);
     unsigned long long n = num ? (unsigned long long)*(UA_UInt64 *)v.data : 0;
     UA_Variant_clear(&v);
+    if(!st_answered_or_not_tested(ctx, t->client, r, "Read Size"))
+        return;
     if(r != UA_STATUSCODE_GOOD)
         ga_pass(ctx, "Read Size -> %s", UA_StatusCode_name(r));
     else if(num)
@@ -926,13 +929,13 @@ static void t_tl_size(ga_ctx *ctx, void *p) {
 /* SRV-TL-20 (12 §7.8.2.1): UpdateFrequency, if present, writable for admin */
 static void t_tl_updatefreq(ga_ctx *ctx, void *p) {
     srv_target *t = p;
-    UA_StatusCode r = st_admin(t);
-    if(r != UA_STATUSCODE_GOOD) {
-        ga_not_tested(ctx, "setup: admin session -> %s", UA_StatusCode_name(r));
+    if(!st_admin_or_not_tested(ctx, t))
         return;
-    }
     UA_NodeId uf;
-    if(uac_find_child(t->client, ns0(TLOBJ), "UpdateFrequency", &uf) != UA_STATUSCODE_GOOD) {
+    UA_StatusCode r = uac_find_child(t->client, ns0(TLOBJ), "UpdateFrequency", &uf);
+    if(!st_answered_or_not_tested(ctx, t->client, r, "UpdateFrequency"))
+        return;
+    if(r != UA_STATUSCODE_GOOD) {
         ga_not_supported(ctx, "no UpdateFrequency (§7.8.2.1: not present inside "
                               "ServerConfiguration)");
         return;
@@ -940,6 +943,8 @@ static void t_tl_updatefreq(ga_ctx *ctx, void *p) {
     UA_Byte ual = 0;
     r = UA_Client_readUserAccessLevelAttribute(t->client, uf, &ual);
     UA_NodeId_clear(&uf);
+    if(!st_answered_or_not_tested(ctx, t->client, r, "UserAccessLevel of UpdateFrequency"))
+        return;
     if(r != UA_STATUSCODE_GOOD)
         ga_fail(ctx, "UserAccessLevel of UpdateFrequency -> %s", UA_StatusCode_name(r));
     else if(!(ual & UA_ACCESSLEVELMASK_WRITE))

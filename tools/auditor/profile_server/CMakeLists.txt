@@ -43,3 +43,10 @@ add_test(NAME srv_profile_ca_issued_target
          COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_ca_issued.sh"
                  "$<TARGET_FILE_DIR:push_test_server>" "${CMAKE_CURRENT_BINARY_DIR}/ca-issued-run" 5871)
 set_tests_properties(srv_profile_ca_issued_target PROPERTIES TIMEOUT 300)
+
+# The Auditor's own admin session does not open or is lost: Not tested, no Fail
+add_test(NAME srv_profile_own_connection
+         COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_own_connection.sh"
+                 "$<TARGET_FILE_DIR:push_test_server>" "${CMAKE_CURRENT_BINARY_DIR}/own-connection-run"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/expected" 5910)
+set_tests_properties(srv_profile_own_connection PROPERTIES TIMEOUT 600)
