@@ -138,7 +138,7 @@ static void activate_page(OgmManager *m, OgmPage *p) {
     if(p && p->activate)
         p->activate(p);
     if(p && p->id)
-        ogui_nav_select(m->nav, p->id);
+        ogui_nav_select(m->nav, p->nav ? p->nav : p->id);
 }
 
 void ogm_open_page(OgmManager *m, OgmPage *p) {
@@ -220,7 +220,7 @@ gboolean ogm_manager_open(OgmManager *m, const char *navId) {
                 : g_strcmp0(navId, "apps.both") == 0    ? (int)UA_APPLICATIONTYPE_CLIENTANDSERVER
                                                         : TYPE_ALL;
         ogm_apps_page_filter(p, t);
-        p->id = t == TYPE_ALL ? "apps" : g_intern_string(navId);
+        p->nav = t == TYPE_ALL ? NULL : g_intern_string(navId);
         ogm_open_page(m, p);
         return TRUE;
     }

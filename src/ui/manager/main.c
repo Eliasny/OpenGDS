@@ -177,10 +177,17 @@ static gboolean snap(GtkWidget *w, const char *dir, const char *name) {
     return drawn;
 }
 
+/* Every item of the tree; shot NULL: opened, but no picture. The items below
+ * Applications filter one page, so each is opened after another of them. */
 static const struct {
     const char *nav, *shot;
 } tour[] = {
     {"apps", "applications.png"},
+    {"apps.servers", NULL},
+    {"apps.clients", NULL},
+    {"apps.both", NULL},
+    {"apps", NULL},
+    {"apps.clients", NULL},
     {"requests", "certificate-request.png"},
     {"groups.app", "trust-list.png"},
     {"access.users", "users.png"},
@@ -215,13 +222,16 @@ static gboolean tour_step(gpointer data) {
         if(!ogm_manager_open(p->m, tour[i].nav)) {
             g_printerr("opengds-manager: no page %s\n", tour[i].nav);
             p->rc = 1;
+        } else if(g_strcmp0(ogui_nav_selected(ogm_manager_nav(p->m)), tour[i].nav) != 0) {
+            g_printerr("opengds-manager: the tree does not mark %s\n", tour[i].nav);
+            p->rc = 1;
         }
         const char *sel = g_getenv("OGM_SELECT_APP");
         if(i == 0 && sel)
             ogm_manager_select(p->m, sel);
     } else if(!ogm_manager_idle(p->m) && ++p->waits <= 240) {
         return G_SOURCE_CONTINUE; /* the page is still reading */
-    } else if(p->shotDir && !snap(main, p->shotDir, tour[i].shot)) {
+    } else if(p->shotDir && tour[i].shot && !snap(main, p->shotDir, tour[i].shot)) {
         if(++p->waits <= 240)
             return G_SOURCE_CONTINUE;
         g_printerr("opengds-manager: no picture %s: the window is not drawn\n", tour[i].shot);
