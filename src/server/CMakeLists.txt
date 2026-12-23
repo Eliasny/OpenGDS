@@ -18,6 +18,7 @@ add_library(gds_server STATIC
     gds_jwt.c
     gds_keypair.c
     gds_nodes.c
+    gds_own_config.c
     gds_plugin_tl.c
     gds_policy.c
     gds_push_slot.c

@@ -65,6 +65,9 @@ the service Object, which is itself Optional.
 | AccessTokenIssuedAuditEventType | Event | M if service | §9.6.11 | `gds.az.audit_issued` (pass) |
 | mDNS announce, FindServersOnNetwork (LDS-ME) | SRV and TXT records, capability `GDS` | O | §4.3.4, §5, Annex C, Annex D | `unit_disc_mdns`, `integration_mdns_watch` step 3 (pass; not Auditor tests: the GDS profile does not cover discovery) |
 | MulticastDnsEnabled (the GDS's own ServerConfiguration) | Property | M | §7.10.3 | `unit_disc_mdns` (reads TRUE with `mdns = true`); writing it is refused, see Known gaps |
+| UpdateCertificate, CreateSigningRequest, ApplyChanges, GetRejectedList, CertificateGroups (the GDS's own ServerConfiguration) | Methods, Object | M | §7.10.1, §7.10.3 | `unit_own_config`: left out on purpose, see Known gaps; with a user certificate list ApplyChanges, GetRejectedList and DefaultUserTokenGroup are there and work |
+| CancelChanges, ResetToServerDefaults (the GDS's own ServerConfiguration) | Methods | O | §7.10.11, §7.10.13 | **none** (not offered; `unit_own_config` checks that) |
+| CreateCredential, the KeyCredentialConfiguration folder (the GDS's own ServerConfiguration) | Method, Object | O | §8.6 | **none** (left out; `unit_own_config` checks that) |
 
 Security of the channel and sessions: `gds.sec.endpoints` (pass; Part 4
 §5.4.4, Part 7), `gds.sec.none_session` (pass), `gds.sec.anonymous_register`
@@ -153,6 +156,12 @@ These items have no test yet, and each needs work before it can have one:
   reads it from `mdns` in its configuration and refuses the write (every
   Variable is read-only to sessions): open62541 v1.5.10 has no public call
   to start or stop the announce at run time.
+- Push management of the GDS itself: not supported (§7.10.1). `opengdsd`
+  renews its own certificate when it starts (`docs/opengdsd.md`, "The GDS's
+  own certificate"), not while it runs. So the Methods of
+  ServerConfigurationType that are Mandatory there (§7.10.3) are left out on
+  purpose, and so are CreateCredential and the KeyCredentialConfiguration
+  folder (§8.6).
 - GetRejectedList (§7.8.3.1, Optional) on GDS certificate groups. The push
   side covers it as SRV-REJ, and the push engine calls it on devices
   (`tests/integration/test_push_engine.c`, `docs/push.md`).
