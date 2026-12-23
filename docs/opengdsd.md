@@ -43,7 +43,7 @@ The `opengds-signer: sandbox:` and `opengdsd: sandbox:` log lines (`Landlock ABI
 
    - **DiscoveryAdmin** may register, update and unregister applications.
    - **CertificateAuthorityAdmin** may request certificates for any application.
-   - **SecurityAdmin** may change the GDS's own certificate and trust lists.
+   - **SecurityAdmin** may change Roles and users at run time (see Roles and users) and read the audit history.
 
    An application can always manage itself through a client certificate issued by this GDS (ApplicationSelfAdmin).
 
@@ -55,7 +55,13 @@ On first start:
 - the signer creates its CAs in `ca_dir`: the RSA CA (RSA 3072, SHA-256, 10 years, decision G6), and one each for P-256 and P-384 in subdirectories (docs/ca.md);
 - `opengdsd` registers itself in its own store and gets its certificate through the normal request path, stored in `data_dir/own/`.
 
-The certificate is renewed when less than 30 days remain.
+## The GDS's own certificate
+
+`opengdsd` renews its certificate itself: when it starts and less than 30 days remain, it makes a new key and gets a new certificate the same way as on the first start. It looks only when it starts, so a process that would run longer than its certificate is valid must be restarted in time, during the last 30 days.
+
+The certificate cannot be managed by push (OPC 10000-12 §7.10): `Server.ServerConfiguration` has no push Methods and no CertificateGroups, which §7.10.1 asks for only from a Server that supports PushManagement. The Object itself stays for MulticastDnsEnabled and UserManagement.
+
+An application that embeds OpenGDS gives the GDS its certificate (`ownCert` and `ownKey` in `gds_server.h`) and changes it with a restart. It can configure a list of trusted user certificates (`userPkiDir` in `gds_server.h`). The Object then also has CertificateGroups with DefaultUserTokenGroup alone, ApplyChanges and GetRejectedList: a SecurityAdmin reads and changes that list with them, and GetRejectedList returns the user certificates that were refused.
 
 ## Clients
 

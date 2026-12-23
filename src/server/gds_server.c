@@ -214,7 +214,7 @@ static UA_StatusCode configure(UA_ServerConfig *c, const gds_server_config *cfg,
      * certificates only with a DefaultUserTokenGroup trust list. */
     if(c->secureChannelPKI.clear)
         c->secureChannelPKI.clear(&c->secureChannelPKI);
-    UA_CertificateGroup_AcceptAll(&c->secureChannelPKI);
+    gds_own_accept_all(&c->secureChannelPKI);
     if(c->sessionPKI.clear)
         c->sessionPKI.clear(&c->sessionPKI);
     if(cfg->userPkiDir) {
@@ -227,7 +227,7 @@ static UA_StatusCode configure(UA_ServerConfig *c, const gds_server_config *cfg,
         if(r != UA_STATUSCODE_GOOD)
             return r;
     } else {
-        UA_CertificateGroup_AcceptAll(&c->sessionPKI);
+        gds_own_accept_all(&c->sessionPKI);
     }
 
     UA_ByteString cert = {cfg->ownCert.len, cfg->ownCert.data};
@@ -382,6 +382,8 @@ static gds_status install(gds_server *s, const gds_authz_config *authz,
         r = gds_revoke_install(s);
     if(r == UA_STATUSCODE_GOOD)
         r = gds_trustlist_install(s);
+    if(r == UA_STATUSCODE_GOOD)
+        r = gds_own_config_install(s);
     if(r == UA_STATUSCODE_GOOD)
         r = gds_keycred_install(s);
     if(r == UA_STATUSCODE_GOOD)

@@ -147,15 +147,20 @@ static void test_read_only(gds_server *s) {
     CHECK_EQ_INT(ac->getUserAccessLevel(NULL, ac, NULL, &anon, &status, NULL),
                  UA_ACCESSLEVELMASK_READ);
 
+    /* no push management of the GDS (gds_own_config.c); SecurityAdmin
+     * manages the trusted user certificates */
     UA_NodeId upd = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION_UPDATECERTIFICATE);
-    UA_NodeId add_cert = UA_NODEID_NUMERIC(
+    UA_NodeId add_app = UA_NODEID_NUMERIC(
         0, UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_ADDCERTIFICATE);
+    UA_NodeId add_user = UA_NODEID_NUMERIC(
+        0, UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP_TRUSTLIST_ADDCERTIFICATE);
     UA_NodeId monitored = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_GETMONITOREDITEMS);
     UA_NodeId find = UA_NODEID_NUMERIC(s->ns, UA_GDSID_DIRECTORY_FINDAPPLICATIONS);
-    CHECK(!gds_method_executable(s, &anon, &upd));
-    CHECK(!gds_method_executable(s, NULL, &add_cert));
-    CHECK(gds_method_executable(s, &secadmin, &upd));
-    CHECK(gds_method_executable(s, &secadmin, &add_cert));
+    CHECK(!gds_method_executable(s, &secadmin, &upd));
+    CHECK(!gds_method_executable(s, &secadmin, &add_app));
+    CHECK(!gds_method_executable(s, &anon, &add_user));
+    CHECK(!gds_method_executable(s, NULL, &add_user));
+    CHECK(gds_method_executable(s, &secadmin, &add_user));
     CHECK(gds_method_executable(s, &anon, &monitored));
     CHECK(gds_method_executable(s, &anon, &find));
     UA_NodeId str = UA_NODEID_STRING(0, "x");

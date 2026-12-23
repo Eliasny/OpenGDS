@@ -858,9 +858,9 @@ static UA_Byte read_only(UA_Server *server, UA_AccessControl *ac, const UA_NodeI
 }
 
 /* Namespace 0 methods every session may call. The ServerConfiguration
- * methods (push management of the GDS's own certificate and trust lists,
- * OPC 10000-12 §7.10) are for SecurityAdmin only; the rest of namespace 0
- * is not offered. Methods in the GDS namespace check rights themselves. */
+ * methods (the list of trusted user certificates, gds_own_config.c) are for
+ * SecurityAdmin only; the rest of namespace 0 is not offered. Methods in
+ * the GDS namespace check rights themselves. */
 static bool ns0_method_open(UA_UInt32 id) {
     return id == UA_NS0ID_SERVER_GETMONITOREDITEMS || id == UA_NS0ID_SERVER_RESENDDATA ||
            id == UA_NS0ID_CONDITIONTYPE_CONDITIONREFRESH ||
@@ -870,20 +870,8 @@ static bool ns0_method_open(UA_UInt32 id) {
 #define SC_TL(g, m) UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_##g##_TRUSTLIST_##m
 static bool server_configuration_method(UA_UInt32 id) {
     static const UA_UInt32 ids[] = {
-        UA_NS0ID_SERVERCONFIGURATION_UPDATECERTIFICATE,
-        UA_NS0ID_SERVERCONFIGURATION_CREATESIGNINGREQUEST,
         UA_NS0ID_SERVERCONFIGURATION_GETREJECTEDLIST,
         UA_NS0ID_SERVERCONFIGURATION_APPLYCHANGES,
-        SC_TL(DEFAULTAPPLICATIONGROUP, OPEN),
-        SC_TL(DEFAULTAPPLICATIONGROUP, OPENWITHMASKS),
-        SC_TL(DEFAULTAPPLICATIONGROUP, READ),
-        SC_TL(DEFAULTAPPLICATIONGROUP, WRITE),
-        SC_TL(DEFAULTAPPLICATIONGROUP, CLOSE),
-        SC_TL(DEFAULTAPPLICATIONGROUP, CLOSEANDUPDATE),
-        SC_TL(DEFAULTAPPLICATIONGROUP, GETPOSITION),
-        SC_TL(DEFAULTAPPLICATIONGROUP, SETPOSITION),
-        SC_TL(DEFAULTAPPLICATIONGROUP, ADDCERTIFICATE),
-        SC_TL(DEFAULTAPPLICATIONGROUP, REMOVECERTIFICATE),
         SC_TL(DEFAULTUSERTOKENGROUP, OPEN),
         SC_TL(DEFAULTUSERTOKENGROUP, OPENWITHMASKS),
         SC_TL(DEFAULTUSERTOKENGROUP, READ),

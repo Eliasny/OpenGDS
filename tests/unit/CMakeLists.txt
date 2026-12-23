@@ -128,6 +128,12 @@ add_executable(test_x509_users test_x509_users.c)
 target_link_libraries(test_x509_users PRIVATE gds_server gds_client)
 add_test(NAME unit_x509_users COMMAND test_x509_users "${CMAKE_CURRENT_BINARY_DIR}/x509-users-run")
 
+# what is left of the GDS's own ServerConfiguration (src/server/gds_own_config.c)
+add_executable(test_own_config test_own_config.c)
+target_link_libraries(test_own_config PRIVATE gds_server)
+add_test(NAME unit_own_config COMMAND test_own_config "${CMAKE_CURRENT_BINARY_DIR}/own-config-run")
+set_tests_properties(unit_own_config PROPERTIES TIMEOUT 120)
+
 add_executable(test_backup test_backup.c)
 target_link_libraries(test_backup PRIVATE gds_backup)
 # the test looks at every file the backup makes and writes at that moment, and

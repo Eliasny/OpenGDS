@@ -444,6 +444,13 @@ void gds_dialogs_free(gds_server *s);
 GDS_MUST_CHECK UA_StatusCode gds_cond_set_two_state(UA_Server *ua, UA_NodeId c, const char *field,
                                                     UA_Boolean id, const char *text);
 
+/* The GDS's own ServerConfiguration (gds_own_config.c, OPC 10000-12
+ * §7.10.4). accept_all: UA_CertificateGroup_AcceptAll with list functions,
+ * for every group of the server without a certificate store. install: takes
+ * the push management out; before the server runs. */
+void gds_own_accept_all(UA_CertificateGroup *g);
+GDS_MUST_CHECK UA_StatusCode gds_own_config_install(gds_server *s);
+
 /* Plugin trust lists (gds_plugin_tl.c). Is this one of the FileType /
  * TrustListType methods they bind? */
 /* The group's file store, a deep copy; *found false when no plugin list
