@@ -148,16 +148,19 @@ static gboolean connect_direct(prog *p) {
 
 /* ---- pictures and smoke run ---- */
 
-static void snap(GtkWidget *w, const char *dir, const char *name) {
+/* FALSE: the window waits for its next frame and has nothing to show yet.
+ * The caller tries again at its next step. */
+static gboolean snap(GtkWidget *w, const char *dir, const char *name) {
     int W = gtk_widget_get_width(w), H = gtk_widget_get_height(w);
     if(W <= 0 || H <= 0)
-        return;
+        return FALSE;
     GdkPaintable *pt = gtk_widget_paintable_new(w);
     GtkSnapshot *s = gtk_snapshot_new();
     gdk_paintable_snapshot(pt, s, W, H);
     GskRenderNode *node = gtk_snapshot_free_to_node(s);
     GskRenderer *r = gtk_native_get_renderer(gtk_widget_get_native(w));
-    if(node && r) {
+    gboolean drawn = node && r;
+    if(drawn) {
         graphene_rect_t rect = GRAPHENE_RECT_INIT(0, 0, (float)W, (float)H);
         GdkTexture *t = gsk_renderer_render_texture(r, node, &rect);
         char *path = g_build_filename(dir, name, NULL);
@@ -171,6 +174,7 @@ static void snap(GtkWidget *w, const char *dir, const char *name) {
     if(node)
         gsk_render_node_unref(node);
     g_object_unref(pt);
+    return drawn;
 }
 
 static const struct {
@@ -217,8 +221,11 @@ static gboolean tour_step(gpointer data) {
             ogm_manager_select(p->m, sel);
     } else if(!ogm_manager_idle(p->m) && ++p->waits <= 240) {
         return G_SOURCE_CONTINUE; /* the page is still reading */
-    } else if(p->shotDir) {
-        snap(main, p->shotDir, tour[i].shot);
+    } else if(p->shotDir && !snap(main, p->shotDir, tour[i].shot)) {
+        if(++p->waits <= 240)
+            return G_SOURCE_CONTINUE;
+        g_printerr("opengds-manager: no picture %s: the window is not drawn\n", tour[i].shot);
+        p->rc = 1;
     }
     p->step++;
     return G_SOURCE_CONTINUE;

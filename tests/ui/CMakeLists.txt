@@ -33,7 +33,8 @@ if(TARGET ogui_net)
         add_test(NAME ui_screenshots COMMAND "${XVFB_RUN}" -a -s "-screen 0 1600x1000x24"
                  "$<TARGET_FILE:ogui-demo>" --screenshot "${CMAKE_CURRENT_BINARY_DIR}")
         set_tests_properties(ui_smoke ui_screenshots PROPERTIES TIMEOUT 120 ENVIRONMENT "${_ogui_env}")
-        set_tests_properties(ui_screenshots PROPERTIES PASS_REGULAR_EXPRESSION "wrote .*trust-server.png")
+        set_tests_properties(ui_screenshots PROPERTIES PASS_REGULAR_EXPRESSION
+            "wrote [^\n]*main.png.*wrote [^\n]*certificate.png.*wrote [^\n]*trust.png.*wrote [^\n]*confirm.png.*wrote [^\n]*error.png.*wrote [^\n]*signin.png.*wrote [^\n]*trust-server.png")
 
         # The OpenGDS Manager against a real opengdsd: every page once, and
         # a picture of each (docs/opengds-manager.md)

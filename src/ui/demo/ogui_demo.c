@@ -29,7 +29,8 @@ typedef struct {
     OguiSession *session;
     char *shotDir;
     gboolean smoke;
-    int step;
+    int step, tries;
+    int rc;
 } demo;
 
 enum { C_MARK = 0, C_NAME, C_TYPE, C_URI, C_KEY, C_TO, C_STATUS, C_N };
@@ -334,16 +335,19 @@ static gboolean tick_clock(gpointer data) {
 
 /* ---- screenshots and smoke ---- */
 
-static void snap(GtkWidget *w, const char *dir, const char *name) {
+/* FALSE: the window waits for its next frame and has nothing to show yet.
+ * The caller tries again at its next step. */
+static gboolean snap(GtkWidget *w, const char *dir, const char *name) {
     int W = gtk_widget_get_width(w), H = gtk_widget_get_height(w);
     if(W <= 0 || H <= 0)
-        return;
+        return FALSE;
     GdkPaintable *p = gtk_widget_paintable_new(w);
     GtkSnapshot *s = gtk_snapshot_new();
     gdk_paintable_snapshot(p, s, W, H);
     GskRenderNode *node = gtk_snapshot_free_to_node(s);
     GskRenderer *r = gtk_native_get_renderer(gtk_widget_get_native(w));
-    if(node && r) {
+    gboolean drawn = node && r;
+    if(drawn) {
         graphene_rect_t rect = GRAPHENE_RECT_INIT(0, 0, (float)W, (float)H);
         GdkTexture *t = gsk_renderer_render_texture(r, node, &rect);
         char *path = g_build_filename(dir, name, NULL);
@@ -357,6 +361,24 @@ static void snap(GtkWidget *w, const char *dir, const char *name) {
     if(node)
         gsk_render_node_unref(node);
     g_object_unref(p);
+    return drawn;
+}
+
+/* The picture of what the last step opened, if pictures are wanted. FALSE:
+ * w is not there or not drawn yet, and this step comes again. */
+static gboolean shot(demo *d, GtkWindow *w, const char *name) {
+    if(!d->shotDir || (w && snap(GTK_WIDGET(w), d->shotDir, name))) {
+        d->tries = 0;
+        return TRUE;
+    }
+    if(++d->tries <= 60) {
+        d->step--;
+        return FALSE;
+    }
+    g_printerr("ogui-demo: no picture %s: the window is not drawn\n", name);
+    d->tries = 0;
+    d->rc = 1;
+    return TRUE;
 }
 
 static GtkWindow *top_dialog(demo *d) {
@@ -383,52 +405,50 @@ static void on_trust_shot(gboolean trust, gpointer data) {
 
 static gboolean step(gpointer data) {
     demo *d = data;
-    GtkWidget *main = GTK_WIDGET(ogui_shell_window(d->shell));
-    const char *dir = d->shotDir;
-    GtkWindow *dlg = top_dialog(d);
+    GtkWindow *main = ogui_shell_window(d->shell), *dlg = top_dialog(d);
     switch(d->step++) {
     case 0:
         ogui_table_select(d->apps, "urn:plant1:line1:plc1");
         ogui_nav_select(d->nav, "apps");
         return G_SOURCE_CONTINUE;
     case 1:
-        if(dir)
-            snap(main, dir, "main.png");
+        if(!shot(d, main, "main.png"))
+            return G_SOURCE_CONTINUE;
         act_view_cert(NULL, NULL, d);
         return G_SOURCE_CONTINUE;
     case 2:
-        if(dir && dlg)
-            snap(GTK_WIDGET(dlg), dir, "certificate.png");
+        if(!shot(d, dlg, "certificate.png"))
+            return G_SOURCE_CONTINUE;
         close_dialogs(d);
         act_compare(NULL, NULL, d);
         return G_SOURCE_CONTINUE;
     case 3:
-        if(dir)
-            snap(main, dir, "trust.png");
+        if(!shot(d, main, "trust.png"))
+            return G_SOURCE_CONTINUE;
         act_revoke(NULL, NULL, d);
         return G_SOURCE_CONTINUE;
     case 4:
-        if(dir && dlg)
-            snap(GTK_WIDGET(dlg), dir, "confirm.png");
+        if(!shot(d, dlg, "confirm.png"))
+            return G_SOURCE_CONTINUE;
         close_dialogs(d);
         act_error(NULL, NULL, d);
         return G_SOURCE_CONTINUE;
     case 5:
-        if(dir && dlg)
-            snap(GTK_WIDGET(dlg), dir, "error.png");
+        if(!shot(d, dlg, "error.png"))
+            return G_SOURCE_CONTINUE;
         close_dialogs(d);
         act_connect(NULL, NULL, d);
         return G_SOURCE_CONTINUE;
     case 6:
-        if(dir && dlg)
-            snap(GTK_WIDGET(dlg), dir, "signin.png");
+        if(!shot(d, dlg, "signin.png"))
+            return G_SOURCE_CONTINUE;
         close_dialogs(d);
         ogui_cert_trust_dialog(ogui_shell_window(d->shell), "opc.tcp://plc1:4840",
                                d->certs->plc1, on_trust_shot, d);
         return G_SOURCE_CONTINUE;
     case 7:
-        if(dir && dlg)
-            snap(GTK_WIDGET(dlg), dir, "trust-server.png");
+        if(!shot(d, dlg, "trust-server.png"))
+            return G_SOURCE_CONTINUE;
         close_dialogs(d);
         return G_SOURCE_CONTINUE;
     default:
@@ -548,5 +568,5 @@ int main(int argc, char **argv) {
         g_object_unref(d.session);
     if(d.certs)
         demo_certs_free(d.certs);
-    return rc;
+    return rc ? rc : d.rc;
 }

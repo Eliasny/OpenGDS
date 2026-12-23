@@ -140,7 +140,9 @@ if [ -n "$SHOTS" ]; then
     OGM_SELECT_APP=$P:press1 run_manager --screenshot "$SHOTS" > "$W/shots.log" 2>&1 \
         || fail "opengds-manager --screenshot"
     cat "$W/shots.log"
-    grep -q "wrote .*audit-log.png" "$W/shots.log" || fail "not every picture was written"
+    for shot in applications certificate-request trust-list users roles audit-log; do
+        grep -q "wrote .*/$shot.png" "$W/shots.log" || fail "the picture $shot.png was not written"
+    done
 fi
 stop_gds
 echo "MANAGER TEST PASSED"
