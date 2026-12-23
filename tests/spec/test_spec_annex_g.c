@@ -566,6 +566,7 @@ static gdsc_pull_cfg pull_cfg(const char *url, const UA_ApplicationRecordDataTyp
     c.userName = F.pullUser;
     c.password = &F.password;
     c.finishDelayMs = 100;
+    c.timeoutMs = 30000; /* more than a busy machine's disk may stall */
     c.persist = persist_stub;
     c.persistCtx = p;
     return c;
@@ -737,6 +738,7 @@ static UA_StatusCode aside_new(const gdsc_pull_cfg *cfg, const gdsc_pull_state *
     c.trustN = cfg->trustN;
     c.crls = cfg->crls;
     c.crlN = cfg->crlN;
+    c.timeoutMs = cfg->timeoutMs;
     c.identity = GDSC_IDENTITY_APP_CERT;
     gdsc_session *s = NULL;
     UA_StatusCode r = gdsc_session_open(&c, &s);

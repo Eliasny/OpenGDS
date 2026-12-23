@@ -28,6 +28,12 @@ typedef struct {
     bool readTooMuch; /* TrustList Read: one byte more than asked for */
     bool readEndless; /* TrustList Read: a byte at a time, and no end */
     bool emptyList;   /* TrustList Read: a list without any certificate */
+    bool nullEnd;     /* TrustList Read: the end is a Null Variant */
+    bool cutGetCerts; /* GetCertificates: the connection breaks before the answer */
+    bool cutRead;     /* TrustList Read: the connection breaks before the answer */
+    unsigned slowFinishMs; /* FinishRequest: delivers, but takes so long */
+    UA_StatusCode start;   /* StartSigningRequest: this result, and nothing happens */
+    bool nullKey;          /* FinishRequest: PrivateKey is a Null Variant (§7.9.5) */
 } gds_faults;
 
 /* The calls since the last fault_gds_set */

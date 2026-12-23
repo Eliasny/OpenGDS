@@ -75,6 +75,13 @@ static bool fail(const char *what) {
 
 /* ---- the wrapped Methods, on the server thread ---- */
 
+/* The relay drops the connection instead of passing on the next answer */
+static void cut_connection(void) {
+    pthread_mutex_lock(&S.lock);
+    S.cut = true;
+    pthread_mutex_unlock(&S.lock);
+}
+
 static gds_faults called(int *counter) {
     pthread_mutex_lock(&S.lock);
     (*counter)++;
@@ -84,7 +91,9 @@ static gds_faults called(int *counter) {
 }
 
 static UA_StatusCode start_signing(METHOD_PARAMS) {
-    (void)called(&S.n.start);
+    const gds_faults f = called(&S.n.start);
+    if(f.start != UA_STATUSCODE_GOOD)
+        return f.start;
     if(inputSize == 4 && UA_Variant_hasScalarType(&input[3], &UA_TYPES[UA_TYPES_BYTESTRING])) {
         const UA_ByteString *csr = input[3].data;
         pthread_mutex_lock(&S.lock);
@@ -107,6 +116,8 @@ static UA_StatusCode finish(METHOD_PARAMS) {
     const gds_faults f = called(&S.n.finish);
     if(f.finish != UA_STATUSCODE_GOOD)
         return f.finish;
+    if(f.slowFinishMs)
+        (void)usleep(f.slowFinishMs * 1000u);
     const UA_NodeId none = UA_NODEID_NULL;
     const UA_NodeId *id = inputSize == 2 &&
                                   UA_Variant_hasScalarType(&input[1], &UA_TYPES[UA_TYPES_NODEID])
@@ -126,6 +137,8 @@ static UA_StatusCode finish(METHOD_PARAMS) {
     }
     if(f.otherCert)
         r = replace_output(&output[0], &G.cert);
+    if(f.nullKey)
+        UA_Variant_clear(&output[1]);
     pthread_mutex_lock(&S.lock);
     UA_NodeId_clear(&S.finished);
     if(UA_NodeId_copy(id, &S.finished) != UA_STATUSCODE_GOOD)
@@ -139,6 +152,8 @@ static UA_StatusCode get_certificates(METHOD_PARAMS) {
     const gds_faults f = called(&S.n.getCertificates);
     if(f.getCertificates != UA_STATUSCODE_GOOD)
         return f.getCertificates;
+    if(f.cutGetCerts)
+        cut_connection();
     return G.getCertificates(METHOD_ARGS);
 }
 
@@ -169,6 +184,16 @@ static UA_StatusCode tl_read(METHOD_PARAMS) {
     UA_Int32 len = *(const UA_Int32 *)input[1].data;
     if(f.readEndless)
         return zeros(1, output);
+    if(f.cutRead)
+        cut_connection();
+    if(f.nullEnd) {
+        const UA_StatusCode r = G.read(METHOD_ARGS);
+        if(r == UA_STATUSCODE_GOOD &&
+           UA_Variant_hasScalarType(output, &UA_TYPES[UA_TYPES_BYTESTRING]) &&
+           ((const UA_ByteString *)output->data)->length == 0)
+            UA_Variant_clear(output);
+        return r;
+    }
     if(f.readTooMuch)
         return zeros((size_t)len + 1, output);
     if(f.emptyList) {

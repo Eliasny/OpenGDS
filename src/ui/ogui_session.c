@@ -896,6 +896,8 @@ static UA_StatusCode tl_read_chunk(UA_Client *c, const UA_NodeId *tl, UA_UInt32 
     if(r == UA_STATUSCODE_GOOD && outN >= 1 &&
        UA_Variant_hasScalarType(&out[0], &UA_TYPES[UA_TYPES_BYTESTRING]))
         b = out[0].data;
+    else if(r == UA_STATUSCODE_GOOD && outN >= 1 && UA_Variant_isEmpty(&out[0]))
+        b = &UA_BYTESTRING_NULL; /* a null ByteString, encoded as a Null Variant */
     if(r == UA_STATUSCODE_GOOD && (!b || b->length > TL_CHUNK))
         r = UA_STATUSCODE_BADUNEXPECTEDERROR;
     else if(r == UA_STATUSCODE_GOOD && all->len + b->length > TL_MAX)

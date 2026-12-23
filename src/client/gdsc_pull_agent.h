@@ -30,11 +30,14 @@
  *   GetCertificates (§7.9.8) when no update is required: the GDS may hold a
  *                certificate that we never got. When it holds one of our type
  *                and it is not ours, a new one is requested. When the GDS does
- *                not offer the Method (it is Optional), one is requested as
- *                long as ours was not issued by the GDS.
+ *                not offer the Method (it is Optional), one is requested while
+ *                ours is self-signed.
  *   GetTrustList (§7.9.9): LastUpdateTime is read first and the TrustList is
  *                downloaded only when it changed (Table 21 "GetTrustList"), or
- *                when the GDS cannot tell (DateTime.MinValue, §7.8.2.1).
+ *                when the GDS cannot tell (DateTime.MinValue, §7.8.2.1). Not
+ *                while an update is required and no certificate was issued
+ *                (Table 21: the TrustList is checked when the certificates are
+ *                up-to-date).
  *   Persist      a new certificate, key and trust list are handed to the
  *                persist callback together (Table 21 "Persist TrustList":
  *                "persisted at the same time to ensure a consistent setup").
@@ -42,7 +45,12 @@
  * The next run is due after the TrustList's UpdateFrequency (Table 21,
  * option 2); gdsc_pull_result.nextRunMs carries it.
  *
- * When FinishRequest fails, the run ends with its status:
+ * A run that came with a pending request sends no new one (Table 21: "a new
+ * request must be sent in the next cycle"). A request that failed is the run's
+ * status, and a later step does not replace it; the run still reads the
+ * TrustList unless an update is required.
+ *
+ * When FinishRequest fails:
  *   no answer    (a timeout, a lost connection) the RequestId and the key stay
  *                in the state, and the next run calls FinishRequest again. If
  *                the GDS answers Bad_InvalidArgument then, it may have issued
@@ -122,12 +130,14 @@ typedef enum {
 } gdsc_pull_step;
 
 typedef struct {
-    gdsc_pull_step failedStep;
+    gdsc_pull_step failedStep; /* the first step that failed, and its status */
     UA_StatusCode failedCode;
     bool registered;          /* RegisterApplication ran in this run */
     bool updateRequired;      /* GetCertificateStatus said so */
     bool certificateIssued;   /* a new certificate is in the state */
-    bool pending;             /* a signing request is still pending, or its answer got lost */
+    /* A signing request is still pending, or its answer got lost. The run may
+     * have a new trust list all the same. */
+    bool pending;
     bool trustListDownloaded; /* the TrustList was read and its content is new */
     UA_Double nextRunMs;      /* the TrustList's UpdateFrequency; 0 = unknown */
 } gdsc_pull_result;

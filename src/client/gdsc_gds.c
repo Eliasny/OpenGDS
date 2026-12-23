@@ -192,11 +192,14 @@ static UA_StatusCode take_issued(const UA_Variant *out, gds_buf *certOut, gds_bu
     const void *iss = NULL;
     size_t nIss = 0;
     if(gds_arg_bytes(&out[0], GDS_MAX_CERT_SIZE, &cert) != UA_STATUSCODE_GOOD ||
-       cert->length == 0 || gds_arg_bytes(&out[1], GDS_MAX_KEY_SIZE, &key) != UA_STATUSCODE_GOOD ||
+       cert->length == 0 ||
+       (!UA_Variant_isEmpty(&out[1]) &&
+        gds_arg_bytes(&out[1], GDS_MAX_KEY_SIZE, &key) != UA_STATUSCODE_GOOD) ||
        gds_arg_array(&out[2], &UA_TYPES[UA_TYPES_BYTESTRING], GDS_MAX_CHAIN_LEN, &iss, &nIss) !=
            UA_STATUSCODE_GOOD)
         return UA_STATUSCODE_BADUNEXPECTEDERROR;
-    if(key->length > 0)
+    /* "null if no private key was requested" (§7.9.5): empty, or a Null Variant */
+    if(key && key->length > 0)
         return UA_STATUSCODE_BADUNEXPECTEDERROR; /* the device made its own key */
     const UA_ByteString *ib = iss;
     for(size_t i = 0; i < nIss; i++)

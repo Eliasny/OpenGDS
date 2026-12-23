@@ -254,7 +254,9 @@ static UA_StatusCode tl_read_block(UA_Client *c, const UA_NodeId *tl, const tl_m
     if(r != UA_STATUSCODE_GOOD)
         return r;
     const UA_ByteString *chunk = NULL;
-    if(gds_arg_bytes(&out[0], len, &chunk) != UA_STATUSCODE_GOOD) {
+    if(UA_Variant_isEmpty(&out[0])) {
+        *end = true; /* a null ByteString, encoded as a Null Variant */
+    } else if(gds_arg_bytes(&out[0], len, &chunk) != UA_STATUSCODE_GOOD) {
         r = UA_STATUSCODE_BADUNEXPECTEDERROR;
     } else {
         *end = chunk->length == 0;

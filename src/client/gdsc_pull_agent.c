@@ -294,9 +294,12 @@ typedef struct {
     bool listRead; /* the TrustList was checked in this run */
 } run_ctx;
 
+/* The first failure is the run's status: a later step does not replace it */
 static UA_StatusCode failed(run_ctx *x, gdsc_pull_step step, UA_StatusCode r) {
-    x->res->failedStep = step;
-    x->res->failedCode = r;
+    if(x->res->failedCode == UA_STATUSCODE_GOOD) {
+        x->res->failedStep = step;
+        x->res->failedCode = r;
+    }
     return r;
 }
 
@@ -629,9 +632,14 @@ static UA_StatusCode request_certificate(run_ctx *x) {
     uri[rec->applicationUri.length] = '\0';
     size_t cl = 0;
     if(rec->applicationNamesSize > 0 && rec->applicationNames[0].text.length > 0) {
-        cl = rec->applicationNames[0].text.length > CN_MAX ? CN_MAX
-                                                            : rec->applicationNames[0].text.length;
-        memcpy(cn, rec->applicationNames[0].text.data, cl);
+        const UA_String *name = &rec->applicationNames[0].text;
+        cl = name->length;
+        if(cl > CN_MAX) { /* cut before a character, not inside its UTF-8 bytes */
+            cl = CN_MAX;
+            while(cl > 0 && (name->data[cl] & 0xC0) == 0x80)
+                cl--;
+        }
+        memcpy(cn, name->data, cl);
     }
     cn[cl] = '\0';
     /* §7.9.3: "For Servers, the list of domain names shall be specified in
@@ -661,7 +669,7 @@ static UA_StatusCode request_certificate(run_ctx *x) {
  * and Table 21 wants a new request then. *missing: the GDS holds a certificate
  * of our type, and it is not the one we have. GetCertificates is Optional
  * (§7.9.2 Table 74): a GDS that does not answer it cannot say, and we ask for
- * a certificate only when ours did not come from the GDS. */
+ * a certificate only when ours is self-signed, so none of a CA's. */
 static UA_StatusCode certificate_missing(run_ctx *x, bool *missing) {
     *missing = false;
     STACK_OF(X509) *held = sk_X509_new_null();
@@ -675,7 +683,7 @@ static UA_StatusCode certificate_missing(run_ctx *x, bool *missing) {
     if(r == UA_STATUSCODE_GOOD) {
         *missing = sk_X509_num(held) > 0 && !ours;
     } else if(answered) {
-        *missing = x->st->issuersN == 0;
+        *missing = x->st->issuersN == 0 && mine && X509_self_signed(mine, 0) == 1;
         r = UA_STATUSCODE_GOOD;
     }
     X509_free(mine);
@@ -689,10 +697,30 @@ static UA_StatusCode trust_list_and_chain(run_ctx *x) {
     /* A new certificate goes with the trust list it was issued against */
     UA_StatusCode r = trust_list(x, x->res->certificateIssued);
     gdsc_pull_state *st = x->st;
-    if(r == UA_STATUSCODE_GOOD && x->res->certificateIssued && st->issuersN == 0)
+    if(r == UA_STATUSCODE_GOOD && st->issuersN == 0) {
         r = gds_status_to_ua(
             chain_from_list(&st->cert, &st->trustList, st->issuers, &st->issuersN));
+        x->dirty = x->dirty || st->issuersN > 0;
+    }
     return r == UA_STATUSCODE_GOOD ? r : failed(x, GDSC_PULL_STEP_TRUSTLIST, r);
+}
+
+/* GetCertificateStatus, and the request that follows from it. `resumed`: the
+ * run came with a request, finished, refused or still waiting, and "a new
+ * request must be sent in the next cycle" (Table 21 FinishRequest). Good: the
+ * status is known, however the request went. */
+static UA_StatusCode check_certificate(run_ctx *x, bool resumed) {
+    bool request = false;
+    UA_StatusCode r = gdsc_get_certificate_status(x->c, x->ns, &x->st->applicationId, &x->group,
+                                                  &x->type, &request);
+    x->res->updateRequired = request;
+    if(r == UA_STATUSCODE_GOOD && !request && !resumed)
+        r = certificate_missing(x, &request);
+    if(r != UA_STATUSCODE_GOOD)
+        return failed(x, GDSC_PULL_STEP_STATUS, r);
+    if(request && !resumed)
+        (void)request_certificate(x); /* its failure is in the result */
+    return UA_STATUSCODE_GOOD;
 }
 
 static UA_StatusCode run_steps(run_ctx *x) {
@@ -702,28 +730,15 @@ static UA_StatusCode run_steps(run_ctx *x) {
     r = check_groups(x);
     if(r != UA_STATUSCODE_GOOD)
         return failed(x, GDSC_PULL_STEP_GROUPS, r);
-    if(!UA_NodeId_isNull(&x->st->pendingRequest)) {
-        /* Table 21 SigningRequestPending: repeat count 0. A failed one ends
-         * the run ("a new request must be sent in the next cycle"), and while
-         * it is waiting there is nothing else to do. */
-        r = finish(x, 0);
-        if(r != UA_STATUSCODE_GOOD || x->res->pending)
-            return r;
-    }
-    bool request = false;
-    r = gdsc_get_certificate_status(x->c, x->ns, &x->st->applicationId, &x->group, &x->type,
-                                    &request);
-    x->res->updateRequired = request;
-    if(r == UA_STATUSCODE_GOOD && !request && !x->res->certificateIssued)
-        r = certificate_missing(x, &request);
-    if(r != UA_STATUSCODE_GOOD)
-        return failed(x, GDSC_PULL_STEP_STATUS, r);
-    if(request && !x->res->certificateIssued) {
-        r = request_certificate(x);
-        if(r != UA_STATUSCODE_GOOD || x->res->pending)
-            return r;
-    }
-    return trust_list_and_chain(x);
+    const bool resumed = !UA_NodeId_isNull(&x->st->pendingRequest);
+    if(resumed)
+        (void)finish(x, 0); /* Table 21 SigningRequestPending: repeat count 0 */
+    /* "If all Certificates for a CertificateGroup are up-to-date, the TrustList
+     * is checked for updates" (Table 21 GetCertificateStatus) */
+    if(check_certificate(x, resumed) == UA_STATUSCODE_GOOD &&
+       (!x->res->updateRequired || x->res->certificateIssued))
+        (void)trust_list_and_chain(x);
+    return x->res->failedCode;
 }
 
 UA_StatusCode gdsc_pull_agent_run(const gdsc_pull_cfg *cfg, gdsc_pull_state *st,

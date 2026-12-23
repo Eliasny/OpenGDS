@@ -75,6 +75,11 @@ static void test_reads(OguiSession *s) {
         UA_TrustListDataType_delete(pieces);
     CHECK(!read_list(s, (gds_faults){.readTooMuch = true}));
     CHECK_EQ_INT(lastStatus, UA_STATUSCODE_BADUNEXPECTEDERROR);
+    /* a null ByteString at the end, sent as a Null Variant */
+    UA_TrustListDataType *ended = read_list(s, (gds_faults){.nullEnd = true});
+    CHECK(ended && ended->trustedCertificatesSize > 0);
+    if(ended)
+        UA_TrustListDataType_delete(ended);
 }
 
 static GBytes *bytes(const UA_ByteString *b) {
@@ -100,6 +105,7 @@ static OguiSession *connect_session(void) {
     p->user = g_strdup(FAULT_GDS_USER);
     p->password = g_bytes_new(FAULT_GDS_PASSWORD, strlen(FAULT_GDS_PASSWORD));
     p->events = FALSE;
+    p->timeoutMs = 30000; /* more than a busy machine's disk may stall */
     g_ptr_array_add(p->trust, g_bytes_new(fault_gds_cert()->data, fault_gds_cert()->len));
     ogui_session_connect(s, p, on_done, NULL);
     ogui_connect_params_free(p);

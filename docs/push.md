@@ -189,6 +189,14 @@ issued and are never stored.
   have, the agent requests a new one. The GDS knows an application by its
   ApplicationUri, so every installation needs one of its own: two with the
   same ApplicationUri would replace each other's certificate in turn.
+  GetCertificates is Optional; with a GDS that does not offer it, the agent
+  asks while its own certificate is self-signed.
+- **A request that waits or fails.** A run that came with a pending request
+  sends no new one. It reads the trust list all the same, unless an update is
+  required and no certificate was issued (§7.6 Table 21), so that a request
+  which waits for approval or is refused does not keep a certificate that is
+  still good from new revocation lists. The result names the first step that
+  failed, and says `pending` while a request waits.
 - **A trust list without a time.** A GDS that does not know when the list
   changed reports DateTime.MinValue (§7.8.2.1). The agent then reads the list
   in every run and passes it on only when its content is new.
@@ -272,7 +280,7 @@ its own issue callback.
 | `examples/pull_agent.c` | An application that embeds the pull agent |
 | `tests/spec/test_spec_annex_g.c` | Annex G and Reverse Connect spec tests |
 | `tests/spec/run_annex_g_vs_opengdsd.sh` | The same end to end with opengdsd |
-| `tests/unit/test_pull_agent.c` | The pull agent against a GDS with faults (`fault_gds.c`): lost answers, refused requests, missing chains, short Reads |
+| `tests/unit/test_pull_agent.c` | The pull agent against a GDS with faults (`fault_gds.c`): lost answers, refused and waiting requests, missing chains, short Reads, Null Variants |
 | `tests/integration/pull/run_client_profile_agent.sh` | `examples/pull_agent` under the Auditor's client profile |
 | `tests/integration/test_push_flow.c` | Push engine against `push_test_server`: refusals, cancel, a full push |
 | `tests/integration/test_push_engine.c` | The scheduler against `push_test_server`: renewal, trust list, rejected dialog, back-off, standby, issuer list, setup state |
