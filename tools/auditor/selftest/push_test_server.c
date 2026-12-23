@@ -27,6 +27,7 @@
  *       [--admin-cert gds.der]... [--no-anonymous] [--accept-keys] [--setup]
  *       [--reverse-connect opc.tcp://host:port]...
  *       [--lose-admin kill|hang|close] [--max-sessions N] [--slow-csr SECONDS]
+ *       [--stall SECONDS]
  *       [--break <mutant>] [--list-mutants]
  * --setup: start in the application setup state until the SecurityAdmin
  * Role has an identity (push_setup.h).
@@ -40,6 +41,8 @@
  * (profile_server/run_own_connection.sh).
  * --slow-csr: CreateSigningRequest answers only after SECONDS. The server has
  * one thread, so it answers nothing else meanwhile.
+ * --stall: once, one second after a RemoveCertificate was put in use, the
+ * whole process sleeps SECONDS, as a busy device may.
  * --max-sessions: refuse another Session with Bad_TooManySessions, as a
  * small device does.
  */
@@ -291,6 +294,26 @@ static void lose_due(UA_Server *server, void *data) {
     closeSessions(ids, n);
 }
 
+/* --stall: once, one second after RemoveCertificate, nothing is answered for
+ * stallSec seconds */
+static long stallSec;
+
+static void stall_due(UA_Server *server, void *data) {
+    (void)server, (void)data;
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "--stall %ld s", stallSec);
+    (void)sleep((unsigned)stallSec);
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "--stall over");
+}
+
+static void stall_after_removal(void) {
+    static bool done;
+    UA_EventLoop *el = UA_Server_getConfig(theServer)->eventLoop;
+    if(!done)
+        done = UA_Server_addTimedCallback(theServer, stall_due, NULL,
+                                          el->dateTime_nowMonotonic(el) + UA_DATETIME_SEC,
+                                          NULL) == UA_STATUSCODE_GOOD;
+}
+
 /* closeSession with --lose-admin. The loss runs from the event loop, so the
  * CloseSession response still goes out before it. */
 static void closeSessionAndLose(UA_Server *server, UA_AccessControl *ac,
@@ -501,7 +524,8 @@ static int usage(const char *argv0) {
             "          [--admin user:password]... [--user user:password]...\n"
             "          [--admin-cert gds.der]... [--no-anonymous] [--accept-keys] [--setup]\n"
             "          [--reverse-connect URL]... [--lose-admin kill|hang|close]\n"
-            "          [--max-sessions N] [--slow-csr S] [--break MUTANT] [--list-mutants]\n",
+            "          [--max-sessions N] [--slow-csr S] [--stall S] [--break MUTANT]\n"
+            "          [--list-mutants]\n",
             argv0);
     return 2;
 }
@@ -549,6 +573,9 @@ int main(int argc, char **argv) {
             if(!gds_parse_long(v, 1, 600, &slowCsr))
                 return usage(argv[0]);
             pm_slow_csr((unsigned)slowCsr);
+        } else if(!strcmp(a, "--stall")) {
+            if(!gds_parse_long(v, 1, 600, &stallSec))
+                return usage(argv[0]);
         } else if(!strcmp(a, "--break")) {
             if(!pm_mutant_known(v)) {
                 fprintf(stderr, "unknown mutant '%s' (see --list-mutants)\n", v);
@@ -646,6 +673,8 @@ int main(int argc, char **argv) {
      * mutant keeps one in push_mgmt.c) */
     theServer = server;
     pm_on_list_installed(reevaluateSessions);
+    if(stallSec)
+        pm_on_removed(stall_after_removal);
     pm_store(pki);
     res |= pm_install(server, mutant, &key, sessionMode);
     if(res == UA_STATUSCODE_GOOD && setupMode)

@@ -239,9 +239,14 @@ static bool acceptKeys; /* set before pm_install */
 static unsigned slowCsr;
 static void (*onListInstalled)(void);
 static void (*onApplied)(void);
+static void (*onRemoved)(void);
 
 void pm_on_list_installed(void (*fn)(void)) {
     onListInstalled = fn;
+}
+
+void pm_on_removed(void (*fn)(void)) {
+    onRemoved = fn;
 }
 
 void pm_on_applied(void (*fn)(void)) {
@@ -1966,8 +1971,9 @@ static UA_StatusCode tlRemoveCertificate(METHOD_ARGS) {
                          : find_thumb(cur.issuerCertificates, cur.issuerCertificatesSize, thumb, &at);
     if(!found)
         r = breaking("remove-unknown-good") ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADINVALIDARGUMENT;
-    else if(!breaking("remove-noop") && (r = remove_at(&cur, trusted, at)) == UA_STATUSCODE_GOOD)
-        r = install_list(&cur);
+    else if(!breaking("remove-noop") && (r = remove_at(&cur, trusted, at)) == UA_STATUSCODE_GOOD &&
+            (r = install_list(&cur)) == UA_STATUSCODE_GOOD && onRemoved)
+        onRemoved();
     UA_TrustListDataType_clear(&cur);
     return r;
 }

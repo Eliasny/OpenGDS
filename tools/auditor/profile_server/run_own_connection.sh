@@ -11,6 +11,10 @@
 # The last runs write to the target (--allow-changes):
 #   slow     CreateSigningRequest takes 7 s: within --request-timeout (30 s),
 #            so SRV-CSR-01 passes
+#   stall    the target keeps the session of a removed certificate and answers
+#            nothing for 8 s while SRV-WIRE-07 watches it: still a Fail
+#   silent   the same for 17 s, past --settle-timeout 10: whether the session
+#            is open is not known, SRV-WIRE-07 is Not tested
 #   few      the target allows two Sessions, and the one that ApplyChanges cut
 #            off still counts: SRV-TXN-11 gets no second one. It is Not tested,
 #            and the target gets its snapshot back
@@ -120,6 +124,27 @@ start slow --trust "$W/auditor-admin.der" --admin-cert "$W/auditor-admin.der" --
 audit slow 0 --allow-changes --only SRV-CSR-01
 stop
 grep -q "^ok [0-9]* - SRV-CSR-01 " "$W/slow.tap" || failed slow "SRV-CSR-01 did not pass"
+
+# watch <name> <stall> <settle> <exit code>: SRV-WIRE-07 (it builds on
+# SRV-TL-02 to SRV-TXN-03) against a target that keeps the session and stops answering
+watch() {
+    start "$1" --trust "$W/auditor-admin.der" --admin-cert "$W/auditor-admin.der" \
+        --break wire-keep-removed-sessions --stall "$2"
+    audit "$1" "$4" --allow-changes --only SRV-TL-02,SRV-UPD-01,SRV-TXN-03,SRV-WIRE-07 \
+        --settle-timeout "$3"
+    stop
+    grep -q "^# restore: snapshot pushed back and applied" "$W/$1.tap" ||
+        failed "$1" "the snapshot was not restored"
+}
+echo "=== stall: no answer for 8 s, then the session is still there"
+watch stall 8 15 1
+grep -A1 " - SRV-WIRE-07 " "$W/stall.tap" |
+    grep -q "verdict: fail ([0-9]* ms) .* is still open after the settle timeout" ||
+    failed stall "SRV-WIRE-07 should be fail with \"still open after the settle timeout\""
+
+echo "=== silent: no answer past the settle timeout"
+watch silent 17 10 3
+not_tested silent SRV-WIRE-07 "the session of peer-good .*: no answer to a Read for"
 
 echo "=== few: the target allows two sessions"
 start few --trust "$W/auditor-admin.der" --admin-cert "$W/auditor-admin.der" --max-sessions 2
