@@ -18,6 +18,8 @@
 #   few      the target allows two Sessions, and the one that ApplyChanges cut
 #            off still counts: SRV-TXN-11 gets no second one. It is Not tested,
 #            and the target gets its snapshot back
+# Two more runs have no target at all: nobody listens, so nothing is run and
+# the exit code is 2, with --tofu and with --server-cert.
 # Usage: run_own_connection.sh <bindir> <workdir> <expected-dir> <port>
 # SPDX-License-Identifier: MPL-2.0
 set -u
@@ -90,6 +92,25 @@ not_tested() {
     grep -A1 " - $2 " "$W/$1.tap" | grep -q "verdict: not_tested ([0-9]* ms) $3" ||
         failed "$1" "$2 should be not_tested with \"$3\""
 }
+
+# nobody <name> [options]: a port no test listens on
+nobody() {
+    name=$1
+    shift
+    "$B/gdsaudit" server --url "opc.tcp://127.0.0.1:$NOBODY" --work "$W/aud" "$@" \
+        > "$W/$name.tap" 2>&1
+    got=$?
+    [ $got -eq 2 ] || failed "$name" "exit code $got, want 2"
+    grep -q "^target opc.tcp://127.0.0.1:$NOBODY: no answer to GetEndpoints -> Bad" "$W/$name.tap" ||
+        failed "$name" "no line with the address and the status"
+    if grep -qE "^(not )?ok " "$W/$name.tap"; then
+        failed "$name" "tests were run"
+    fi
+}
+echo "=== nobody listens"
+NOBODY=$((PORT + 19))
+nobody absent-tofu --tofu
+nobody absent-cert --server-cert "$W/auditor-plain.der"
 
 echo "=== refused: the target does not trust the admin identity"
 start refused

@@ -215,6 +215,11 @@ Exit codes: 0 all passed (Warns allowed), 1 at least one Fail (or a failed
 restore), 2 the run could not be done (bad options, target unreachable,
 unreadable plan, report not written), 3 no Fail but some Not tested.
 
+Before a run, `server` and `gds` ask the target for its endpoints once.
+Without an answer they print the address and the status and run no test.
+`server` leaves this out with `--setup-cmd`, because that command may be what
+starts the target.
+
 When a test fails, start from its row in the catalogue: the Check column
 says what the Auditor did, the evidence line gives the status code or
 thumbprint it saw. To repeat one test, use `--only SRV-TL-02` (a prefix

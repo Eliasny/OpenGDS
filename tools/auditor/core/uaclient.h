@@ -35,6 +35,10 @@ UA_Client *uac_new_secure_mode(const gds_buf *cert, const gds_buf *key,
                                const char *applicationUri, const char *policyUri,
                                UA_MessageSecurityMode mode);
 
+/* One GetEndpoints: does anything answer at url? Good and a Bad code the
+ * target sent are answers. *status is the call's result. */
+GDS_MUST_CHECK bool uac_answers(const char *url, UA_StatusCode *status);
+
 /* GetEndpoints over the discovery-only None channel and return the server
  * certificate of the first SignAndEncrypt endpoint (trust on first use in
  * test setups only, Annex G.2). *out is owned by the caller. */

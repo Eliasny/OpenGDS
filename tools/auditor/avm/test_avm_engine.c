@@ -113,15 +113,18 @@ int main(int argc, char **argv) {
     char *init[] = {argv[1], "server", "--work", work, "--init-only", NULL};
     gint st = 0;
     GError *e = NULL;
-    /* the engine's own identity: some DER to give --trust */
+    /* the engine's own identity: some DER to give --server-cert */
     if(!g_spawn_sync(NULL, init, NULL, G_SPAWN_STDOUT_TO_DEV_NULL, NULL, NULL, NULL, NULL, &st,
                      &e) ||
        !g_spawn_check_wait_status(st, &e)) {
         g_printerr("%s --init-only: %s\n", argv[1], e ? e->message : "failed");
         return 2;
     }
-    char *run[] = {argv[1], "gds", "--url", "opc.tcp://127.0.0.1:9", "--trust", cert,
-                   "--work", work, "--events", AVM_EVENTS_FD, NULL};
+    /* nothing listens on port 9. With --setup-cmd gdsaudit does not ask the
+     * target for its endpoints first, so the tests run; the command itself
+     * belongs to the setup tests and is not run here */
+    char *run[] = {argv[1], "server", "--url", "opc.tcp://127.0.0.1:9", "--server-cert", cert,
+                   "--setup-cmd", "exit 1", "--work", work, "--events", AVM_EVENTS_FD, NULL};
     T t = {.loop = g_main_loop_new(NULL, FALSE), .exitCode = -2};
     AvmRunCallbacks cb = {on_event, on_log, on_finished};
     t.run = avm_run_start(run, runDir, &cb, &t, &e);

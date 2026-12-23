@@ -174,6 +174,16 @@ static gds_status load_file(const char *path, size_t max, gds_buf *list, size_t 
     return r;
 }
 
+/* Asked once before a run: without an answer to GetEndpoints every test would
+ * only say that it could not connect, so the run is not done (exit code 2). */
+static bool target_answers(const char *url) {
+    UA_StatusCode r = UA_STATUSCODE_GOOD;
+    if(uac_answers(url, &r))
+        return true;
+    fprintf(stderr, "target %s: no answer to GetEndpoints -> %s\n", url, UA_StatusCode_name(r));
+    return false;
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): flat option parsing
 static int gds_main(int argc, char **argv) {
     static ga_test all[MAX_TESTS];
@@ -239,6 +249,8 @@ static int gds_main(int argc, char **argv) {
         goto cleanup;
     }
     uac_set_quiet(true);
+    if(!target_answers(t.url))
+        goto cleanup;
     printf("# target %s, run tag %s%s\n", t.url, t.runTag,
            opt.allowChanges ? "" : " (read-only: tests that change the target are Not tested)");
     rc = ga_run(all, nTests, &t, &opt);
@@ -435,6 +447,9 @@ static int server_main(int argc, char **argv) {
         goto cleanup;
     }
     uac_set_quiet(true);
+    /* --setup-cmd may be what starts the target */
+    if(!t.setupCmd && !target_answers(t.url))
+        goto cleanup;
     if(serverCert) {
         s = gds_file_read(serverCert, GDS_MAX_CERT_SIZE, &t.pinned);
     } else {
