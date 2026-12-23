@@ -15,6 +15,8 @@
 #            nothing for 8 s while SRV-WIRE-07 watches it: still a Fail
 #   silent   the same for 17 s, past --settle-timeout 10: whether the session
 #            is open is not known, SRV-WIRE-07 is Not tested
+#   norole   the target trusts the admin identity but does not give it the
+#            SecurityAdmin Role: Not tested
 #   few      the target allows two Sessions, and the one that ApplyChanges cut
 #            off still counts: SRV-TXN-11 gets no second one. It is Not tested,
 #            and the target gets its snapshot back
@@ -166,6 +168,19 @@ grep -A1 " - SRV-WIRE-07 " "$W/stall.tap" |
 echo "=== silent: no answer past the settle timeout"
 watch silent 17 10 3
 not_tested silent SRV-WIRE-07 "the session of peer-good .*: no answer to a Read for"
+
+echo "=== norole: the admin identity has no SecurityAdmin Role"
+start norole --trust "$W/auditor-admin.der"
+audit norole 3 --allow-changes
+stop
+if grep -q "^not ok " "$W/norole.tap"; then
+    failed norole "a test failed"
+fi
+# the pins hold the verdicts; a second run, on a target of its own, checks them
+start norole-pins --trust "$W/auditor-admin.der"
+audit norole-pins 0 --allow-changes --expect "$E/own_connection_norole.csv"
+stop
+not_tested norole SRV-REJ-03 "setup: admin session -> BadUserAccessDenied"
 
 echo "=== few: the target allows two sessions"
 start few --trust "$W/auditor-admin.der" --admin-cert "$W/auditor-admin.der" --max-sessions 2

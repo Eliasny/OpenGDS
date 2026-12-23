@@ -56,6 +56,8 @@ typedef struct {
     bool slow;                 /* --slow: run the tests flagged slow */
     long settleSec;            /* --settle-timeout (catalogue Fixtures), default 300 */
     long requestSec;           /* --request-timeout, default 30 */
+    bool roleKnown;            /* asked whether the admin identity has SecurityAdmin */
+    bool noRole;               /* it has not: st_admin fails */
     const char *restartCmd;    /* --restart-cmd: restarts the target (SRV-PER-*) */
     bool restarted;            /* SRV-PER-01 restarted the target */
     bool lutKnown;             /* lutBefore/lutAfter read around that restart */
@@ -96,7 +98,8 @@ GDS_MUST_CHECK UA_StatusCode st_connect(const srv_target *t, st_role role, UA_Cl
 /* st_new_client + st_connect; *out is NULL on error. */
 GDS_MUST_CHECK UA_StatusCode st_open(const srv_target *t, st_role role, const char *policyUri,
                                      UA_MessageSecurityMode mode, UA_Client **out);
-/* Connect as SecurityAdmin over SignAndEncrypt, or reuse the open session. */
+/* Connect as SecurityAdmin over SignAndEncrypt, or reuse the open session.
+ * Bad_UserAccessDenied for an identity found to lack the Role. */
 GDS_MUST_CHECK UA_StatusCode st_admin(srv_target *t);
 /* st_admin as the first step of a test. When the session does not open, the
  * test is decided Not tested ("setup: admin session -> <status>") and false

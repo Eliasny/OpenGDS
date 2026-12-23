@@ -111,7 +111,11 @@ void st_client_free(UA_Client *c) {
     UA_Client_delete(c);
 }
 
+static void ask_role(srv_target *t);
+
 UA_StatusCode st_admin(srv_target *t) {
+    if(t->noRole)
+        return UA_STATUSCODE_BADUSERACCESSDENIED;
     if(t->client) {
         UA_SecureChannelState cs;
         UA_SessionState ss;
@@ -125,6 +129,10 @@ UA_StatusCode st_admin(srv_target *t) {
     if(!t->client)
         return UA_STATUSCODE_BADOUTOFMEMORY;
     UA_StatusCode r = st_connect(t, ST_ADMIN, t->client);
+    if(r == UA_STATUSCODE_GOOD && !t->roleKnown)
+        ask_role(t);
+    if(r == UA_STATUSCODE_GOOD && t->noRole)
+        r = UA_STATUSCODE_BADUSERACCESSDENIED;
     if(r != UA_STATUSCODE_GOOD)
         st_close(t);
     return r;
@@ -311,6 +319,39 @@ static void close_handle(UA_Client *c, UA_UInt32 h) {
     if(call(c, tl_node(), UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_CLOSE,
             1, &in, 0, &n, &o) == UA_STATUSCODE_GOOD)
         free_out(o, n);
+}
+
+/* Has the admin identity the SecurityAdmin Role? Two calls that change
+ * nothing and need it for PushManagement: GetRejectedList ("shall be called
+ * ... from a Client that has access to the SecurityAdmin Role", 12 §7.10.12)
+ * and OpenWithMasks on a TrustList (the same words, 12 §7.8.2.3; §7.8.2.2
+ * does not say them of Open). Only a refusal of both says it has not: a
+ * target that refuses one of them to an administrator is at fault, and the
+ * tests are there to find that. Without an answer the next session asks
+ * again. */
+static void ask_role(srv_target *t) {
+    size_t n = 0;
+    UA_Variant *out = NULL;
+    UA_StatusCode list =
+        call(t->client, ns0(UA_NS0ID_SERVERCONFIGURATION),
+             UA_NS0ID_SERVERCONFIGURATION_GETREJECTEDLIST, 0, NULL, 0, &n, &out);
+    free_out(out, n);
+    UA_UInt32 masks = ST_MASK_ALL;
+    UA_Variant in;
+    UA_Variant_setScalar(&in, &masks, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_StatusCode open = call(
+        t->client, tl_node(),
+        UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_OPENWITHMASKS,
+        1, &in, 1, &n, &out);
+    const UA_UInt32 *h = uac_out_scalar(out, n, 0, &UA_TYPES[UA_TYPES_UINT32]);
+    if(h)
+        close_handle(t->client, *h);
+    free_out(out, n);
+    bool listSaysYes = list != UA_STATUSCODE_BADUSERACCESSDENIED && !st_no_answer(t->client, list);
+    bool openSaysYes = open != UA_STATUSCODE_BADUSERACCESSDENIED && !st_no_answer(t->client, open);
+    t->noRole = list == UA_STATUSCODE_BADUSERACCESSDENIED &&
+                open == UA_STATUSCODE_BADUSERACCESSDENIED;
+    t->roleKnown = listSaysYes || openSaysYes || t->noRole;
 }
 
 UA_StatusCode st_write_trustlist(UA_Client *c, const UA_TrustListDataType *tl, size_t chunk,

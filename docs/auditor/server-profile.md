@@ -26,6 +26,8 @@ Spec: OPC 10000-12 v1.05.07 (2026-04-15) unless the clause names another Part. H
 
 A session the Auditor cannot open, a connection it loses during the run or a call that gets no answer within the request timeout says nothing about the target. Tests without the `W` flag are then Not tested, even where the row does not list it. The evidence names the step and the status: `setup: admin session -> BadSecurityChecksFailed`, or `GetRejectedList -> BadTimeout (no answer: ...)`. A Bad code that the target returns for a call is an answer, and the row judges it. SRV-SEC-06 and SRV-SEC-07 judge the identities that could connect. SRV-WIRE-06, SRV-REJ-01 and SRV-REJ-02 also connect with an identity the target must refuse; there the refusal is what the test looks for.
 
+After the first admin session of a run the Auditor makes two calls that change nothing and need the SecurityAdmin Role: GetRejectedList on ServerConfiguration (12 §7.10.12) and OpenWithMasks on the TrustList of the DefaultApplicationGroup (12 §7.8.2.3). If both return Bad_UserAccessDenied, the admin identity does not have the Role: tests that need the admin session are Not tested with `setup: admin session -> BadUserAccessDenied`. A target that refuses only one of them is tested as usual.
+
 ## Security (`srv_security.c`)
 
 ConformanceUnit: Push Model for Global Certificate and TrustList Management.
