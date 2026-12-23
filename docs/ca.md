@@ -38,7 +38,7 @@ The CSR's subject, its SAN (including any ApplicationUri it names) and its reque
   - basicConstraints cA TRUE (critical); keyUsage keyCertSign, cRLSign and digitalSignature (critical).
 - **CRL:** `ca.crl`, v2, with a CRL number and the authority key id.
   - Valid for `crlLifetimeDays` (default 30).
-  - Reissued with the next number when it is within a day of nextUpdate, and when `ca.der` is new.
+  - Reissued with the next number when less than a day is left before nextUpdate (or less than half of the CRL's own lifetime, if that is shorter), and when `ca.der` is new.
   - A CRL on disk is used only if this CA signed it.
 - **Recovery:**
   - A key without a certificate (a crash between the two writes) gets a new certificate. The CRL is then issued again with the same entries: its issuer is the subject of the new certificate, and its new number tells the clients of the trust list that the list has changed (docs/opengdsd.md, "The application trust list").
