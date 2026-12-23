@@ -151,18 +151,18 @@ char *ogm_user_text(const char *user, guint32 may) {
                   {OGM_MAY_RESPOND, "RegistrationAuthorityAdmin"},
                   {OGM_MAY_REVOKE, "CertificateAuthorityAdmin"},
                   {OGM_MAY_ADD_USER, "SecurityAdmin"}};
-    GString *s = g_string_new(user ? user : "");
-    gboolean first = TRUE;
-    for(size_t i = 0; i < G_N_ELEMENTS(proves); i++) {
-        if(!(may & proves[i].bit))
-            continue;
-        g_string_append(s, first ? " (" : ", ");
-        g_string_append(s, proves[i].role);
-        first = FALSE;
-    }
-    if(!first)
-        g_string_append_c(s, ')');
-    return g_string_free(s, FALSE);
+    const char *roles[G_N_ELEMENTS(proves) + 1] = {NULL};
+    size_t n = 0;
+    for(size_t i = 0; i < G_N_ELEMENTS(proves); i++)
+        if(may & proves[i].bit)
+            roles[n++] = proves[i].role;
+    const char *name = user ? user : "";
+    if(n == 0)
+        return g_strdup(name);
+    char *list = g_strjoinv(", ", (char **)(uintptr_t)roles);
+    char *t = g_strdup_printf("%s (%s)", name, list);
+    g_free(list);
+    return t;
 }
 
 /* ---- applications ---- */

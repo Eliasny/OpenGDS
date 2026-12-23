@@ -25,7 +25,6 @@
 #include "common/banned.h"
 
 #define PROGRAM "manager"
-#define MAX_WIDGETS 100000u /* most widgets a walk of the window visits */
 
 typedef struct {
     GtkApplication *app;
@@ -159,7 +158,7 @@ static gboolean connect_direct(prog *p) {
 
 /* ---- --smoke and --lost: shortcuts, and the session's tool ---- */
 
-#define WIDGETS_MAX 100000u
+#define WIDGETS_MAX 100000u /* most widgets a walk of the window visits */
 
 typedef gboolean (*widget_test)(GtkWidget *w);
 
@@ -171,19 +170,26 @@ static gboolean is_label(GtkWidget *w) {
     return GTK_IS_LABEL(w);
 }
 
+static gboolean is_statusbar(GtkWidget *w) {
+    return gtk_widget_has_css_class(w, "ogui-statusbar");
+}
+
+/* The widget after `w` under `root`, a parent before its children. */
+static GtkWidget *widget_after(GtkWidget *root, GtkWidget *w) {
+    GtkWidget *next = gtk_widget_get_first_child(w);
+    while(!next && w && w != root) {
+        next = gtk_widget_get_next_sibling(w);
+        w = gtk_widget_get_parent(w);
+    }
+    return next;
+}
+
 /* The first widget in `root` that passes, parents before their children. */
 static GtkWidget *first_widget(GtkWidget *root, widget_test test) {
     GtkWidget *w = root;
-    for(guint n = 0; w && n < WIDGETS_MAX; n++) {
+    for(guint n = 0; w && n < WIDGETS_MAX; n++, w = widget_after(root, w))
         if(test(w))
             return w;
-        GtkWidget *next = gtk_widget_get_first_child(w);
-        while(!next && w != root) {
-            next = gtk_widget_get_next_sibling(w);
-            w = gtk_widget_get_parent(w);
-        }
-        w = next;
-    }
     return NULL;
 }
 
@@ -368,39 +374,39 @@ static void print_actions(prog *p, const char *nav, const char *actions) {
     g_strfreev(names);
 }
 
-/* The widget after `w` under `root`, a parent before its children. */
-static GtkWidget *widget_after(GtkWidget *root, GtkWidget *w) {
-    GtkWidget *next = gtk_widget_get_first_child(w);
-    while(!next && w && w != root) {
-        next = gtk_widget_get_next_sibling(w);
-        w = gtk_widget_get_parent(w);
-    }
-    return next;
-}
-
 /* "status: opc.tcp://... | SignAndEncrypt, ... | dana (SecurityAdmin) | ...":
  * the status bar as it reads. For the tests. */
 static void print_status(prog *p) {
-    GtkWidget *root = GTK_WIDGET(ogui_shell_window(p->shell)), *bar = NULL;
-    guint left = MAX_WIDGETS;
-    for(GtkWidget *w = root; w && !bar && left; w = widget_after(root, w), left--)
-        if(gtk_widget_has_css_class(w, "ogui-statusbar"))
-            bar = w;
-    GString *s = g_string_new(NULL);
-    for(GtkWidget *w = bar; w && left; w = widget_after(bar, w), left--) {
-        if(!GTK_IS_LABEL(w))
-            continue;
-        if(s->len)
-            g_string_append(s, " | ");
-        g_string_append(s, gtk_label_get_text(GTK_LABEL(w)));
+    GtkWidget *bar = first_widget(GTK_WIDGET(ogui_shell_window(p->shell)), is_statusbar);
+    GPtrArray *texts = g_ptr_array_new();
+    GtkWidget *w = bar;
+    for(guint n = 0; w && n < WIDGETS_MAX; n++, w = widget_after(bar, w))
+        if(is_label(w))
+            g_ptr_array_add(texts, (gpointer)(uintptr_t)gtk_label_get_text(GTK_LABEL(w)));
+    g_ptr_array_add(texts, NULL);
+    char *line = g_strjoinv(" | ", (char **)texts->pdata);
+    g_print("status: %s\n", line);
+    g_free(line);
+    g_ptr_array_free(texts, TRUE);
+}
+
+/* The page shown: its picture, with --screenshot, and its buttons. FALSE:
+ * the window is not drawn yet, try again. */
+static gboolean take_page(prog *p, int i) {
+    GtkWidget *main = GTK_WIDGET(ogui_shell_window(p->shell));
+    if(p->shotDir && tour[i].shot && !snap(main, p->shotDir, tour[i].shot)) {
+        if(++p->waits <= 240)
+            return FALSE;
+        g_printerr("opengds-manager: no picture %s: the window is not drawn\n", tour[i].shot);
+        p->rc = 1;
     }
-    g_print("status: %s\n", s->str);
-    g_string_free(s, TRUE);
+    if(tour[i].actions)
+        print_actions(p, tour[i].nav, tour[i].actions);
+    return TRUE;
 }
 
 static gboolean tour_step(gpointer data) {
     prog *p = data;
-    GtkWidget *main = GTK_WIDGET(ogui_shell_window(p->shell));
     if(p->step == 0) {
         int ready = lists_ready(p);
         if(ready <= 0)
@@ -433,17 +439,8 @@ static gboolean tour_step(gpointer data) {
         const char *sel = g_getenv("OGM_SELECT_APP");
         if(i == 0 && sel)
             ogm_manager_select(p->m, sel);
-    } else if(!ogm_manager_idle(p->m) && ++p->waits <= 240) {
-        return G_SOURCE_CONTINUE; /* the page is still reading */
-    } else {
-        if(p->shotDir && tour[i].shot && !snap(main, p->shotDir, tour[i].shot)) {
-            if(++p->waits <= 240)
-                return G_SOURCE_CONTINUE;
-            g_printerr("opengds-manager: no picture %s: the window is not drawn\n", tour[i].shot);
-            p->rc = 1;
-        }
-        if(tour[i].actions)
-            print_actions(p, tour[i].nav, tour[i].actions);
+    } else if((!ogm_manager_idle(p->m) && ++p->waits <= 240) || !take_page(p, i)) {
+        return G_SOURCE_CONTINUE; /* the page is still reading, or not yet drawn */
     }
     p->step++;
     return G_SOURCE_CONTINUE;
