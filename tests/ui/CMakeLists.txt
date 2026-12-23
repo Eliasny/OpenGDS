@@ -11,6 +11,12 @@ if(TARGET ogui_net)
     target_link_libraries(test_ogui_core PRIVATE ogui_net)
     add_test(NAME ui_core COMMAND test_ogui_core)
 
+    # The window's keyboard shortcuts and tools, with the first tool of the
+    # OpenGDS Manager's pages; it needs a display (below)
+    add_executable(test_ogui_shell test_ogui_shell.c)
+    target_include_directories(test_ogui_shell PRIVATE "${PROJECT_SOURCE_DIR}/tests/unit")
+    target_link_libraries(test_ogui_shell PRIVATE ogui_gds)
+
     # The session against a real opengdsd (needs the Auditor's pull client)
     add_executable(test_ogui_session test_ogui_session.c)
     target_include_directories(test_ogui_session PRIVATE "${PROJECT_SOURCE_DIR}/tests/unit")
@@ -35,6 +41,26 @@ if(TARGET ogui_net)
         set_tests_properties(ui_smoke ui_screenshots PROPERTIES TIMEOUT 120 ENVIRONMENT "${_ogui_env}")
         set_tests_properties(ui_screenshots PROPERTIES PASS_REGULAR_EXPRESSION
             "wrote [^\n]*main.png.*wrote [^\n]*certificate.png.*wrote [^\n]*trust.png.*wrote [^\n]*confirm.png.*wrote [^\n]*error.png.*wrote [^\n]*signin.png.*wrote [^\n]*trust-server.png")
+
+        # The window's keyboard shortcuts and tools (docs/ui-base.md,
+        # "Keyboard shortcuts"): what the shell sets up, and, where xdotool
+        # is installed, what real key presses do in text fields and dialogs
+        add_test(NAME ui_shell COMMAND "${XVFB_RUN}" -a -s "-screen 0 1600x1000x24"
+                 "$<TARGET_FILE:test_ogui_shell>")
+        set_tests_properties(ui_shell PROPERTIES TIMEOUT 120 ENVIRONMENT "${_ogui_env}")
+        find_program(XDOTOOL xdotool)
+        if(XDOTOOL)
+            add_test(NAME ui_shell_keys
+                     COMMAND "${XVFB_RUN}" -a -s "-screen 0 1600x1000x24"
+                             sh "${CMAKE_CURRENT_SOURCE_DIR}/run_ogui_keys.sh"
+                             "$<TARGET_FILE:test_ogui_shell>" "${CMAKE_CURRENT_BINARY_DIR}/keys-run")
+            # xdotool sends X11 key presses: the window must be on the X display
+            set_tests_properties(ui_shell_keys PROPERTIES TIMEOUT 120
+                                 ENVIRONMENT "${_ogui_env};GDK_BACKEND=x11"
+                                 PASS_REGULAR_EXPRESSION "UI KEYS TEST PASSED")
+        else()
+            message(STATUS "frontends: xdotool not found, ui_shell_keys test skipped")
+        endif()
 
         # The OpenGDS Manager against a real opengdsd: every page once, and
         # a picture of each (docs/opengds-manager.md)

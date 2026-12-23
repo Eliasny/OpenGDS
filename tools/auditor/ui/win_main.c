@@ -1107,6 +1107,34 @@ static void add_actions(Aud *a) {
     }
 }
 
+/* The keys of the Auditor's own actions; Find and Copy have the shell's
+ * (docs/ui-base.md, "Keyboard shortcuts"). Only the keys every desktop
+ * program has for the same step: the steps of a run have none. Quit is the
+ * window's here, so it gets the key the shell gives app.quit. */
+static void add_shortcuts(Aud *a) {
+    static const char *const keys[][2] = {{"win.open-plan", "<Control>o"},
+                                          {"win.save-plan", "<Control>s"},
+                                          {"win.save-plan-as", "<Control><Shift>s"},
+                                          {"win.quit", "<Control>q"}};
+    for(size_t i = 0; i < G_N_ELEMENTS(keys); i++) {
+        const char *const accels[] = {keys[i][1], NULL};
+        gtk_application_set_accels_for_action(a->app, keys[i][0], accels);
+    }
+}
+
+/* For the smoke test: is `key` the key of the window's action `name`? */
+static gboolean key_reaches(Aud *a, const char *key, const char *name) {
+    char *action = g_strconcat("win.", name, NULL);
+    char **bound = gtk_application_get_actions_for_accel(a->app, key);
+    gboolean ok = bound && g_strv_contains((const char *const *)bound, action) &&
+                  g_action_group_has_action(G_ACTION_GROUP(a->win), name);
+    if(!ok)
+        g_printerr("gdsaudit-gui: %s is not the key of %s\n", key, action);
+    g_strfreev(bound);
+    g_free(action);
+    return ok;
+}
+
 /* Replace the first section of a menu of the shell's bar (File, View). */
 static void replace_section(GMenu *bar, int index, GMenu *section) {
     GMenuModel *m = g_menu_model_get_item_link(G_MENU_MODEL(bar), index, G_MENU_LINK_SUBMENU);
@@ -1298,6 +1326,7 @@ GtkWindow *win_main_new(GtkApplication *app) {
     gtk_window_set_default_size(a->win, 1440, 900);
     g_object_set_data_full(G_OBJECT(a->win), "gdsaudit-aud", a, aud_free);
     add_actions(a);
+    add_shortcuts(a);
     build_menus(a);
     ogui_shell_search(a->shell, "Find test");
 
@@ -1349,8 +1378,14 @@ gboolean win_main_check(GtkWindow *win) {
     for(int i = 0; i < AUD_TAB_COUNT; i++)
         gtk_notebook_set_current_page(nb, i); /* every tab once */
     gtk_notebook_set_current_page(nb, AUD_TAB_TARGET);
+    gboolean keys = key_reaches(a, "<Control>o", "open-plan");
+    keys = key_reaches(a, "<Control>s", "save-plan") && keys;
+    keys = key_reaches(a, "<Control><Shift>s", "save-plan-as") && keys;
+    keys = key_reaches(a, "<Control>q", "quit") && keys;
+    keys = key_reaches(a, "<Control>f", "find") && keys;
     /* nothing is allowed to change a target until the person says so */
-    return a->tests != NULL && (a->plan.preset != AVM_PRESET_QUICK || !a->plan.allowChanges);
+    return keys && a->tests != NULL &&
+           (a->plan.preset != AVM_PRESET_QUICK || !a->plan.allowChanges);
 }
 
 void win_main_show_tab(GtkWindow *win, int tab) {

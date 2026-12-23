@@ -41,8 +41,22 @@ void ogui_shell_set_context(OguiShell *s, const char *context);
 /* The standard menus: File (Connect..., Disconnect, Quit), Edit (Copy,
  * Find), View (the three panels, Refresh), Window, Help (About). Their
  * actions are app.connect, app.disconnect, app.quit, win.copy, win.find,
- * win.refresh, app.about: the program adds those it supports. Product
- * menus go in with ogui_shell_insert_menu, after View. */
+ * win.refresh, app.about: the program adds those it supports. win.find is
+ * the shell's own: it puts the cursor in the toolbar's search field while
+ * that field is shown; a program may replace it with its own. Product
+ * menus go in with ogui_shell_insert_menu, after View.
+ *
+ * Keyboard shortcuts (docs/ui-base.md, "Keyboard shortcuts"): Ctrl+Q is
+ * app.quit, Ctrl+F win.find, F5 win.refresh and Ctrl+C win.copy, and the
+ * menus show them. The first three are application accelerators; one the
+ * program has set for the action before ogui_shell_new is kept. A program
+ * gives its own actions their keys with
+ * gtk_application_set_accels_for_action. GTK handles an application
+ * accelerator before the widget with the keyboard focus sees the key, so
+ * never make an editing key (Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+A, Ctrl+Z) one:
+ * it would no longer work in any text field of the window. That is why
+ * Ctrl+C is a shortcut of the window instead: it reaches win.copy only
+ * when the focused widget has no use for the key. */
 GMenu *ogui_shell_menu(OguiShell *s);
 void ogui_shell_insert_menu(OguiShell *s, const char *label, GMenuModel *menu);
 
@@ -52,6 +66,11 @@ void ogui_shell_insert_menu(OguiShell *s, const char *label, GMenuModel *menu);
  * again. */
 GtkWidget *ogui_shell_add_tool(OguiShell *s, const char *icon, const char *label,
                                const char *action, const char *tooltip);
+/* Give a tool another icon, label, action and tooltip, for a tool that
+ * follows a state: Connect while there is no session, Disconnect while
+ * there is one. */
+void ogui_shell_set_tool(GtkWidget *tool, const char *icon, const char *label, const char *action,
+                         const char *tooltip);
 void ogui_shell_add_tool_separator(OguiShell *s);
 void ogui_shell_clear_tools(OguiShell *s);
 /* The search field at the right of the toolbar ("Find application"). */

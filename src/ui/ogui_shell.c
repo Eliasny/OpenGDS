@@ -8,11 +8,13 @@
 #include "common/banned.h"
 
 #define SHELL_KEY "ogui-shell"
+#define COPY_ACCEL "<Control>c"
 
 struct _OguiShell {
     GtkWindow *win;
     char *product;
     GMenu *menu;
+    GSimpleAction *find; /* win.find, unless the program has put its own in its place */
     GtkWidget *menubar;
     GtkWidget *toolbar, *tools, *search;
     GtkWidget *outer, *inner, *center; /* paned: nav | (center | props); center: tabs / bottom */
@@ -27,6 +29,7 @@ struct _OguiShell {
 static void shell_free(gpointer p) {
     OguiShell *s = p;
     g_clear_object(&s->menu);
+    g_clear_object(&s->find);
     g_free(s->product);
     g_free(s);
 }
@@ -233,8 +236,15 @@ static GMenu *submenu(GMenu *bar, const char *label) {
 
 static void section(GMenu *m, const char *const *items) {
     GMenu *sec = g_menu_new();
-    for(size_t i = 0; items[i]; i += 2)
-        g_menu_append(sec, items[i], items[i + 1]);
+    for(size_t i = 0; items[i]; i += 2) {
+        GMenuItem *it = g_menu_item_new(items[i], items[i + 1]);
+        /* the other keys are application accelerators, which a menu shows
+         * by itself; Copy's is the window's (add_shortcuts) */
+        if(g_strcmp0(items[i + 1], "win.copy") == 0)
+            g_menu_item_set_attribute(it, "accel", "s", COPY_ACCEL);
+        g_menu_append_item(sec, it);
+        g_object_unref(it);
+    }
     g_menu_append_section(m, NULL, G_MENU_MODEL(sec));
     g_object_unref(sec);
 }
@@ -274,14 +284,18 @@ void ogui_shell_insert_menu(OguiShell *s, const char *label, GMenuModel *menu) {
     g_menu_insert_submenu(s->menu, n - 2, label, menu);
 }
 
-GtkWidget *ogui_shell_add_tool(OguiShell *s, const char *icon, const char *label,
-                               const char *action, const char *tooltip) {
-    GtkWidget *btn = gtk_button_new();
+static void tool_face(GtkWidget *btn, const char *icon, const char *label) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     if(icon)
         gtk_box_append(GTK_BOX(box), ogui_icon(icon, FALSE));
     gtk_box_append(GTK_BOX(box), gtk_label_new(label));
     gtk_button_set_child(GTK_BUTTON(btn), box);
+}
+
+GtkWidget *ogui_shell_add_tool(OguiShell *s, const char *icon, const char *label,
+                               const char *action, const char *tooltip) {
+    GtkWidget *btn = gtk_button_new();
+    tool_face(btn, icon, label);
     gtk_widget_add_css_class(btn, "ogui-tool");
     gtk_widget_set_focus_on_click(btn, FALSE);
     if(action)
@@ -290,6 +304,15 @@ GtkWidget *ogui_shell_add_tool(OguiShell *s, const char *icon, const char *label
         gtk_widget_set_tooltip_text(btn, tooltip);
     gtk_box_append(GTK_BOX(s->tools), btn);
     return btn;
+}
+
+void ogui_shell_set_tool(GtkWidget *tool, const char *icon, const char *label, const char *action,
+                         const char *tooltip) {
+    tool_face(tool, icon, label);
+    gtk_actionable_set_action_name(GTK_ACTIONABLE(tool), action);
+    if(!action) /* a button greys out with its action: one without is free again */
+        gtk_widget_set_sensitive(tool, TRUE);
+    gtk_widget_set_tooltip_text(tool, tooltip);
 }
 
 void ogui_shell_add_tool_separator(OguiShell *s) {
@@ -425,6 +448,55 @@ OguiShell *ogui_shell_from_window(GtkWindow *w) {
     return w ? g_object_get_data(G_OBJECT(w), SHELL_KEY) : NULL;
 }
 
+/* ---- keyboard shortcuts (docs/ui-base.md, "Keyboard shortcuts") ---- */
+
+static void on_find(GSimpleAction *a, GVariant *v, gpointer data) {
+    (void)a, (void)v;
+    OguiShell *s = data;
+    /* the cursor only: what is typed there already stays as it is */
+    gtk_widget_grab_focus(s->search);
+}
+
+static void on_search_visible(GObject *o, GParamSpec *p, gpointer data) {
+    (void)p;
+    OguiShell *s = data;
+    g_simple_action_set_enabled(s->find, gtk_widget_get_visible(GTK_WIDGET(o)));
+}
+
+static void add_shortcuts(OguiShell *s, GtkApplication *app) {
+    /* Application accelerators: GTK handles them before the widget with
+     * the focus sees the key, so only keys that no text field uses. A key
+     * the program has given the action itself is kept. */
+    static const char *const keys[][2] = {
+        {"app.quit", "<Control>q"}, {"win.find", "<Control>f"}, {"win.refresh", "F5"}};
+    for(size_t i = 0; i < G_N_ELEMENTS(keys); i++) {
+        char **own = gtk_application_get_accels_for_action(app, keys[i][0]);
+        if(own && !own[0]) {
+            const char *const accels[] = {keys[i][1], NULL};
+            gtk_application_set_accels_for_action(app, keys[i][0], accels);
+        }
+        g_strfreev(own);
+    }
+
+    /* Find: the shell's own action, on while its search field is shown */
+    s->find = g_simple_action_new("find", NULL);
+    g_simple_action_set_enabled(s->find, gtk_widget_get_visible(s->search));
+    g_signal_connect(s->find, "activate", G_CALLBACK(on_find), s);
+    g_action_map_add_action(G_ACTION_MAP(s->win), G_ACTION(s->find));
+    g_signal_connect(s->search, "notify::visible", G_CALLBACK(on_search_visible), s);
+
+    /* Copy: on the window, after the widgets. An entry, a text view or a
+     * selectable label with the focus takes Ctrl+C for its own selection,
+     * and the key gets here only from a widget that has no use for it. */
+    GtkShortcutTrigger *copy = gtk_shortcut_trigger_parse_string(COPY_ACCEL);
+    if(copy) {
+        GtkEventController *c = gtk_shortcut_controller_new();
+        gtk_shortcut_controller_add_shortcut(
+            GTK_SHORTCUT_CONTROLLER(c), gtk_shortcut_new(copy, gtk_named_action_new("win.copy")));
+        gtk_widget_add_controller(GTK_WIDGET(s->win), c);
+    }
+}
+
 OguiShell *ogui_shell_new(GtkApplication *app, const char *product) {
     ogui_style_init();
     OguiShell *s = g_new0(OguiShell, 1);
@@ -462,6 +534,7 @@ OguiShell *ogui_shell_new(GtkApplication *app, const char *product) {
     gtk_widget_set_visible(s->search, FALSE);
     gtk_box_append(GTK_BOX(s->toolbar), s->search);
     gtk_box_append(GTK_BOX(root), s->toolbar);
+    add_shortcuts(s, app);
 
     s->outer = paned(GTK_ORIENTATION_HORIZONTAL);
     s->inner = paned(GTK_ORIENTATION_HORIZONTAL);

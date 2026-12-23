@@ -27,6 +27,12 @@ the bottom. The status bar shows the endpoint, the security, the user with
 the Roles the session holds, the number of applications and of waiting
 requests.
 
+The first button on the toolbar is **Connect** while there is no session;
+it opens the sign-in dialog. With a session it is **Disconnect**, and when
+the connection is lost it is Connect again. In the File menu the one of the
+two that does not apply is greyed out. Ctrl+F finds, F5 refreshes and
+Ctrl+Q quits (`docs/ui-base.md`, "Keyboard shortcuts").
+
 What the session may do decides which buttons work: the program reads the
 UserExecutable attribute of the methods (RegisterApplication,
 RevokeCertificate, Respond2, AddUser) to learn the session's Roles.
@@ -79,7 +85,10 @@ status bar and Refresh; it adds the pages' tree items it wants
 with `ogm_manager_open`, and tells the manager when the session connects,
 ends or should read again. While one of the pages is the tab shown, the
 page fills the properties and sets the tools; the embedder's own tabs are
-left alone (`ogm_manager_owns`).
+left alone (`ogm_manager_owns`). Connect, Disconnect and Refresh stay the
+embedder's: a page's first tool is always its Disconnect (`app.disconnect`),
+and the pages never switch `app.connect`, `app.disconnect` or `win.refresh`
+on or off.
 
 ## Not shown
 
@@ -95,7 +104,10 @@ chain is intact (`gdsctl verify-audit` on the server's host).
 `integration_ui_manager` (`tests/ui/run_manager.sh`) runs a real
 `opengdsd`, imports a small plant, gives four applications certificates,
 restarts with `approval = manual` so that a first certificate and a
-renewal wait, and opens every item of the tree with `--smoke`. With a
-picture directory as third argument it also writes `applications.png`,
-`certificate-request.png`, `trust-list.png`, `users.png`, `roles.png` and
-`audit-log.png` with `--screenshot`.
+renewal wait, and opens every item of the tree with `--smoke`, which then
+disconnects and signs in again. With a picture directory as third argument
+it also writes `applications.png`, `certificate-request.png`,
+`trust-list.png`, `users.png`, `roles.png` and `audit-log.png` with
+`--screenshot`. Last it stops the server under a signed-in Manager
+(`--lost`). The first toolbar button and the File menu must fit the session
+at every step.

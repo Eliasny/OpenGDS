@@ -31,7 +31,10 @@ G_BEGIN_DECLS
 typedef struct _OgmManager OgmManager;
 
 /* The pages in `shell` for `session`. The manager lives as long as the
- * shell's window. */
+ * shell's window. Its first tool is Connect (app.connect) while there is no
+ * session and Disconnect (app.disconnect) while there is one, and it
+ * switches these two actions of the program on and off to match. The
+ * program adds both to `app` before this call. */
 OgmManager *ogm_manager_new(GtkApplication *app, OguiShell *shell, OguiSession *session);
 
 /* The session signed in (or ended): bind the GDS namespace, read the

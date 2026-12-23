@@ -403,11 +403,31 @@ static void on_trust_shot(gboolean trust, gpointer data) {
     (void)trust, (void)data;
 }
 
+/* The shell's shortcuts reach actions of this window: Ctrl+Q its Quit,
+ * Ctrl+F the shell's Find, on while the search field is shown. If not, the
+ * program exits with 1. */
+static void check_shortcuts(demo *d) {
+    GActionGroup *win = G_ACTION_GROUP(ogui_shell_window(d->shell));
+    char **quit = gtk_application_get_actions_for_accel(d->app, "<Control>q");
+    char **find = gtk_application_get_actions_for_accel(d->app, "<Control>f");
+    gboolean ok = quit && g_strv_contains((const char *const *)quit, "app.quit") &&
+                  g_action_group_has_action(G_ACTION_GROUP(d->app), "quit") && find &&
+                  g_strv_contains((const char *const *)find, "win.find") &&
+                  g_action_group_get_action_enabled(win, "find");
+    g_strfreev(quit);
+    g_strfreev(find);
+    if(!ok) {
+        g_printerr("ogui-demo: Ctrl+Q and Ctrl+F are not the keys of Quit and Find\n");
+        d->rc = 1;
+    }
+}
+
 static gboolean step(gpointer data) {
     demo *d = data;
     GtkWindow *main = ogui_shell_window(d->shell), *dlg = top_dialog(d);
     switch(d->step++) {
     case 0:
+        check_shortcuts(d);
         ogui_table_select(d->apps, "urn:plant1:line1:plc1");
         ogui_nav_select(d->nav, "apps");
         return G_SOURCE_CONTINUE;

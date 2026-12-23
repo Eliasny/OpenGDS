@@ -6,6 +6,10 @@
  *   opengds-manager --connect URL --user NAME --password-file FILE
  *                   [--trust CA.der]... [--crl CA.crl]...
  *                                         sign in at once (tests, kiosks)
+ *   --lost             with --connect: wait until the server goes away, exit.
+ *                      Like --smoke it checks the shortcuts, and that the
+ *                      Connect/Disconnect tool and the File menu follow the
+ *                      session (--smoke also disconnects and signs in again)
  *   --screenshot DIR   with --connect: write a picture of each page, exit
  *   --smoke            with --connect: open every page once, exit 0
  * SPDX-License-Identifier: MPL-2.0 */
@@ -28,10 +32,14 @@ typedef struct {
     GtkLabel *clock;
     char *url, *user, *passwordFile, *shotDir;
     GPtrArray *trust, *crls;
-    gboolean smoke;
+    gboolean smoke, lost;
     int step, waits;
     int rc;
 } prog;
+
+static gboolean testing(const prog *p) {
+    return p->shotDir || p->smoke || p->lost;
+}
 
 /* ---- sign-in ---- */
 
@@ -75,7 +83,7 @@ static void on_direct(OguiSession *s, guint32 status, gpointer data) {
         char line[512];
         ogui_status_line(status, "Signing in", line, sizeof(line));
         g_printerr("opengds-manager: %s\n", line);
-        if(p->shotDir || p->smoke) {
+        if(testing(p)) {
             p->rc = 1;
             g_application_quit(G_APPLICATION(p->app));
         } else {
@@ -146,6 +154,151 @@ static gboolean connect_direct(prog *p) {
     return TRUE;
 }
 
+/* ---- --smoke and --lost: shortcuts, and the session's tool ---- */
+
+#define WIDGETS_MAX 100000u
+
+typedef gboolean (*widget_test)(GtkWidget *w);
+
+static gboolean is_tool(GtkWidget *w) {
+    return gtk_widget_has_css_class(w, "ogui-tool");
+}
+
+static gboolean is_label(GtkWidget *w) {
+    return GTK_IS_LABEL(w);
+}
+
+/* The first widget in `root` that passes, parents before their children. */
+static GtkWidget *first_widget(GtkWidget *root, widget_test test) {
+    GtkWidget *w = root;
+    for(guint n = 0; w && n < WIDGETS_MAX; n++) {
+        if(test(w))
+            return w;
+        GtkWidget *next = gtk_widget_get_first_child(w);
+        while(!next && w != root) {
+            next = gtk_widget_get_next_sibling(w);
+            w = gtk_widget_get_parent(w);
+        }
+        w = next;
+    }
+    return NULL;
+}
+
+static gboolean action_on(prog *p, const char *name) {
+    return g_action_group_get_action_enabled(G_ACTION_GROUP(p->app), name);
+}
+
+/* With a session the first tool reads Disconnect and File > Connect is
+ * off; without one it reads Connect and File > Disconnect is off. */
+static void check_session(prog *p, gboolean connected, const char *when) {
+    GtkWidget *tool = first_widget(GTK_WIDGET(ogui_shell_window(p->shell)), is_tool);
+    GtkWidget *face = tool ? first_widget(tool, is_label) : NULL;
+    const char *label = face ? gtk_label_get_text(GTK_LABEL(face)) : "missing";
+    const char *action = tool ? gtk_actionable_get_action_name(GTK_ACTIONABLE(tool)) : NULL;
+    gboolean canConnect = action_on(p, "connect"), canDisconnect = action_on(p, "disconnect");
+    gboolean ok = tool && gtk_widget_is_sensitive(tool) &&
+                  g_strcmp0(label, connected ? "Disconnect" : "Connect") == 0 &&
+                  g_strcmp0(action, connected ? "app.disconnect" : "app.connect") == 0 &&
+                  canConnect == !connected && canDisconnect == connected;
+    g_print("%s: the first tool is %s (%s), File > Connect is %s, File > Disconnect is %s%s\n", when,
+            label, action ? action : "no action", canConnect ? "on" : "off",
+            canDisconnect ? "on" : "off", ok ? "" : " - WRONG");
+    if(!ok)
+        p->rc = 1;
+}
+
+/* Each standard shortcut is the key of an action this program has. */
+static void check_shortcuts(prog *p) {
+    static const struct {
+        const char *key, *action;
+        gboolean ofApp; /* app.NAME, else win.NAME */
+    } keys[] = {{"<Control>q", "quit", TRUE}, {"F5", "refresh", FALSE}, {"<Control>f", "find", FALSE}};
+    GActionGroup *app = G_ACTION_GROUP(p->app), *win = G_ACTION_GROUP(ogui_shell_window(p->shell));
+    for(size_t i = 0; i < G_N_ELEMENTS(keys); i++) {
+        char *name = g_strconcat(keys[i].ofApp ? "app." : "win.", keys[i].action, NULL);
+        char **bound = gtk_application_get_actions_for_accel(p->app, keys[i].key);
+        gboolean ok = bound && g_strv_contains((const char *const *)bound, name) &&
+                      g_action_group_has_action(keys[i].ofApp ? app : win, keys[i].action);
+        if(!ok) {
+            g_printerr("opengds-manager: %s is not the key of %s\n", keys[i].key, name);
+            p->rc = 1;
+        }
+        g_strfreev(bound);
+        g_free(name);
+    }
+}
+
+/* The sign-in and the lists, waited for at most 60 s: 1 when they are
+ * there, 0 not yet, -1 given up (the program then quits with an error). */
+static int lists_ready(prog *p) {
+    if(ogm_manager_idle(p->m))
+        return 1;
+    if(++p->waits <= 120)
+        return 0;
+    g_printerr("opengds-manager: the lists did not load\n");
+    p->rc = 1;
+    g_application_quit(G_APPLICATION(p->app));
+    return -1;
+}
+
+/* The end of a smoke run: File > Disconnect, then sign in again. */
+static gboolean again_step(gpointer data) {
+    prog *p = data;
+    if(p->step == 0) {
+        g_action_group_activate_action(G_ACTION_GROUP(p->app), "disconnect", NULL);
+        check_session(p, FALSE, "after Disconnect");
+        if(!connect_direct(p)) {
+            p->rc = 2;
+            g_application_quit(G_APPLICATION(p->app));
+            return G_SOURCE_REMOVE;
+        }
+        p->step = 1;
+        p->waits = 0;
+        return G_SOURCE_CONTINUE;
+    }
+    int ready = lists_ready(p);
+    if(ready == 0)
+        return G_SOURCE_CONTINUE;
+    if(ready > 0) {
+        check_session(p, TRUE, "signed in again");
+        g_application_quit(G_APPLICATION(p->app));
+    }
+    return G_SOURCE_REMOVE;
+}
+
+/* --lost: signed in, then nothing until the server goes away. */
+static gboolean lost_step(gpointer data) {
+    prog *p = data;
+    if(p->step == 0) {
+        int ready = lists_ready(p);
+        if(ready > 0) {
+            check_session(p, TRUE, "signed in");
+            g_print("waiting for the connection to end\n");
+            p->step = 1;
+            p->waits = 0;
+        }
+        return ready < 0 ? G_SOURCE_REMOVE : G_SOURCE_CONTINUE;
+    }
+    if(++p->waits <= 120)
+        return G_SOURCE_CONTINUE;
+    g_printerr("opengds-manager: the connection did not end in 60 s\n");
+    p->rc = 1;
+    g_application_quit(G_APPLICATION(p->app));
+    return G_SOURCE_REMOVE;
+}
+
+/* --lost: runs after the pages' own handler, which ogm_manager_new set. */
+static void on_lost_seen(OguiSession *s, guint status, gpointer data) {
+    (void)s, (void)status;
+    prog *p = data;
+    if(p->step == 0) {
+        g_printerr("opengds-manager: the connection ended before the lists had loaded\n");
+        p->rc = 1;
+    }
+    check_session(p, FALSE, "connection lost");
+    g_application_quit(G_APPLICATION(p->app));
+}
+
 /* ---- pictures and smoke run ---- */
 
 /* FALSE: the window waits for its next frame and has nothing to show yet.
@@ -198,23 +351,23 @@ static const struct {
 static gboolean tour_step(gpointer data) {
     prog *p = data;
     GtkWidget *main = GTK_WIDGET(ogui_shell_window(p->shell));
-    /* wait for the sign-in and the lists, at most 60 s */
     if(p->step == 0) {
-        if(!ogm_manager_idle(p->m)) {
-            if(++p->waits > 120) {
-                g_printerr("opengds-manager: the lists did not load\n");
-                p->rc = 1;
-                g_application_quit(G_APPLICATION(p->app));
-                return G_SOURCE_REMOVE;
-            }
-            return G_SOURCE_CONTINUE;
-        }
+        int ready = lists_ready(p);
+        if(ready <= 0)
+            return ready < 0 ? G_SOURCE_REMOVE : G_SOURCE_CONTINUE;
+        if(p->smoke)
+            check_session(p, TRUE, "signed in");
         p->step = 1;
     }
     /* odd steps open a page, even ones take its picture */
     int i = (p->step - 1) / 2;
     if(i >= (int)G_N_ELEMENTS(tour)) {
-        g_application_quit(G_APPLICATION(p->app));
+        if(p->smoke) {
+            p->step = 0;
+            g_timeout_add(500, again_step, p);
+        } else {
+            g_application_quit(G_APPLICATION(p->app));
+        }
         return G_SOURCE_REMOVE;
     }
     if(p->step % 2 == 1) {
@@ -325,14 +478,22 @@ static void activate(GtkApplication *app, gpointer data) {
     g_timeout_add_seconds(1, tick_clock, p);
     gtk_window_set_default_size(ogui_shell_window(p->shell), 1440, 900);
     gtk_window_present(ogui_shell_window(p->shell));
+    if(p->smoke || p->lost) {
+        check_shortcuts(p);
+        check_session(p, FALSE, "at start");
+    }
     if(p->url) {
         if(!connect_direct(p)) {
             p->rc = 2;
             g_application_quit(G_APPLICATION(app));
             return;
         }
-        if(p->shotDir || p->smoke)
+        if(p->lost) {
+            g_signal_connect_after(p->session, "connection-lost", G_CALLBACK(on_lost_seen), p);
+            g_timeout_add(500, lost_step, p);
+        } else if(testing(p)) {
             g_timeout_add(500, tour_step, p);
+        }
     } else {
         act_connect(NULL, NULL, p);
     }
@@ -348,6 +509,8 @@ int main(int argc, char **argv) {
         gboolean more = i + 1 < argc;
         if(strcmp(a, "--smoke") == 0)
             p.smoke = TRUE;
+        else if(strcmp(a, "--lost") == 0)
+            p.lost = TRUE;
         else if(strcmp(a, "--screenshot") == 0 && more)
             p.shotDir = argv[++i];
         else if(strcmp(a, "--connect") == 0 && more)
@@ -364,8 +527,8 @@ int main(int argc, char **argv) {
             argv[keep++] = argv[i];
     }
     argc = keep;
-    if((p.shotDir || p.smoke) && !p.url) {
-        g_printerr("opengds-manager: --screenshot and --smoke need --connect\n");
+    if(testing(&p) && !p.url) {
+        g_printerr("opengds-manager: --screenshot, --smoke and --lost need --connect\n");
         return 2;
     }
     p.app = gtk_application_new("org.opengds.Manager", G_APPLICATION_NON_UNIQUE);
