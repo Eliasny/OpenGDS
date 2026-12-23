@@ -5,6 +5,10 @@
  *
  *   1. a sign-in is cancelled while it still runs and the person signs in
  *      again: the second session stays, and the window shows it
+ *   2. the program has signed in by itself (--connect) while the dialog is
+ *      open, and the dialog's sign-in fails: the window says Not connected
+ *   3. the dialog's sign-in starts before the program's own is answered,
+ *      and fails: the late answer changes nothing
  * Usage: test_ogui_signin URL CA_DER CRL_DER PASSWORD_FILE SERVER_PID
  * SPDX-License-Identifier: MPL-2.0 */
 #include <gtk/gtk.h>
@@ -135,6 +139,10 @@ static gboolean no_dialog(void) {
     return dialogs() == 0;
 }
 
+static gboolean connected(void) {
+    return ogui_session_is_connected(T.session);
+}
+
 /* ---- the sign-in ---- */
 
 static void on_signed_in(gboolean ok, gpointer data) {
@@ -145,7 +153,7 @@ static void on_signed_in(gboolean ok, gpointer data) {
 
 typedef struct {
     GtkWindow *win; /* weak: NULL once the dialog has finished */
-    GtkWidget *cancel;
+    GtkWidget *cancel, *connect;
 } dialog;
 
 static gboolean fill(GtkWidget *root, const char *placeholder, const char *text) {
@@ -155,8 +163,15 @@ static gboolean fill(GtkWidget *root, const char *placeholder, const char *text)
     return e != NULL;
 }
 
-/* Open the sign-in dialog, fill it in and press Connect. */
-static gboolean sign_in(dialog *d, const char *password) {
+/* The dialog shows why its sign-in failed. */
+static gboolean dialog_answered(void) {
+    GtkWindow *w = dialog_titled(TITLE);
+    GtkWidget *e = w ? first_widget(GTK_WIDGET(w), has_class, "ogui-error") : NULL;
+    return e && gtk_widget_get_visible(e);
+}
+
+/* Open the sign-in dialog and fill it in. */
+static gboolean open_dialog(dialog *d, const char *password) {
     ogui_signin_dialog(ogui_shell_window(T.shell), T.session, "signin-test", TITLE, on_signed_in, NULL);
     GtkWindow *w = dialog_titled(TITLE);
     if(!CHECK(w != NULL))
@@ -168,15 +183,69 @@ static gboolean sign_in(dialog *d, const char *password) {
     GtkWidget *pw = first_widget(root, is_password, NULL);
     GtkWidget *cancel = first_widget(root, has_label, "Cancel");
     d->cancel = cancel ? gtk_widget_get_ancestor(cancel, GTK_TYPE_BUTTON) : NULL;
-    GtkWidget *connect = gtk_window_get_default_widget(w);
-    if(!CHECK(user && pw && d->cancel && connect && fill(root, "opc.tcp://host:4840", T.url) &&
+    d->connect = gtk_window_get_default_widget(w);
+    if(!CHECK(user && pw && d->cancel && d->connect && fill(root, "opc.tcp://host:4840", T.url) &&
               fill(root, "CA certificate of the server (optional)", T.ca) &&
               fill(root, "Its revocation list (optional)", T.crl)))
         return FALSE;
     gtk_editable_set_text(GTK_EDITABLE(user), "admin");
     gtk_editable_set_text(GTK_EDITABLE(pw), password);
-    g_signal_emit_by_name(connect, "clicked");
     return TRUE;
+}
+
+static void press(GtkWidget *button) {
+    g_signal_emit_by_name(button, "clicked");
+}
+
+/* Open the sign-in dialog, fill it in and press Connect. */
+static gboolean sign_in(dialog *d, const char *password) {
+    if(!open_dialog(d, password))
+        return FALSE;
+    press(d->connect);
+    return TRUE;
+}
+
+/* The program's own sign-in, as opengds-manager --connect does it. */
+static void on_direct(OguiSession *s, guint32 status, gpointer data) {
+    (void)s;
+    ++*(int *)data;
+    if(CHECK(status == 0))
+        ogm_manager_connected(T.m);
+}
+
+static int directAnswers;
+
+static gboolean direct_answered(void) {
+    return directAnswers > 0;
+}
+
+static void direct_sign_in(void) {
+    OguiConnectParams *p = ogui_connect_params_new();
+    p->url = g_strdup(T.url);
+    p->kind = OGUI_SIGNIN_USERNAME;
+    p->user = g_strdup("admin");
+    p->password = g_bytes_new(T.password, strlen(T.password));
+    p->events = TRUE;
+    GError *e = NULL;
+    GBytes *ca = ogui_pki_load_der(T.ca, &e), *crl = e ? NULL : ogui_pki_load_der(T.crl, &e);
+    if(CHECK(ca && crl)) {
+        g_ptr_array_add(p->trust, ca);
+        g_ptr_array_add(p->crls, crl);
+        directAnswers = 0;
+        ogui_session_connect(T.session, p, on_direct, &directAnswers);
+    }
+    g_clear_error(&e);
+    ogui_connect_params_free(p);
+}
+
+static void sign_out(void) {
+    ogui_session_disconnect(T.session);
+    ogm_manager_disconnected(T.m);
+}
+
+static gboolean says_not_connected(void) {
+    return tool_is("Connect") &&
+           first_widget(GTK_WIDGET(ogui_shell_window(T.shell)), has_label, "Not connected");
 }
 
 /* ---- 1. cancel, then sign in again ---- */
@@ -203,6 +272,42 @@ static void test_cancel_and_retry(void) {
     }
     g_clear_weak_pointer(&first.win);
     g_clear_weak_pointer(&second.win);
+}
+
+/* ---- 2. and 3. a failed sign-in while the program signs in by itself ---- */
+
+static void test_failed_over_session(void) {
+    printf("=== 2. a failed sign-in over a connected session\n");
+    sign_out();
+    dialog d = {0};
+    if(open_dialog(&d, "not the password")) {
+        direct_sign_in();
+        CHECK(wait_for(idle));
+        CHECK(tool_is("Disconnect"));
+        press(d.connect);
+        CHECK(wait_for(dialog_answered));
+        CHECK(!connected());
+        CHECK(says_not_connected());
+        press(d.cancel);
+    }
+    g_clear_weak_pointer(&d.win);
+}
+
+static void test_overtaken(void) {
+    printf("=== 3. a sign-in overtaken by one that fails\n");
+    sign_out();
+    dialog d = {0};
+    if(open_dialog(&d, "not the password")) {
+        direct_sign_in();
+        press(d.connect); /* before the main loop can deliver an answer */
+        CHECK(wait_for(dialog_answered));
+        CHECK(direct_answered());
+        CHECK(!connected());
+        CHECK(says_not_connected());
+        CHECK_EQ_INT(dialogs(), 1); /* no error of a window that was never signed in */
+        press(d.cancel);
+    }
+    g_clear_weak_pointer(&d.win);
 }
 
 /* ---- the program ---- */
@@ -234,6 +339,8 @@ static void on_activate(GtkApplication *app, gpointer data) {
     gtk_window_present(ogui_shell_window(T.shell));
 
     test_cancel_and_retry();
+    test_failed_over_session();
+    test_overtaken();
 
     gtk_window_destroy(ogui_shell_window(T.shell));
     g_object_unref(T.session);

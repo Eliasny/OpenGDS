@@ -607,6 +607,10 @@ static void server_job_free(gpointer p) {
 }
 
 void ogm_manager_connected(OgmManager *m) {
+    /* the answer of a sign-in that a newer one has overtaken is Good, but
+     * the session is not connected */
+    if(!m->embedded && !ogui_session_is_connected(m->session))
+        return;
     m->generation++;
     session_changed(m);
     m->ns = 0;
@@ -635,6 +639,12 @@ void ogm_manager_disconnected(OgmManager *m) {
     ogm_changed(m);
     if(m->current)
         activate_page(m, m->current);
+}
+
+/* Another sign-in closes the session, and it may fail. */
+static void on_replaced(OguiSession *s, gpointer data) {
+    (void)s;
+    ogm_manager_disconnected(data);
 }
 
 static void on_lost(OguiSession *s, guint status, gpointer data) {
@@ -677,6 +687,8 @@ static void manager_free(gpointer p) {
         g_signal_handler_disconnect(m->session, m->eventHandler);
     if(m->lostHandler)
         g_signal_handler_disconnect(m->session, m->lostHandler);
+    if(m->replacedHandler)
+        g_signal_handler_disconnect(m->session, m->replacedHandler);
     for(guint i = 0; i < m->pages->len; i++) {
         OgmPage *pg = g_ptr_array_index(m->pages, i);
         if(pg->free)
@@ -771,6 +783,8 @@ OgmManager *ogm_manager_new(GtkApplication *app, OguiShell *shell, OguiSession *
 
     add_pages(m);
     m->lostHandler = g_signal_connect(session, "connection-lost", G_CALLBACK(on_lost), m);
+    m->replacedHandler =
+        g_signal_connect(session, "connection-replaced", G_CALLBACK(on_replaced), m);
     ogm_open_page(m, ogm_find_page(m, "apps"));
     update_counts(m);
     session_changed(m);

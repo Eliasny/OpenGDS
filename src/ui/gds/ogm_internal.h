@@ -58,7 +58,7 @@ struct _OgmManager {
     gboolean appsLoading;
     GHashTable *pending;        /* conditionId -> ogm_pending */
     GPtrArray *listeners;       /* OgmPage, told when apps or requests change */
-    gulong eventHandler, lostHandler;
+    gulong eventHandler, lostHandler, replacedHandler;
     guint generation;           /* bumped on every connect: late job results are dropped */
     guint busy;                 /* server calls not yet answered (ogm_manager_idle) */
     GtkWidget *sessionTool;     /* the first tool, Connect or Disconnect; NULL when embedded */
