@@ -227,6 +227,7 @@ reads a TrustList object with Open, Read and Close (OPC 10000-12 §7.8.2.2).
 | `integration_ui_session` | `OguiSession` against a real `opengdsd`: no trust, server certificate fetch, wrong password, sign-in, a waiting request as a DialogCondition with ConditionRefresh, a job, the DefaultApplicationGroup trust list, Respond2 approval (the pull client then finishes), disconnect, pinned certificate with and without its issuer |
 | `ui_smoke` | every part on a display (xvfb-run) |
 | `ui_screenshots` | the gallery pictures |
+| `integration_ui_signin` | the sign-in dialog in a window with the Manager's pages against a real `opengdsd`, which is stopped for a moment to hold an answer back: a sign-in cancelled while it runs, then a second one (display needed) |
 | `ui_shell` | the shortcuts and tools of the window, on a display (xvfb-run); the first tool of the OpenGDS Manager's pages in a window of their own and embedded |
 | `ui_shell_keys` | real key presses (`xdotool`; left out without it): Ctrl+C in a text field, a property and a table, typing around Ctrl+F, F5 and Ctrl+Q from a text field, and the keys in a dialog |
 | `integration_ui_manager` | the OpenGDS Manager against a real `opengdsd` (`docs/opengds-manager.md`) |

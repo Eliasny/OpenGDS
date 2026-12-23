@@ -1,0 +1,262 @@
+/* OpenGDS frontends' shared base: the sign-in dialog (src/ui/ogui_signin.c)
+ * in a window with the OpenGDS Manager's pages, against a real opengdsd
+ * (run_ogui_signin.sh). The server is stopped while its answer has to be
+ * held back, so the order of the answers does not depend on the machine.
+ *
+ *   1. a sign-in is cancelled while it still runs and the person signs in
+ *      again: the second session stays, and the window shows it
+ * Usage: test_ogui_signin URL CA_DER CRL_DER PASSWORD_FILE SERVER_PID
+ * SPDX-License-Identifier: MPL-2.0 */
+#include <gtk/gtk.h>
+
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "check.h"
+#include "ogm.h"
+#include "ogui_pki.h"
+#include "ogui_session.h"
+#include "ogui_shell.h"
+#include "ogui_signin.h"
+
+#include "common/banned.h"
+
+#define PRODUCT "Sign-in test"
+#define TITLE "Connect to the test server"
+#define WIDGETS_MAX 100000u
+#define WAIT_SECONDS 30
+
+static struct {
+    const char *url, *ca, *crl;
+    char *password;
+    pid_t server;
+    GtkApplication *app;
+    OguiShell *shell;
+    OguiSession *session;
+    OgmManager *m;
+} T;
+
+/* ---- the widgets ---- */
+
+typedef gboolean (*widget_test)(GtkWidget *w, const char *what);
+
+static GtkWidget *first_widget(GtkWidget *root, widget_test test, const char *what) {
+    GtkWidget *w = root;
+    for(guint n = 0; w && n < WIDGETS_MAX; n++) {
+        if(test(w, what))
+            return w;
+        GtkWidget *next = gtk_widget_get_first_child(w);
+        while(!next && w != root) {
+            next = gtk_widget_get_next_sibling(w);
+            w = gtk_widget_get_parent(w);
+        }
+        w = next;
+    }
+    return NULL;
+}
+
+static gboolean has_placeholder(GtkWidget *w, const char *text) {
+    return GTK_IS_ENTRY(w) && g_strcmp0(gtk_entry_get_placeholder_text(GTK_ENTRY(w)), text) == 0;
+}
+
+static gboolean is_password(GtkWidget *w, const char *unused) {
+    (void)unused;
+    return GTK_IS_PASSWORD_ENTRY(w);
+}
+
+static gboolean has_label(GtkWidget *w, const char *text) {
+    return GTK_IS_LABEL(w) && strcmp(gtk_label_get_text(GTK_LABEL(w)), text) == 0;
+}
+
+static gboolean has_class(GtkWidget *w, const char *name) {
+    return gtk_widget_has_css_class(w, name);
+}
+
+/* The entry the label "User _name" belongs to. */
+static gboolean is_user_label(GtkWidget *w, const char *unused) {
+    (void)unused;
+    return GTK_IS_LABEL(w) && strcmp(gtk_label_get_text(GTK_LABEL(w)), "User name") == 0;
+}
+
+/* The visible dialog with this title, else NULL. */
+static GtkWindow *dialog_titled(const char *title) {
+    GtkWindow *found = NULL;
+    GListModel *tops = gtk_window_get_toplevels();
+    for(guint i = 0; i < g_list_model_get_n_items(tops) && !found; i++) {
+        GtkWindow *w = g_list_model_get_item(tops, i);
+        if(gtk_widget_get_visible(GTK_WIDGET(w)) && g_strcmp0(gtk_window_get_title(w), title) == 0)
+            found = w;
+        g_object_unref(w);
+    }
+    return found;
+}
+
+/* The visible windows besides the program's own: dialogs. */
+static guint dialogs(void) {
+    guint n = 0;
+    GListModel *tops = gtk_window_get_toplevels();
+    for(guint i = 0; i < g_list_model_get_n_items(tops); i++) {
+        GtkWindow *w = g_list_model_get_item(tops, i);
+        if(w != ogui_shell_window(T.shell) && gtk_widget_get_visible(GTK_WIDGET(w)))
+            n++;
+        g_object_unref(w);
+    }
+    return n;
+}
+
+/* The first tool of the window reads `label`. */
+static gboolean tool_is(const char *label) {
+    GtkWidget *tool = first_widget(GTK_WIDGET(ogui_shell_window(T.shell)), has_class, "ogui-tool");
+    return tool && first_widget(tool, has_label, label);
+}
+
+/* ---- waiting ---- */
+
+typedef gboolean (*state_test)(void);
+
+/* Run the main loop until `state`, at most WAIT_SECONDS. */
+static gboolean wait_for(state_test state) {
+    gint64 end = g_get_monotonic_time() + (gint64)WAIT_SECONDS * G_USEC_PER_SEC;
+    while(!state()) {
+        if(g_get_monotonic_time() > end)
+            return FALSE;
+        if(!g_main_context_iteration(NULL, FALSE))
+            g_usleep(10000);
+    }
+    return TRUE;
+}
+
+static gboolean idle(void) {
+    return ogm_manager_idle(T.m);
+}
+
+static gboolean no_dialog(void) {
+    return dialogs() == 0;
+}
+
+/* ---- the sign-in ---- */
+
+static void on_signed_in(gboolean ok, gpointer data) {
+    (void)data;
+    if(ok)
+        ogm_manager_connected(T.m);
+}
+
+typedef struct {
+    GtkWindow *win; /* weak: NULL once the dialog has finished */
+    GtkWidget *cancel;
+} dialog;
+
+static gboolean fill(GtkWidget *root, const char *placeholder, const char *text) {
+    GtkWidget *e = first_widget(root, has_placeholder, placeholder);
+    if(e)
+        gtk_editable_set_text(GTK_EDITABLE(e), text);
+    return e != NULL;
+}
+
+/* Open the sign-in dialog, fill it in and press Connect. */
+static gboolean sign_in(dialog *d, const char *password) {
+    ogui_signin_dialog(ogui_shell_window(T.shell), T.session, "signin-test", TITLE, on_signed_in, NULL);
+    GtkWindow *w = dialog_titled(TITLE);
+    if(!CHECK(w != NULL))
+        return FALSE;
+    g_set_weak_pointer(&d->win, w);
+    GtkWidget *root = GTK_WIDGET(w);
+    GtkWidget *user = first_widget(root, is_user_label, NULL);
+    user = user ? gtk_label_get_mnemonic_widget(GTK_LABEL(user)) : NULL;
+    GtkWidget *pw = first_widget(root, is_password, NULL);
+    GtkWidget *cancel = first_widget(root, has_label, "Cancel");
+    d->cancel = cancel ? gtk_widget_get_ancestor(cancel, GTK_TYPE_BUTTON) : NULL;
+    GtkWidget *connect = gtk_window_get_default_widget(w);
+    if(!CHECK(user && pw && d->cancel && connect && fill(root, "opc.tcp://host:4840", T.url) &&
+              fill(root, "CA certificate of the server (optional)", T.ca) &&
+              fill(root, "Its revocation list (optional)", T.crl)))
+        return FALSE;
+    gtk_editable_set_text(GTK_EDITABLE(user), "admin");
+    gtk_editable_set_text(GTK_EDITABLE(pw), password);
+    g_signal_emit_by_name(connect, "clicked");
+    return TRUE;
+}
+
+/* ---- 1. cancel, then sign in again ---- */
+
+static void test_cancel_and_retry(void) {
+    printf("=== 1. a cancelled sign-in, then a second one\n");
+    dialog first = {0}, second = {0};
+    /* the first answer is held back until the second sign-in is on its way */
+    if(!CHECK(kill(T.server, SIGSTOP) == 0))
+        return;
+    gboolean started = sign_in(&first, T.password);
+    if(started) {
+        g_signal_emit_by_name(first.cancel, "clicked");
+        CHECK(first.win && !gtk_widget_get_visible(GTK_WIDGET(first.win)));
+        started = sign_in(&second, T.password);
+    }
+    CHECK(kill(T.server, SIGCONT) == 0);
+    if(started) {
+        CHECK(wait_for(no_dialog));
+        CHECK(!first.win && !second.win);
+        CHECK(ogui_session_is_connected(T.session));
+        CHECK(wait_for(idle));
+        CHECK(tool_is("Disconnect"));
+    }
+    g_clear_weak_pointer(&first.win);
+    g_clear_weak_pointer(&second.win);
+}
+
+/* ---- the program ---- */
+
+static void nothing(GSimpleAction *a, GVariant *v, gpointer data) {
+    (void)a, (void)v, (void)data;
+}
+
+static void on_activate(GtkApplication *app, gpointer data) {
+    (void)data;
+    static const char *const names[] = {"connect", "disconnect"};
+    for(size_t i = 0; i < G_N_ELEMENTS(names); i++) {
+        GSimpleAction *a = g_simple_action_new(names[i], NULL);
+        g_signal_connect(a, "activate", G_CALLBACK(nothing), NULL);
+        g_action_map_add_action(G_ACTION_MAP(app), G_ACTION(a));
+        g_object_unref(a);
+    }
+    GBytes *own = NULL, *key = NULL;
+    GError *e = NULL;
+    if(!CHECK(ogui_pki_own("signin-test", &own, &key, &e))) {
+        g_clear_error(&e);
+        return;
+    }
+    T.session = ogui_session_new(own, key);
+    g_bytes_unref(own);
+    g_bytes_unref(key);
+    T.shell = ogui_shell_new(app, PRODUCT);
+    T.m = ogm_manager_new(app, T.shell, T.session);
+    gtk_window_present(ogui_shell_window(T.shell));
+
+    test_cancel_and_retry();
+
+    gtk_window_destroy(ogui_shell_window(T.shell));
+    g_object_unref(T.session);
+}
+
+int main(int argc, char **argv) {
+    if(argc != 6) {
+        fprintf(stderr, "usage: test_ogui_signin URL CA_DER CRL_DER PASSWORD_FILE SERVER_PID\n");
+        return 2;
+    }
+    T.url = argv[1];
+    T.ca = argv[2];
+    T.crl = argv[3];
+    T.server = (pid_t)g_ascii_strtoll(argv[5], NULL, 10);
+    CHECK(T.server > 1);
+    CHECK(g_file_get_contents(argv[4], &T.password, NULL, NULL));
+    if(T.server <= 1 || !T.password)
+        return CHECK_DONE();
+    g_strchomp(T.password);
+    T.app = gtk_application_new("org.opengds.SigninTest", G_APPLICATION_NON_UNIQUE);
+    g_signal_connect(T.app, "activate", G_CALLBACK(on_activate), NULL);
+    CHECK_EQ_INT(g_application_run(G_APPLICATION(T.app), 1, argv), 0);
+    g_object_unref(T.app);
+    g_free(T.password);
+    return CHECK_DONE();
+}

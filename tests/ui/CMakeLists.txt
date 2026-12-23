@@ -28,6 +28,12 @@ if(TARGET ogui_net)
         set_tests_properties(integration_ui_session PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE)
     endif()
 
+    # The sign-in dialog against a real opengdsd; it needs a display (below)
+    add_executable(test_ogui_signin test_ogui_signin.c)
+    target_include_directories(test_ogui_signin PRIVATE "${PROJECT_SOURCE_DIR}/tests/unit"
+                                                        "${PROJECT_SOURCE_DIR}/src/ui/gds")
+    target_link_libraries(test_ogui_signin PRIVATE ogui_gds)
+
     # Every part on a real display, and the screenshots of the gallery.
     # GTK keeps allocations until exit: the sanitizer builds suppress leaks
     # inside GTK and the graphics stack, as gdsaudit-gui's gui_smoke does.
@@ -61,6 +67,14 @@ if(TARGET ogui_net)
         else()
             message(STATUS "frontends: xdotool not found, ui_shell_keys test skipped")
         endif()
+
+        add_test(NAME integration_ui_signin
+                 COMMAND "${XVFB_RUN}" -a -s "-screen 0 1600x1000x24"
+                         sh "${CMAKE_CURRENT_SOURCE_DIR}/run_ogui_signin.sh" "${CMAKE_BINARY_DIR}"
+                         "${CMAKE_CURRENT_BINARY_DIR}/signin-run")
+        set_tests_properties(integration_ui_signin PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE
+                             ENVIRONMENT "${_ogui_env}"
+                             PASS_REGULAR_EXPRESSION "UI SIGNIN TEST PASSED")
 
         # The OpenGDS Manager against a real opengdsd: every page once, and
         # a picture of each (docs/opengds-manager.md)

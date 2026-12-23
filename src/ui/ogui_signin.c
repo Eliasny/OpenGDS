@@ -230,7 +230,10 @@ static void on_connected(OguiSession *s, guint32 status, gpointer data) {
     (void)s;
     signin *st = data;
     if(st->cancelled) {
-        if(status == 0)
+        /* Every dialog shares the session. After a newer sign-in this answer
+         * comes with status 0 although the session is not connected, and a
+         * disconnect would close the newer one. */
+        if(status == 0 && ogui_session_is_connected(st->session))
             ogui_session_disconnect(st->session);
         finish(st, FALSE);
         return;
