@@ -481,7 +481,9 @@ static void serve_stop(int sig) {
     serveRunning = false;
 }
 
-static int serve_child(long port, const gds_buf *cert, const gds_buf *key, pid_t watch) {
+/* One byte to `ready` when the server takes connections */
+static int serve_child(long port, const gds_buf *cert, const gds_buf *key, pid_t watch,
+                       int ready) {
     UA_Server *srv = UA_Server_new();
     UA_ServerConfig *c = srv ? UA_Server_getConfig(srv) : NULL;
     UA_ByteString uc = {cert->len, cert->data}, uk = {key->len, key->data};
@@ -503,6 +505,9 @@ static int serve_child(long port, const gds_buf *cert, const gds_buf *key, pid_t
     signal(SIGINT, serve_stop);
     time_t end = time(NULL) + SERVE_MAX_SECONDS;
     UA_StatusCode r = UA_Server_run_startup(srv);
+    if(r == UA_STATUSCODE_GOOD && write(ready, "1", 1) != 1)
+        r = UA_STATUSCODE_BADINTERNALERROR;
+    (void)close(ready);
     while(r == UA_STATUSCODE_GOOD && serveRunning && time(NULL) < end && kill(watch, 0) == 0)
         UA_Server_run_iterate(srv, true);
     if(r == UA_STATUSCODE_GOOD)
@@ -529,18 +534,30 @@ static void serve_discovery(const char *pki, const char *url, const gds_buf *cer
     }
     gds_buf_free(&old);
     pid_t watch = getppid();
+    int ready[2];
+    if(pipe(ready) != 0)
+        return;
     fflush(NULL);
     pid_t child = fork();
-    if(child < 0)
+    if(child < 0) {
+        (void)close(ready[0]);
+        (void)close(ready[1]);
         return;
+    }
     if(child > 0) {
-        char num[16];
+        char num[16], c;
         int n = snprintf(num, sizeof(num), "%ld", (long)child);
         if(n > 0 && gds_file_write_atomic(pp, (const uint8_t *)num, (size_t)n, 0600) != GDS_OK)
             uac_info("could not record the server process");
-        uac_info("serving %s (pid %ld)", url, (long)child);
+        /* the Auditor asks this server as soon as the trigger ends; a child
+         * that cannot serve ends, which closes the pipe */
+        (void)close(ready[1]);
+        bool up = read(ready[0], &c, 1) == 1;
+        (void)close(ready[0]);
+        uac_info("%s %s (pid %ld)", up ? "serving" : "could not serve", url, (long)child);
         return;
     }
+    (void)close(ready[0]);
     /* the child: off the trigger's log and process group */
     (void)setsid();
     int nul = open("/dev/null", O_RDWR);
@@ -551,7 +568,7 @@ static void serve_discovery(const char *pki, const char *url, const gds_buf *cer
         if(nul > STDERR_FILENO)
             (void)close(nul);
     }
-    exit(serve_child(port, cert, key, watch));
+    exit(serve_child(port, cert, key, watch, ready[1]));
 }
 
 /* ---- Own schedule (GDSAUDIT_ACTION=run) ---------------------------- */
