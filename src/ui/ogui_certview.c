@@ -261,9 +261,10 @@ void ogui_cert_trust_dialog(GtkWindow *parent, const char *url, GBytes *der, Ogu
  * is trusted already is said to be one */
 static GtkWidget *trust_banner(const char *url, GBytes *der) {
     ogui_cert_info old;
-    gboolean sameCa = FALSE, newer = FALSE;
+    ogui_same_ca ca = OGUI_CA_UNKNOWN;
+    gboolean newer = FALSE;
     const char *at = url ? url : "this address";
-    if(!ogui_pki_known_application(der, &old, &sameCa, &newer)) {
+    if(!ogui_pki_known_application(der, &old, &ca, &newer)) {
         char *markup = g_markup_printf_escaped(
             "<b>Nothing vouches for the server at %s yet.</b> Compare the fingerprint below with "
             "the one the server shows on its own screen or in its documentation. Trust it only if "
@@ -276,14 +277,17 @@ static GtkWidget *trust_banner(const char *url, GBytes *der) {
     char until[32];
     ogui_format_date(old.notAfter, FALSE, until, sizeof(until));
     char *markup;
-    if(sameCa && newer)
+    if(ca == OGUI_CA_UNKNOWN)
+        markup = g_markup_printf_escaped(
+            "This application was trusted before with another certificate. Whether the same CA "
+            "issued both cannot be told: the server sent no CA certificate.");
+    else if(ca == OGUI_CA_SAME && newer)
         markup = g_markup_printf_escaped(
             "<b>The server at %s shows a new certificate.</b> You trusted another certificate of "
             "this application before (fingerprint %s, valid until %s). The same CA issued both, "
             "as happens when a certificate is renewed. Compare the fingerprint below with the one "
-            "the server shows on its own screen or in its documentation. Trusting it replaces the "
-            "old one.", at, old.sha1, until);
-    else if(sameCa)
+            "the server shows on its own screen or in its documentation.", at, old.sha1, until);
+    else if(ca == OGUI_CA_SAME)
         markup = g_markup_printf_escaped(
             "<b>The server at %s shows another certificate of an application you trust.</b> The "
             "certificate you trusted (fingerprint %s, valid until %s) comes from the same CA and "
@@ -295,9 +299,18 @@ static GtkWidget *trust_banner(const char *url, GBytes *der) {
             "earlier one (fingerprint %s, valid until %s) does not come from the same CA. Expect "
             "this only if the server was set up anew, or if two servers use the same "
             "ApplicationUri. Compare the fingerprint below with the one the server shows; if in "
-            "doubt, do not trust it.%s", at, old.sha1, until,
-            newer ? " Trusting it replaces the old one." : "");
-    GtkWidget *b = ogui_banner_new(sameCa ? 0 : 1, markup);
+            "doubt, do not trust it.", at, old.sha1, until);
+    const guint removed = ogui_pki_would_remove(der);
+    if(removed) {
+        char *first = markup;
+        markup = removed == 1
+                     ? g_strconcat(first, " Trusting it removes 1 older trusted certificate of "
+                                          "this application.", NULL)
+                     : g_strdup_printf("%s Trusting it removes %u older trusted certificates of "
+                                       "this application.", first, removed);
+        g_free(first);
+    }
+    GtkWidget *b = ogui_banner_new(ca == OGUI_CA_OTHER ? 1 : 0, markup);
     g_free(markup);
     return b;
 }
@@ -324,6 +337,13 @@ void ogui_cert_trust_dialog_unusable(GtkWindow *parent, const char *url, GBytes 
         gtk_box_append(GTK_BOX(root), ogui_banner_new(1, wrong));
         g_free(wrong);
     }
+    const gboolean isCa = ogui_cert_is_ca(leaf);
+    if(isCa)
+        gtk_box_append(GTK_BOX(root),
+                       ogui_banner_new(1, "This is a CA certificate, not a server's certificate. "
+                                          "Trusting it would accept every certificate that this "
+                                          "CA issues. To check servers against a CA, give its "
+                                          "file under Trust in the sign-in dialog."));
     if(parsed) {
         GtkWidget *fp = gtk_label_new(c.sha1);
         gtk_label_set_selectable(GTK_LABEL(fp), TRUE);
@@ -343,7 +363,7 @@ void ogui_cert_trust_dialog_unusable(GtkWindow *parent, const char *url, GBytes 
     gtk_box_append(GTK_BOX(bar), spacer);
     GtkWidget *cancel = ogui_button_new(NULL, "_Cancel", FALSE);
     GtkWidget *trust = ogui_button_new("shield-check", "_Trust this server", TRUE);
-    gtk_widget_set_sensitive(trust, parsed && !unusable);
+    gtk_widget_set_sensitive(trust, parsed && !unusable && !isCa);
     g_signal_connect(cancel, "clicked", G_CALLBACK(on_dont), NULL);
     g_signal_connect(trust, "clicked", G_CALLBACK(on_trust), NULL);
     gtk_box_append(GTK_BOX(bar), cancel);

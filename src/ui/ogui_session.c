@@ -927,12 +927,15 @@ static void fetch_thread(GTask *t, gpointer src, gpointer data, GCancellable *ca
     }
     if(r == UA_STATUSCODE_GOOD && !best)
         r = UA_STATUSCODE_BADSECURITYPOLICYREJECTED;
-    if(best)
-        j->der = g_bytes_new(best->serverCertificate.data, best->serverCertificate.length);
-    if(best && j->appCert)
-        fetch_chain(j, best,
-                    gds_der_first_len(best->serverCertificate.data,
-                                      best->serverCertificate.length));
+    /* The first certificate alone: nothing vouches for what the field holds
+     * after it. CA certificates come from fetch_chain only */
+    if(best) {
+        const size_t len = gds_der_first_len(best->serverCertificate.data,
+                                             best->serverCertificate.length);
+        j->der = g_bytes_new(best->serverCertificate.data, len);
+        if(j->appCert)
+            fetch_chain(j, best, len);
+    }
     j->status = r;
     UA_Array_delete(eps, n, &UA_TYPES[UA_TYPES_ENDPOINTDESCRIPTION]);
     if(c)

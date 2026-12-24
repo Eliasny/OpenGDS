@@ -4,7 +4,9 @@
  *   1. nothing vouches for the server: refused before any traffic
  *   2. the server's certificate is fetched without trust, with the CA
  *      certificate it sends after it in its OpenSecureChannel answer;
- *      ogui_fetch_server_cert still gives the certificate alone
+ *      ogui_fetch_server_cert still gives the certificate alone; a server
+ *      of this test with a CA certificate after its own in the endpoint,
+ *      which does not open the channel, gives the certificate alone too
  *   3. a wrong password is refused with a sign-in code
  *   4. the approver connects over SignAndEncrypt; the session reports the
  *      URL, user, policy and the server certificate seen in step 2
@@ -35,6 +37,7 @@
 #include "ogui_cert.h"
 #include "ogui_pki.h"
 #include "ogui_session.h"
+#include "ui_plain_server.h"
 
 #include "common/banned.h"
 
@@ -205,6 +208,24 @@ static void test_shutdown_fetch(OguiSession *s) {
     g_object_unref(quiet);
 }
 
+/* CA certificates are not taken from the endpoint's field */
+static void test_chain_in_endpoint(OguiSession *s) {
+    if(!CHECK(plain_start(TRUE)))
+        return;
+    GBytes *kept = fetched; /* step 10 stores it */
+    fetched = NULL;
+    ogui_session_fetch_server_cert(s, PLAIN_URL, 10000, on_fetched, NULL);
+    wait_loop(30);
+    CHECK(lastStatus == UA_STATUSCODE_GOOD && fetched && g_bytes_equal(fetched, plainLeaf));
+    g_clear_pointer(&fetched, g_bytes_unref);
+    ogui_fetch_server_cert(PLAIN_URL, 10000, on_fetched, NULL);
+    wait_loop(30);
+    CHECK(lastStatus == UA_STATUSCODE_GOOD && fetched && g_bytes_equal(fetched, plainLeaf));
+    g_clear_pointer(&fetched, g_bytes_unref);
+    fetched = kept;
+    plain_stop();
+}
+
 static void test_shutdown(OguiSession *s) {
     printf("=== 11. the end of a program\n");
     while(g_main_context_iteration(NULL, FALSE)) {
@@ -267,7 +288,8 @@ int main(int argc, char **argv) {
     ogui_fetch_server_cert(url, 10000, on_fetched, NULL);
     wait_loop(30);
     CHECK(lastStatus == UA_STATUSCODE_GOOD && fetched);
-    GBytes *alone = g_steal_pointer(&fetched);
+    GBytes *alone = fetched;
+    fetched = NULL;
     ogui_session_fetch_server_cert(s, url, 10000, on_fetched, NULL);
     wait_loop(30);
     CHECK(lastStatus == UA_STATUSCODE_GOOD && fetched);
@@ -280,6 +302,8 @@ int main(int argc, char **argv) {
     gsize sl = 0;
     const unsigned char *sd = leaf ? g_bytes_get_data(leaf, &sl) : NULL;
     CHECK(sd && ogui_cert_parse(sd, sl, &sc) && strcmp(sc.applicationUri, "urn:opengds:ui-session:gds") == 0);
+
+    test_chain_in_endpoint(s);
 
     printf("=== 3. a wrong password\n");
     p = params(url, "approver", "wrong password", ca, crl);

@@ -17,7 +17,7 @@ OPC UA, and what is missing, is in `frontends/screen-gaps.md` there.
 
 | Library    | Needs                       | Holds |
 |------------|-----------------------------|-------|
-| `ogui_core` | OpenSSL                    | certificate and CRL facts (`ogui_cert`), trust list comparison (`ogui_trustdiff`), StatusCode texts and alarm priorities (`ogui_text`) |
+| `ogui_core` | OpenSSL, GLib              | certificate and CRL facts (`ogui_cert`), trust list comparison (`ogui_trustdiff`), StatusCode texts and alarm priorities (`ogui_text`) |
 | `ogui_gtk`  | `ogui_core`, GTK 4.12+     | style and icons (`ogui_style`), window (`ogui_shell`), tables (`ogui_table`), tree (`ogui_nav`), properties (`ogui_props`), alarm markers and lists (`ogui_alarm`), confirmations and errors (`ogui_dialog`), certificate and trust list views (`ogui_certview`), the program's own certificates (`ogui_pki`) |
 | `ogui_net`  | `ogui_gtk`, open62541, `gds_client` | the session on a worker thread (`ogui_session`), the sign-in dialog (`ogui_signin`) |
 
@@ -192,13 +192,21 @@ its certificate and SHA-1 thumbprint and asks whether to trust it
 saved in the program's store (below) and trusted from then on. The
 dialog trusts that one certificate, not its CA:
 
+- A CA certificate (basicConstraints cA, and a keyUsage with keyCertSign and
+  cRLSign) cannot be trusted as a server's certificate: every certificate the
+  CA issues would be accepted. To check servers against a CA, its file goes
+  into the field **Trust**. Such a file in `pki/trusted` is not used, with a
+  line on stderr; it is not deleted.
 - A server may send its CA certificates after its own, in the
   SenderCertificate of its OpenSecureChannel answer (OPC 10000-6 §6.7.2.3);
   `opengdsd` does. GetEndpoints gives the certificate alone, so while it
   reads the server's certificate the dialog opens one SecureChannel more,
   with the program's certificate and without a session
-  (`ogui_session_fetch_server_cert`): no password and no token is sent. A
-  server that does not open it is taken with its certificate alone.
+  (`ogui_session_fetch_server_cert`): no password and no token is sent. CA
+  certificates are taken from that answer only, which is signed with the
+  certificate's key; what follows the certificate in the GetEndpoints field
+  is dropped. A server that does not open the channel gives the certificate
+  alone.
 - Of what follows the server's certificate only its real chain is stored
   as issuers: each a CA certificate whose key verifies the one before it.
   Issuers only complete the chain and vouch for no other server. At most 8
@@ -217,16 +225,19 @@ ends all revocation checks. Without the CA's revocation list the program
 cannot see that a trusted certificate was revoked.
 
 When the program trusts another certificate with the same ApplicationUri,
-the question says so, in one of three ways:
+the question says so. Whether the same CA issued both is checked with the CA
+certificate the server sends after the new one:
 
 | The new certificate | What the question says |
 |---|---|
 | of the same CA, issued later | the server shows a new certificate, as after a renewal |
 | of the same CA, issued earlier | the trusted one is the later one |
-| anything else | it differs and does not come from the same CA |
+| that CA certificate issued only one of the two | it differs and does not come from the same CA |
+| no CA certificate that issued either | it cannot be told whether the same CA issued both |
 
 "Trust this server" removes every trusted certificate with the same
-ApplicationUri that was issued earlier; a later one is kept.
+ApplicationUri that was issued earlier; a later one is kept. The question
+says how many it will remove.
 
 The certificate also has to name the server: the host of the address
 (Table 100, "Host Name") and the ApplicationUri the server describes
@@ -301,7 +312,7 @@ reads a TrustList object with Open, Read and Close (OPC 10000-12 §7.8.2.2).
 | `ui_smoke` | every part on a display (xvfb-run) |
 | `ui_screenshots` | the gallery pictures |
 | `integration_ui_signin` | the sign-in dialog in a window with the Manager's pages against a real `opengdsd`, which is stopped for a moment to hold an answer back: a sign-in cancelled while it runs, then a second one; a failed sign-in while the program signs in by itself; the text of the page Applications while and after a reading; the dialog's error texts; trust without a CA file, a revocation list of another CA, and a server that sends no CA certificate (display needed) |
-| `ui_shell` | the shortcuts and tools of the window, on a display (xvfb-run); the first tool of the OpenGDS Manager's pages in a window of their own and embedded; the trust list's choices, messages and files, the password length range, a file that cannot be written, the order of the event list and the status of an application whose certificates are not given; what "Trust this server" stores and removes, and the question about another certificate of a trusted application |
+| `ui_shell` | the shortcuts and tools of the window, on a display (xvfb-run); the first tool of the OpenGDS Manager's pages in a window of their own and embedded; the trust list's choices, messages and files, the password length range, a file that cannot be written, the order of the event list and the status of an application whose certificates are not given; what "Trust this server" stores and removes, the question about another certificate of a trusted application, and that a CA certificate is not trusted as a server's |
 | `ui_shell_keys` | real key presses (`xdotool`; left out without it): Ctrl+C in a text field, a property and a table, typing around Ctrl+F, F5 and Ctrl+Q from a text field, and the keys in a dialog |
 | `integration_ui_close` | the same window and server: a form that goes with its window; the pages' window and the sign-in dialog destroyed before their answers; a sign-in cancelled, also under the trust question (display needed; the memory faults show under ASan) |
 | `integration_ui_quit` | the OpenGDS Manager is quit with Ctrl+Q while the server answers, while it is stopped, and while a call is not answered: gone soon, with no session thread left for the exit handlers (display, `xdotool`, Linux) |

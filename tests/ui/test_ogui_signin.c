@@ -54,6 +54,7 @@
 #include "ogui_shell.h"
 #include "ogui_signin.h"
 #include "ui_certs.h"
+#include "ui_plain_server.h"
 
 #include "common/banned.h"
 
@@ -886,64 +887,14 @@ static void test_missing_crl(void) {
 
 /* ---- a server that does not send its CA's certificate ---- */
 
-#define PLAIN_URL "opc.tcp://127.0.0.1:5904"
-#define PLAIN_URI "urn:opengds:test:ui-signin:plain"
-
-static UA_Server *plain;
-static gint plainRunning;
-
-static gpointer plain_loop(gpointer data) {
-    (void)data;
-    while(g_atomic_int_get(&plainRunning))
-        (void)UA_Server_run_iterate(plain, true);
-    return NULL;
-}
-
-/* An open62541 server with a certificate of a CA made here */
-static gboolean plain_start(void) {
-    test_cert ca = {0}, leaf = {0};
-    unsigned char *kd = NULL;
-    int kl = -1;
-    if(test_cert_make(&ca, "Plain CA", NULL, NULL, -60, 0) &&
-       test_cert_make(&leaf, "Plain server", &ca, PLAIN_URI, -60, 0))
-        kl = i2d_PrivateKey(leaf.key, &kd);
-    gboolean ok = kl > 0;
-    if(ok) {
-        gsize cl = 0;
-        const void *cd = g_bytes_get_data(leaf.der, &cl);
-        const UA_ByteString cert = {cl, (UA_Byte *)(uintptr_t)cd}, key = {(size_t)kl, kd};
-        UA_ServerConfig sc;
-        memset(&sc, 0, sizeof(sc));
-        static const UA_UsernamePasswordLogin login = {UA_STRING_STATIC("admin"),
-                                                       UA_STRING_STATIC("unused")};
-        ok = UA_ServerConfig_setDefaultWithSecurityPolicies(&sc, 5904, &cert, &key, NULL, 0, NULL,
-                                                            0, NULL, 0) == UA_STATUSCODE_GOOD &&
-             UA_AccessControl_default(&sc, false, NULL, 1, &login) == UA_STATUSCODE_GOOD;
-        UA_String_clear(&sc.applicationDescription.applicationUri);
-        sc.applicationDescription.applicationUri = UA_STRING_ALLOC(PLAIN_URI);
-        if(ok) {
-            plain = UA_Server_newWithConfig(&sc);
-            ok = plain && UA_Server_run_startup(plain) == UA_STATUSCODE_GOOD;
-        } else {
-            UA_ServerConfig_clear(&sc);
-        }
-    }
-    OPENSSL_free(kd);
-    test_cert_free(&leaf);
-    test_cert_free(&ca);
-    return ok;
-}
-
 static void trust_without_ca(void) {
     static const char needsCa[] =
         "The server's certificate is trusted, but the server did not send all CA certificates "
         "above it. Choose the missing CA certificate in the field Trust and connect again, or "
         "ask the server's administrator for it.";
     test_pki_empty();
-    if(!CHECK(plain_start()))
+    if(!CHECK(plain_start(FALSE)))
         return;
-    g_atomic_int_set(&plainRunning, 1);
-    GThread *t = g_thread_new("plain", plain_loop, NULL);
     const char *right = T.url;
     T.url = PLAIN_URL;
     dialog d = {0};
@@ -962,10 +913,31 @@ static void trust_without_ca(void) {
     }
     g_clear_weak_pointer(&d.win);
     T.url = right;
-    g_atomic_int_set(&plainRunning, 0);
-    g_thread_join(t);
-    (void)UA_Server_run_shutdown(plain);
-    UA_Server_delete(plain);
+    plain_stop();
+    test_pki_empty();
+}
+
+/* A trusted server whose endpoint has a CA certificate after its own, and
+ * whose SenderCertificate cannot be read: nothing of that field is stored. The
+ * dialog's text is the one for a certificate that was fetched and is trusted */
+static void trusted_with_chain_field(void) {
+    test_pki_empty();
+    if(!CHECK(plain_start(TRUE)))
+        return;
+    CHECK(ogui_pki_trust(plainLeaf, NULL));
+    const char *right = T.url;
+    T.url = PLAIN_URL;
+    dialog d = {0};
+    if(open_with(&d, "", "")) {
+        press(d.connect);
+        check_said("The server's certificate is trusted, but the secure connection still failed. "
+                   "Check the clocks of both computers and the server's log.");
+        press(d.cancel);
+    }
+    g_clear_weak_pointer(&d.win);
+    CHECK_EQ_INT(test_pki("issuers", FALSE), 0);
+    T.url = right;
+    plain_stop();
     test_pki_empty();
 }
 
@@ -993,6 +965,7 @@ static void test_texts(void) {
     g_clear_weak_pointer(&d.win);
 
     trust_without_ca();
+    trusted_with_chain_field();
 }
 
 /* ---- the program ---- */

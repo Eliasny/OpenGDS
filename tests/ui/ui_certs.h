@@ -76,6 +76,21 @@ static inline gboolean test_cert_make(test_cert *c, const char *cn, const test_c
     return n > 0;
 }
 
+/* Adds a keyUsage and signs the certificate, a self-signed one, again */
+static inline gboolean test_cert_add_usage(test_cert *c, const char *usage) {
+    unsigned char *der = NULL;
+    const int n = test_cert_ext(c->x, c->x, NID_key_usage, usage) &&
+                          X509_sign(c->x, c->key, EVP_sha256()) > 0
+                      ? i2d_X509(c->x, &der)
+                      : -1;
+    if(n > 0) {
+        g_bytes_unref(c->der);
+        c->der = g_bytes_new(der, (gsize)n);
+    }
+    OPENSSL_free(der);
+    return n > 0;
+}
+
 /* An empty revocation list of ca */
 static inline GBytes *test_crl_make(const test_cert *ca) {
     X509_CRL *crl = X509_CRL_new();

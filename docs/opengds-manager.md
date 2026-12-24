@@ -21,7 +21,8 @@ The server's certificate has to name the host of the URL (OPC 10000-4
 does not let it be trusted for that address. Without a CA file the dialog
 asks about the server's certificate, and "Trust this server" is enough to
 connect when the server sends its CA certificate, as `opengdsd` does
-(`docs/ui-base.md`, "Connection and sign-in"). `--connect` is for tests and
+(`docs/ui-base.md`, "Connection and sign-in"). A CA certificate cannot be
+trusted as a server's; it goes into the field Trust. `--connect` is for tests and
 scripts: it uses the trusted certificates stored before, never asks whether
 to trust a server, and reports a failure by its status code only. For
 screenshots and test set-ups, `--suppress-hostname-invalid` on the command line lets
