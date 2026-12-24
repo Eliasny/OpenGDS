@@ -19,6 +19,7 @@
 #include <openssl/x509v3.h>
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -372,7 +373,7 @@ static bool hello(int fd) {
 
 static bool still_open(int fd) {
     unsigned char b;
-    return recv(fd, &b, 1, MSG_DONTWAIT) < 0;
+    return recv(fd, &b, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN;
 }
 
 static void test_exchange_unopened(const pair *client) {
