@@ -351,6 +351,9 @@ static UA_StatusCode job_new(const gds_binding *b, const gds_session *ss,
     j->snap.anonymous = gds_session_anonymous(ss); /* an expired X.509 user too */
     memcpy(j->snap.user, ss->user, sizeof(j->snap.user));
     j->snap.roles = gds_session_roles(ss);
+    /* a check on the copy looks the application's certificate up again */
+    j->snap.appRoles = j->snap.roles & ss->appRoles;
+    j->snap.appCert = ss->appCert;
     j->snap.securityMode = ss->securityMode;
     /* a job's copy re-deferred (A14 then A22) keeps the answers so far */
     j->snap.managedGranted = ss->managedGranted;
@@ -508,23 +511,25 @@ void gds_embed_prune(gds_server *s) {
 
 /* What the session alone can tell, on the server thread: the Roles and
  * the security mode. Privileges are known only on the worker, so a method
- * with Privileges stays executable here and is checked there. */
-bool gds_embed_executable(const gds_binding *b, const void *sessionContext) {
-    const gds_session *ss = gds_session_get(sessionContext);
+ * with Privileges stays executable here and is checked there. bindLock
+ * held; roles were looked up before. */
+static bool may_execute(const gds_binding *b, const gds_session *ss, unsigned roles) {
     if(!ss || (gds_security_mode)ss->securityMode < b->minMode)
         return false;
     if(b->anonymous || b->nPrivileges > 0 || (b->authenticated && !gds_session_anonymous(ss)))
         return true;
-    return (gds_session_roles(ss) & b->roleBits) != 0;
+    return (roles & b->roleBits) != 0;
 }
 
 int gds_embed_decide(const gds_server *s, const void *sessionContext, const UA_NodeId *methodId) {
     if(!s)
         return -1;
+    const gds_session *ss = gds_session_get(sessionContext);
+    unsigned roles = gds_session_roles(ss); /* before bindLock */
     gds_server *ms = (gds_server *)(uintptr_t)s; /* the lock only */
     pthread_mutex_lock(&ms->bindLock);
     size_t i = find_locked(s, methodId);
-    int d = i < s->nBindings ? (gds_embed_executable(s->bindings[i], sessionContext) ? 1 : 0) : -2;
+    int d = i < s->nBindings ? (may_execute(s->bindings[i], ss, roles) ? 1 : 0) : -2;
     pthread_mutex_unlock(&ms->bindLock);
     if(d != -2)
         return d;

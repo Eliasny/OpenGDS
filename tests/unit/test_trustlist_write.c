@@ -316,7 +316,7 @@ static UA_TrustListDataType one(UA_UInt32 mask, UA_ByteString *entry) {
 /* Close discards, CloseAndUpdate applies, a partial update keeps the rest */
 static void test_write_apply(gds_server *s, const tcert *app) {
     UA_DateTime lu0 = last_update(s);
-    CHECK(lu0 == 0); /* never written: DateTime.MinValue */
+    CHECK(lu0 > 0); /* never written, but the CAs' CRLs are in the list */
     UA_TrustListDataType tl;
     CHECK(gds_trustlist_data(s, UA_TRUSTLISTMASKS_ALL, &tl) == UA_STATUSCODE_GOOD);
     CHECK(UA_Array_appendCopy((void **)&tl.trustedCertificates, &tl.trustedCertificatesSize,

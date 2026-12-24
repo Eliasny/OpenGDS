@@ -9,12 +9,14 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "ca.h"
 #include "check.h"
 #include "common/buf.h"
 #include "common/ids.h"
+#include "common/limits.h"
 #include "common/banned.h"
 
 #define APP_URI "urn:opengds:test:server"
@@ -335,6 +337,151 @@ static void test_reopen(const gds_ca_config *cfg, const gds_buf *firstCa) {
     CHECK(gds_ca_openssl_open(cfg, &ca) == GDS_ESTATE && ca == NULL);
 }
 
+/* The number of the CA's CRL; -1 unless the CA's certificate (*caDer) is its
+ * issuer, verifies it, and it has one entry. */
+static long number_of_crl(gds_ca *ca, gds_buf *caDer) {
+    gds_buf der = {0};
+    CHECK(gds_ca_get_ca_cert(ca, caDer) == GDS_OK && gds_ca_get_crl(ca, &der) == GDS_OK);
+    const unsigned char *p = der.data;
+    X509 *x = parse_cert(caDer);
+    X509_CRL *crl = d2i_X509_CRL(NULL, &p, (long)der.len);
+    long number = -1;
+    if(CHECK(x && crl) && X509_CRL_verify(crl, X509_get0_pubkey(x)) == 1 &&
+       X509_NAME_cmp(X509_CRL_get_issuer(crl), X509_get_subject_name(x)) == 0 &&
+       crl_count(crl) == 1) {
+        ASN1_INTEGER *n = X509_CRL_get_ext_d2i(crl, NID_crl_number, NULL, NULL);
+        number = n ? ASN1_INTEGER_get(n) : -1;
+        ASN1_INTEGER_free(n);
+    }
+    X509_CRL_free(crl);
+    X509_free(x);
+    gds_buf_free(&der);
+    return number;
+}
+
+/* Without ca.der a start makes another certificate for the CA's key. With it
+ * comes a new CRL: it carries the certificate's subject, and a trust list
+ * that has both shows by its LastUpdateTime that it changed. Any other start
+ * leaves the CRL as it is. */
+static void test_new_ca_cert(const gds_ca_config *cfg, const char *base) {
+    static const struct {
+        const char *org;
+        bool newCert;
+        long number;
+    } starts[] = {{"OpenGDS Test", true, 2}, /* CRL 1, then the revocation */
+                  {"OpenGDS Test", false, 2},
+                  {"OpenGDS Test", true, 3},
+                  {"OpenGDS Renamed", true, 4},
+                  {"OpenGDS Renamed", false, 4}};
+    static const char *const files[] = {"ca.key.pem", "ca.crl", "ca.der"};
+    char dir[1024], der[1100] = {0};
+    CHECK(gds_path(dir, sizeof(dir), "%s/ca-renewed", base) == GDS_OK);
+    for(size_t i = 0; i < GDS_ARRAY_SIZE(files); i++) {
+        CHECK(gds_path(der, sizeof(der), "%s/%s", dir, files[i]) == GDS_OK);
+        (void)unlink(der);
+    }
+    gds_ca_config c = *cfg;
+    c.dir = dir;
+    uint8_t sn[] = {0x12, 0x34};
+    gds_buf serial = {sn, sizeof(sn)}, last = {0};
+    for(size_t i = 0; i < GDS_ARRAY_SIZE(starts); i++) {
+        gds_ca *ca = NULL;
+        gds_buf cert = {0};
+        c.organization = starts[i].org;
+        if(starts[i].newCert)
+            (void)unlink(der);
+        if(!CHECK(gds_ca_openssl_open(&c, &ca) == GDS_OK) || !ca)
+            break;
+        CHECK(i > 0 || gds_ca_revoke(ca, &serial) == GDS_OK);
+        CHECK_EQ_INT(number_of_crl(ca, &cert), starts[i].number);
+        bool same = cert.len == last.len && cert.data && last.data &&
+                    memcmp(cert.data, last.data, last.len) == 0;
+        CHECK(same == !starts[i].newCert);
+        gds_buf_free(&last);
+        last = cert;
+        gds_ca_close(ca);
+    }
+    gds_buf_free(&last);
+}
+
+/* The number of the CA's current CRL, -1 if there is none. */
+static long current_crl_number(gds_ca *ca) {
+    gds_buf der = {0};
+    CHECK(gds_ca_get_crl(ca, &der) == GDS_OK);
+    const unsigned char *p = der.data;
+    X509_CRL *crl = d2i_X509_CRL(NULL, &p, (long)der.len);
+    ASN1_INTEGER *n = crl ? X509_CRL_get_ext_d2i(crl, NID_crl_number, NULL, NULL) : NULL;
+    long number = n ? ASN1_INTEGER_get(n) : -1;
+    ASN1_INTEGER_free(n);
+    X509_CRL_free(crl);
+    gds_buf_free(&der);
+    return number;
+}
+
+/* The CA is closed: dates its CRL from ago seconds in the past, for a
+ * lifetime of one day. */
+static bool age_crl(const gds_ca_config *cfg, const char *dir, long ago) {
+    char path[1100];
+    gds_buf pem = {0}, old = {0};
+    EVP_PKEY *key = NULL;
+    if(gds_path(path, sizeof(path), "%s/ca.key.pem", dir) == GDS_OK &&
+       gds_file_read(path, 65536, &pem) == GDS_OK) {
+        BIO *b = BIO_new_mem_buf(pem.data, (int)pem.len);
+        key = b ? PEM_read_bio_PrivateKey(b, NULL, NULL, cfg->keyPassphrase->data) : NULL;
+        BIO_free(b);
+    }
+    CHECK(gds_path(path, sizeof(path), "%s/ca.crl", dir) == GDS_OK);
+    CHECK(gds_file_read(path, GDS_MAX_CRL_SIZE, &old) == GDS_OK);
+    const unsigned char *p = old.data;
+    X509_CRL *crl = d2i_X509_CRL(NULL, &p, (long)old.len);
+    ASN1_TIME *from = ASN1_TIME_set(NULL, time(NULL) - ago);
+    ASN1_TIME *to = ASN1_TIME_set(NULL, time(NULL) - ago + 86400);
+    unsigned char *der = NULL;
+    int len = crl && key && from && to && X509_CRL_set1_lastUpdate(crl, from) == 1 &&
+                      X509_CRL_set1_nextUpdate(crl, to) == 1 &&
+                      X509_CRL_sign(crl, key, EVP_sha256()) > 0
+                  ? i2d_X509_CRL(crl, &der)
+                  : -1;
+    bool ok = len > 0 && gds_file_write_atomic(path, der, (size_t)len, 0644) == GDS_OK;
+    OPENSSL_free(der);
+    ASN1_TIME_free(from);
+    ASN1_TIME_free(to);
+    X509_CRL_free(crl);
+    EVP_PKEY_free(key);
+    gds_buf_free_secret(&pem);
+    gds_buf_free(&old);
+    return ok;
+}
+
+/* A CRL that lives for one day is replaced when half of that day is over,
+ * not at every read. */
+static void test_one_day_crl(const gds_ca_config *cfg, const char *base) {
+    static const struct {
+        long ago; /* 0: as the CA left it */
+        long number;
+    } starts[] = {{0, 1}, {11 * 3600L, 1}, {13 * 3600L, 2}, {0, 2}};
+    static const char *const files[] = {"ca.key.pem", "ca.crl", "ca.der"};
+    char dir[1024], path[1100];
+    CHECK(gds_path(dir, sizeof(dir), "%s/ca-one-day", base) == GDS_OK);
+    for(size_t i = 0; i < GDS_ARRAY_SIZE(files); i++) {
+        CHECK(gds_path(path, sizeof(path), "%s/%s", dir, files[i]) == GDS_OK);
+        (void)unlink(path);
+    }
+    gds_ca_config c = *cfg;
+    c.dir = dir;
+    c.crlLifetimeDays = 1;
+    for(size_t i = 0; i < GDS_ARRAY_SIZE(starts); i++) {
+        gds_ca *ca = NULL;
+        if(starts[i].ago)
+            CHECK(age_crl(&c, dir, starts[i].ago));
+        if(!CHECK(gds_ca_openssl_open(&c, &ca) == GDS_OK) || !ca)
+            break;
+        CHECK_EQ_INT(current_crl_number(ca), starts[i].number);
+        CHECK_EQ_INT(current_crl_number(ca), starts[i].number); /* a second read */
+        gds_ca_close(ca);
+    }
+}
+
 /* ECC (docs/ca.md "ECC: one issuing CA per curve"): a P-256 or P-384 CSR is
  * signed by the CA on its own curve with ECDSA, keyUsage digitalSignature
  * only (OPC 10000-6 §6.2.2), and verifies against that issuer and its CRL.
@@ -480,6 +627,8 @@ int main(int argc, char **argv) {
     gds_ca_close(ca);
     test_revoke(&cfg, &subj, &csr);
     test_reopen(&cfg, &first);
+    test_new_ca_cert(&cfg, argv[1]);
+    test_one_day_crl(&cfg, argv[1]);
 
     gds_buf_free(&first);
     gds_buf_free(&csr);

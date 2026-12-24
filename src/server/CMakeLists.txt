@@ -11,6 +11,7 @@ add_library(gds_server STATIC
     gds_authz.c
     gds_caller.c
     gds_certmgr.c
+    gds_crl.c
     gds_directory.c
     gds_embed.c
     gds_history.c

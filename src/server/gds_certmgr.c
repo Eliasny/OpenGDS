@@ -14,7 +14,6 @@
  * certificate carries the record's ApplicationUri, §7.2).
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/nodeids.h>
-#include <openssl/bn.h>
 #include <openssl/x509.h>
 
 #include <errno.h>
@@ -670,18 +669,6 @@ static GDS_METHOD(get_certificates) {
 
 /* ---- CheckRevocationStatus (§7.9.11) ---- */
 
-/* The serial as the store keeps it: big-endian, without leading zeros */
-static gds_status serial_of(const X509 *x, gds_buf *out) {
-    BIGNUM *bn = ASN1_INTEGER_to_BN(X509_get0_serialNumber(x), NULL);
-    int len = bn ? BN_num_bytes(bn) : -1;
-    unsigned char b[GDS_MAX_SERIAL_SIZE];
-    gds_status r = GDS_ECRYPTO;
-    if(len > 0 && (size_t)len <= sizeof(b) && BN_bn2bin(bn, b) == len)
-        r = gds_buf_dup(b, (size_t)len, out);
-    BN_free(bn);
-    return r;
-}
-
 static X509 *parse_der(const gds_buf *b) {
     const unsigned char *p = b->data;
     X509 *x = b->len ? d2i_X509(NULL, &p, (long)b->len) : NULL;
@@ -696,15 +683,15 @@ static X509 *parse_der(const gds_buf *b) {
  * nextUpdate (when to ask again), 0 if unknown. */
 static UA_StatusCode revocation(gds_server *s, gds_ca_issuer issuer, X509 *cert,
                                 UA_DateTime *validity) {
-    gds_buf serial = {0}, crlDer = {0};
+    uint8_t sn[GDS_MAX_SERIAL_SIZE];
+    gds_buf serial = {sn, gds_cert_serial(cert, sn)}, crlDer = {0};
     bool revoked = false;
-    gds_status st = serial_of(cert, &serial);
+    gds_status st = serial.len ? GDS_OK : GDS_ECRYPTO;
     if(st == GDS_OK) {
         gds_lock(s);
         st = gds_store_cert_is_revoked(s->store, &serial, &revoked);
         gds_unlock(s);
     }
-    gds_buf_free(&serial);
     if(st == GDS_OK)
         st = gds_ca_get_issuer_crl(s->ca, issuer, &crlDer); /* outside storeLock */
     if(st != GDS_OK) {

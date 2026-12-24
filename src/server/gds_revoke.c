@@ -4,8 +4,12 @@
  * Order: the store marks the certificate revoked first, then the CA (in
  * opengdsd: opengds-signer, which revokes only a serial the store marks
  * revoked) puts it on the CRL. Both steps are idempotent, so a call that
- * failed at the CA can simply be made again. Trust lists read the CRL from
- * the CA, so they carry the new entry from the next read on.
+ * failed at the CA can simply be made again. From the store's mark on the
+ * certificate gives its application no rights here (gds_crl.c). Then the
+ * trust lists follow (gds_trustlists_clean): the certificate is taken out,
+ * the new CRL is in and LastUpdateTime moves. If that fails, the revocation
+ * has still been done and the caller is told so; the log says what is left,
+ * and the next revocation, start or promotion makes up for it.
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/server.h>
 #include <openssl/x509.h>
@@ -125,6 +129,21 @@ static UA_StatusCode ca_status(gds_status st) {
     return UA_STATUSCODE_BADINTERNALERROR;
 }
 
+/* The CA's part, and what follows from it once it is done. */
+static gds_status revoke_at_ca(gds_server *s, const serial_list *l) {
+    if(l->n == 0)
+        return GDS_OK;
+    UA_DateTime before = gds_trustlist_time(s);
+    gds_status st = GDS_OK;
+    /* outside storeLock: the signer reads the store */
+    for(size_t i = 0; st == GDS_OK && i < l->n; i++)
+        st = gds_ca_revoke_issuer(s->ca, l->issuers[i], &l->serials[i]);
+    gds_crl_changed(s); /* also when it failed: it may have got half way */
+    if(st == GDS_OK)
+        gds_trustlists_clean(s, before);
+    return st;
+}
+
 UA_StatusCode gds_revoke_app_certs(gds_server *s, const UA_Guid *appId) {
     serial_list l;
     memset(&l, 0, sizeof(l));
@@ -133,9 +152,7 @@ UA_StatusCode gds_revoke_app_certs(gds_server *s, const UA_Guid *appId) {
         serial_list_clear(&l);
         return gds_status_to_ua(st);
     }
-    /* outside storeLock: the signer reads the store */
-    for(size_t i = 0; st == GDS_OK && i < l.n; i++)
-        st = gds_ca_revoke_issuer(s->ca, l.issuers[i], &l.serials[i]);
+    st = revoke_at_ca(s, &l);
     serial_list_clear(&l);
     if(st != GDS_OK) {
         fprintf(stderr, "opengds: revoking the certificates of an application: %s\n",
@@ -177,7 +194,9 @@ static UA_StatusCode revoke_impl(gds_server *s, void *sessionContext, size_t inp
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     if(st != GDS_OK)
         return gds_status_to_ua(st);
-    st = gds_ca_revoke_issuer(s->ca, issuer_of_cert(s, &der), &serial); /* outside storeLock */
+    gds_ca_issuer issuer = issuer_of_cert(s, &der);
+    const serial_list one = {.serials = &serial, .issuers = &issuer, .n = 1};
+    st = revoke_at_ca(s, &one);
     gds_buf_free(&serial);
     if(st != GDS_OK) {
         fprintf(stderr, "opengds: RevokeCertificate: %s\n", gds_status_name(st));
@@ -215,28 +234,31 @@ gds_status gds_server_revoke_serial(gds_server *s, const UA_ByteString *serial,
         return GDS_EINVAL;
     if(gds_server_role(s) == GDS_NODE_STANDBY)
         return GDS_ESTATE;
-    gds_buf sn = {serial->data, serial->length};
+    gds_buf sn[GDS_CA_ISSUERS]; /* the serial, once for each CA to revoke it */
+    gds_ca_issuer issuers[GDS_CA_ISSUERS] = {GDS_CA_ISSUER_RSA};
+    serial_list l = {.serials = sn, .issuers = issuers};
+    for(size_t i = 0; i < GDS_CA_ISSUERS; i++) {
+        sn[i].data = serial->data;
+        sn[i].len = serial->length;
+    }
     if(certificate) {
         gds_buf der = {certificate->data, certificate->length};
-        return gds_ca_revoke_issuer(s->ca, issuer_of_cert(s, &der), &sn);
-    }
-    if(certificateType) {
-        gds_ca_issuer issuer;
+        issuers[0] = issuer_of_cert(s, &der);
+        l.n = 1;
+    } else if(certificateType) {
         if(certificateType->namespaceIndex != 0 ||
            certificateType->identifierType != UA_NODEIDTYPE_NUMERIC ||
-           !gds_ca_issuer_of(certificateType->identifier.numeric, &issuer))
+           !gds_ca_issuer_of(certificateType->identifier.numeric, &issuers[0]))
             return GDS_EINVAL;
-        return gds_ca_revoke_issuer(s->ca, issuer, &sn);
+        l.n = 1;
+    } else {
+        for(unsigned i = 0; i < GDS_CA_ISSUERS; i++)
+            if(s->issuerCert[i].len)
+                issuers[l.n++] = (gds_ca_issuer)i; // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange): i < GDS_CA_ISSUERS
+        if(l.n == 0)
+            l.n = 1; /* a CA slot that names no issuer: the RSA one */
     }
-    gds_status st = GDS_OK;
-    bool any = false;
-    for(unsigned i = 0; st == GDS_OK && i < GDS_CA_ISSUERS; i++) {
-        if(s->issuerCert[i].len == 0)
-            continue;
-        any = true;
-        st = gds_ca_revoke_issuer(s->ca, (gds_ca_issuer)i, &sn); // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange): i < GDS_CA_ISSUERS
-    }
-    return any ? st : gds_ca_revoke(s->ca, &sn);
+    return revoke_at_ca(s, &l);
 }
 
 UA_StatusCode gds_revoke_install(gds_server *s) {

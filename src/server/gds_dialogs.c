@@ -77,21 +77,21 @@ static bool is_respond(const gds_dialog *d, const UA_NodeId *m) {
     return UA_NodeId_equal(&d->respondId, m);
 }
 
-static bool may_respond(const gds_dialog *d, const gds_session *ss) {
+static bool may_respond(const gds_dialog *d, const gds_session *ss, unsigned roles) {
     if(!ss || ss->securityMode != UA_MESSAGESECURITYMODE_SIGNANDENCRYPT)
         return false;
     bool anon = gds_session_anonymous(ss);
-    return d->respondAnon || (d->respondAuth && !anon) ||
-           (gds_session_roles(ss) & d->respondBits) != 0;
+    return d->respondAnon || (d->respondAuth && !anon) || (roles & d->respondBits) != 0;
 }
 
 bool gds_dialog_may_call(gds_server *s, const void *sessionContext, const UA_NodeId *objectId,
                          const UA_NodeId *methodId) {
     const gds_session *ss = gds_session_get(sessionContext);
+    unsigned roles = gds_session_roles(ss); /* before dialogLock */
     pthread_mutex_lock(&s->dialogLock);
     const gds_dialog *d = find_locked(s, objectId);
     /* only Respond and Respond2; the ConditionType methods stay closed */
-    bool r = d && is_respond(d, methodId) && may_respond(d, ss);
+    bool r = d && is_respond(d, methodId) && may_respond(d, ss, roles);
     pthread_mutex_unlock(&s->dialogLock);
     return r;
 }
@@ -216,9 +216,9 @@ static UA_StatusCode job_done(gds_server *s, void *p, UA_StatusCode status, UA_V
 
 /* The checks, in the order of §5.6.3: who, the response, the comment,
  * then whether the dialog is active. */
-static UA_StatusCode check(gds_server *s, gds_dialog *d, const gds_session *ss, UA_Int32 resp,
-                           const UA_LocalizedText *comment) {
-    if(!may_respond(d, ss))
+static UA_StatusCode check(gds_server *s, gds_dialog *d, const gds_session *ss, unsigned roles,
+                           UA_Int32 resp, const UA_LocalizedText *comment) {
+    if(!may_respond(d, ss, roles))
         return UA_STATUSCODE_BADUSERACCESSDENIED;
     if(gds_refuse_on_standby(s) != UA_STATUSCODE_GOOD)
         return UA_STATUSCODE_BADINVALIDSTATE;
@@ -263,10 +263,12 @@ UA_StatusCode gds_dialog_respond(gds_server *s, const UA_NodeId *sessionId, void
         return UA_STATUSCODE_BADMETHODINVALID; /* and no audit event without a source */
     const gds_session *ss = gds_session_get(sessionContext);
     const char *user = ss && ss->user[0] ? ss->user : "";
+    unsigned roles = gds_session_roles(ss); /* before dialogLock */
     respond_job *j = NULL;
     pthread_mutex_lock(&s->dialogLock);
     gds_dialog *d = find_locked(s, objectId);
-    UA_StatusCode r = d ? check(s, d, ss, response, comment) : UA_STATUSCODE_BADMETHODINVALID;
+    UA_StatusCode r = d ? check(s, d, ss, roles, response, comment)
+                        : UA_STATUSCODE_BADMETHODINVALID;
     if(r == UA_STATUSCODE_GOOD) {
         j = job_new(s, d, ss, response, comment, respond2);
         if(j)

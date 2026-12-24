@@ -150,23 +150,40 @@ static gds_status load_crl(ossl_ca *c) {
     return r;
 }
 
-gds_status ca_ossl_load_or_issue_crl(ossl_ca *c) {
+gds_status ca_ossl_load_or_issue_crl(ossl_ca *c, bool newCert) {
     gds_status r = load_crl(c);
     if(r == GDS_ENOTFOUND)
         return replace_crl(c, 1, NULL);
+    if(r == GDS_OK && (newCert || X509_NAME_cmp(X509_CRL_get_issuer(c->crl),
+                                                X509_get_subject_name(c->cert)) != 0))
+        return replace_crl(c, crl_number(c->crl) + 1, NULL);
     return r;
+}
+
+/* Less than a day left, or less than half of the CRL's own lifetime if that
+ * is shorter: a one-day CRL is not due from its first second on. */
+static bool crl_due(const X509_CRL *crl) {
+    const ASN1_TIME *last = X509_CRL_get0_lastUpdate(crl);
+    const ASN1_TIME *next = X509_CRL_get0_nextUpdate(crl);
+    int days = 0, secs = 0;
+    if(!last || !next || ASN1_TIME_diff(&days, &secs, last, next) != 1)
+        return true;
+    int64_t half = ((int64_t)days * DAY_SECONDS + secs) / 2;
+    half = half < 0 ? 0 : half > DAY_SECONDS ? DAY_SECONDS : half;
+    time_t soon = time(NULL) + (time_t)half;
+    return X509_cmp_time(next, &soon) <= 0;
 }
 
 gds_status ca_ossl_get_crl(void *ctx, gds_buf *out) {
     ossl_ca *c = ctx;
-    time_t soon = time(NULL) + DAY_SECONDS;
-    const ASN1_TIME *next = X509_CRL_get0_nextUpdate(c->crl);
-    if(!next || X509_cmp_time(next, &soon) <= 0) {
-        gds_status r = replace_crl(c, crl_number(c->crl) + 1, NULL);
-        if(r != GDS_OK)
-            return r;
-    }
-    return cax_crl_der(c->crl, out);
+    gds_status r = GDS_OK;
+    pthread_mutex_lock(&c->crlLock);
+    if(crl_due(c->crl))
+        r = replace_crl(c, crl_number(c->crl) + 1, NULL);
+    if(r == GDS_OK)
+        r = cax_crl_der(c->crl, out);
+    pthread_mutex_unlock(&c->crlLock);
+    return r;
 }
 
 gds_status ca_ossl_revoke(void *ctx, const gds_buf *serial) {
@@ -176,11 +193,13 @@ gds_status ca_ossl_revoke(void *ctx, const gds_buf *serial) {
     if(r != GDS_OK)
         return r;
     X509_REVOKED *found = NULL;
+    pthread_mutex_lock(&c->crlLock);
     /* already listed: nothing to change (the retry after a failed call) */
     if(X509_CRL_get0_by_serial(c->crl, &found, X509_REVOKED_get0_serialNumber(e)) == 1)
         r = GDS_OK;
     else
         r = replace_crl(c, crl_number(c->crl) + 1, e);
+    pthread_mutex_unlock(&c->crlLock);
     X509_REVOKED_free(e);
     return r;
 }

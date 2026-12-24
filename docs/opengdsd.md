@@ -47,7 +47,7 @@ The `opengds-signer: sandbox:` and `opengdsd: sandbox:` log lines (`Landlock ABI
    - **CertificateAuthorityAdmin** may request certificates for any application.
    - **SecurityAdmin** may change Roles and users at run time (see Roles and users) and read the audit history.
 
-   An application can always manage itself through a client certificate issued by this GDS (ApplicationSelfAdmin).
+   An application can manage itself through a client certificate issued by this GDS (ApplicationSelfAdmin), until that certificate is revoked.
 
 2. Store the CA key passphrase. Under systemd it belongs to the signer's unit: `systemd-creds encrypt --name=ca-passphrase - /etc/opengds/ca-passphrase.cred` (see `packaging/systemd/opengds-signer@.service`). Otherwise use a 0600 file named in `ca_passphrase_file`. The passphrase is never passed on argv or in the environment.
 
@@ -148,7 +148,7 @@ authorization_service = true
 # refresh_token_lifetime = 86400    (seconds, 0 to 30 days; 0: no RefreshTokens)
 ```
 
-- **Who may ask:** a client whose SecureChannel certificate this GDS CA issued (the AccessTokenRequestor privilege, §9.2), over an encrypted SecureChannel.
+- **Who may ask:** a client whose SecureChannel certificate this GDS CA issued and has not revoked (the AccessTokenRequestor privilege, §9.2), over an encrypted SecureChannel. Tokens issued before the revocation are not recalled: they end when they expire.
 - **For what:** the ResourceId is the ApplicationUri of a registered Server (any type except Client). Tokens are JWTs (OPC 10000-6 §6.5.2): `iss` is the ServiceUri, `aud` the ResourceId, `sub` the user or the client application, `roles` the user's roles from the users file, and `cnf` binds the token to the client certificate.
 - **UserTokenPolicies:** `opengds-session` (Anonymous: the Session's own user, or the client application when the Session has none), `opengds-username` (a user and password from the users file, sent inside the encrypted channel) and, when the users file has X.509 users, `opengds-x509`. Five failed identity checks lock the client certificate out for five minutes (OPC 10000-4 §7.40.2.1).
 - **Signing key:** an RSA 2048 key that lives in opengds-signer next to the CA keys (`ca_dir/token/`, encrypted under the CA passphrase). Its certificate is issued by the RSA CA for the ServiceUri and renewed automatically 30 days before it expires; ServiceCertificate is that certificate followed by the CA certificate. opengdsd only sends the signer the token to sign, and the signer signs nothing that is not an RS256 JWT.
@@ -159,7 +159,11 @@ authorization_service = true
 
 A session with the CertificateAuthorityAdmin role calls RevokeCertificate (OPC 10000-12 §7.9.6) on the Directory object with the ApplicationId and the certificate. Bad_NotFound means the application is not registered; Bad_InvalidArgument means this GDS did not issue that certificate to that application. UnregisterApplication revokes every certificate of the application before it deletes the record (§6.5.8).
 
-The store marks the certificate revoked first. Then `opengds-signer` puts its serial on a new CRL (CRL number + 1), and only if the store marks that serial revoked, so `opengdsd` cannot revoke a certificate on its own. Every trust list of the group carries the CA's CRL, so applications see the revocation at their next trust list update. Revoking again succeeds and changes nothing, so a call that failed at the signer can simply be repeated. A revoked certificate stays on the CRL; GetCertificateStatus then answers that an update is required.
+The store marks the certificate revoked first. Then `opengds-signer` puts its serial on a new CRL (CRL number + 1), and only if the store marks that serial revoked, so `opengdsd` cannot revoke a certificate on its own. Revoking again succeeds and changes nothing, so a call that failed at the signer can simply be repeated. A revoked certificate stays on the CRL; GetCertificateStatus then answers that an update is required.
+
+**At the GDS** a revoked certificate gives its application no rights from then on, also in a session that is already open: no ApplicationSelfAdmin (§6.2, §7.2), no AccessTokenRequestor (§9.2) and no Role from an Application rule. The session stays open, and is treated like that of an application that connects with a self-signed certificate. A certificate counts as revoked when the store marks it so or when its serial is on the CA's current CRL, even if that CRL is past its nextUpdate. If the store or the signer cannot answer, the application gets no rights either, and opengdsd logs that. A revocation made on another node of the same store and CA is noticed within about a second.
+
+**In the trust lists** the certificate is removed wherever it was an entry, and the new CRL takes the place of the old one (§7.9.6). This covers the application trust list and the trust lists of plugins, and it moves their `LastUpdateTime`, so an application that downloads the list only when that time has changed (§7.6) gets the new CRL at its next check. If this part fails, the caller is still told Good, because the certificate is revoked; the log names the failure, and the next revocation, start or switchover makes up for it.
 
 With gdsadm, as a user with CertificateAuthorityAdmin (revoke) or DiscoveryAdmin (unregister):
 
@@ -180,7 +184,9 @@ Every application that pulls its trust list from the GDS (GetTrustList, OPC 1000
 
 A CA belongs in TrustedCertificates only when everything it issues is to be trusted. IssuerCertificates are there to complete chains and are not trusted themselves (§7.8.2.8); the push engine keeps to that when it connects to a device ([push.md](push.md)).
 
-Every change is validated first (structure, signatures, validity period, revocation) and refused as a whole if one entry fails. Copies of the GDS issuing CA certificates (RSA, P-256, P-384) and their CRLs in a written list are ignored, and those certificates cannot be removed. The entries are kept in the store, so they survive a restart and replicate with it. Each change moves `LastUpdateTime` and raises a TrustListUpdatedAuditEventType. Only one client can have the list open for writing, and a file handle unused for 60 seconds (`ActivityTimeout`) is closed. A store backend without trust list support (before store ABI minor 5) answers Bad_NotSupported.
+Every change is validated first (structure, signatures, validity period, revocation) and refused as a whole if one entry fails. A certificate that this GDS revoked is refused with Bad_CertificateRevoked. Copies of the GDS issuing CA certificates (RSA, P-256, P-384) and their CRLs in a written list are ignored, and those certificates cannot be removed. The entries are kept in the store, so they survive a restart and replicate with it. Each change moves `LastUpdateTime` and raises a TrustListUpdatedAuditEventType. Only one client can have the list open for writing, and a file handle unused for 60 seconds (`ActivityTimeout`) is closed. A store backend without trust list support (before store ABI minor 5) answers Bad_NotSupported.
+
+`LastUpdateTime` also moves when the list changes in another way (§7.8.2.1): with every new CRL, whether from a revocation, an unregistered application or the CA's regular renewal, and with a new CA certificate. No TrustListUpdatedAuditEventType reports these, because that event belongs to the TrustList's own Methods. The time is worked out from what the store and the CA hold, so every node of the same store and CA gives the same value, also after a restart, and two CRLs of the same second give different ones. It is DateTime.MinValue only while the store or the signer has not answered since the start. After an update from an earlier version, every client that follows `LastUpdateTime` downloads the list once, because the time is worked out in a new way.
 
 ## Audit events
 

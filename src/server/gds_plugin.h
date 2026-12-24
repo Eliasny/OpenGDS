@@ -73,7 +73,8 @@ typedef struct {
     /* Granted Roles, no duplicates, Anonymous first. */
     const UA_NodeId *roles;
     size_t rolesSize;
-    /* The application behind the SecureChannel, NULL if none. */
+    /* The application behind the SecureChannel, NULL if none: a revoked
+     * certificate names none. */
     const char *applicationUri;
     /* Its ApplicationId in the GDS namespace; null NodeId if it is not
      * registered (or applicationUri is NULL). */
@@ -654,12 +655,17 @@ GDS_MUST_CHECK gds_status gds_server_set_keycred_source(struct gds_server *s,
  * with both NULL, every issuer this server has, so a serial whose
  * certificate is lost (a signer journal entry that never reached the
  * store) is on every CRL. Idempotent: a serial already on a CRL stays
- * there once. GDS_ESTATE on a STANDBY node (gds_server_set_role),
+ * there once. Then, as after RevokeCertificate, the certificate is taken
+ * out of the trust lists that hold it (the DefaultApplicationGroup's and
+ * the plugins' own), which get the new CRL and a new LastUpdateTime; a
+ * failure of that part is logged and does not change the result.
+ * GDS_ESTATE on a STANDBY node (gds_server_set_role),
  * GDS_EINVAL for an empty or oversized serial or an unknown
  * certificateType, otherwise the CA's status. It blocks while the CA
  * answers; call it from a method callback or a thread of the embedder's
- * own, after gds_server_new. No audit event: the embedder raises its
- * own (gds_server_raise_audit_event). */
+ * own, after gds_server_new, and hold no lock then that a callback of
+ * yours takes (it writes to the address space). No audit event: the
+ * embedder raises its own (gds_server_raise_audit_event). */
 GDS_MUST_CHECK gds_status gds_server_revoke_serial(struct gds_server *s, const UA_ByteString *serial,
                                                    const UA_ByteString *certificate,
                                                    const UA_NodeId *certificateType);
@@ -690,7 +696,12 @@ GDS_MUST_CHECK gds_status gds_server_export_ca_keys(struct gds_server *s, UA_Byt
  * mode 0600), so they survive restarts; a damaged file makes this call
  * fail (GDS_EINVAL). Changes are live at once (applyChangesRequired
  * FALSE); a change that cannot be saved answers Bad_InternalError. gds_server_get_trust_list(s, &groupId)
- * reads them. Before or while the server runs, from any thread; groupId
+ * reads them. A certificate that one of the GDS's CAs revoked is refused
+ * (Bad_CertificateRevoked); the core takes it out of the lists when it is
+ * revoked, and gives every list that holds that CA's certificate the CA's
+ * new CRL (§7.9.6). A list that missed a revocation catches up when the
+ * server starts and when a STANDBY node becomes PRIMARY.
+ * Before or while the server runs, from any thread; groupId
  * not in namespace 0 or the GDS namespace (GDS_EDENIED), parentId an
  * existing object (GDS_ENOTFOUND); at most 8 lists (GDS_ETOOBIG). */
 #define GDS_MAX_PLUGIN_TRUST_LISTS 8
@@ -714,7 +725,8 @@ GDS_MUST_CHECK gds_status gds_server_add_trust_list(struct gds_server *s,
 
 /* Replaces the lists of a plugin trust list that tl->specifiedLists
  * selects (UASM ask A20), e.g. a cluster node bringing its copy in line
- * with the replicated one; checked as CloseAndUpdate checks (GDS_EINVAL).
+ * with the replicated one; checked as CloseAndUpdate checks (GDS_EINVAL),
+ * but a revoked certificate is let in, until the core next takes such out.
  * A writer that opened the TrustList before this call gets
  * Bad_InvalidState at CloseAndUpdate, so a stale edit never lands. Any
  * thread, on a STANDBY node too. GDS_ENOTFOUND: no plugin trust list has
@@ -809,7 +821,8 @@ GDS_MUST_CHECK gds_status gds_server_push_targets(struct gds_server *s, gds_push
  * ClientUserId, and moves LastUpdateTime, so the push engine pushes the
  * list again. Runs on the server thread and waits up to timeoutMs: call it
  * from any other thread while the server runs. GDS_ENOTLEADER on a
- * STANDBY node; GDS_EINVAL: not a usable certificate; GDS_ESTATE: the list
+ * STANDBY node; GDS_EINVAL: not a usable certificate; GDS_EIO: revoked by
+ * one of the GDS's CAs, or refused for another reason; GDS_ESTATE: the list
  * is open for writing; GDS_EREMOTE: no answer within timeoutMs. */
 GDS_MUST_CHECK gds_status gds_server_trust_certificate(struct gds_server *s, const char *actor,
                                                        const UA_ByteString *cert,

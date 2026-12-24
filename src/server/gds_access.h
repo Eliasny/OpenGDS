@@ -158,12 +158,29 @@ typedef enum {
 #define GDS_MAX_SUBJECT_CRITERIA 1024 /* OPC 10000-18 §4.4.3 X509Subject form */
 #define GDS_MAX_ENDPOINT_URL 1024
 
+struct gds_server;
+/* The certificate an application identity rests on, one of the GDS's RSA
+ * CA. It counts only while it is not revoked (gds_crl.c), which is looked
+ * up at every use: a revocation ends the identity of open sessions too.
+ * gds NULL (a session made by hand, in tests): nothing to look up. */
+typedef struct {
+    struct gds_server *gds;
+    uint8_t serial[GDS_MAX_SERIAL_SIZE];
+    size_t serialLen;
+} gds_app_cert;
+/* false when it is revoked, and when that cannot be told. Any thread; takes
+ * storeLock and may ask the CA, so the caller holds no lock but tlLock. The
+ * same goes for the functions below that say so. */
+bool gds_app_cert_ok(const gds_app_cert *c);
+
 typedef struct {
     bool anonymous;
     char user[GDS_MAX_USER_NAME + 1];
-    /* The Roles in force: fileRoles plus those the OPC 10000-18 mapping
-     * rules grant (gds_roles.c), re-evaluated when a rule changes. */
+    /* fileRoles plus the Roles the OPC 10000-18 mapping rules grant
+     * (gds_roles.c), re-evaluated when a rule changes. gds_session_roles
+     * says which of them are in force. */
     unsigned roles;
+    unsigned appRoles;  /* those of roles that need clientAppUri */
     unsigned fileRoles; /* granted by the users file */
     uint8_t token;      /* gds_token_kind */
     bool managedUser;   /* a Part 18 managed user (gds_users.c) */
@@ -180,7 +197,10 @@ typedef struct {
     /* For an X.509 user: the certificate's notAfter. Once it passes, the
      * session keeps only the Anonymous Role (OPC 10000-4 §7.40.5). */
     UA_DateTime notAfter;
-    UA_String clientAppUri; /* SAN URI of the channel's client certificate */
+    /* SAN URI of the channel's client certificate, if the GDS CA issued it.
+     * Rights come from gds_session_app_uri, not from here. */
+    UA_String clientAppUri;
+    gds_app_cert appCert;     /* that certificate */
     UA_ByteString clientCert; /* the channel's client certificate (DER), any issuer */
     /* Set only on a job's copy (gds_embed.c): the embedder's may_manage
      * hook (A14) allowed this ApplicationId. */
@@ -223,23 +243,24 @@ static inline bool gds_session_anonymous(const gds_session *s) {
 }
 /* The granted Roles that are in force now. An anonymous session can hold
  * Roles too: OPC 10000-18 §4.4.3 Application and TrustedApplication rules
- * grant them for the client application's certificate alone. */
-static inline unsigned gds_session_roles(const gds_session *s) {
-    return !s || gds_session_expired(s) ? 0u : s->roles;
-}
-static inline bool gds_session_has(const void *sessionContext, unsigned roles) {
-    return (gds_session_roles(sessionContext) & roles) != 0;
-}
-/* The application itself (ApplicationSelfAdmin, OPC 10000-12 §7.2): the
- * session's client certificate carries this ApplicationUri. */
+ * grant them for the client application's certificate alone. This and the
+ * next four: hold no lock but tlLock (gds_app_cert_ok). */
+unsigned gds_session_roles(const gds_session *s);
+/* Any of these Roles? */
+bool gds_session_has(const void *sessionContext, unsigned roles);
+/* The application the session's client certificate stands for (its
+ * ApplicationUri): one that the GDS CA issued and has not revoked. NULL if
+ * there is none. */
+const UA_String *gds_session_app_uri(const gds_session *s);
+/* The application itself (ApplicationSelfAdmin, OPC 10000-12 §7.2): is
+ * that its ApplicationUri? */
 bool gds_session_is_app(const void *sessionContext, const UA_String *applicationUri);
 /* The session's secure channel uses exactly this certificate (DER), which
- * the GDS CA issued: the caller holds its private key. */
+ * the GDS CA issued and has not revoked: the caller holds its private key. */
 bool gds_session_holds_cert(const void *sessionContext, const gds_buf *der);
 
 /* May this session Call on the node (RolePermissions of embedder nodes,
  * gds_nodes.c)? True when the node has none. Thread safe. */
-struct gds_server;
 bool gds_node_call_allowed(struct gds_server *s, const void *sessionContext,
                            const UA_NodeId *nodeId);
 
@@ -280,7 +301,8 @@ bool gds_ptl_may_call(struct gds_server *s, const void *sessionContext,
 
 /* The activated sessions with any of these Roles (or every session when
  * anonymous, every non-anonymous one when authenticated): their ids are
- * copied to out (at most max; the caller clears them). Thread safe. */
+ * copied to out (at most max; the caller clears them). Thread safe; the
+ * caller holds no lock but tlLock (gds_app_cert_ok). */
 size_t gds_access_sessions_with(unsigned roles, bool anonymous, bool authenticated,
                                 UA_NodeId *out, size_t max);
 
@@ -296,8 +318,10 @@ size_t gds_access_sessions_with(unsigned roles, bool anonymous, bool authenticat
  * These methods check the caller themselves, so a refusal names its cause
  * (Bad_UserAccessDenied, Bad_SecurityModeInsufficient, Bad_InvalidState)
  * and can be audited. Methods that an embedder bound (gds_plugin.h): their
- * Roles and security mode. Any other method: no. */
-struct gds_server;
+ * Roles and security mode. Any other method: no.
+ *
+ * Both answers ask for the session's Roles in force (gds_session_has), so
+ * the callers of this section hold no lock but tlLock. */
 bool gds_method_executable(const struct gds_server *s, const void *sessionContext,
                            const UA_NodeId *methodId);
 /* The embedder part of that answer (gds_embed.c): 1 yes, 0 no, -1 a

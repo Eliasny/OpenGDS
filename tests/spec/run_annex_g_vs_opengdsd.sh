@@ -22,6 +22,9 @@
 #      credentials and gets a certificate and the trust list; the second
 #      run uses the certificate alone, finds nothing to update and does not
 #      read the unchanged trust list again
+#   8. gdsadm certs revoke for another application: the agent's next run
+#      fetches the trust list with the new CRL, and the other application's
+#      certificate opens nothing at the GDS any more
 # Usage: run_annex_g_vs_opengdsd.sh <build-dir> <work-dir>
 # SPDX-License-Identifier: MPL-2.0
 set -u
@@ -219,4 +222,28 @@ grep -q "trust list updated" "$W/agent2.txt" && fail "second run downloaded an u
 "$GDSADM" certs status --store "$W/data/opengds.db" > "$W/certs.txt" || fail "certs status"
 grep "urn:opengds:annex-g:app" "$W/certs.txt" | grep -q "valid until" \
     || { cat "$W/certs.txt"; fail "no certificate for the pull agent's application"; }
+
+echo "=============== 8. a revoked certificate (12 §7.9.6) ==============="
+agent() { # agent <name in the ApplicationUri> <output> [options]: its certificate alone
+    n=$1
+    o=$2
+    shift 2
+    "$AGENT" --gds "$GDS" --gds-uri urn:opengds:annex-g:gds --trust "$W/ca/ca.der" \
+        --crl "$W/ca/ca.crl" --app-uri "urn:opengds:annex-g:$n" --name "Annex G $n" \
+        --dir "$W/$n" "$@" > "$o" 2>&1
+}
+agent other "$W/other1.txt" --user admin --password-file "$W/admin.pw" \
+    || { cat "$W/other1.txt"; fail "pull agent, another application"; }
+agent other "$W/other2.txt" || { cat "$W/other2.txt"; fail "the other application's certificate"; }
+# shellcheck disable=SC2086
+"$GDSADM" certs revoke urn:opengds:annex-g:other --revoke-cert "$W/other/cert.der" $CONN \
+    > "$W/revoke.txt" 2>&1 || { cat "$W/revoke.txt"; fail "certs revoke"; }
+agent other "$W/other3.txt" && { cat "$W/other3.txt"; fail "a revoked certificate still has rights"; }
+expect "BadUserAccessDenied" "$W/other3.txt"
+agent app "$W/agent3.txt" || { cat "$W/agent3.txt"; fail "pull agent, run after a revocation"; }
+cat "$W/agent3.txt"
+expect "update required: no" "$W/agent3.txt"
+expect "trust list updated" "$W/agent3.txt"
+agent app "$W/agent4.txt" || { cat "$W/agent4.txt"; fail "pull agent, last run"; }
+grep -q "trust list updated" "$W/agent4.txt" && fail "an unchanged trust list was downloaded again"
 echo "ANNEX G PASSED"

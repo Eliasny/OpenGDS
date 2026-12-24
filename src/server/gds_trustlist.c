@@ -4,7 +4,8 @@
  * Reading: Open(Read), OpenWithMasks, Read, Close, GetPosition,
  * SetPosition. The file is the binary TrustListDataType, built at Open:
  * the CA certificate and its CRL first, then the entries an administrator
- * wrote.
+ * wrote. LastUpdateTime is worked out from the same parts when it is read
+ * (determine_time), so a new CRL moves it as an administrator's change does.
  *
  * Writing (pull management, so CertificateAuthorityAdmin, §7.8.2.5-7):
  * Open(Write+EraseExisting) / Write / CloseAndUpdate, AddCertificate and
@@ -15,6 +16,11 @@
  * CA certificate is refused. The Directory has no transactions, so
  * CloseAndUpdate applies at once (ApplyChangesRequired FALSE). Every change
  * moves LastUpdateTime and raises a TrustListUpdatedAuditEventType.
+ *
+ * Revocation (§7.9.6): a certificate that one of the GDS's CAs revoked is
+ * refused (Bad_CertificateRevoked) and taken out of the entries
+ * (gds_trustlists_clean), without a TrustListUpdatedAuditEventType: that
+ * event reports the list's own Methods (§7.8.2.1).
  *
  * File handles: random, per session, at most GDS_MAX_TL_HANDLES; another
  * session's handle is unknown here. One writer and no reader, or readers
@@ -45,6 +51,7 @@
 #define TL_NODE(m) UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_##m
 #define SHA1_LEN ((size_t)20)
 #define SEVERITY_CHANGE 500
+#define TIME_KEEP ((UA_DateTime)UA_DATETIME_SEC)
 
 /* ---- open handles ---- */
 
@@ -159,15 +166,63 @@ static UA_StatusCode load_entries(gds_server *s, UA_TrustListDataType *out) {
     return UA_STATUSCODE_GOOD;
 }
 
-static void set_last_update_node(gds_server *s) {
-    UA_Variant v;
-    UA_Variant_setScalar(&v, &s->tlLastUpdate, &UA_TYPES[UA_TYPES_DATETIME]);
-    if(UA_Server_writeValue(s->ua, UA_NODEID_NUMERIC(s->ns, TL_NODE(LASTUPDATETIME)), v) !=
-       UA_STATUSCODE_GOOD)
-        fprintf(stderr, "opengds: cannot set the trust list LastUpdateTime\n");
+/* LastUpdateTime: when the list last changed, by an administrator or "in
+ * other ways" (§7.8.2.1). It is made of what the file is made of: the latest
+ * of the time stored with the entries, the CRLs' thisUpdate and the CA
+ * certificates' notBefore, plus one tick (100 ns) for each CRL the CAs have
+ * issued. X.509 times are whole seconds, so only their numbers tell two CRLs
+ * of the same second apart (the ticks stay below a second: they start again
+ * after ten million CRLs). Nothing of this process goes in: nodes with the
+ * same store and CAs have the same time, and a restart does not change it. */
+static gds_status determine_time(gds_server *s, UA_DateTime *out) {
+    gds_buf b = {0};
+    int64_t stored = 0;
+    gds_lock(s);
+    gds_status st = gds_store_tl_get(s->store, GROUP_ID, &b, &stored);
+    gds_unlock(s);
+    gds_buf_free(&b);
+    if(st == GDS_ENOTFOUND || st == GDS_EUNSUPPORTED) {
+        stored = 0; /* no entries were ever written */
+        st = GDS_OK;
+    }
+    UA_DateTime from = 0, ticks = 0;
+    if(st == GDS_OK)
+        st = gds_crl_times(s, &from, &ticks);
+    if(st == GDS_OK)
+        *out = (stored > from ? stored : from) + ticks;
+    return st;
 }
 
-static UA_StatusCode save_entries(gds_server *s, UA_TrustListDataType *t) {
+/* Kept for TIME_KEEP: clients poll it, and the entries can be megabytes. It
+ * may be older than the list for that long, never newer, so a client that
+ * reads the time first and the list then does not miss a change. */
+UA_DateTime gds_trustlist_time(gds_server *s) {
+    UA_DateTime start = UA_DateTime_nowMonotonic(), t = 0;
+    pthread_mutex_lock(&s->crlLock);
+    uint64_t gen = s->crlGen;
+    UA_DateTime last = s->tlTime;
+    bool fresh = s->tlTimeGen == gen && start < s->tlTimeUntil;
+    pthread_mutex_unlock(&s->crlLock);
+    if(fresh)
+        return last;
+    gds_status st = determine_time(s, &t);
+    if(st != GDS_OK) {
+        gds_crl_complain(s, "the trust list's LastUpdateTime", st);
+        return last; /* none since the start: DateTime.MinValue (§7.8.2.1) */
+    }
+    pthread_mutex_lock(&s->crlLock);
+    if(s->tlTimeGen <= gen) { /* else another thread kept a newer one */
+        s->tlTime = t;
+        s->tlTimeGen = gen;
+        s->tlTimeUntil = start + TIME_KEEP;
+    }
+    pthread_mutex_unlock(&s->crlLock);
+    return t;
+}
+
+/* LastUpdateTime moves past what it is now, and past `after`, whatever the
+ * clock says. */
+static UA_StatusCode save_entries(gds_server *s, UA_TrustListDataType *t, UA_DateTime after) {
     t->specifiedLists = UA_TRUSTLISTMASKS_ALL;
     UA_ByteString enc = UA_BYTESTRING_NULL;
     UA_StatusCode r = UA_encodeBinary(t, &UA_TYPES[UA_TYPES_TRUSTLISTDATATYPE], &enc, NULL);
@@ -177,19 +232,33 @@ static UA_StatusCode save_entries(gds_server *s, UA_TrustListDataType *t) {
         UA_ByteString_clear(&enc);
         return UA_STATUSCODE_BADREQUESTTOOLARGE;
     }
-    /* LastUpdateTime only moves forward, also within one clock tick */
-    UA_DateTime now = UA_DateTime_now();
-    UA_DateTime t1 = now > s->tlLastUpdate ? now : s->tlLastUpdate + 1;
-    gds_buf b = {enc.data, enc.length};
-    gds_lock(s);
-    gds_status st = gds_store_tl_put(s->store, GROUP_ID, &b, t1);
-    gds_unlock(s);
+    UA_DateTime old = 0;
+    gds_crl_changed(s); /* no kept CRL: the time as it is now */
+    gds_status st = determine_time(s, &old);
+    if(st == GDS_OK) {
+        UA_DateTime now = UA_DateTime_now();
+        old = old > after ? old : after;
+        gds_buf b = {enc.data, enc.length};
+        gds_lock(s);
+        st = gds_store_tl_put(s->store, GROUP_ID, &b, now > old ? now : old + 1);
+        gds_unlock(s);
+    }
     UA_ByteString_clear(&enc);
-    if(st != GDS_OK)
-        return gds_status_to_ua(st);
-    s->tlLastUpdate = t1;
-    set_last_update_node(s);
-    return UA_STATUSCODE_GOOD;
+    gds_crl_changed(s);
+    return st == GDS_OK ? UA_STATUSCODE_GOOD : gds_status_to_ua(st);
+}
+
+static UA_StatusCode drop_revoked(gds_server *s, UA_TrustListDataType *t, size_t *dropped) {
+    gds_status st = gds_drop_revoked(s, t, dropped);
+    return st == GDS_OK ? UA_STATUSCODE_GOOD : gds_status_to_ua(st);
+}
+
+/* The administrator's entries without those revoked since: one must not make
+ * a change fail that has nothing to do with it. */
+static UA_StatusCode load_unrevoked(gds_server *s, UA_TrustListDataType *out, size_t *dropped) {
+    *dropped = 0;
+    UA_StatusCode r = load_entries(s, out);
+    return r == UA_STATUSCODE_GOOD ? drop_revoked(s, out, dropped) : r;
 }
 
 /* ---- the file ---- */
@@ -407,8 +476,13 @@ static UA_StatusCode check_and_save(gds_server *s, UA_TrustListDataType *t, cons
        GDS_MAX_TRUSTLIST_ENTRIES)
         return UA_STATUSCODE_BADREQUESTTOOLARGE;
     UA_StatusCode r = gds_tl_validate(t, cas->x, cas->n);
+    size_t revoked = 0; /* the CRLs that say so were just dropped */
     if(r == UA_STATUSCODE_GOOD)
-        r = save_entries(s, t);
+        r = drop_revoked(s, t, &revoked);
+    if(r == UA_STATUSCODE_GOOD && revoked > 0)
+        r = UA_STATUSCODE_BADCERTIFICATEREVOKED;
+    if(r == UA_STATUSCODE_GOOD)
+        r = save_entries(s, t, 0);
     return r;
 }
 
@@ -418,7 +492,9 @@ static UA_StatusCode update_from(gds_server *s, const UA_TrustListDataType *in) 
     gds_cas cas;
     bool haveCas = cas_load(s, &cas);
     UA_TrustListDataType cur;
-    UA_StatusCode r = haveCas ? load_entries(s, &cur) : UA_STATUSCODE_BADINTERNALERROR;
+    size_t dropped = 0;
+    pthread_mutex_lock(&s->tlLock);
+    UA_StatusCode r = haveCas ? load_unrevoked(s, &cur, &dropped) : UA_STATUSCODE_BADINTERNALERROR;
     if(!haveCas)
         UA_TrustListDataType_init(&cur);
     UA_TrustListDataType src = *in; /* shallow, for list_of */
@@ -437,6 +513,7 @@ static UA_StatusCode update_from(gds_server *s, const UA_TrustListDataType *in) 
     }
     if(r == UA_STATUSCODE_GOOD)
         r = check_and_save(s, &cur, &cas);
+    pthread_mutex_unlock(&s->tlLock);
     UA_TrustListDataType_clear(&cur);
     cas_free(&cas);
     return r;
@@ -511,7 +588,9 @@ static UA_StatusCode add_certificate(gds_server *s, const UA_ByteString *cert) {
     if(!cas_load(s, &cas))
         return UA_STATUSCODE_BADINTERNALERROR;
     UA_TrustListDataType cur;
-    UA_StatusCode r = load_entries(s, &cur);
+    size_t dropped = 0;
+    pthread_mutex_lock(&s->tlLock);
+    UA_StatusCode r = load_unrevoked(s, &cur, &dropped);
     bool present = false;
     for(size_t i = 0; r == UA_STATUSCODE_GOOD && i < cur.trustedCertificatesSize; i++)
         present = present || UA_ByteString_equal(&cur.trustedCertificates[i], cert);
@@ -520,6 +599,7 @@ static UA_StatusCode add_certificate(gds_server *s, const UA_ByteString *cert) {
                                 cert, &UA_TYPES[UA_TYPES_BYTESTRING]);
     if(r == UA_STATUSCODE_GOOD)
         r = check_and_save(s, &cur, &cas);
+    pthread_mutex_unlock(&s->tlLock);
     UA_TrustListDataType_clear(&cur);
     cas_free(&cas);
     return r;
@@ -541,8 +621,9 @@ static UA_StatusCode remove_certificate(gds_server *s, const uint8_t tp[SHA1_LEN
     if(!cas_load(s, &cas))
         return UA_STATUSCODE_BADINTERNALERROR;
     UA_TrustListDataType cur;
+    pthread_mutex_lock(&s->tlLock);
     UA_StatusCode r = load_entries(s, &cur);
-    size_t list = trusted ? 0 : 2, *n = NULL;
+    size_t list = trusted ? 0 : 2, dropped = 0, *n = NULL;
     list_of(&cur, list, &n);
     size_t at = r == UA_STATUSCODE_GOOD ? find_thumb(&cur, list, tp) : 0;
     if(r != UA_STATUSCODE_GOOD) {
@@ -558,12 +639,55 @@ static UA_StatusCode remove_certificate(gds_server *s, const uint8_t tp[SHA1_LEN
         if(x && gds_tl_is_ca(x))
             remove_crls_of(&cur, x);
         X509_free(x);
+        r = drop_revoked(s, &cur, &dropped); /* as in load_unrevoked */
         /* a CA another entry still needs: Bad_CertificateChainIncomplete */
-        r = check_and_save(s, &cur, &cas);
+        if(r == UA_STATUSCODE_GOOD)
+            r = check_and_save(s, &cur, &cas);
     }
+    pthread_mutex_unlock(&s->tlLock);
     UA_TrustListDataType_clear(&cur);
     cas_free(&cas);
     return r;
+}
+
+/* ---- after a revocation (§7.9.6) ---- */
+
+static UA_StatusCode clean_entries(gds_server *s, UA_DateTime before) {
+    UA_TrustListDataType cur;
+    size_t dropped = 0;
+    pthread_mutex_lock(&s->tlLock);
+    UA_StatusCode r = load_unrevoked(s, &cur, &dropped);
+    /* The new CRL has moved the time already, unless the clock was set back
+     * since the one before it. */
+    if(r == UA_STATUSCODE_GOOD && (dropped > 0 || gds_trustlist_time(s) < before))
+        r = save_entries(s, &cur, before);
+    pthread_mutex_unlock(&s->tlLock);
+    UA_TrustListDataType_clear(&cur);
+    return r;
+}
+
+void gds_trustlists_clean(gds_server *s, UA_DateTime before) {
+    UA_StatusCode r = clean_entries(s, before);
+    if(r != UA_STATUSCODE_GOOD)
+        fprintf(stderr, "opengds: taking revoked certificates out of the trust list: %s\n",
+                UA_StatusCode_name(r));
+    gds_ptls_clean(s);
+}
+
+static void clean_cb(UA_Server *ua, void *data) {
+    (void)ua;
+    gds_server *s = data;
+    /* UA_Server_delete runs what is still queued, as for trust_cb below */
+    if(!__atomic_load_n(&s->stopping, __ATOMIC_ACQUIRE) &&
+       gds_server_role(s) != GDS_NODE_STANDBY)
+        gds_trustlists_clean(s, 0);
+}
+
+void gds_trustlists_clean_soon(gds_server *s) {
+    if(s->ua && UA_Server_addTimedCallback(s->ua, clean_cb, s, UA_DateTime_nowMonotonic(), NULL) !=
+                    UA_STATUSCODE_GOOD)
+        fprintf(stderr, "opengds: revoked certificates stay in the trust lists until the next "
+                        "revocation\n");
 }
 
 /* ---- methods ---- */
@@ -805,8 +929,35 @@ static GDS_METHOD(tl_set_position) {
     return UA_STATUSCODE_GOOD;
 }
 
-/* LastUpdateTime from the store (DateTime.MinValue when the list was never
- * written, §7.8.2.1), Writable, and ActivityTimeout. */
+static UA_StatusCode read_last_update(UA_Server *server, const UA_NodeId *sessionId,
+                                      void *sessionContext, const UA_NodeId *nodeId,
+                                      void *nodeContext, UA_Boolean includeSourceTimeStamp,
+                                      const UA_NumericRange *range, UA_DataValue *value) {
+    (void)server, (void)sessionId, (void)sessionContext, (void)nodeId;
+    if(range) {
+        value->hasStatus = true;
+        value->status = UA_STATUSCODE_BADINDEXRANGEINVALID;
+        return UA_STATUSCODE_GOOD;
+    }
+    UA_DateTime t = gds_trustlist_time(nodeContext);
+    UA_StatusCode r = UA_Variant_setScalarCopy(&value->value, &t, &UA_TYPES[UA_TYPES_DATETIME]);
+    value->hasValue = r == UA_STATUSCODE_GOOD;
+    if(includeSourceTimeStamp) {
+        value->hasSourceTimestamp = true;
+        value->sourceTimestamp = UA_DateTime_now();
+    }
+    return r;
+}
+
+static UA_StatusCode install_last_update(gds_server *s) {
+    UA_NodeId n = UA_NODEID_NUMERIC(s->ns, TL_NODE(LASTUPDATETIME));
+    UA_CallbackValueSource src = {read_last_update, NULL};
+    UA_StatusCode r = UA_Server_setNodeContext(s->ua, n, s);
+    return r == UA_STATUSCODE_GOOD ? UA_Server_setVariableNode_callbackValueSource(s->ua, n, src)
+                                   : r;
+}
+
+/* Writable and ActivityTimeout. */
 static void init_variables(gds_server *s) {
     gds_buf b = {0};
     int64_t lastUpdate = 0;
@@ -814,8 +965,6 @@ static void init_variables(gds_server *s) {
     gds_status st = gds_store_tl_get(s->store, GROUP_ID, &b, &lastUpdate);
     gds_unlock(s);
     gds_buf_free(&b);
-    s->tlLastUpdate = st == GDS_OK ? lastUpdate : 0;
-    set_last_update_node(s);
     UA_Duration timeout = ACTIVITY_TIMEOUT_MS;
     UA_Variant v;
     UA_Variant_setScalar(&v, &timeout, &UA_TYPES[UA_TYPES_DURATION]);
@@ -850,7 +999,9 @@ UA_StatusCode gds_trustlist_install(gds_server *s) {
     openList = NULL;
     gds_access_on_session_free(on_session_free);
     init_variables(s);
-    return gds_install_methods(s, m, GDS_ARRAY_SIZE(m));
+    gds_trustlists_clean_soon(s); /* what was revoked before this version, or half way */
+    UA_StatusCode r = install_last_update(s);
+    return r == UA_STATUSCODE_GOOD ? gds_install_methods(s, m, GDS_ARRAY_SIZE(m)) : r;
 }
 
 /* ---- gds_server_trust_certificate (OpenGDS W3, push_rejected.c) ----

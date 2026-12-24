@@ -211,7 +211,8 @@ static bool cstr_eq(const char *a, const UA_String *b) {
 }
 
 /* §4.4.3, Table 12 */
-static bool identity_matches(const gds_role_rule *r, const gds_session *s) {
+static bool identity_matches(const gds_role_rule *r, const gds_session *s,
+                             const UA_String *appUri) {
     bool anon = s->anonymous || s->token == GDS_TOKEN_ANONYMOUS;
     bool x509 = s->token == GDS_TOKEN_X509;
     switch(r->criteriaType) {
@@ -230,9 +231,9 @@ static bool identity_matches(const gds_role_rule *r, const gds_session *s) {
         return !anon;
     case UA_IDENTITYCRITERIATYPE_APPLICATION:
         /* the channel's certificate, issued by the GDS CA, is trusted */
-        return s->clientAppUri.length > 0 && cstr_eq(r->criteria, &s->clientAppUri);
+        return appUri && cstr_eq(r->criteria, appUri);
     case UA_IDENTITYCRITERIATYPE_TRUSTEDAPPLICATION:
-        return s->clientAppUri.length > 0;
+        return appUri != NULL;
     default:
         return false; /* Role and GroupId need an Access Token */
     }
@@ -247,7 +248,7 @@ static bool endpoint_matches(const gds_role_rule *r, const gds_session *s) {
             strcmp(r->transportProfileUri, s->transportProfileUri) == 0);
 }
 
-unsigned gds_roles_evaluate(const gds_session *s, unsigned fileRoles) {
+unsigned gds_roles_evaluate(const gds_session *s, unsigned fileRoles, const UA_String *appUri) {
     if(!s)
         return 0;
     unsigned granted = fileRoles, hasApps = 0, appOk = 0, hasEps = 0, epOk = 0;
@@ -257,12 +258,12 @@ unsigned gds_roles_evaluate(const gds_session *s, unsigned fileRoles) {
         switch(e->r.kind) {
         case GDS_RULE_IDENTITY:
             /* users-file rules are in fileRoles already */
-            if(!e->fixed && identity_matches(&e->r, s))
+            if(!e->fixed && identity_matches(&e->r, s, appUri))
                 granted |= e->bit;
             break;
         case GDS_RULE_APPLICATION:
             hasApps |= e->bit;
-            if(s->clientAppUri.length > 0 && cstr_eq(e->r.criteria, &s->clientAppUri))
+            if(appUri && cstr_eq(e->r.criteria, appUri))
                 appOk |= e->bit;
             break;
         case GDS_RULE_ENDPOINT:
