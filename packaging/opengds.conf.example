@@ -1,6 +1,8 @@
 # opengdsd configuration (all keys: src/daemon/config.h)
 application_uri = urn:example.com:opengds
 application_name = OpenGDS
+# every name and address the GDS is reached at, comma separated: they all go
+# into its certificate, and a client refuses an address it does not name
 hostname = gds.example.com
 port = 58810
 data_dir = /var/lib/opengds

@@ -241,7 +241,9 @@ static gds_status start(daemon_state *d) {
     char hostBuf[HOST_MAX];
     gdsd_own_params op = {d->cfg.dataDir, d->cfg.applicationUri, d->cfg.applicationName,
                           d->cfg.productUri, endpoint_host(&d->cfg, hostBuf, sizeof(hostBuf)),
-                          d->cfg.port, d->cfg.renewBeforeDays};
+                          d->cfg.port, d->cfg.renewBeforeDays,
+                          (const char (*)[GDS_MAX_HOST + 1])d->cfg.moreHosts, d->cfg.nMoreHosts,
+                          d->cfg.loopbackOnly};
     r = gdsd_start_own_cert(&op, d->store, d->ca, SIGNER_TIMEOUT_MS, &d->cert, &d->key);
     if(r != GDS_OK)
         return r;

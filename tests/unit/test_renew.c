@@ -95,6 +95,33 @@ static void start_with(const gdsd_own_params *p, gds_store *st, gds_ca *ca, cons
     gds_buf_free_secret(&key);
 }
 
+static bool names(const char *certPath, const char *host) {
+    gds_buf cert = {0};
+    const bool ok = gds_file_read(certPath, GDS_MAX_CERT_SIZE, &cert) == GDS_OK &&
+                    gds_cert_names_host(cert.data, cert.len, host, false);
+    gds_buf_free(&cert);
+    return ok;
+}
+
+/* A data directory whose certificate names one host, started with more: a new
+ * one long before it is due, which names them all (OPC 10000-4 §5.5.1) */
+static void test_more_names(gdsd_own_params p, gds_store *st, gds_ca *ca, const char *certPath,
+                            const char *keyPath) {
+    p.renewBeforeDays = 0;
+    /* only the loopback: both of its names */
+    CHECK(names(certPath, "localhost") && names(certPath, "127.0.0.1"));
+    CHECK(!names(certPath, "gds.example"));
+    static const char more[2][GDS_MAX_HOST + 1] = {"gds.example", "192.0.2.7"};
+    p.moreHosts = more;
+    p.moreHostsN = 2;
+    start_with(&p, st, ca, certPath, keyPath, -HOUR, 365 * DAY, true);
+    CHECK(names(certPath, "localhost") && names(certPath, "127.0.0.1") &&
+          names(certPath, "gds.example") && names(certPath, "192.0.2.7"));
+    start_with(&p, st, ca, certPath, keyPath, -HOUR, 365 * DAY, false);
+    p.moreHostsN = 0; /* a name less is no reason */
+    start_with(&p, st, ca, certPath, keyPath, -HOUR, 365 * DAY, false);
+}
+
 static void test_own_cert(const char *dir, gds_store *st, gds_ca *ca) {
     char data[1024], certPath[1100], keyPath[1100];
     if(!CHECK(gds_path(data, sizeof(data), "%s/data", dir) == GDS_OK) ||
@@ -103,7 +130,7 @@ static void test_own_cert(const char *dir, gds_store *st, gds_ca *ca) {
         return;
     (void)unlink(certPath); /* of an earlier run */
     gdsd_own_params p = {data, "urn:opengds:test:renew", "OpenGDS renew test",
-                         "urn:opengds:test", "localhost", 4840, 0};
+                         "urn:opengds:test", "localhost", 4840, 0, NULL, 0, true};
     gds_buf cert = {0}, key = {0};
     bool issued = CHECK(gdsd_own_cert(&p, st, ca, &cert, &key) == GDS_OK);
     gds_buf_free(&cert);
@@ -119,6 +146,7 @@ static void test_own_cert(const char *dir, gds_store *st, gds_ca *ca) {
     start_with(&p, st, ca, certPath, keyPath, -336 * DAY, 29 * DAY, false);
     p.renewBeforeDays = 60;
     start_with(&p, st, ca, certPath, keyPath, -306 * DAY, 59 * DAY, true);
+    test_more_names(p, st, ca, certPath, keyPath);
 }
 
 /* The start with a signer that is a socket and nothing behind it: *said is

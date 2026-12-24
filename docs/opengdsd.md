@@ -59,6 +59,14 @@ On first start:
 
 ## The GDS's own certificate
 
+A client checks that the certificate names the host of the URL it connects to (OPC 10000-4 §6.1.3 Table 100, "Host Name"), so `hostname` in `opengds.conf` lists every name and address the GDS is reached at, separated by commas, at most 8 (§5.5.1: a Server puts all possible HostNames in its certificate):
+
+```
+hostname = gds.example.com, gds, 192.0.2.10
+```
+
+The first entry is the one that is announced and listened on: `opengdsd` listens on the addresses that name resolves to, and does not start if it cannot. The other entries are names and addresses that lead there; they do not open further listen sockets. Every entry goes into the certificate and into the DiscoveryUrls of the GDS's own record. A name is one host name or IP address, without scheme or port; an IPv6 address may stand in brackets. Without `hostname` the machine's host name is used. With `loopback_only = true` the certificate names `localhost` and `127.0.0.1`. When the certificate in `data_dir/own/` does not name all of them, for instance after `hostname` changed, `opengdsd` gets a new one at its next start. A client that pinned the old certificate itself, rather than the CA, has to be given the new one. At that start the DiscoveryUrls of the GDS's own record are set to what `opengds.conf` says.
+
 `opengdsd` renews its certificate itself: when it starts and the certificate is due, it makes a new key and gets a new certificate the same way as on the first start. It is due by the rule for applications (`renew_before_days`, see "When an application renews"): with the default, in the last 30 days. It looks only when it starts, so a process that would run longer than its certificate is valid must be restarted in time, after the certificate has become due.
 
 The certificate cannot be managed by push (OPC 10000-12 §7.10): `Server.ServerConfiguration` has no push Methods and no CertificateGroups, which §7.10.1 asks for only from a Server that supports PushManagement. The Object itself stays for MulticastDnsEnabled and UserManagement.

@@ -7,7 +7,14 @@
  *   application_name = OpenGDS                      (default)
  *   product_uri      = https://opengds.org/opengds  (default)
  *   port             = 58810                        (default; 0 = any)
- *   hostname         = gds.example.com              (endpoint host; default: all interfaces)
+ *   hostname         = gds.example.com, 192.0.2.7   (the names and addresses the GDS
+ *                      is reached at, at most GDSD_MAX_HOSTS, separated by
+ *                      commas; default: all interfaces, and the host's name.
+ *                      The first is the one in the endpoint URL and of the
+ *                      listening address. Every one is in the GDS's own
+ *                      certificate (OPC 10000-4 §5.5.1 "Servers shall add all
+ *                      possible HostNames"): a certificate that lacks one is
+ *                      replaced at the next start)
  *   loopback_only    = false                        (true: listen on 127.0.0.1 only)
  *   data_dir         = /var/lib/opengds             (required: store and own certificate)
  *   users_file       = /etc/opengds/users           (required)
@@ -84,10 +91,12 @@
 #include "common/compiler.h"
 #include "common/errors.h"
 #include "common/limits.h"
+#include "common/url_host.h"
 
 #define GDSD_MAX_VALUE 1024
 #define GDSD_MAX_KC 8          /* keycred_service lines */
 #define GDSD_MAX_KC_PROFILES 8 /* ProfileUris per service */
+#define GDSD_MAX_HOSTS 8       /* names and addresses in hostname */
 
 /* One keycred_service line; the profile URIs are NUL-separated in
  * profiles, profile[i] their offsets. */
@@ -103,7 +112,7 @@ typedef struct {
     char applicationUri[GDSD_MAX_VALUE];
     char applicationName[GDSD_MAX_VALUE];
     char productUri[GDSD_MAX_VALUE];
-    char hostname[GDSD_MAX_VALUE];
+    char hostname[GDSD_MAX_VALUE]; /* the first of `hostname`, without brackets */
     char dataDir[GDS_MAX_PATH];
     char usersFile[GDS_MAX_PATH];
     char organization[GDSD_MAX_VALUE];
@@ -130,6 +139,8 @@ typedef struct {
     uint32_t passwordMinLength;
     uint32_t maxSessions;          /* concurrent Sessions (plan: 500) */
     uint32_t renewBeforeDays;
+    char moreHosts[GDSD_MAX_HOSTS - 1][GDS_MAX_HOST + 1]; /* the rest of `hostname` */
+    uint8_t nMoreHosts;
 } gdsd_config;
 
 #define GDSD_PASSWORD_MIN_DEFAULT 15

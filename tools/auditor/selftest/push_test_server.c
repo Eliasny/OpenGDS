@@ -644,8 +644,9 @@ int main(int argc, char **argv) {
     } else {
         UA_String subject[3] = {UA_STRING_STATIC("C=FI"), UA_STRING_STATIC("O=OpenGDS Test"),
                                 UA_STRING_STATIC("CN=OpenGDS Push Test Server")};
-        UA_String san[2] = {UA_STRING_STATIC("URI:" APP_URI), UA_STRING_STATIC("DNS:localhost")};
-        UA_StatusCode r = UA_CreateCertificate(UA_Log_Stdout, subject, 3, san, 2,
+        UA_String san[3] = {UA_STRING_STATIC("URI:" APP_URI), UA_STRING_STATIC("DNS:localhost"),
+                            UA_STRING_STATIC("IP:127.0.0.1")};
+        UA_StatusCode r = UA_CreateCertificate(UA_Log_Stdout, subject, 3, san, 3,
                                                UA_CERTIFICATEFORMAT_DER, NULL, &key, &cert);
         if(r != UA_STATUSCODE_GOOD || saveOwnToStore(pki, &cert, &key) != GDS_OK) {
             fprintf(stderr, "cannot create or save the initial certificate\n");

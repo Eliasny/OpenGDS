@@ -224,6 +224,22 @@ static gds_status build_leaf(const testca_t *ca, X509 *x, EVP_PKEY *pub, const c
 }
 
 /* Append ",DNS:<name>" for each DNS entry of the CSR's SAN; first URI to uri. */
+/* ",IP:..." for an iPAddress entry. Written out here: no inet_ntop, which
+ * the Windows build would need another header and library for */
+static gds_status ip_entry(const ASN1_OCTET_STRING *ip, char *out, size_t outLen) {
+    const unsigned char *d = ASN1_STRING_get0_data(ip);
+    const int n = ASN1_STRING_length(ip);
+    if(n == 4)
+        return gds_path(out, outLen, ",IP:%u.%u.%u.%u", d[0], d[1], d[2], d[3]);
+    if(n != 16)
+        return GDS_EINVAL;
+    unsigned w[8];
+    for(size_t i = 0; i < 8; i++)
+        w[i] = (unsigned)d[2 * i] << 8 | d[2 * i + 1];
+    return gds_path(out, outLen, ",IP:%x:%x:%x:%x:%x:%x:%x:%x", w[0], w[1], w[2], w[3], w[4],
+                    w[5], w[6], w[7]);
+}
+
 static gds_status csr_san(X509_REQ *req, char *dns, size_t dnsLen, char *uri, size_t uriLen) {
     dns[0] = '\0';
     uri[0] = '\0';
@@ -243,6 +259,9 @@ static gds_status csr_san(X509_REQ *req, char *dns, size_t dnsLen, char *uri, si
                 ret = gds_path(dns + used, dnsLen - used, ",DNS:%.*s",
                                ASN1_STRING_length(g->d.dNSName),
                                (const char *)ASN1_STRING_get0_data(g->d.dNSName));
+            } else if(g->type == GEN_IPADD) {
+                size_t used = strlen(dns);
+                ret = ip_entry(g->d.iPAddress, dns + used, dnsLen - used);
             } else if(g->type == GEN_URI && !uri[0]) {
                 ret = gds_path(uri, uriLen, "%.*s",
                                ASN1_STRING_length(g->d.uniformResourceIdentifier),
@@ -306,7 +325,9 @@ gds_status testca_issue(const testca_t *ca, const char *commonName, const char *
     if(!key || !x)
         goto cleanup;
     if((ret = set_name(X509_get_subject_name(x), commonName)) != GDS_OK ||
-       (ret = gds_path(san, sizeof(san), "URI:%s,DNS:%s", applicationUri, dnsName)) != GDS_OK ||
+       (ret = gds_path(san, sizeof(san), "URI:%s,DNS:%s%s", applicationUri, dnsName,
+                       /* a test server on this machine is dialled by either */
+                       strcmp(dnsName, "localhost") == 0 ? ",IP:127.0.0.1" : "")) != GDS_OK ||
        (ret = build_leaf(ca, x, key, san, days)) != GDS_OK ||
        (ret = x509_cert_to_der(x, certOut)) != GDS_OK)
         goto cleanup;
