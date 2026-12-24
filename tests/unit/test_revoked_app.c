@@ -12,7 +12,9 @@
  * RevokeCertificate, and after UnregisterApplication and a new registration
  * of the same ApplicationUri, a client gets no more than with a certificate
  * the GDS never issued, in the session that was open and in a new one.
- * Another certificate of the same application keeps working.
+ * Another certificate of the same application keeps working. A certificate
+ * that passes its notAfter loses the same in the open session (OPC 10000-4
+ * §6.1.7).
  *
  * A revocation by another node of a cluster is noticed, through the store or
  * through the CRL. A CRL past its nextUpdate changes nothing. While the CA
@@ -29,6 +31,7 @@
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -690,10 +693,82 @@ static void test_half_done(fixture *f, const char *uri) {
     UA_NodeId_clear(&app);
 }
 
+/* ---- expiry ---- */
+
+#define LIFE_S 6 /* long enough to connect and call on a busy computer */
+
+static bool add_ext(X509 *x, X509 *ca, int nid, const char *value) {
+    X509V3_CTX v;
+    X509V3_set_ctx(&v, ca, x, NULL, NULL, 0);
+    X509_EXTENSION *e = X509V3_EXT_conf_nid(NULL, &v, nid, value);
+    bool ok = e && X509_add_ext(x, e, -1) == 1;
+    X509_EXTENSION_free(e);
+    return ok;
+}
+
+/* An application certificate of the RSA CA that ends at *end, a few seconds
+ * from now. The CA itself issues none that short. */
+static bool short_lived(fixture *f, const char *uri, pair *out, time_t *end) {
+    gds_buf caDer = {0};
+    if(gds_ca_get_ca_cert(f->front->real, &caDer) != GDS_OK)
+        return false;
+    const unsigned char *p = caDer.data;
+    X509 *ca = d2i_X509(NULL, &p, (long)caDer.len);
+    EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)2048);
+    X509 *x = X509_new();
+    char san[300];
+    (void)snprintf(san, sizeof(san), "URI:%s,DNS:localhost", uri);
+    time_t now = time(NULL);
+    *end = now + LIFE_S;
+    bool ok = ca && key && x && X509_set_version(x, X509_VERSION_3) == 1 &&
+              ASN1_INTEGER_set_int64(X509_get_serialNumber(x), 0x5eed0001) == 1 &&
+              ASN1_TIME_set(X509_getm_notBefore(x), now - 60) &&
+              ASN1_TIME_set(X509_getm_notAfter(x), *end) &&
+              X509_NAME_add_entry_by_txt(X509_get_subject_name(x), "CN", MBSTRING_ASC,
+                                         (const unsigned char *)"short lived", -1, -1, 0) == 1 &&
+              X509_set_issuer_name(x, X509_get_subject_name(ca)) == 1 &&
+              X509_set_pubkey(x, key) == 1 && add_ext(x, ca, NID_basic_constraints, "CA:FALSE") &&
+              add_ext(x, ca, NID_key_usage,
+                      "digitalSignature,nonRepudiation,keyEncipherment,dataEncipherment") &&
+              add_ext(x, ca, NID_ext_key_usage, "serverAuth,clientAuth") &&
+              add_ext(x, ca, NID_subject_alt_name, san) &&
+              X509_sign(x, f->front->key, EVP_sha256()) > 0;
+    unsigned char *c = NULL, *k = NULL;
+    int cl = ok ? i2d_X509(x, &c) : -1, kl = ok ? i2d_PrivateKey(key, &k) : -1;
+    ok = to_bytes(c, cl, &out->cert) && to_bytes(k, kl, &out->key);
+    OPENSSL_free(c);
+    if(k)
+        OPENSSL_clear_free(k, (size_t)(kl > 0 ? kl : 0));
+    X509_free(x);
+    X509_free(ca);
+    EVP_PKEY_free(key);
+    gds_buf_free(&caDer);
+    return ok;
+}
+
+/* The certificate runs out while the session is open. */
+static void test_expired(fixture *f, const char *uri) {
+    UA_NodeId app = UA_NODEID_NULL;
+    pair one = {0};
+    time_t end = 0;
+    if(register_app(f, uri, &app) && CHECK(short_lived(f, uri, &one, &end))) {
+        UA_Client *c = connect_as(f, &one, uri, NULL);
+        CHECK(own_rights(f, c, &app, uri));
+        CHECK(operate_executable(f, c, true));
+        while(time(NULL) <= end)
+            (void)usleep(100000);
+        CHECK(no_rights(f, c, &app));
+        CHECK(operate_executable(f, c, false));
+        drop(c);
+    }
+    pair_clear(&one);
+    UA_NodeId_clear(&app);
+}
+
 /* ---- the server ---- */
 
 static const char *const appUris[] = {TEST_URI ":a", TEST_URI ":b", TEST_URI ":c", TEST_URI ":d",
-                                      TEST_URI ":e"};
+                                      TEST_URI ":e", TEST_URI ":f"};
 
 /* Operator for each application, by its ApplicationUri */
 static bool add_rules(gds_store *st) {
@@ -757,6 +832,7 @@ static void serve(fixture *f, UA_UInt16 port) {
         test_other_node(f, appUris[2]);
         test_crl_states(f, appUris[3]);
         test_half_done(f, appUris[4]);
+        test_expired(f, appUris[5]);
     }
     UA_NodeId_clear(&res);
     drop(f->admin);

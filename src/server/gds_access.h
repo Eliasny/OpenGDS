@@ -160,15 +160,16 @@ typedef enum {
 
 struct gds_server;
 /* The certificate an application identity rests on, one of the GDS's RSA
- * CA. It counts only while it is not revoked (gds_crl.c), which is looked
- * up at every use: a revocation ends the identity of open sessions too.
- * gds NULL (a session made by hand, in tests): nothing to look up. */
+ * CA. It counts only while it is neither revoked nor expired (gds_crl.c),
+ * which is looked up at every use: both end the identity of open sessions
+ * too (OPC 10000-4 §6.1.7). gds NULL (a session made by hand, in tests): nothing to look up. */
 typedef struct {
     struct gds_server *gds;
     uint8_t serial[GDS_MAX_SERIAL_SIZE];
     size_t serialLen;
+    UA_DateTime notAfter; /* of the certificate, 0 if it cannot be read */
 } gds_app_cert;
-/* false when it is revoked, and when that cannot be told. Any thread; takes
+/* false when it is revoked or expired, and when either cannot be told. Any thread; takes
  * storeLock and may ask the CA, so the caller holds no lock but tlLock. The
  * same goes for the functions below that say so. */
 bool gds_app_cert_ok(const gds_app_cert *c);
@@ -249,14 +250,15 @@ unsigned gds_session_roles(const gds_session *s);
 /* Any of these Roles? */
 bool gds_session_has(const void *sessionContext, unsigned roles);
 /* The application the session's client certificate stands for (its
- * ApplicationUri): one that the GDS CA issued and has not revoked. NULL if
- * there is none. */
+ * ApplicationUri): one that the GDS CA issued and has not revoked, not past
+ * its end. NULL if there is none. */
 const UA_String *gds_session_app_uri(const gds_session *s);
 /* The application itself (ApplicationSelfAdmin, OPC 10000-12 §7.2): is
  * that its ApplicationUri? */
 bool gds_session_is_app(const void *sessionContext, const UA_String *applicationUri);
 /* The session's secure channel uses exactly this certificate (DER), which
- * the GDS CA issued and has not revoked: the caller holds its private key. */
+ * the GDS CA issued, has not revoked and that has not expired: the caller
+ * holds its private key. */
 bool gds_session_holds_cert(const void *sessionContext, const gds_buf *der);
 
 /* May this session Call on the node (RolePermissions of embedder nodes,

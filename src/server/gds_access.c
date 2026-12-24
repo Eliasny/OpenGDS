@@ -669,10 +669,20 @@ static bool issued_by_ca(X509 *x) {
     return ok;
 }
 
+/* The certificate's notAfter, 0 if it cannot be read. */
+static UA_DateTime not_after(const X509 *x) {
+    struct tm tm;
+    memset(&tm, 0, sizeof(tm));
+    return x && ASN1_TIME_to_tm(X509_get0_notAfter(x), &tm) == 1
+               ? UA_DateTime_fromUnixTime((UA_Int64)timegm(&tm))
+               : 0;
+}
+
 /* SAN URI of a DER certificate that the GDS CA issued, or an empty string:
  * the channel accepts any certificate (applications come for their first
  * one), so a self-made certificate must not claim an application. *which
- * gets the serial: a revoked one gives no rights either (gds_app_cert_ok). */
+ * gets the serial and the end: a revoked or expired one gives no rights
+ * either (gds_app_cert_ok). */
 static UA_String cert_app_uri(const UA_ByteString *der, gds_app_cert *which) {
     UA_String out = UA_STRING_NULL;
     if(!der || der->length == 0 || der->length > GDS_MAX_CERT_SIZE)
@@ -684,6 +694,7 @@ static UA_String cert_app_uri(const UA_ByteString *der, gds_app_cert *which) {
         x = NULL;
     }
     which->serialLen = x ? gds_cert_serial(x, which->serial) : 0;
+    which->notAfter = not_after(x);
     GENERAL_NAMES *gens = x ? X509_get_ext_d2i(x, NID_subject_alt_name, NULL, NULL) : NULL;
     for(int i = 0; gens && i < sk_GENERAL_NAME_num(gens) && out.length == 0; i++) {
         const GENERAL_NAME *g = sk_GENERAL_NAME_value(gens, i);
@@ -753,19 +764,6 @@ typedef UA_StatusCode (*activate_fn)(UA_Server *, UA_AccessControl *, const UA_E
 static activate_fn defaultActivate;
 static bool x509Enabled;
 
-/* The certificate's notAfter, 0 if it cannot be read. */
-static UA_DateTime not_after(const UA_ByteString *der) {
-    const unsigned char *p = der->data;
-    X509 *x = der->length <= LONG_MAX ? d2i_X509(NULL, &p, (long)der->length) : NULL;
-    struct tm tm;
-    memset(&tm, 0, sizeof(tm));
-    UA_DateTime t = 0;
-    if(x && ASN1_TIME_to_tm(X509_get0_notAfter(x), &tm) == 1)
-        t = UA_DateTime_fromUnixTime((UA_Int64)timegm(&tm));
-    X509_free(x);
-    return t;
-}
-
 /* An X509IdentityToken: open62541 has already checked userTokenSignature
  * (OPC 10000-4 §5.7.3.2, computed as in §6.1.8) and validated the
  * certificate against config->sessionPKI, the DefaultUserTokenGroup trust
@@ -776,7 +774,12 @@ static UA_StatusCode activate_x509(const UA_X509IdentityToken *t, void **session
     if(!x509Enabled)
         return UA_STATUSCODE_BADIDENTITYTOKENREJECTED;
     const gds_user *u = gds_users_check_cert(installedUsers, &t->certificateData);
-    UA_DateTime end = not_after(&t->certificateData);
+    const unsigned char *p = t->certificateData.data;
+    X509 *x = t->certificateData.length <= LONG_MAX
+                  ? d2i_X509(NULL, &p, (long)t->certificateData.length)
+                  : NULL;
+    UA_DateTime end = not_after(x);
+    X509_free(x);
     if(end == 0 || UA_DateTime_now() > end)
         return u ? UA_STATUSCODE_BADIDENTITYTOKENREJECTED : UA_STATUSCODE_BADUSERACCESSDENIED;
     gds_session *s = calloc(1, sizeof(*s));
