@@ -110,12 +110,12 @@ CLI-TRU-02,client,Trust in the GDS,cli_trust.c,12 Annex G.1; 4 §6.1.3,OPC 10000
 CLI-TRU-03,client,Trust in the GDS,cli_trust.c,4 §6.1.3,OPC 10000-12 v1.05.07,ref,Pull Model for Global Certificate and TrustList Management,no,yes,no,ignore-gds-crl,selftest/pull_test_client
 CLI-TRU-04,client,Trust in the GDS,cli_trust.c,4 §6.1.3,OPC 10000-12 v1.05.07,ref,Pull Model for Global Certificate and TrustList Management,no,yes,no,accept-expired-gds,selftest/pull_test_client
 CLI-TRU-05,client,Trust in the GDS,cli_trust.c,4 §6.1.3,OPC 10000-12 v1.05.07,ref,Pull Model for Global Certificate and TrustList Management,no,yes,no,no-gds-uri-check,selftest/pull_test_client
-CLI-TRU-06,client,Trust in the GDS,cli_trust.c,"12 §7.6, §7.9.3, §7.9.4, §7.9.5",OPC 10000-12 v1.05.07,ref,Pull Model for Global Certificate and TrustList Management,no,yes,no,use-sign-only,selftest/pull_test_client
+CLI-TRU-06,client,Trust in the GDS,cli_trust.c,"12 §7.3, §7.6, §7.9.3, §7.9.4, §7.9.5",OPC 10000-12 v1.05.07,ref,Pull Model for Global Certificate and TrustList Management,no,yes,no,use-sign-only,selftest/pull_test_client
 CLI-TRU-07,client,Trust in the GDS,cli_trust.c,OPC 10000-7 (security policy facets),OPC 10000-12 v1.05.07,todo,Pull Model for Global Certificate and TrustList Management,no,yes,no,prefer-deprecated,selftest/pull_test_client
-CLI-REG-01,client,Registration,cli_register.c,"12 §6.5.5, §6.5.6; 6 §6.2.2",OPC 10000-12 v1.05.07,ref,Pull Model for Global Certificate and TrustList Management,no,yes,no,register-wrong-uri,selftest/pull_test_client
-CLI-REG-02,client,Registration,cli_register.c,12 §6.5.5,OPC 10000-12 v1.05.07,ref,Pull Model for Global Certificate and TrustList Management,no,yes,no,register-wrong-type,selftest/pull_test_client
-CLI-REG-03,client,Registration,cli_register.c,12 §6.5.5,OPC 10000-12 v1.05.07,ref,Pull Model for Global Certificate and TrustList Management,no,yes,no,register-bad-url,selftest/pull_test_client
-CLI-REG-04,client,Registration,cli_register.c,"12 §6.5.5, §6.5.6",OPC 10000-12 v1.05.07,ref,Pull Model for Global Certificate and TrustList Management,no,yes,no,register-every-run,selftest/pull_test_client
+CLI-REG-01,client,Registration,cli_register.c,"12 §6.4, §6.5.5; 6 §6.2.2",OPC 10000-12 v1.05.07,ref,Pull Model for Global Certificate and TrustList Management,no,yes,no,register-wrong-uri,selftest/pull_test_client
+CLI-REG-02,client,Registration,cli_register.c,12 §6.5.5,OPC 10000-12 v1.05.07,ref,Pull Model for Global Certificate and TrustList Management,no,yes,no,reverse-no-cap,selftest/pull_test_client
+CLI-REG-03,client,Registration,cli_register.c,"12 §6.5.5, Annex D",OPC 10000-12 v1.05.07,ref,Pull Model for Global Certificate and TrustList Management,no,yes,no,register-bad-url,selftest/pull_test_client
+CLI-REG-04,client,Registration,cli_register.c,"12 §6.4, §6.5.6",OPC 10000-12 v1.05.07,ref,Pull Model for Global Certificate and TrustList Management,no,yes,no,register-every-run,selftest/pull_test_client
 CLI-REG-05,client,Registration,cli_register.c,12 Annex G.1,OPC 10000-12 v1.05.07,ref,Pull Model for Global Certificate and TrustList Management,no,yes,no,persist-prompted-creds,selftest/pull_test_client
 CLI-CSR-01,client,Signing request,cli_csr.c,12 §7.9.3,OPC 10000-12 v1.05.07,ref,Pull Model for Global Certificate and TrustList Management,no,yes,no,csr-bad-signature,selftest/pull_test_client
 CLI-CSR-02,client,Signing request,cli_csr.c,12 §7.9.3; 6 §6.2.2,OPC 10000-12 v1.05.07,ref,Pull Model for Global Certificate and TrustList Management,no,yes,no,csr-wrong-uri,selftest/pull_test_client
@@ -132,7 +132,7 @@ CLI-PEN-03,client,Pending approval,cli_pending.c,12 §7.6,OPC 10000-12 v1.05.07,
 CLI-PEN-04,client,Pending approval,cli_pending.c,12 §7.6,OPC 10000-12 v1.05.07,ref,Pull Model for Global Certificate and TrustList Management,no,yes,no,pending-forget,selftest/pull_test_client
 CLI-PEN-05,client,Pending approval,cli_pending.c,"12 §7.9.5, §7.6",OPC 10000-12 v1.05.07,ref,Pull Model for Global Certificate and TrustList Management,no,yes,no,poll-after-reject,selftest/pull_test_client
 CLI-PEN-06,client,Pending approval,cli_pending.c,12 §7.9.5,OPC 10000-12 v1.05.07,ref,Pull Model for Global Certificate and TrustList Management,no,yes,no,pending-stuck-invalid,selftest/pull_test_client
-CLI-PEN-07,client,Pending approval,cli_pending.c,12 §6.3,OPC 10000-12 v1.05.07,ref,Pull Model for Global Certificate and TrustList Management,no,yes,no,keep-session-open,selftest/pull_test_client
+CLI-PEN-07,client,Pending approval,cli_pending.c,12 §6.3,OPC 10000-12 v1.05.07,ref,Pull Model for Global Certificate and TrustList Management,no,yes,no,keep-connection-open,selftest/pull_test_client
 CLI-PEN-08,client,Pending approval,cli_pending.c,12 §6.3,OPC 10000-12 v1.05.07,ref,Pull Model for Global Certificate and TrustList Management,no,yes,yes,no-cycle-jitter,selftest/pull_test_client
 CLI-INS-01,client,Installation,cli_install.c,"12 Annex G.1, §7.6",OPC 10000-12 v1.05.07,ref,Pull Model for Global Certificate and TrustList Management,no,yes,no,install-ignored,selftest/pull_test_client
 CLI-INS-02,client,Installation,cli_install.c,12 §7.9.5; 4 §6.1.3,OPC 10000-12 v1.05.07,ref,Pull Model for Global Certificate and TrustList Management,no,yes,no,install-no-chain,selftest/pull_test_client

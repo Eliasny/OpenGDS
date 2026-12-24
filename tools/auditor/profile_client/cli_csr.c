@@ -10,6 +10,7 @@
 
 #include "client_profile.h"
 #include "csr_check.h"
+#include "disc_url.h"
 #include "common/banned.h"
 
 /* The first StartSigningRequest of the shared cycle, its CSR inspected.
@@ -57,6 +58,16 @@ static void t_csr_uri(ga_ctx *ctx, void *profile) {
     csr_info_clear(&ci);
 }
 
+/* A null CertificateGroupId is the DefaultApplicationGroup, and for a null
+ * CertificateTypeId the GDS chooses one of the group's types (12 §7.9.3):
+ * what this fake GDS makes of the call. Shallow copies, nothing to clear. */
+static UA_NodeId asked_group(const fg_event *ev) {
+    return UA_NodeId_isNull(&ev->group) ? fg_default_group() : ev->group;
+}
+static UA_NodeId asked_type(const fg_event *ev) {
+    return UA_NodeId_isNull(&ev->certType) ? fg_listed_cert_type() : ev->certType;
+}
+
 /* 12 §7.8.4.9: RsaSha256ApplicationCertificateType keys are 2048, 3072 or 4096 bits */
 static void t_csr_key(ga_ctx *ctx, void *profile) {
     csr_info ci;
@@ -64,11 +75,12 @@ static void t_csr_key(ga_ctx *ctx, void *profile) {
     if(!ev)
         return;
     UA_NodeId rsa256 = UA_NODEID_NUMERIC(0, UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE);
+    UA_NodeId type = asked_type(ev);
     if(!ci.parsed)
         ga_fail(ctx, "the CSR does not parse");
-    else if(!UA_NodeId_equal(&ev->certType, &rsa256))
+    else if(!UA_NodeId_equal(&type, &rsa256))
         ga_not_tested(ctx, "key rules for CertificateTypeId ns=%u;i=%u are not implemented yet",
-                      ev->certType.namespaceIndex, ev->certType.identifier.numeric);
+                      type.namespaceIndex, type.identifier.numeric);
     else if(ci.keyType != EVP_PKEY_RSA)
         ga_fail(ctx, "RsaSha256ApplicationCertificateType with a non-RSA key (type %d)", ci.keyType);
     else if(ci.bits != 2048 && ci.bits != 3072 && ci.bits != 4096)
@@ -85,25 +97,61 @@ static void t_csr_listed(ga_ctx *ctx, void *profile) {
         return;
     csr_info_clear(&ci);
     UA_NodeId g = fg_default_group(), t = fg_listed_cert_type();
-    if(!UA_NodeId_equal(&ev->group, &g))
+    UA_NodeId group = asked_group(ev), type = asked_type(ev);
+    if(!UA_NodeId_equal(&group, &g))
         ga_fail(ctx, "CertificateGroupId is not one GetCertificateGroups returned");
-    else if(!UA_NodeId_equal(&ev->certType, &t))
+    else if(!UA_NodeId_equal(&type, &t))
         ga_fail(ctx, "CertificateTypeId ns=%u;i=%u is not in the group's CertificateTypes "
                      "(RsaSha256ApplicationCertificateType only)",
-                ev->certType.namespaceIndex, ev->certType.identifier.numeric);
+                type.namespaceIndex, type.identifier.numeric);
     else
-        ga_pass(ctx, "DefaultApplicationGroup, RsaSha256ApplicationCertificateType: both listed");
+        ga_pass(ctx, "DefaultApplicationGroup%s, RsaSha256ApplicationCertificateType%s",
+                UA_NodeId_isNull(&ev->group) ? " (a null CertificateGroupId, 12 §7.9.3)" : "",
+                UA_NodeId_isNull(&ev->certType) ? " (a null CertificateTypeId)" : ": both listed");
 }
 
-/* "opc.tcp://host:port/path" -> host */
-static void url_host(const char *url, char *out, size_t outLen) {
-    const char *h = strstr(url, "://");
-    h = h ? h + 3 : url;
-    size_t n = strcspn(h, ":/");
-    if(n >= outLen)
-        n = outLen - 1;
-    memcpy(out, h, n);
-    out[n] = '\0';
+/* 12 §7.9.3 "For Servers": the CSR names the domain of every DiscoveryUrl
+ * of the record; an IP address there is an iPAddress in the CSR. */
+static void csr_hosts(ga_ctx *ctx, const fg_event *ev, const csr_info *ci) {
+    const UA_ApplicationRecordDataType *r = ev->record;
+    size_t named = 0, text = 0, missing = 0, reverse = 0;
+    char gone[DISC_URL_MAX] = "", asText[DISC_URL_MAX] = ""; /* the first of each */
+    for(size_t i = 0; i < r->discoveryUrlsSize; i++) {
+        disc_url u;
+        bool parsed = disc_url_parse(r->discoveryUrls[i].data, r->discoveryUrls[i].length, &u);
+        reverse += u.reverse;
+        if(!parsed) {
+            ga_note(ctx, "DiscoveryUrl \"%s\" names no host: not compared", u.url);
+            continue;
+        }
+        csr_host h = csr_names_host(&ev->csr, &u);
+        if(h == CSR_HOST_NAMED) {
+            named++;
+        } else if(h == CSR_HOST_AS_TEXT) {
+            ga_note(ctx, "DiscoveryUrl %s: the CSR has the address as a dNSName", u.url);
+            if(text++ == 0)
+                memcpy(asText, u.host, sizeof(asText));
+        } else {
+            ga_note(ctx, "DiscoveryUrl %s: %s is not in the CSR", u.url, u.host);
+            if(missing++ == 0)
+                memcpy(gone, u.host, sizeof(gone));
+        }
+    }
+    if(missing && r->applicationType == UA_APPLICATIONTYPE_CLIENT)
+        ga_warn(ctx, "%s from a DiscoveryUrl is not in the CSR; 12 §7.9.3 asks this of Servers%s",
+                gone, reverse == r->discoveryUrlsSize
+                          ? ", and this Client only waits for reverse connections"
+                          : "");
+    else if(missing)
+        ga_fail(ctx, "%zu of %zu DiscoveryUrl(s) with a host that is not among the CSR's %zu DNS "
+                     "names and %zu IP addresses, for example %s", missing, r->discoveryUrlsSize,
+                ci->dnsN, ci->ipN, gone);
+    else if(text)
+        ga_warn(ctx, "the CSR holds the IP address %s only as the text of a dNSName", asText);
+    else if(named == 0)
+        ga_not_tested(ctx, "none of the %zu DiscoveryUrl(s) names a host", r->discoveryUrlsSize);
+    else
+        ga_pass(ctx, "the CSR names the host of %zu DiscoveryUrl(s)", named);
 }
 
 static void t_csr_dns(ga_ctx *ctx, void *profile) {
@@ -111,22 +159,14 @@ static void t_csr_dns(ga_ctx *ctx, void *profile) {
     const fg_event *ev = base_sign(profile, ctx, &ci);
     if(!ev)
         return;
-    if(ev->appType == UA_APPLICATIONTYPE_CLIENT) {
+    if(!ev->record)
+        ga_not_tested(ctx, "the signing request names no registered application");
+    else if(ev->record->discoveryUrlsSize)
+        csr_hosts(ctx, ev, &ci);
+    else if(ev->record->applicationType == UA_APPLICATIONTYPE_CLIENT)
         ga_not_supported(ctx, "the client is registered as a pure Client");
-    } else if(ev->discoveryUrlsN == 0) {
+    else
         ga_pass(ctx, "no DiscoveryUrls registered, so no domain can be missing");
-    } else {
-        char host[FG_MAX_URI];
-        url_host(ev->discoveryUrls[0], host, sizeof(host));
-        bool found = false;
-        for(size_t i = 0; i < ci.dnsN && !found; i++)
-            found = strcmp(ci.dns[i], host) == 0;
-        if(found)
-            ga_pass(ctx, "the CSR names %s from DiscoveryUrl %s", host, ev->discoveryUrls[0]);
-        else
-            ga_fail(ctx, "DiscoveryUrl %s: domain %s is not among the CSR's %zu DNS names",
-                    ev->discoveryUrls[0], host, ci.dnsN);
-    }
     csr_info_clear(&ci);
 }
 

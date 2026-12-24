@@ -400,6 +400,35 @@ static void json_check(void) {
     CHECK(!ga_json_valid(NULL, 0));
 }
 
+/* The members of one object, however its writer lays it out */
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): flat checks
+static void json_members(void) {
+    static const char o[] = " {\n \"exp\" : 1.7e9 ,\"in\":{\"iss\":\"inner\",\"aud\":[\"in\"]},"
+                            "\"iss\"\t: \"urn:a\\/\\u00e4\", \"aud\": [ \"urn:x\" , 7, {\"u\":[]}, "
+                            "\"urn:y\" ], \"none\":[ ], \"one\":\"urn:x\", \"nil\": null}\r\n";
+    size_t n = sizeof(o) - 1;
+    char s[16];
+    double d = 0;
+    CHECK(ga_json_string(o, n, "iss", s, sizeof(s)) && !strcmp(s, "urn:a/\xc3\xa4"));
+    CHECK(!ga_json_string(o, n, "iss", s, 8)); /* 8 bytes and the end do not fit */
+    CHECK(ga_json_string(o, n, "iss", s, 9));
+    CHECK(!ga_json_string(o, n, "exp", s, sizeof(s)) && !ga_json_string(o, n, "nil", s, sizeof(s)));
+    CHECK(!ga_json_string(o, n, "is", s, sizeof(s)) && !ga_json_string(o, n, "u", s, sizeof(s)));
+    CHECK(ga_json_number(o, n, "exp", &d) && d > 1.69e9 && d < 1.71e9);
+    CHECK(!ga_json_number(o, n, "iss", &d) && !ga_json_number(o, n, "nbf", &d));
+    CHECK(ga_json_has_string(o, n, "aud", "urn:x") && ga_json_has_string(o, n, "aud", "urn:y"));
+    CHECK(!ga_json_has_string(o, n, "aud", "urn:") && !ga_json_has_string(o, n, "aud", "in"));
+    CHECK(ga_json_has_string(o, n, "one", "urn:x") && !ga_json_has_string(o, n, "one", "urn:y"));
+    CHECK(!ga_json_has_string(o, n, "none", "") && !ga_json_has_string(o, n, "exp", "1.7e9"));
+    static const char twice[] = "{\"iss\":\"a\",\"iss\":\"b\"}";
+    CHECK(ga_json_string(twice, sizeof(twice) - 1, "iss", s, sizeof(s)) && !strcmp(s, "b"));
+    static const char *const none[] = {"", "{}", "[\"iss\"]", "\"iss\"", "{\"iss\":\"a\"",
+                                       "{\"iss\":\"a\"} x", "{\"iss\" \"a\"}", "{\"iss\":\"a\",}"};
+    for(size_t i = 0; i < sizeof(none) / sizeof(none[0]); i++)
+        CHECK(!ga_json_string(none[i], strlen(none[i]), "iss", s, sizeof(s)) &&
+              !ga_json_has_string(none[i], strlen(none[i]), "iss", "a"));
+}
+
 int main(void) {
     roundtrip();
     refusals();
@@ -407,6 +436,7 @@ int main(void) {
     calls();
     units();
     json_check();
+    json_members();
     if(failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

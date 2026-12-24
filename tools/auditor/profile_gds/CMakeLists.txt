@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: MPL-2.0
 add_library(gdsaudit_profile_gds STATIC
     gds_target.c
+    gds_ready.c
+    gds_audit.c
+    gds_jwt.c
     gds_tl.c
     test_spec_access.c
     test_spec_directory.c
@@ -43,6 +46,11 @@ endif()
 # gdsaudit --help, --version and a wrong option
 gds_test_help_version(gdsaudit)
 
+# The parts that need no GDS: error texts, issuer order, JWT AccessTokens
+add_executable(test_gds_units test_gds_units.c)
+target_link_libraries(test_gds_units PRIVATE gdsaudit_profile_gds)
+add_test(NAME auditor_gds_units COMMAND test_gds_units)
+
 # The spec tests against the mock GDS. The expected verdicts are pinned in
 # expected/mock_gds.csv: a verdict that changes (also to Pass) fails CI.
 add_test(NAME gds_spec_vs_mock_gds
@@ -57,3 +65,10 @@ add_test(NAME gds_spec_vs_mock_gds_plan
                  "${CMAKE_CURRENT_SOURCE_DIR}/expected/mock_gds.csv")
 set_tests_properties(gds_spec_vs_mock_gds_plan PROPERTIES TIMEOUT 180
                      ENVIRONMENT "PLAN=1;GDS_PORT=4983")
+# Variants of the mock: a fault each test must catch, and behaviour that the
+# specification leaves open, which must not be a Fail
+add_test(NAME gds_spec_vs_mock_variants
+         COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_mock_variants.sh"
+                 "$<TARGET_FILE_DIR:gdsaudit>" "${CMAKE_CURRENT_BINARY_DIR}/mock-variants"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/expected/mock_variants.csv")
+set_tests_properties(gds_spec_vs_mock_variants PROPERTIES TIMEOUT 600)

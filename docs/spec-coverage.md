@@ -10,6 +10,11 @@ not supported verdict is a finding against opengdsd, not a gap in the tests.
 `tools/auditor/profile_gds/phases.csv` names the phase that turns each one
 green.
 
+A test has to fail on a faulty GDS and must not fail one that only uses what
+the clause leaves open. `tools/auditor/profile_gds/expected/mock_variants.csv`
+holds such GDSs, played by the Auditor's `mock_gds`, with the verdict each test
+must give (CTest `gds_spec_vs_mock_variants`).
+
 Rule column: M is Mandatory, O is Optional. "M if service" is Mandatory on
 the service Object, which is itself Optional.
 
@@ -167,6 +172,12 @@ These items have no test yet, and each needs work before it can have one:
   unit test `unit_authz` covers the other two policies and the lockout.
 - RequestAccessToken (§9.6.5), which the spec deprecates; opengdsd does not
   offer it.
+- Groups without an RSA type. The Auditor requests
+  RsaSha256ApplicationCertificateType only, so on a DefaultApplicationGroup
+  that lists none (§7.8.3.3 leaves the types open) every test that needs a
+  certificate is Not tested. In the same way it checks AccessToken signatures
+  with RS256, ES256 and ES384; another algorithm is a Warn (6 §6.5.2.3 names
+  none).
 - Writing MulticastDnsEnabled on the GDS's own ServerConfiguration
   (§7.10.3: "It can be changed by writing to the Variable"). opengdsd
   reads it from `mdns` in its configuration and refuses the write (every

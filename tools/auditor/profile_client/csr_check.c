@@ -26,20 +26,70 @@ static void copy_name(char *dst, const ASN1_IA5STRING *s) {
     dst[n] = '\0';
 }
 
-static void read_san(X509_REQ *req, csr_info *out) {
+/* The CSR's subjectAltName, NULL if there is none (GENERAL_NAMES_free) */
+static GENERAL_NAMES *san_of(X509_REQ *req) {
     STACK_OF(X509_EXTENSION) *exts = X509_REQ_get_extensions(req);
     if(!exts)
-        return;
+        return NULL;
     GENERAL_NAMES *names = X509V3_get_d2i(exts, NID_subject_alt_name, NULL, NULL);
+    sk_X509_EXTENSION_pop_free(exts, X509_EXTENSION_free);
+    return names;
+}
+
+static X509_REQ *parse_req(const gds_buf *csr) {
+    if(!csr->data || csr->len == 0 || csr->len > GDS_MAX_CSR_SIZE)
+        return NULL;
+    const unsigned char *p = csr->data;
+    return d2i_X509_REQ(NULL, &p, (long)csr->len);
+}
+
+static void read_san(X509_REQ *req, csr_info *out) {
+    GENERAL_NAMES *names = san_of(req);
     for(int i = 0; names && i < sk_GENERAL_NAME_num(names); i++) {
         const GENERAL_NAME *g = sk_GENERAL_NAME_value(names, i);
         if(g->type == GEN_URI && out->uriN < CSR_MAX_NAMES)
             copy_name(out->uris[out->uriN++], g->d.uniformResourceIdentifier);
-        else if(g->type == GEN_DNS && out->dnsN < CSR_MAX_NAMES)
-            copy_name(out->dns[out->dnsN++], g->d.dNSName);
+        out->dnsN += g->type == GEN_DNS;
+        out->ipN += g->type == GEN_IPADD;
     }
     GENERAL_NAMES_free(names);
-    sk_X509_EXTENSION_pop_free(exts, X509_EXTENSION_free);
+}
+
+/* A dNSName against a host in lower case without a final dot */
+static bool dns_is(const ASN1_IA5STRING *name, const char *host) {
+    const unsigned char *d = ASN1_STRING_get0_data(name);
+    size_t n = (size_t)ASN1_STRING_length(name), k = strlen(host);
+    if(n > 1 && d[n - 1] == '.')
+        n--;
+    if(n != k)
+        return false;
+    for(size_t i = 0; i < n; i++) {
+        unsigned char c = d[i];
+        if(c >= 'A' && c <= 'Z')
+            c = (unsigned char)(c - 'A' + 'a');
+        if(c != (unsigned char)host[i])
+            return false;
+    }
+    return true;
+}
+
+csr_host csr_names_host(const gds_buf *csr, const disc_url *u) {
+    X509_REQ *req = parse_req(csr);
+    GENERAL_NAMES *names = req ? san_of(req) : NULL;
+    csr_host best = CSR_HOST_MISSING;
+    for(int i = 0; names && i < sk_GENERAL_NAME_num(names) && best != CSR_HOST_NAMED; i++) {
+        const GENERAL_NAME *g = sk_GENERAL_NAME_value(names, i);
+        if(g->type == GEN_DNS && dns_is(g->d.dNSName, u->host))
+            best = u->ipLen ? CSR_HOST_AS_TEXT : CSR_HOST_NAMED;
+        else if(g->type == GEN_IPADD && u->ipLen &&
+                ASN1_STRING_length(g->d.iPAddress) == (int)u->ipLen &&
+                memcmp(ASN1_STRING_get0_data(g->d.iPAddress), u->ip, u->ipLen) == 0)
+            best = CSR_HOST_NAMED;
+    }
+    GENERAL_NAMES_free(names);
+    X509_REQ_free(req);
+    ERR_clear_error();
+    return best;
 }
 
 static void read_key(EVP_PKEY *pk, csr_info *out) {
@@ -59,10 +109,7 @@ static void read_key(EVP_PKEY *pk, csr_info *out) {
 
 void csr_inspect(const gds_buf *csr, csr_info *out) {
     memset(out, 0, sizeof(*out));
-    if(!csr->data || csr->len == 0 || csr->len > GDS_MAX_CSR_SIZE)
-        return;
-    const unsigned char *p = csr->data;
-    X509_REQ *req = d2i_X509_REQ(NULL, &p, (long)csr->len);
+    X509_REQ *req = parse_req(csr);
     if(!req) {
         ERR_clear_error();
         return;

@@ -12,7 +12,10 @@
 typedef struct {
     size_t first, end;
     size_t sessFirst, sessEnd; /* sessions activated during the cycle */
+    size_t chanFirst, chanEnd; /* SecureChannels opened during the cycle */
     double tStart, tEnd; /* monotonic ms around the trigger */
+    size_t heldCalls;    /* calls after the cycle, on a connection it left open */
+    double heldMs;       /* monotonic ms of the last of them */
     fault_id fault;
     trig_result run;
     bool ran;
@@ -84,6 +87,13 @@ const fg_event *cli_find(const cli_cycle *c, fg_method m, size_t n);
 size_t cli_count(const cli_cycle *c, fg_method m);
 /* Sessions activated during the cycle: [*first, *end) for fg_session_at */
 void cli_sessions(const cli_cycle *c, size_t *first, size_t *end);
+
+/* 12 §6.3: a client disconnects when its sequence is complete. After the
+ * first cycle the next one waits until the client's SecureChannels are
+ * closed, at most this long after its last call (CLI-PEN-07). */
+#define CLI_DISCONNECT_MS 60000.0
+/* SecureChannels of the cycle that are still open */
+size_t cli_open_channels(const cli_cycle *c);
 
 /* Test groups (one file each, docs/auditor/client-profile.md) */
 extern const ga_test cli_trust_tests[];

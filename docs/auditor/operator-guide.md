@@ -68,8 +68,9 @@ the pass rule and every other verdict's rule.
    `--target-trust gds-ca.der --target-crl gds-ca.crl` (repeat for an
    intermediate).
 6. **Passwords** are always read from files (`--admin-password-file`,
-   `--user-password-file`, `--password-file`), never from the command line or
-   a plan file. Keep those files readable only by you.
+   `--user-password-file`, `--password-file`, `--outsider-password-file`),
+   never from the command line or a plan file. Keep those files readable only
+   by you.
 
 ## 3. First run: read-only
 
@@ -173,14 +174,57 @@ trigger, the tests that need one are Not tested.
 
 ```sh
 gdsaudit gds --url opc.tcp://gds:58810 --trust gds-ca.der --crl gds-ca.crl \
-    --user admin --password-file admin.pw --work ./wg --report results/gds
+    --user admin --password-file admin.pw \
+    --outsider-user guest --outsider-password-file guest.pw \
+    --work ./wg --report results/gds
 ```
 
-The GDS is trusted explicitly (`--trust`, at least one). Add the Auditor's
-`<work>/own/cert.der` to the GDS's trust list once. Without
+The GDS is trusted explicitly (`--trust`, at least one). Without
 `--allow-changes` the tests that register applications or issue
 certificates are Not tested. Each run tags what it creates with a random run
 tag printed at the start.
+
+Prepare three things in the GDS:
+
+- **The Auditor's certificate.** Add `<work>/own/cert.der` to the GDS's trust
+  list once, but give it no Role and no Privilege. A GDS can tie the
+  ApplicationAdmin Privilege to a certificate (§6.2, Table 2); the tests of
+  what others must not do would then fail, because their Sessions use this
+  certificate too. The rights belong to `--user`.
+- **`--user`: the administrator.** It needs these Roles for the whole
+  profile. BadUserAccessDenied in the evidence of a test means that one of
+  them is missing; the certificate and KeyCredential tests that need the call
+  are then Not tested. A test that expects a wrong request to be refused
+  gets this code instead of the one the spec names, and gives Warn.
+
+  | Role | For |
+  | --- | --- |
+  | DiscoveryAdmin (§6.2) | Registering, changing and removing applications |
+  | CertificateAuthorityAdmin (§7.2) | Certificates, revocation and trust lists |
+  | KeyCredentialAdmin (§8.2) | KeyCredentials (`gds.kc.*`) |
+  | SecurityAdmin | Roles and users (OPC 10000-18, `gds.p18.*`). In OpenGDS also the right to see audit events (`gds.ev.*`, `gds.az.audit_*`) |
+
+- **`--outsider-user`: a user without any Role or Privilege.**
+  `gds.sec.anonymous_register` and the `gds.acc.*_other` and
+  `gds.acc.*_needs_ca_admin` tests call Methods as this user and expect a
+  refusal. Without the option they use an Anonymous Session. They are Not
+  tested when the GDS refuses that Session, and when there is no `--user`
+  either: the administrator would then be the same Anonymous user.
+  A GDS may hold such a user's signing request until an administrator has
+  reviewed it, so `gds.acc.sign_other` calls FinishRequest once when the
+  request is accepted: a certificate is a Fail, anything else a Warn.
+
+The AccessToken tests (`gds.az.token_*`, `gds.az.audit_*`) request a token as
+an application they have registered, with the certificate the GDS issued to
+it, for a Server they have registered. They are Not tested when the service
+gives such a Client no token (the AccessTokenRequestor Privilege, §9.2) or
+does not take the ApplicationUri of a registered Server as ResourceId.
+
+Not every GDS has everything. When the Directory is a plain DirectoryType,
+the GDS is no CertificateManager (§3.1.8), and the certificate and trust list
+tests are Not supported. The Auditor requests RSA certificates only: when the
+DefaultApplicationGroup does not list RsaSha256ApplicationCertificateType, the
+tests that need a certificate are Not tested.
 
 ## 7. Plan files and the desktop UI
 
@@ -259,6 +303,9 @@ gives the same verdicts, with these differences:
 | `BadCertificateUntrusted` on the plain identity | Trust `<work>/own/cert.der` on the target |
 | Tests needing `user` are Not tested | Give `--user` and `--user-password-file` |
 | SRV-PER tests are Not tested | Give `--restart-cmd`, or answer the restart prompt (`--prompts`) |
+| GDS tests show BadUserAccessDenied where a call should work | The `--user` lacks a Role (section 6) |
+| `gds.acc.*` tests are Not tested: no Anonymous Session | Give `--outsider-user` and `--outsider-password-file` |
+| `gds.acc.*` tests fail because a call succeeded | First check that the GDS gave `<work>/own/cert.der` no Role and no Privilege (section 6) |
 | Client tests are all Not tested | No trigger after `--`, or the trigger exits nonzero; see `<work>/trigger.log` |
 | A wire test warns after 30 s | The target took longer than 30 s to re-key; it fails only past `--settle-timeout` |
 | The run ends with `restore FAILED` | Check and fix the target's trust list and certificate by hand before reuse |

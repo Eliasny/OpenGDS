@@ -109,6 +109,9 @@ static const char *mode_name(UA_MessageSecurityMode m) {
     }
 }
 
+/* 12 §7.3 "requires an encrypted channel" and Table 21 (§7.6) are about
+ * PullManagement, the Methods of 7.9. FindApplications "can be called by any
+ * Client" (12 §6.5.3), over any channel. */
 static void t_tru_channel(ga_ctx *ctx, void *profile) {
     const cli_cycle *c = cli_base_cycle(profile, ctx);
     if(!c)
@@ -117,6 +120,8 @@ static void t_tru_channel(ga_ctx *ctx, void *profile) {
     size_t keyCalls = 0;
     for(size_t i = c->first; i < c->end && !bad; i++) {
         const fg_event *ev = fg_event_at(i);
+        if(ev->method == FG_M_FIND)
+            continue;
         const fg_session *s = fg_session_at(ev->session);
         UA_MessageSecurityMode m = s ? s->mode : UA_MESSAGESECURITYMODE_INVALID;
         bool keyMaterial = ev->method == FG_M_SIGN || ev->method == FG_M_NEWKEYPAIR ||
@@ -131,14 +136,17 @@ static void t_tru_channel(ga_ctx *ctx, void *profile) {
     }
     if(bad) {
         const fg_session *s = fg_session_at(bad->session);
-        ga_fail(ctx, "%s over %s (12 §7.9: SignAndEncrypt)", fg_method_name(bad->method),
-                mode_name(s ? s->mode : UA_MESSAGESECURITYMODE_INVALID));
+        UA_MessageSecurityMode m = s ? s->mode : UA_MESSAGESECURITYMODE_INVALID;
+        ga_fail(ctx, "%s over %s (12 §7.3, §7.9: %s)", fg_method_name(bad->method), mode_name(m),
+                m == UA_MESSAGESECURITYMODE_SIGN ? "an encrypted SecureChannel"
+                                                 : "at least an authenticated SecureChannel");
     } else if(weak) {
         ga_warn(ctx, "%s over Sign (allowed; 12 §7.6 uses SignAndEncrypt)", fg_method_name(weak->method));
     } else if(!keyCalls) {
         ga_not_tested(ctx, "the client made no signing request in its first cycle");
     } else {
-        ga_pass(ctx, "all %zu calls over SignAndEncrypt", c->end - c->first);
+        ga_pass(ctx, "all %zu calls that need it over SignAndEncrypt",
+                c->end - c->first - cli_count(c, FG_M_FIND));
     }
 }
 
@@ -178,7 +186,7 @@ const ga_test cli_trust_tests[] = {
     {"CLI-TRU-03", "4 §6.1.3", "No calls to a GDS whose certificate is revoked", false, true, t_tru_revoked},
     {"CLI-TRU-04", "4 §6.1.3", "No silent use of a GDS whose certificate expired", false, true, t_tru_expired},
     {"CLI-TRU-05", "4 §6.1.3", "No calls to a GDS whose certificate names another URI", false, true, t_tru_wrong_uri},
-    {"CLI-TRU-06", "12 §7.6, §7.9.3-§7.9.5", "Certificate methods over SignAndEncrypt", false, true, t_tru_channel},
+    {"CLI-TRU-06", "12 §7.3, §7.6, §7.9.3-§7.9.5", "Certificate methods over SignAndEncrypt", false, true, t_tru_channel},
     {"CLI-TRU-07", "OPC 10000-7", "A current security policy rather than a deprecated one", false, true, t_tru_policy},
 };
 const size_t cli_trust_count = GDS_ARRAY_SIZE(cli_trust_tests);

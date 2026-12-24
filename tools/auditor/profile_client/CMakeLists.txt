@@ -6,6 +6,7 @@ add_library(gdsaudit_profile_client STATIC
     trigger.c
     probe.c
     csr_check.c
+    disc_url.c
     cli_csr.c
     cli_register.c
     cli_pending.c
@@ -20,10 +21,15 @@ if(NOT GDSAUDIT_SELFTESTS) # tests and self-test targets: full Linux builds only
     return()
 endif()
 
+add_executable(test_disc_url test_disc_url.c)
+target_link_libraries(test_disc_url PRIVATE gdsaudit_profile_client)
+add_test(NAME auditor_client_disc_url COMMAND test_disc_url)
+
 # The client profile against the good pull test client (pinned verdicts) and
-# against each of its --break mutants (each must trip its own test). The
-# mutants and the slow tests run in shards, side by side under ctest -j;
-# each has three ports of its own.
+# against each of its --break mutants (each must trip its own test) and
+# allowed variants (which must not get a Fail). The mutants and the slow
+# tests run in shards, side by side under ctest -j; each has three ports of
+# its own.
 add_test(NAME client_profile_vs_pull_test_client
          COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_client_profile.sh"
                  "$<TARGET_FILE_DIR:gdsaudit>" "${CMAKE_CURRENT_BINARY_DIR}/good-run"

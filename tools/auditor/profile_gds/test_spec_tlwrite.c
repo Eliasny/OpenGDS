@@ -77,7 +77,8 @@ static void t_open_with_masks(ga_ctx *ctx, void *p) {
     UA_StatusCode r = gtl_open(t->client, tl, 0, true, 0x1 /* TrustedCertificates */, &h);
     (void)gt_absent(ctx, r, false, "OpenWithMasks");
     if(r != UA_STATUSCODE_GOOD) {
-        ga_fail(ctx, "OpenWithMasks(TrustedCertificates) -> %s", UA_StatusCode_name(r));
+        if(!gt_denied(ctx, r, "OpenWithMasks", GT_CA_ADMIN))
+            ga_fail(ctx, "OpenWithMasks(TrustedCertificates) -> %s", UA_StatusCode_name(r));
         return;
     }
     UA_ByteString file;
@@ -87,7 +88,9 @@ static void t_open_with_masks(ga_ctx *ctx, void *p) {
     UA_TrustListDataType_init(&d);
     if(r == UA_STATUSCODE_GOOD)
         r = gtl_decode(&file, &d);
-    if(r != UA_STATUSCODE_GOOD)
+    if(gt_denied(ctx, r, "Read after OpenWithMasks", GT_CA_ADMIN))
+        ; /* verdict given */
+    else if(r != UA_STATUSCODE_GOOD)
         ga_fail(ctx, "Read after OpenWithMasks -> %s", UA_StatusCode_name(r));
     else if((d.specifiedLists & ~0x1u) != 0)
         ga_fail(ctx, "SpecifiedLists 0x%x includes lists the masks did not ask for",
@@ -124,7 +127,9 @@ static void t_read_chunked(ga_ctx *ctx, void *p) {
         r = gtl_read_all(t->client, tl, h2, 64, &small);
         gtl_close(t->client, tl, h2);
     }
-    if(r != UA_STATUSCODE_GOOD)
+    if(gt_denied(ctx, r, "Open or Read of the TrustList", GT_CA_ADMIN))
+        ; /* verdict given */
+    else if(r != UA_STATUSCODE_GOOD)
         ga_fail(ctx, "Open/Read -> %s", UA_StatusCode_name(r));
     else if(big.length == 0)
         ga_fail(ctx, "the trust list file is empty");
@@ -157,7 +162,8 @@ static void t_handle_other_session(ga_ctx *ctx, void *p) {
     UA_UInt32 h = 0;
     r = gtl_open(t->client, tl, GTL_READ, false, 0, &h);
     if(r != UA_STATUSCODE_GOOD) {
-        ga_not_tested(ctx, "setup: Open(Read) -> %s", UA_StatusCode_name(r));
+        if(!gt_denied(ctx, r, "setup: Open(Read)", GT_CA_ADMIN))
+            ga_not_tested(ctx, "setup: Open(Read) -> %s", UA_StatusCode_name(r));
         gt_drop(other);
         return;
     }
@@ -184,7 +190,8 @@ static void t_close_discards(ga_ctx *ctx, void *p) {
     UA_StatusCode r = read_list(t->client, tl, &before);
     gds_buf extra = {0};
     if(r != UA_STATUSCODE_GOOD || fresh_cert(t, &extra) != GDS_OK) {
-        ga_not_tested(ctx, "setup: read the trust list -> %s", UA_StatusCode_name(r));
+        if(!gt_denied(ctx, r, "setup: read the trust list", GT_CA_ADMIN))
+            ga_not_tested(ctx, "setup: read the trust list -> %s", UA_StatusCode_name(r));
         goto done;
     }
     r = UA_TrustListDataType_copy(&before, &changed);
@@ -198,7 +205,8 @@ static void t_close_discards(ga_ctx *ctx, void *p) {
     if(r == UA_STATUSCODE_GOOD)
         r = gtl_write(t->client, tl, &changed, false, &acr);
     if(r != UA_STATUSCODE_GOOD) {
-        ga_fail(ctx, "Open(Write|EraseExisting)/Write/Close -> %s", UA_StatusCode_name(r));
+        if(!gt_denied(ctx, r, "Open for writing or Write", GT_CA_ADMIN))
+            ga_fail(ctx, "Open(Write|EraseExisting)/Write/Close -> %s", UA_StatusCode_name(r));
         goto done;
     }
     r = read_list(t->client, tl, &after);
@@ -229,7 +237,8 @@ static void t_write_update(ga_ctx *ctx, void *p) {
     UA_StatusCode r = read_list(t->client, tl, &before);
     gds_buf extra = {0};
     if(r != UA_STATUSCODE_GOOD || fresh_cert(t, &extra) != GDS_OK) {
-        ga_not_tested(ctx, "setup: read the trust list -> %s", UA_StatusCode_name(r));
+        if(!gt_denied(ctx, r, "setup: read the trust list", GT_CA_ADMIN))
+            ga_not_tested(ctx, "setup: read the trust list -> %s", UA_StatusCode_name(r));
         goto done;
     }
     gtl_last_update(t->client, tl, &lu0);
@@ -244,8 +253,9 @@ static void t_write_update(ga_ctx *ctx, void *p) {
     if(r == UA_STATUSCODE_GOOD)
         r = gtl_write(t->client, tl, &changed, true, &acr);
     if(r != UA_STATUSCODE_GOOD) {
-        ga_fail(ctx, "Open(Write|EraseExisting)/Write/CloseAndUpdate -> %s",
-                UA_StatusCode_name(r));
+        if(!gt_denied(ctx, r, "Open for writing, Write or CloseAndUpdate", GT_CA_ADMIN))
+            ga_fail(ctx, "Open(Write|EraseExisting)/Write/CloseAndUpdate -> %s",
+                    UA_StatusCode_name(r));
         goto done;
     }
     ga_note(ctx, "CloseAndUpdate ApplyChangesRequired=%s", acr ? "true" : "false");
@@ -298,7 +308,9 @@ static void t_add_remove(ga_ctx *ctx, void *p) {
     UA_StatusCode r2 = rr == UA_STATUSCODE_GOOD ? read_list(t->client, tl, &end) : rr;
     gtl_last_update(t->client, tl, &lu2);
     (void)gt_absent(ctx, ra, false, "AddCertificate");
-    if(ra != UA_STATUSCODE_GOOD)
+    if(gt_denied(ctx, ra, "AddCertificate", GT_CA_ADMIN))
+        ; /* verdict given */
+    else if(ra != UA_STATUSCODE_GOOD)
         ga_fail(ctx, "AddCertificate(self-signed, trusted) -> %s", UA_StatusCode_name(ra));
     else if(r1 != UA_STATUSCODE_GOOD ||
             !gtl_has(mid.trustedCertificates, mid.trustedCertificatesSize, &extra))
@@ -400,7 +412,8 @@ static void t_add_while_open(ga_ctx *ctx, void *p) {
     UA_UInt32 h = 0;
     UA_StatusCode r = gtl_open(t->client, tl, GTL_WRITE_ERASE, false, 0, &h);
     if(r != UA_STATUSCODE_GOOD) {
-        ga_not_tested(ctx, "setup: Open(Write|EraseExisting) -> %s", UA_StatusCode_name(r));
+        if(!gt_denied(ctx, r, "setup: Open(Write|EraseExisting)", GT_CA_ADMIN))
+            ga_not_tested(ctx, "setup: Open(Write|EraseExisting) -> %s", UA_StatusCode_name(r));
         gds_buf_free(&extra);
         return;
     }

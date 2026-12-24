@@ -2,6 +2,7 @@
  *
  *   gdsaudit gds --url opc.tcp://host:4840 --trust ca.der [--trust ...]
  *                [--crl ca.crl] [--user admin --password-file FILE]
+ *                [--outsider-user NAME --outsider-password-file FILE]
  *                [--work DIR] [--allow-changes] [--only PREFIX[,PREFIX...]]
  *                [--expect FILE.csv] [--poll-seconds N] [--list|--list-tsv]
  *
@@ -70,8 +71,12 @@
 static void print_usage(FILE *stream, const char *argv0) {
     fprintf(stream,
             "usage: %s gds --url URL --trust CA.der [--trust ...] [--crl CRL] [--user U\n"
-            "       --password-file F] [--work DIR] [--allow-changes] [--only PREFIX[,PREFIX...]]\n"
+            "       --password-file F] [--outsider-user U --outsider-password-file F]\n"
+            "       [--work DIR] [--allow-changes] [--only PREFIX[,PREFIX...]]\n"
             "       [--expect FILE.csv] [--poll-seconds N] [--list|--list-tsv]\n"
+            "       Trust the Auditor's certificate (DIR/own/cert.der) in the GDS, but give it no\n"
+            "       Role and no Privilege: the rights belong to --user. --outsider-user is a user\n"
+            "       without any (default: Anonymous), for the tests of what others must not do.\n"
             "   or: %s server --url URL (--server-cert SRV.der | --tofu)\n"
             "       [--admin-cert C --admin-key K | --admin-user U --admin-password-file F]\n"
             "       [--user U --user-password-file F] [--work DIR] [--allow-changes] [--only PREFIX[,PREFIX...]]\n"
@@ -198,8 +203,8 @@ static int gds_main(int argc, char **argv) {
     static gds_target t; /* zeroed */
     t.appUri = APP_URI;
     t.pollSeconds = 30;
-    const char *work = "./gdsaudit-work", *passwordFile = NULL;
-    ga_run_options opt = {NULL, false, NULL, false};
+    const char *work = "./gdsaudit-work", *passwordFile = NULL, *outsiderFile = NULL;
+    ga_run_options opt = {.ready = gt_ready};
     int rc = 2;
     for(int i = 2; i < argc; i++) {
         const char *a = argv[i];
@@ -225,6 +230,8 @@ static int gds_main(int argc, char **argv) {
         if(!strcmp(a, "--url")) t.url = v;
         else if(!strcmp(a, "--user")) t.user = v;
         else if(!strcmp(a, "--password-file")) passwordFile = v;
+        else if(!strcmp(a, "--outsider-user")) t.outsiderUser = v;
+        else if(!strcmp(a, "--outsider-password-file")) outsiderFile = v;
         else if(!strcmp(a, "--work")) work = v;
         else if(!strcmp(a, "--only")) opt.only = v;
         else if(!strcmp(a, "--expect")) opt.expectCsv = v;
@@ -245,6 +252,16 @@ static int gds_main(int argc, char **argv) {
         fprintf(stderr, "--user needs a readable, non-empty --password-file\n");
         goto cleanup;
     }
+    if(t.outsiderUser && (!outsiderFile || read_password(outsiderFile, t.outsiderPassword,
+                                                         sizeof(t.outsiderPassword)) != GDS_OK)) {
+        fprintf(stderr, "--outsider-user needs a readable, non-empty --outsider-password-file\n");
+        goto cleanup;
+    }
+    if(t.outsiderUser && t.user && strcmp(t.outsiderUser, t.user) == 0) {
+        fprintf(stderr, "--outsider-user must be another user than --user: one without rights\n");
+        goto cleanup;
+    }
+    t.allowChanges = opt.allowChanges;
     unsigned char tag[8];
     if(RAND_bytes(tag, sizeof(tag)) != 1 || gds_hex(tag, sizeof(tag), t.runTag, sizeof(t.runTag)) != GDS_OK) {
         fprintf(stderr, "no random run tag\n");
@@ -315,7 +332,7 @@ static int server_main(int argc, char **argv) {
     const char *work = "./gdsaudit-work", *adminPwFile = NULL, *userPwFile = NULL;
     const char *serverCert = NULL, *adminCert = NULL, *adminKey = NULL;
     bool tofu = false, initOnly = false;
-    ga_run_options opt = {NULL, false, NULL, false};
+    ga_run_options opt = {0};
     int rc = 2;
     for(int i = 2; i < argc; i++) {
         const char *a = argv[i];

@@ -58,6 +58,8 @@ for f in "$DATA"/PKI/CA/default/crl/*.crl; do
     [ -f "$f" ] && set -- "$@" --crl "$f"
 done
 [ $# -gt 0 ] || { ls -R "$DATA" | head -40; echo "no GDS certificates found"; exit 2; }
+# No --outsider-user: the sample accepts Anonymous Sessions
+# (UserTokenPolicies in Opc.Ua.GlobalDiscoveryServer.Config.xml).
 printf 'demo\n' > "$W/appadmin.pw"
 chmod 600 "$W/appadmin.pw"
 set -- "$@" --url "$URL" --user appadmin --password-file "$W/appadmin.pw" \

@@ -169,6 +169,9 @@ static void per_profile(void) {
     CHECK(eq(ga_plan_key_option("gds", "identity.password_file"), "--password-file"));
     CHECK(eq(ga_plan_key_option("server", "identity.password_file"), "--user-password-file"));
     CHECK(eq(ga_plan_key_option("client", "identity.client_user"), "--user"));
+    CHECK(eq(ga_plan_key_option("gds", "identity.outsider_user"), "--outsider-user"));
+    CHECK(ga_plan_key_type("gds", "identity.outsider_password_file", &t) && t == GA_PLAN_PATH);
+    CHECK(!ga_plan_key_type("server", "identity.outsider_user", &t));
     CHECK(eq(ga_plan_key_option("client", "hooks.trigger"), "--"));
     CHECK(!ga_plan_key_type("client", "tests.allow_changes", &t));
     CHECK(!ga_plan_key_type("gds", "target.server_cert", &t));

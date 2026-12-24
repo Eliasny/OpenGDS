@@ -49,6 +49,7 @@ gds_status cli_run_cycle(cli_profile *p, fault_id fault, cli_cycle *out) {
     }
     out->first = fg_event_count();
     out->sessFirst = fg_session_count();
+    out->chanFirst = fg_channel_count();
     out->tStart = cli_now_ms();
     printf("#   cycle %u: fault %s\n", ++p->cycles, fault_name(fault));
     fflush(stdout);
@@ -58,6 +59,7 @@ gds_status cli_run_cycle(cli_profile *p, fault_id fault, cli_cycle *out) {
     p->runSeconds = 0;
     out->end = fg_event_count();
     out->sessEnd = fg_session_count();
+    out->chanEnd = fg_channel_count();
     out->tEnd = cli_now_ms();
     fg_behaviour good = fault_behaviour(FAULT_NONE);
     fg_set_behaviour(&good);
@@ -82,11 +84,37 @@ static bool cycle_usable(const cli_cycle *c, gds_status r, ga_ctx *ctx) {
     return true;
 }
 
+size_t cli_open_channels(const cli_cycle *c) {
+    size_t n = 0;
+    for(size_t i = c->chanFirst; i < c->chanEnd; i++)
+        n += !fg_channel_at(i)->closed;
+    return n;
+}
+
+/* Serve the fake GDS until the client has closed the cycle's connections,
+ * at most CLI_DISCONNECT_MS after the cycle's last call. Calls it makes on
+ * them meanwhile move nothing. */
+static void await_disconnect(cli_cycle *c) {
+    if(cli_open_channels(c) == 0)
+        return;
+    printf("#   waiting until the client closes its connection\n");
+    fflush(stdout);
+    double last = c->end > c->first ? fg_event_at(c->end - 1)->tMs : c->tEnd;
+    while(cli_open_channels(c) && cli_now_ms() - last <= CLI_DISCONNECT_MS)
+        fg_iterate(true);
+    c->heldCalls = fg_event_count() - c->end;
+    if(c->heldCalls)
+        c->heldMs = fg_event_at(fg_event_count() - 1)->tMs;
+}
+
 static const cli_cycle *shared_once(cli_profile *p, cli_shared which, ga_ctx *ctx) {
     static const fault_id faults[CLI_SHARED_COUNT] = {FAULT_NONE, FAULT_NONE, FAULT_RENEW};
     cli_cycle *c = &p->shared[which];
-    if(!c->ran && p->sharedStatus[which] == GDS_OK)
+    if(!c->ran && p->sharedStatus[which] == GDS_OK) {
         p->sharedStatus[which] = cli_run_cycle(p, faults[which], c);
+        if(which == CLI_SHARED_BASE && c->ran)
+            await_disconnect(c);
+    }
     if(!cycle_usable(c, p->sharedStatus[which], ctx))
         return NULL;
     return c;
@@ -283,9 +311,9 @@ typedef struct {
     char **trigger;
 } cli_args;
 
-// NOLINTNEXTLINE(readability-function-cognitive-complexity): flat option parsing
 static bool listTsv; /* --list-tsv */
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): flat option parsing
 static bool parse_args(int argc, char **argv, cli_args *a) {
     for(int i = 1; i < argc; i++) {
         const char *k = argv[i];
@@ -318,7 +346,7 @@ int gdsaudit_client_main(int argc, char **argv) {
     static ga_test all[CLI_MAX_TESTS];
     size_t nTests = collect(all);
     cli_args a = {CLI_DEFAULT_PORT, false, false, "./gdsaudit-client-work", "registrar", 60,
-                  false, 0, {NULL, false, NULL, false}, NULL};
+                  false, 0, {0}, NULL};
     if(!parse_args(argc, argv, &a))
         return usage();
     if(a.list && listTsv) {

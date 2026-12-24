@@ -9,20 +9,18 @@
  * application certificate and no user.
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/client_highlevel.h>
-#include <open62541/client_subscriptions.h>
 #include <open62541/nodeids_gds.h>
 
 #include <stdio.h>
 #include <string.h>
 
 #include "common/limits.h"
-#include "gds_target.h"
+#include "gds_audit.h"
 #include "spec_tests.h"
 #include "common/banned.h"
 
 #define GDS_NS_URI "http://opcfoundation.org/UA/GDS/"
 #define URI_LEN (GDS_MAX_APPLICATION_URI + 1)
-#define EV_WAIT 3000
 
 /* ---- helpers ---- */
 
@@ -198,8 +196,9 @@ static void t_identities_read(ga_ctx *ctx, void *p) {
                  !UA_Variant_isScalar(&v);
     UA_Variant_clear(&v);
     if(r != UA_STATUSCODE_GOOD) {
-        ga_fail(ctx, "SecurityAdmin.Identities cannot be read by the admin: %s",
-                UA_StatusCode_name(r));
+        if(!gt_denied(ctx, r, "reading SecurityAdmin.Identities", GT_SECURITY_ADMIN))
+            ga_fail(ctx, "SecurityAdmin.Identities cannot be read by the admin: %s",
+                    UA_StatusCode_name(r));
         return;
     }
     UA_Client *out = gt_anon_session(t, &r);
@@ -232,7 +231,8 @@ static void t_add_remove_identity(ga_ctx *ctx, void *p) {
         return;
     }
     if(r != UA_STATUSCODE_GOOD) {
-        ga_fail(ctx, "AddIdentity UserName -> %s", UA_StatusCode_name(r));
+        if(!gt_denied(ctx, r, "AddIdentity", GT_SECURITY_ADMIN))
+            ga_fail(ctx, "AddIdentity UserName -> %s", UA_StatusCode_name(r));
         return;
     }
     UA_Variant v;
@@ -329,7 +329,8 @@ static void pair(ga_ctx *ctx, gds_target *t, const char *add, const char *remove
         return;
     }
     if(r != UA_STATUSCODE_GOOD) {
-        ga_fail(ctx, "%s -> %s", add, UA_StatusCode_name(r));
+        if(!gt_denied(ctx, r, add, GT_SECURITY_ADMIN))
+            ga_fail(ctx, "%s -> %s", add, UA_StatusCode_name(r));
         return;
     }
     UA_StatusCode again = call_named(t->client, obs, add, 1, in);
@@ -369,77 +370,16 @@ static void t_add_remove_endpoint(ga_ctx *ctx, void *p) {
 }
 
 /* §4.5: one RoleMappingRuleChangedAuditEventType per rule change */
-typedef struct {
-    size_t hits;
-} sink;
-
-static void on_event(UA_Client *c, UA_UInt32 subId, void *subCtx, UA_UInt32 monId, void *monCtx,
-                     const UA_KeyValueMap f) {
-    (void)c, (void)subId, (void)subCtx, (void)monId, (void)f;
-    ((sink *)monCtx)->hits++;
-}
-
-static UA_StatusCode subscribe(UA_Client *c, sink *s, UA_UInt32 *sub) {
-    UA_CreateSubscriptionRequest sreq = UA_CreateSubscriptionRequest_default();
-    sreq.requestedPublishingInterval = 50;
-    UA_CreateSubscriptionResponse sresp = UA_Client_Subscriptions_create(c, sreq, NULL, NULL, NULL);
-    UA_StatusCode r = sresp.responseHeader.serviceResult;
-    *sub = sresp.subscriptionId;
-    UA_CreateSubscriptionResponse_clear(&sresp);
-    if(r != UA_STATUSCODE_GOOD)
-        return r;
-    UA_QualifiedName qStatus = UA_QUALIFIEDNAME(0, "Status");
-    UA_SimpleAttributeOperand sel;
-    UA_SimpleAttributeOperand_init(&sel);
-    sel.typeDefinitionId = UA_NODEID_NUMERIC(0, UA_NS0ID_BASEEVENTTYPE);
-    sel.attributeId = UA_ATTRIBUTEID_VALUE;
-    sel.browsePathSize = 1;
-    sel.browsePath = &qStatus;
-    UA_NodeId type = UA_NODEID_NUMERIC(0, UA_NS0ID_ROLEMAPPINGRULECHANGEDAUDITEVENTTYPE);
-    UA_LiteralOperand lit;
-    UA_LiteralOperand_init(&lit);
-    UA_Variant_setScalar(&lit.value, &type, &UA_TYPES[UA_TYPES_NODEID]);
-    UA_ExtensionObject op;
-    UA_ExtensionObject_setValue(&op, &lit, &UA_TYPES[UA_TYPES_LITERALOPERAND]);
-    UA_ContentFilterElement el;
-    UA_ContentFilterElement_init(&el);
-    el.filterOperator = UA_FILTEROPERATOR_OFTYPE;
-    el.filterOperands = &op;
-    el.filterOperandsSize = 1;
-    UA_EventFilter filter;
-    UA_EventFilter_init(&filter);
-    filter.selectClauses = &sel;
-    filter.selectClausesSize = 1;
-    filter.whereClause.elements = &el;
-    filter.whereClause.elementsSize = 1;
-    UA_MonitoredItemCreateRequest item;
-    UA_MonitoredItemCreateRequest_init(&item);
-    item.itemToMonitor.nodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
-    item.itemToMonitor.attributeId = UA_ATTRIBUTEID_EVENTNOTIFIER;
-    item.monitoringMode = UA_MONITORINGMODE_REPORTING;
-    UA_ExtensionObject_setValue(&item.requestedParameters.filter, &filter,
-                                &UA_TYPES[UA_TYPES_EVENTFILTER]);
-    item.requestedParameters.queueSize = 16;
-    UA_MonitoredItemCreateResult res = UA_Client_MonitoredItems_createEvent(
-        c, *sub, UA_TIMESTAMPSTORETURN_NEITHER, item, s, on_event, NULL);
-    r = res.statusCode;
-    UA_MonitoredItemCreateResult_clear(&res);
-    if(r != UA_STATUSCODE_GOOD)
-        (void)UA_Client_Subscriptions_deleteSingle(c, *sub);
-    else
-        (void)UA_Client_run_iterate(c, 100);
-    return r;
-}
-
 static void t_audit_rule_changed(ga_ctx *ctx, void *p) {
     gds_target *t = p;
-    if(!admin(ctx, t))
+    bool on;
+    if(!gev_auditing(ctx, t, &on))
         return;
-    sink s = {0};
-    UA_UInt32 sub = 0;
-    UA_StatusCode r = subscribe(t->client, &s, &sub);
+    gev_watch w;
+    UA_StatusCode r = gev_start(
+        t, UA_NODEID_NUMERIC(0, UA_NS0ID_ROLEMAPPINGRULECHANGEDAUDITEVENTTYPE), NULL, &w);
     if(r != UA_STATUSCODE_GOOD) {
-        ga_fail(ctx, "event subscription -> %s", UA_StatusCode_name(r));
+        gev_refused(ctx, on, r);
         return;
     }
     char name[96], pw[64];
@@ -450,17 +390,19 @@ static void t_audit_rule_changed(ga_ctx *ctx, void *p) {
                            ? rule_call(t->client, obs, "RemoveIdentity",
                                        UA_IDENTITYCRITERIATYPE_USERNAME, name)
                            : r;
-    for(int waited = 0; waited < EV_WAIT && s.hits < 2; waited += 50)
-        (void)UA_Client_run_iterate(t->client, 50);
-    (void)UA_Client_Subscriptions_deleteSingle(t->client, sub);
+    if(rm == UA_STATUSCODE_GOOD)
+        gev_wait(t, &w, 2);
+    gev_end(t, &w);
     if(absent(r))
         ga_not_supported(ctx, "Observer has no AddIdentity (%s)", UA_StatusCode_name(r));
-    else if(r != UA_STATUSCODE_GOOD || rm != UA_STATUSCODE_GOOD)
+    else if(rm != UA_STATUSCODE_GOOD)
         ga_not_tested(ctx, "setup: AddIdentity -> %s, RemoveIdentity -> %s",
                       UA_StatusCode_name(r), UA_StatusCode_name(rm));
-    else if(s.hits < 2)
+    else if(gev_silent(ctx, t, on, w.sink.hits))
+        (void)0; /* decided */
+    else if(w.sink.hits < 2)
         ga_fail(ctx, "%zu RoleMappingRuleChanged event(s) for an add and a remove, expected 2",
-                s.hits);
+                w.sink.hits);
     else
         ga_pass(ctx, "one RoleMappingRuleChangedAuditEvent per rule change");
 }
@@ -480,7 +422,8 @@ static void t_add_remove_user(ga_ctx *ctx, void *p) {
         return;
     }
     if(r != UA_STATUSCODE_GOOD) {
-        ga_fail(ctx, "AddUser -> %s", UA_StatusCode_name(r));
+        if(!gt_denied(ctx, r, "AddUser", GT_SECURITY_ADMIN))
+            ga_fail(ctx, "AddUser -> %s", UA_StatusCode_name(r));
         return;
     }
     UA_Variant v;

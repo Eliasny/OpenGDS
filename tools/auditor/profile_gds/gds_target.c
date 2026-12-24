@@ -15,6 +15,9 @@
 #include "common/banned.h"
 
 #define GDS_NS_URI "http://opcfoundation.org/UA/GDS/"
+/* returnDiagnostics (OPC 10000-4 §7.32): LocalizedText and AdditionalInfo of
+ * the operation */
+#define WANT_ERROR_TEXT 0xC0u
 
 static UA_DataTypeArray gdsTypes = {NULL, UA_TYPES_GDS_COUNT, UA_TYPES_GDS, false};
 
@@ -52,6 +55,7 @@ UA_StatusCode gt_session(gds_target *t) {
             return UA_STATUSCODE_GOOD;
         gt_close(t);
     }
+    t->lastMethod = 0; /* a failure from here on is the Session's */
     t->client = gt_new_client(t);
     if(!t->client)
         return UA_STATUSCODE_BADOUTOFMEMORY;
@@ -92,6 +96,7 @@ void gt_clear(gds_target *t) {
     gds_buf_free(&t->cert);
     gds_buf_free_secret(&t->key);
     OPENSSL_cleanse(t->password, sizeof(t->password));
+    OPENSSL_cleanse(t->outsiderPassword, sizeof(t->outsiderPassword));
 }
 
 void gt_free_out(UA_Variant *out, size_t outN) {
@@ -99,22 +104,66 @@ void gt_free_out(UA_Variant *out, size_t outN) {
         UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
 }
 
+void gt_error_text(const UA_CallResponse *resp, char *out, size_t outLen) {
+    out[0] = '\0';
+    const UA_ResponseHeader *h = &resp->responseHeader;
+    const UA_DiagnosticInfo *d =
+        resp->diagnosticInfosSize > 0 ? &resp->diagnosticInfos[0] : &h->serviceDiagnostics;
+    const UA_String *s = NULL;
+    if(d->hasLocalizedText && d->localizedText >= 0 &&
+       (size_t)d->localizedText < h->stringTableSize)
+        s = &h->stringTable[d->localizedText];
+    else if(d->hasAdditionalInfo)
+        s = &d->additionalInfo;
+    if(!s || s->length == 0)
+        return;
+    size_t n = s->length;
+    if(n > outLen - 1) {
+        n = outLen - 1;
+        while(n > 0 && (s->data[n] & 0xC0) == 0x80) /* never half a UTF-8 character */
+            n--;
+    }
+    memcpy(out, s->data, n);
+    out[n] = '\0';
+}
+
 UA_StatusCode gt_call(gds_target *t, UA_UInt32 methodId, size_t inN, const UA_Variant *in,
                       size_t minOut, size_t *outN, UA_Variant **out) {
     *outN = 0;
     *out = NULL;
+    t->lastMethod = methodId;
+    t->errorText[0] = '\0';
     UA_StatusCode r = gt_session(t);
     if(r != UA_STATUSCODE_GOOD)
         return r;
-    r = UA_Client_call(t->client, gt_node(t, UA_GDSID_DIRECTORY), gt_node(t, methodId), inN, in,
-                       outN, out);
-    if(r == UA_STATUSCODE_GOOD && *outN < minOut)
+    UA_CallMethodRequest item;
+    UA_CallMethodRequest_init(&item);
+    item.objectId = gt_node(t, UA_GDSID_DIRECTORY);
+    item.methodId = gt_node(t, methodId);
+    item.inputArguments = (UA_Variant *)(uintptr_t)in;
+    item.inputArgumentsSize = inN;
+    UA_CallRequest req;
+    UA_CallRequest_init(&req);
+    req.requestHeader.returnDiagnostics = WANT_ERROR_TEXT;
+    req.methodsToCall = &item;
+    req.methodsToCallSize = 1;
+    UA_CallResponse resp = UA_Client_Service_call(t->client, req);
+    r = resp.responseHeader.serviceResult;
+    if(r == UA_STATUSCODE_GOOD && resp.resultsSize != 1)
         r = UA_STATUSCODE_BADUNEXPECTEDERROR;
+    if(r == UA_STATUSCODE_GOOD)
+        r = resp.results[0].statusCode;
     if(r != UA_STATUSCODE_GOOD) {
-        gt_free_out(*out, *outN);
-        *out = NULL;
-        *outN = 0;
+        gt_error_text(&resp, t->errorText, sizeof(t->errorText));
+    } else if(resp.results[0].outputArgumentsSize < minOut) {
+        r = UA_STATUSCODE_BADUNEXPECTEDERROR;
+    } else {
+        *out = resp.results[0].outputArguments;
+        *outN = resp.results[0].outputArgumentsSize;
+        resp.results[0].outputArguments = NULL;
+        resp.results[0].outputArgumentsSize = 0;
     }
+    UA_CallResponse_clear(&resp);
     return r;
 }
 
@@ -235,6 +284,44 @@ UA_Client *gt_anon_session(gds_target *t, UA_StatusCode *r) {
     return c;
 }
 
+UA_Client *gt_outsider(gds_target *t, ga_ctx *ctx) {
+    if(!t->user && !t->outsiderUser) {
+        ga_not_tested(ctx, "without --user the administrator's Session is the same Anonymous "
+                           "identity as the outsider's; give --user, or --outsider-user");
+        return NULL;
+    }
+    UA_Client *c = gt_new_client(t);
+    UA_StatusCode r = UA_STATUSCODE_BADOUTOFMEMORY;
+    if(c)
+        r = t->outsiderUser ? UA_Client_connectUsername(c, t->url, t->outsiderUser,
+                                                        t->outsiderPassword)
+                            : UA_Client_connect(c, t->url);
+    if(r == UA_STATUSCODE_GOOD)
+        return c;
+    if(c)
+        UA_Client_delete(c);
+    if(t->outsiderUser)
+        ga_not_tested(ctx, "no Session for --outsider-user %s: %s", t->outsiderUser,
+                      UA_StatusCode_name(r));
+    else
+        ga_not_tested(ctx, "no Anonymous Session (%s), so no Client without a Role made the call; "
+                           "give --outsider-user", UA_StatusCode_name(r));
+    return NULL;
+}
+
+void gt_unregister(gds_target *t, ga_ctx *ctx, const UA_NodeId *appId) {
+    UA_Variant in;
+    UA_Variant_setScalar(&in, (void *)(uintptr_t)appId, &UA_TYPES[UA_TYPES_NODEID]);
+    size_t outN = 0;
+    UA_Variant *out = NULL;
+    UA_StatusCode r =
+        gt_call(t, UA_GDSID_DIRECTORY_UNREGISTERAPPLICATION, 1, &in, 0, &outN, &out);
+    gt_free_out(out, outN);
+    if(r != UA_STATUSCODE_GOOD)
+        ga_note(ctx, "the test's record stays in the GDS: UnregisterApplication -> %s",
+                UA_StatusCode_name(r));
+}
+
 UA_Client *gt_sign_only_session(gds_target *t, UA_StatusCode *r) {
     static const char *const policies[] = {
         "http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256",
@@ -288,12 +375,19 @@ UA_StatusCode gt_issue_key(gds_target *t, ga_ctx *ctx, char *uri, size_t uriLen,
     if(r != UA_STATUSCODE_GOOD)
         return r;
     gds_buf key = {0}, csr = {0};
+    gt_chain issuers = {0};
     size_t privLen = 0;
     if(x509_new_rsa_key(2048, &key) != GDS_OK ||
        x509_make_csr(&key, "OpenGDS Auditor test", uri, NULL, &csr) != GDS_OK)
         r = UA_STATUSCODE_BADINTERNALERROR;
     else
-        r = gt_sign(t, appId, &csr, ctx, cert, issuer, &privLen);
+        r = gt_sign(t, appId, &csr, ctx, cert, &issuers, &privLen);
+    const gds_buf *signer = r == UA_STATUSCODE_GOOD ? gt_signer(&issuers, cert) : NULL;
+    if(signer && gds_buf_dup(signer->data, signer->len, issuer) != GDS_OK) {
+        gds_buf_free(cert);
+        r = UA_STATUSCODE_BADOUTOFMEMORY;
+    }
+    gt_chain_free(&issuers);
     if(r == UA_STATUSCODE_GOOD && keyOut) {
         *keyOut = key;
         key = (gds_buf){0};
@@ -305,10 +399,73 @@ UA_StatusCode gt_issue_key(gds_target *t, ga_ctx *ctx, char *uri, size_t uriLen,
     return r;
 }
 
+void gt_chain_free(gt_chain *c) {
+    for(size_t i = 0; i < c->n; i++)
+        gds_buf_free(&c->cert[i]);
+    c->n = 0;
+}
+
+const gds_buf *gt_signer(const gt_chain *c, const gds_buf *cert) {
+    const gds_buf *other = NULL;
+    for(size_t i = 0; i < c->n; i++) {
+        if(!x509_signed_by(cert, &c->cert[i]))
+            continue;
+        if(x509_signed_by(&c->cert[i], &c->cert[i]))
+            return &c->cert[i];
+        if(!other)
+            other = &c->cert[i];
+    }
+    return other;
+}
+
+bool gt_denied(ga_ctx *ctx, UA_StatusCode r, const char *method, const char *role) {
+    if(r != UA_STATUSCODE_BADUSERACCESSDENIED)
+        return false;
+    ga_not_tested(ctx, "%s -> BadUserAccessDenied: the --user needs the %s", method, role);
+    return true;
+}
+
+void gt_setup_failed(ga_ctx *ctx, const gds_target *t, UA_StatusCode r, const char *what) {
+    const char *m = NULL, *role = GT_CA_ADMIN;
+    if(t->lastMethod == UA_GDSID_DIRECTORY_REGISTERAPPLICATION) {
+        m = "setup: RegisterApplication";
+        role = GT_DISCOVERY_ADMIN;
+    } else if(t->lastMethod == UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST) {
+        m = "setup: StartSigningRequest";
+    } else if(t->lastMethod == UA_GDSID_DIRECTORY_FINISHREQUEST) {
+        m = "setup: FinishRequest";
+    }
+    if(!m || !gt_denied(ctx, r, m, role))
+        ga_not_tested(ctx, "setup: %s -> %s", what, UA_StatusCode_name(r));
+}
+
+bool gt_request_refused(ga_ctx *ctx, const gds_target *t, UA_StatusCode r) {
+    bool finish = t->lastMethod == UA_GDSID_DIRECTORY_FINISHREQUEST;
+    const char *m = "StartNewKeyPairRequest", *sep = t->errorText[0] ? ": " : "";
+    if(finish)
+        m = "FinishRequest";
+    else if(t->lastMethod == UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST)
+        m = "StartSigningRequest";
+    if(r == UA_STATUSCODE_BADUSERACCESSDENIED && t->errorText[0])
+        ga_note(ctx, "%s: %s", m, t->errorText);
+    if(gt_denied(ctx, r, m, GT_CA_ADMIN))
+        return true;
+    if(r == UA_STATUSCODE_BADREQUESTNOTALLOWED && finish)
+        ga_not_tested(ctx, "FinishRequest -> BadRequestNotAllowed: the CertificateManager "
+                           "rejected the request (12 §7.9.5)%s%s", sep, t->errorText);
+    else if(r == UA_STATUSCODE_BADREQUESTNOTALLOWED)
+        ga_not_supported(ctx, "%s -> BadRequestNotAllowed: the configuration of this "
+                              "CertificateManager does not allow the request%s%s",
+                         m, sep, t->errorText);
+    else
+        return false;
+    return true;
+}
+
 UA_StatusCode gt_sign(gds_target *t, const UA_NodeId *appId, const gds_buf *csr, ga_ctx *ctx,
-                      gds_buf *certOut, gds_buf *issuerOut, size_t *privKeyLen) {
-    certOut->data = issuerOut->data = NULL;
-    certOut->len = issuerOut->len = 0;
+                      gds_buf *certOut, gt_chain *issuers, size_t *privKeyLen) {
+    *certOut = (gds_buf){0};
+    memset(issuers, 0, sizeof(*issuers));
     *privKeyLen = 0;
     UA_NodeId group = gt_default_group(t), type = gt_rsa_type();
     UA_ByteString csrBs = {csr->len, csr->data};
@@ -357,14 +514,15 @@ UA_StatusCode gt_sign(gds_target *t, const UA_NodeId *appId, const gds_buf *csr,
     }
     *privKeyLen = k ? k->length : 0;
     gds_status s = gds_buf_dup(c->data, c->length, certOut);
-    if(s == GDS_OK && nIss > 0) {
-        const UA_ByteString *i0 = iss;
-        s = gds_buf_dup(i0[0].data, i0[0].length, issuerOut);
+    const UA_ByteString *list = iss;
+    for(size_t i = 0; i < nIss && s == GDS_OK; i++) {
+        s = gds_buf_dup(list[i].data, list[i].length, &issuers->cert[i]);
+        issuers->n += s == GDS_OK;
     }
     gt_free_out(out, outN);
     if(s != GDS_OK) {
         gds_buf_free(certOut);
-        gds_buf_free(issuerOut);
+        gt_chain_free(issuers);
         return gds_status_to_ua(s);
     }
     return UA_STATUSCODE_GOOD;

@@ -39,6 +39,7 @@
 #define FG_MAX_EVENTS 2048
 #define FG_MAX_ARGS_BYTES ((size_t)64 * 1024)
 #define FG_MAX_SESSIONS 256
+#define FG_MAX_CHANNELS 1024
 
 typedef struct {
     UA_ApplicationRecordDataType rec;
@@ -82,6 +83,8 @@ static struct {
     fg_config cfg;
     fg_session sess[FG_MAX_SESSIONS];
     size_t sessN;
+    fg_channel chan[FG_MAX_CHANNELS];
+    size_t chanN;
     UA_StatusCode (*origActivate)(UA_Server *, UA_AccessControl *, const UA_EndpointDescription *,
                                   const UA_ByteString *, const UA_NodeId *,
                                   const UA_ExtensionObject *, void **);
@@ -190,6 +193,14 @@ const fg_session *fg_session_at(size_t i) {
     return i < G.sessN ? &G.sess[i] : NULL;
 }
 
+size_t fg_channel_count(void) {
+    return G.chanN;
+}
+
+const fg_channel *fg_channel_at(size_t i) {
+    return i < G.chanN ? &G.chan[i] : NULL;
+}
+
 static size_t find_session(const UA_NodeId *id) {
     for(size_t i = G.sessN; id && i-- > 0;)
         if(UA_NodeId_equal(&G.sess[i].id, id))
@@ -219,15 +230,12 @@ static void copy_uri(char *dst, const UA_String *s) {
     dst[n] = '\0';
 }
 
-/* Remember which record a call names (its ApplicationUri, type, URLs). */
+/* Remember which record a call names. */
 static void note_app(fg_event *ev, const fg_app *a) {
     if(!a)
         return;
     copy_uri(ev->appUri, &a->rec.applicationUri);
-    ev->appType = a->rec.applicationType;
-    ev->discoveryUrlsN = a->rec.discoveryUrlsSize;
-    for(size_t i = 0; i < a->rec.discoveryUrlsSize && i < FG_MAX_DURLS; i++)
-        copy_uri(ev->discoveryUrls[i], &a->rec.discoveryUrls[i]);
+    ev->record = &a->rec;
 }
 
 /* Keep every ByteString and String argument for the private key scan. */
@@ -303,7 +311,8 @@ static UA_StatusCode h_register(fg_event *ev, size_t inN, const UA_Variant *in,
         return r;
     const UA_ApplicationRecordDataType *rec = p;
     if(rec->applicationUri.length == 0 || rec->applicationUri.length > GDS_MAX_APPLICATION_URI ||
-       rec->discoveryUrlsSize > GDS_MAX_ARRAY_FIELD)
+       rec->discoveryUrlsSize > GDS_MAX_ARRAY_FIELD ||
+       rec->serverCapabilitiesSize > GDS_MAX_ARRAY_FIELD)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     for(size_t i = 0; i < G.appsN; i++)
         if(UA_String_equal(&G.apps[i].rec.applicationUri, &rec->applicationUri))
@@ -901,6 +910,8 @@ static UA_StatusCode fg_activate(UA_Server *server, UA_AccessControl *ac,
         gds_buf c = {cert->data, cert->length};
         if(x509_san_uri(&c, s->certUri, sizeof(s->certUri)) != GDS_OK)
             s->certUri[0] = '\0';
+        if(x509_thumbprint(&c, s->certTp) != GDS_OK)
+            s->certTp[0] = '\0';
     }
     G.sessN++;
     return r;
@@ -914,6 +925,34 @@ static void fg_close(UA_Server *server, UA_AccessControl *ac, const UA_NodeId *s
         G.sess[i].tClose = now_ms();
     }
     G.origClose(server, ac, sessionId, sessionContext);
+}
+
+/* Every SecureChannel from open to close: 12 §6.3 is about connections, and
+ * an activated Session outlives its channel in the server. */
+static void fg_channel_event(UA_Server *server, UA_ApplicationNotificationType type,
+                             const UA_KeyValueMap payload) {
+    (void)server;
+    const UA_UInt32 *id = (const UA_UInt32 *)UA_KeyValueMap_getScalar(
+        &payload, UA_QUALIFIEDNAME(0, "securechannel-id"), &UA_TYPES[UA_TYPES_UINT32]);
+    if(!id)
+        return;
+    if(type == UA_APPLICATIONNOTIFICATIONTYPE_SECURECHANNEL_OPENED) {
+        if(G.chanN == FG_MAX_CHANNELS)
+            return;
+        fg_channel *c = &G.chan[G.chanN++];
+        memset(c, 0, sizeof(*c));
+        c->id = *id;
+        c->tOpen = now_ms();
+        return;
+    }
+    /* the last one with this id: a restarted server counts from the start */
+    for(size_t i = G.chanN; i-- > 0;) {
+        if(G.chan[i].id != *id || G.chan[i].closed)
+            continue;
+        G.chan[i].closed = true;
+        G.chan[i].tClose = now_ms();
+        return;
+    }
 }
 
 static UA_StatusCode configure(UA_ServerConfig *config, const fg_config *cfg, const gds_buf *cert,
@@ -967,6 +1006,7 @@ static UA_StatusCode configure(UA_ServerConfig *config, const fg_config *cfg, co
     G.origClose = config->accessControl.closeSession;
     config->accessControl.activateSession = fg_activate;
     config->accessControl.closeSession = fg_close;
+    config->secureChannelNotificationCallback = fg_channel_event;
     return UA_STATUSCODE_GOOD;
 }
 
@@ -1192,7 +1232,7 @@ void fg_stop(void) {
     }
     for(size_t i = 0; i < G.sessN; i++)
         UA_NodeId_clear(&G.sess[i].id);
-    G.appsN = G.reqsN = G.evN = G.sessN = 0;
+    G.appsN = G.reqsN = G.evN = G.sessN = G.chanN = 0;
     gds_buf_free(&G.cert);
     gds_buf_free_secret(&G.key);
     testca_free(&G.ca);

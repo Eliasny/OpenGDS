@@ -24,7 +24,7 @@ static void t_get_trustlist(ga_ctx *ctx, void *p) {
     if(r == UA_STATUSCODE_GOOD)
         r = gt_register(t, UA_APPLICATIONTYPE_CLIENT, uri, sizeof(uri), &id);
     if(r != UA_STATUSCODE_GOOD) {
-        ga_not_tested(ctx, "setup: RegisterApplication -> %s", UA_StatusCode_name(r));
+        gt_setup_failed(ctx, t, r, "RegisterApplication");
         return;
     }
     UA_NodeId group = gt_default_group(t);
@@ -37,14 +37,18 @@ static void t_get_trustlist(ga_ctx *ctx, void *p) {
     const UA_NodeId *tl = uac_out_scalar(out, outN, 0, &UA_TYPES[UA_TYPES_NODEID]);
     UA_TrustListDataType data;
     UA_TrustListDataType_init(&data);
-    if(r != UA_STATUSCODE_GOOD) {
+    if(gt_denied(ctx, r, "GetTrustList", GT_CA_ADMIN)) {
+        /* verdict given */
+    } else if(r != UA_STATUSCODE_GOOD) {
         ga_fail(ctx, "GetTrustList -> %s", UA_StatusCode_name(r));
     } else if(!tl || UA_NodeId_isNull(tl)) {
         ga_fail(ctx, "GetTrustList returned no TrustList NodeId");
     } else if((r = uac_read_trustlist(t->client, *tl, &data)) != UA_STATUSCODE_GOOD) {
-        ga_fail(ctx, "reading the returned TrustList failed: %s", UA_StatusCode_name(r));
+        if(!gt_denied(ctx, r, "Open or Read of the TrustList", GT_CA_ADMIN))
+            ga_fail(ctx, "reading the returned TrustList failed: %s", UA_StatusCode_name(r));
     } else if(data.trustedCertificatesSize + data.issuerCertificatesSize == 0) {
-        ga_fail(ctx, "trust list has no CA certificate for the application to trust");
+        ga_warn(ctx, "the TrustList is readable but holds no certificate for the application to "
+                     "trust; 12 §7.9.9 does not forbid that");
     } else {
         if(data.trustedCrlsSize + data.issuerCrlsSize == 0)
             ga_note(ctx, "no CRL in the trust list (clients cannot check revocation)");

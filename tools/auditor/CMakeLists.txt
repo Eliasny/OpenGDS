@@ -54,7 +54,8 @@ add_executable(pull_test_client selftest/pull_test_client.c)
 # Seeds of the server and client profiles (push_driver plays the
 # CertificateManager, mock_gds plays a GDS)
 add_executable(push_driver profile_server/push_driver.c)
-add_executable(mock_gds profile_client/mock_gds.c)
+add_executable(mock_gds profile_client/mock_gds.c profile_client/mock_variants.c
+               profile_client/mock_services.c)
 
 foreach(t push_test_server pull_test_client push_driver mock_gds)
     target_link_libraries(${t} PRIVATE gdsaudit_core)

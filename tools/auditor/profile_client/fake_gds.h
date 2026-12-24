@@ -13,12 +13,14 @@
 
 #include <open62541/server.h>
 #include <open62541/types.h>
+#include <open62541/types_gds_generated.h>
 
 #include <stdbool.h>
 #include <stddef.h>
 
 #include "common/buf.h"
 #include "test_ca.h"
+#include "x509util.h"
 
 typedef enum {
     FG_M_FIND = 0,
@@ -38,7 +40,6 @@ typedef enum {
 const char *fg_method_name(fg_method m);
 
 #define FG_MAX_URI 256
-#define FG_MAX_DURLS 4
 #define FG_NO_SESSION ((size_t)-1)
 
 typedef enum { FG_TOKEN_ANONYMOUS = 0, FG_TOKEN_USERNAME, FG_TOKEN_X509, FG_TOKEN_OTHER } fg_token;
@@ -50,11 +51,19 @@ typedef struct {
     char policy[128];             /* SecurityPolicy URI of that channel */
     fg_token token;
     char certUri[FG_MAX_URI];     /* SAN URI of the channel's client certificate */
+    char certTp[X509_THUMBPRINT_LEN]; /* its thumbprint, "" if there is none */
     double tOpen, tClose;         /* monotonic ms */
     bool closed;                  /* CloseSession or timeout */
     bool killed;                  /* closed by the fake GDS (CLI-FLT-09) */
     char user[64];                /* UserName token: the user name */
 } fg_session;
+
+/* One SecureChannel a client opened, discovery included (12 §6.3). */
+typedef struct {
+    UA_UInt32 id;
+    double tOpen, tClose; /* monotonic ms */
+    bool closed;          /* by the client, with its connection, or by a timeout */
+} fg_channel;
 
 /* What FinishRequest issues (CLI-FLT-03..06) */
 typedef enum {
@@ -96,9 +105,9 @@ typedef struct {
     UA_StatusCode result;   /* what the fake GDS answered */
     double tMs;             /* monotonic time of the call */
     char appUri[FG_MAX_URI]; /* ApplicationUri of the record the call names ("" if none) */
-    UA_ApplicationType appType;
-    size_t discoveryUrlsN;
-    char discoveryUrls[FG_MAX_DURLS][FG_MAX_URI]; /* the first FG_MAX_DURLS of them */
+    /* that record as registered, ServerCapabilities and every DiscoveryUrl
+     * included; NULL if none. The fake GDS never changes or drops one. */
+    const UA_ApplicationRecordDataType *record;
     gds_buf csr;            /* StartSigningRequest: CertificateRequest exactly as sent */
     UA_NodeId group;        /* CertificateGroupId argument (Sign, NewKeyPair) */
     UA_NodeId certType;     /* CertificateTypeId argument (Sign, NewKeyPair) */
@@ -160,6 +169,8 @@ size_t fg_event_count(void);
 const fg_event *fg_event_at(size_t i);
 size_t fg_session_count(void);
 const fg_session *fg_session_at(size_t i);
+size_t fg_channel_count(void);
+const fg_channel *fg_channel_at(size_t i);
 /* Size of the encoded TrustListDataType the TrustList file serves */
 size_t fg_trustlist_size(void);
 

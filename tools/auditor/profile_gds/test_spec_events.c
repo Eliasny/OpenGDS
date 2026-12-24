@@ -3,198 +3,38 @@
  * §7.9.12-§7.9.14 Certificate Requested/Delivered/Revoked, §7.8.2.1 and
  * §7.8.2.12 TrustListUpdatedAuditEventType, §8.5.9-§8.5.11 KeyCredential
  * events, §7.8.3.1 CertificateGroup alarms). Audit events are raised "if
- * auditing is supported": with Server.Auditing false every audit test is
- * Not supported.
+ * auditing is supported" and shown to authorized users only: what a missing
+ * event means is decided in gds_audit.c.
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/client_highlevel.h>
-#include <open62541/client_subscriptions.h>
 #include <open62541/nodeids_gds.h>
 
 #include <string.h>
 
 #include "common/limits.h"
+#include "gds_audit.h"
 #include "gds_tl.h"
 #include "spec_tests.h"
 #include "common/banned.h"
 
 #define URI_LEN  (GDS_MAX_APPLICATION_URI + 1)
-#define EV_WAIT  3000 /* ms to wait for an event after the action */
-#define F_STATUS 0
-#define F_GROUP  1
 
-typedef struct {
-    size_t hits, good, bad;
-    bool groupOk; /* CertificateGroup field was the default group on every hit */
-    UA_NodeId wantGroup;
-    bool strOk;         /* the second field was the same String on every hit */
-    UA_String *wantStr; /* NULL: not checked; that String, set by the first hit */
-} ev_sink;
-
-static void on_event(UA_Client *c, UA_UInt32 subId, void *subCtx, UA_UInt32 monId, void *monCtx,
-                     const UA_KeyValueMap f) {
-    (void)c;
-    (void)subId;
-    (void)subCtx;
-    (void)monId;
-    ev_sink *s = monCtx;
-    s->hits++;
-    if(f.mapSize > F_STATUS && UA_Variant_hasScalarType(&f.map[F_STATUS].value, &UA_TYPES[UA_TYPES_BOOLEAN])) {
-        if(*(UA_Boolean *)f.map[F_STATUS].value.data)
-            s->good++;
-        else
-            s->bad++;
-    }
-    if(!UA_NodeId_isNull(&s->wantGroup)) {
-        bool ok = f.mapSize > F_GROUP &&
-                  UA_Variant_hasScalarType(&f.map[F_GROUP].value, &UA_TYPES[UA_TYPES_NODEID]) &&
-                  UA_NodeId_equal((UA_NodeId *)f.map[F_GROUP].value.data, &s->wantGroup);
-        if(!ok)
-            s->groupOk = false;
-    }
-    if(s->wantStr) { /* every hit carries the same string, kept in *wantStr */
-        const UA_String *v =
-            f.mapSize > F_GROUP &&
-                    UA_Variant_hasScalarType(&f.map[F_GROUP].value, &UA_TYPES[UA_TYPES_STRING])
-                ? f.map[F_GROUP].value.data
-                : NULL;
-        bool first = v && v->length > 0 && s->wantStr->length == 0;
-        bool ok = v && v->length > 0 &&
-                  (first ? UA_String_copy(v, s->wantStr) == UA_STATUSCODE_GOOD
-                         : UA_String_equal(v, s->wantStr));
-        s->strOk = s->strOk && ok;
-    }
-}
-
-typedef struct {
-    UA_UInt32 sub;
-    ev_sink sink;
-    bool ok;
-} ev_watch;
-
-/* Subscribe to events of `type` (and subtypes) on the Server Object, selecting
- * Status and, when given, a second field (`second`). */
-static UA_StatusCode watch_field(gds_target *t, UA_NodeId type, const UA_QualifiedName *second,
-                                 ev_watch *w) {
-    memset(w, 0, sizeof(*w));
-    w->sink.groupOk = true;
-    w->sink.strOk = true;
-    UA_CreateSubscriptionRequest sreq = UA_CreateSubscriptionRequest_default();
-    sreq.requestedPublishingInterval = 50;
-    UA_CreateSubscriptionResponse sresp =
-        UA_Client_Subscriptions_create(t->client, sreq, NULL, NULL, NULL);
-    UA_StatusCode r = sresp.responseHeader.serviceResult;
-    w->sub = sresp.subscriptionId;
-    UA_CreateSubscriptionResponse_clear(&sresp);
-    if(r != UA_STATUSCODE_GOOD)
-        return r;
-
-    UA_SimpleAttributeOperand sel[2];
-    UA_QualifiedName qStatus = UA_QUALIFIEDNAME(0, "Status");
-    UA_QualifiedName qSecond = second ? *second : UA_QUALIFIEDNAME(0, "Status");
-    for(size_t i = 0; i < 2; i++) {
-        UA_SimpleAttributeOperand_init(&sel[i]);
-        sel[i].typeDefinitionId = UA_NODEID_NUMERIC(0, UA_NS0ID_BASEEVENTTYPE);
-        sel[i].attributeId = UA_ATTRIBUTEID_VALUE;
-        sel[i].browsePathSize = 1;
-    }
-    sel[0].browsePath = &qStatus;
-    sel[1].browsePath = &qSecond;
-
-    UA_LiteralOperand lit;
-    UA_LiteralOperand_init(&lit);
-    UA_Variant_setScalar(&lit.value, &type, &UA_TYPES[UA_TYPES_NODEID]);
-    UA_ExtensionObject op;
-    UA_ExtensionObject_setValue(&op, &lit, &UA_TYPES[UA_TYPES_LITERALOPERAND]);
-    UA_ContentFilterElement el;
-    UA_ContentFilterElement_init(&el);
-    el.filterOperator = UA_FILTEROPERATOR_OFTYPE;
-    el.filterOperands = &op;
-    el.filterOperandsSize = 1;
-
-    UA_EventFilter filter;
-    UA_EventFilter_init(&filter);
-    filter.selectClauses = sel;
-    filter.selectClausesSize = second ? 2 : 1;
-    filter.whereClause.elements = &el;
-    filter.whereClause.elementsSize = 1;
-
-    UA_MonitoredItemCreateRequest item;
-    UA_MonitoredItemCreateRequest_init(&item);
-    item.itemToMonitor.nodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
-    item.itemToMonitor.attributeId = UA_ATTRIBUTEID_EVENTNOTIFIER;
-    item.monitoringMode = UA_MONITORINGMODE_REPORTING;
-    UA_ExtensionObject_setValue(&item.requestedParameters.filter, &filter,
-                                &UA_TYPES[UA_TYPES_EVENTFILTER]);
-    item.requestedParameters.queueSize = 64;
-    item.requestedParameters.discardOldest = true;
-    UA_MonitoredItemCreateResult res = UA_Client_MonitoredItems_createEvent(
-        t->client, w->sub, UA_TIMESTAMPSTORETURN_NEITHER, item, &w->sink, on_event, NULL);
-    r = res.statusCode;
-    UA_MonitoredItemCreateResult_clear(&res);
-    if(r != UA_STATUSCODE_GOOD) {
-        (void)UA_Client_Subscriptions_deleteSingle(t->client, w->sub);
-        return r;
-    }
-    w->ok = true;
-    (void)UA_Client_run_iterate(t->client, 100);
-    return UA_STATUSCODE_GOOD;
-}
-
-/* Status and, with groupField, <GDS ns>:CertificateGroup. */
-static UA_StatusCode watch(gds_target *t, UA_NodeId type, bool groupField, ev_watch *w) {
+/* Status and, with groupField, <GDS ns>:CertificateGroup */
+static UA_StatusCode watch(gds_target *t, UA_NodeId type, bool groupField, gev_watch *w) {
     UA_QualifiedName qGroup = UA_QUALIFIEDNAME(t->ns, "CertificateGroup");
-    return watch_field(t, type, groupField ? &qGroup : NULL, w);
-}
-
-/* Wait until `want` events arrived or EV_WAIT ms passed. */
-static void drain(gds_target *t, ev_watch *w, size_t want) {
-    for(int waited = 0; waited < EV_WAIT && w->sink.hits < want; waited += 50)
-        (void)UA_Client_run_iterate(t->client, 50);
-    (void)UA_Client_run_iterate(t->client, 50);
-}
-
-static void unwatch(gds_target *t, ev_watch *w) {
-    if(w->ok && t->client)
-        (void)UA_Client_Subscriptions_deleteSingle(t->client, w->sub);
-    w->ok = false;
-}
-
-/* Setup common to the audit tests: the admin session; *on is Server.Auditing.
- * The tests watch for events either way: with Auditing FALSE and no event
- * the test is Not supported (audit events are raised "if auditing is
- * supported"); events raised while Auditing is FALSE are gds.ev.auditing_flag. */
-static bool auditing(ga_ctx *ctx, gds_target *t, bool *on) {
-    *on = false;
-    UA_StatusCode r = gt_session(t);
-    if(r != UA_STATUSCODE_GOOD) {
-        ga_not_tested(ctx, "setup: admin session -> %s", UA_StatusCode_name(r));
-        return false;
-    }
-    UA_Variant v;
-    UA_Variant_init(&v);
-    r = UA_Client_readValueAttribute(t->client, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_AUDITING), &v);
-    *on = r == UA_STATUSCODE_GOOD && UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_BOOLEAN]) &&
-          *(UA_Boolean *)v.data;
-    UA_Variant_clear(&v);
-    return true;
-}
-
-/* With Auditing FALSE and nothing received: Not supported. */
-static void none_if_off(ga_ctx *ctx, bool on, size_t hits) {
-    if(!on && hits == 0)
-        ga_not_supported(ctx, "Server.Auditing is FALSE and no audit event was raised");
+    return gev_start(t, type, groupField ? &qGroup : NULL, w);
 }
 
 static void t_registration_changed(ga_ctx *ctx, void *p) {
     gds_target *t = p;
     bool on;
-    if(!auditing(ctx, t, &on))
+    if(!gev_auditing(ctx, t, &on))
         return;
-    ev_watch w;
+    gev_watch w;
     UA_StatusCode r = watch(t, gt_node(t, UA_GDSID_APPLICATIONREGISTRATIONCHANGEDAUDITEVENTTYPE),
                             false, &w);
     if(r != UA_STATUSCODE_GOOD) {
-        ga_fail(ctx, "event subscription -> %s", UA_StatusCode_name(r));
+        gev_refused(ctx, on, r);
         return;
     }
     char uri[URI_LEN];
@@ -212,12 +52,13 @@ static void t_registration_changed(ga_ctx *ctx, void *p) {
     if(r != UA_STATUSCODE_GOOD) {
         ga_not_tested(ctx, "setup: RegisterApplication/UnregisterApplication -> %s",
                       UA_StatusCode_name(r));
-        unwatch(t, &w);
+        gev_end(t, &w);
         return;
     }
-    drain(t, &w, 2);
-    unwatch(t, &w);
-    none_if_off(ctx, on, w.sink.hits);
+    gev_wait(t, &w, 2);
+    gev_end(t, &w);
+    if(gev_silent(ctx, t, on, w.sink.hits))
+        return;
     if(w.sink.hits < 2)
         ga_fail(ctx, "%zu ApplicationRegistrationChanged event(s) for a Register and an "
                      "Unregister, expected 2", w.sink.hits);
@@ -231,16 +72,15 @@ static void t_registration_changed(ga_ctx *ctx, void *p) {
 static void t_certificate_requested_delivered(ga_ctx *ctx, void *p) {
     gds_target *t = p;
     bool on;
-    if(!auditing(ctx, t, &on))
+    if(!gev_auditing(ctx, t, &on))
         return;
-    ev_watch req, del;
+    gev_watch req, del;
     UA_StatusCode r1 = watch(t, gt_node(t, UA_GDSID_CERTIFICATEREQUESTEDAUDITEVENTTYPE), true, &req);
     UA_StatusCode r2 = watch(t, gt_node(t, UA_GDSID_CERTIFICATEDELIVEREDAUDITEVENTTYPE), true, &del);
     if(r1 != UA_STATUSCODE_GOOD || r2 != UA_STATUSCODE_GOOD) {
-        ga_fail(ctx, "event subscriptions -> %s / %s", UA_StatusCode_name(r1),
-                UA_StatusCode_name(r2));
-        unwatch(t, &req);
-        unwatch(t, &del);
+        gev_refused(ctx, on, r1 != UA_STATUSCODE_GOOD ? r1 : r2);
+        gev_end(t, &req);
+        gev_end(t, &del);
         return;
     }
     req.sink.wantGroup = del.sink.wantGroup = gt_default_group(t);
@@ -267,12 +107,13 @@ static void t_certificate_requested_delivered(ga_ctx *ctx, void *p) {
     gds_buf_free(&cert);
     gds_buf_free(&issuer);
     if(r != UA_STATUSCODE_GOOD) {
-        ga_not_tested(ctx, "setup: signing flow -> %s", UA_StatusCode_name(r));
+        gt_setup_failed(ctx, t, r, "signing flow");
     } else {
-        drain(t, &req, 2);
-        drain(t, &del, 1);
-        none_if_off(ctx, on, req.sink.hits + del.sink.hits);
-        if(req.sink.hits < 2)
+        gev_wait(t, &req, 2);
+        gev_wait(t, &del, 1);
+        if(gev_silent(ctx, t, on, req.sink.hits + del.sink.hits))
+            (void)0; /* decided */
+        else if(req.sink.hits < 2)
             ga_fail(ctx, "%zu CertificateRequested event(s) for one accepted and one refused "
                          "request, expected 2", req.sink.hits);
         else if(req.sink.good < 1 || req.sink.bad < 1)
@@ -285,19 +126,19 @@ static void t_certificate_requested_delivered(ga_ctx *ctx, void *p) {
         else
             ga_pass(ctx, "Requested (accepted and refused) and Delivered events with the group");
     }
-    unwatch(t, &req);
-    unwatch(t, &del);
+    gev_end(t, &req);
+    gev_end(t, &del);
 }
 
 static void t_certificate_revoked(ga_ctx *ctx, void *p) {
     gds_target *t = p;
     bool on;
-    if(!auditing(ctx, t, &on))
+    if(!gev_auditing(ctx, t, &on))
         return;
-    ev_watch w;
+    gev_watch w;
     UA_StatusCode r = watch(t, gt_node(t, UA_GDSID_CERTIFICATEREVOKEDAUDITEVENTTYPE), false, &w);
     if(r != UA_STATUSCODE_GOOD) {
-        ga_fail(ctx, "event subscription -> %s", UA_StatusCode_name(r));
+        gev_refused(ctx, on, r);
         return;
     }
     char uri[URI_LEN];
@@ -305,8 +146,8 @@ static void t_certificate_revoked(ga_ctx *ctx, void *p) {
     gds_buf cert = {0}, issuer = {0};
     r = gt_issue(t, ctx, uri, sizeof(uri), &id, &cert, &issuer);
     if(r != UA_STATUSCODE_GOOD) {
-        ga_not_tested(ctx, "setup: signing flow -> %s", UA_StatusCode_name(r));
-        unwatch(t, &w);
+        gt_setup_failed(ctx, t, r, "signing flow");
+        gev_end(t, &w);
         return;
     }
     UA_ByteString c = {cert.len, cert.data};
@@ -319,17 +160,19 @@ static void t_certificate_revoked(ga_ctx *ctx, void *p) {
     gt_free_out(out, outN);
     if(!gt_absent(ctx, r, true, "RevokeCertificate")) {
         if(r != UA_STATUSCODE_GOOD) {
-            ga_not_tested(ctx, "setup: RevokeCertificate -> %s", UA_StatusCode_name(r));
+            if(!gt_denied(ctx, r, "setup: RevokeCertificate", GT_CA_ADMIN))
+                ga_not_tested(ctx, "setup: RevokeCertificate -> %s", UA_StatusCode_name(r));
         } else {
-            drain(t, &w, 1);
-            none_if_off(ctx, on, w.sink.hits);
-            if(w.sink.hits < 1)
+            gev_wait(t, &w, 1);
+            if(gev_silent(ctx, t, on, w.sink.hits))
+                (void)0; /* decided */
+            else if(w.sink.hits < 1)
                 ga_fail(ctx, "no CertificateRevoked event after a successful RevokeCertificate");
             else
                 ga_pass(ctx, "CertificateRevoked event raised");
         }
     }
-    unwatch(t, &w);
+    gev_end(t, &w);
     UA_NodeId_clear(&id);
     gds_buf_free(&cert);
     gds_buf_free(&issuer);
@@ -339,12 +182,12 @@ static void t_certificate_revoked(ga_ctx *ctx, void *p) {
 static void t_trustlist_updated(ga_ctx *ctx, void *p) {
     gds_target *t = p;
     bool on;
-    if(!auditing(ctx, t, &on))
+    if(!gev_auditing(ctx, t, &on))
         return;
-    ev_watch w;
+    gev_watch w;
     UA_StatusCode r = watch(t, UA_NODEID_NUMERIC(0, UA_NS0ID_TRUSTLISTUPDATEDAUDITEVENTTYPE), false, &w);
     if(r != UA_STATUSCODE_GOOD) {
-        ga_fail(ctx, "event subscription -> %s", UA_StatusCode_name(r));
+        gev_refused(ctx, on, r);
         return;
     }
     EVP_PKEY *k = EVP_RSA_gen(2048);
@@ -363,16 +206,17 @@ static void t_trustlist_updated(ga_ctx *ctx, void *p) {
             ga_not_tested(ctx, "setup: AddCertificate/RemoveCertificate -> %s",
                           UA_StatusCode_name(r));
         } else {
-            drain(t, &w, 2);
-            none_if_off(ctx, on, w.sink.hits);
-            if(w.sink.hits != 2)
+            gev_wait(t, &w, 2);
+            if(gev_silent(ctx, t, on, w.sink.hits))
+                (void)0; /* decided */
+            else if(w.sink.hits != 2)
                 ga_fail(ctx, "%zu TrustListUpdated event(s) for one Add and one Remove, "
                              "expected 2", w.sink.hits);
             else
                 ga_pass(ctx, "one TrustListUpdated event per change");
         }
     }
-    unwatch(t, &w);
+    gev_end(t, &w);
     EVP_PKEY_free(k);
     gds_buf_free(&cert);
 }
@@ -382,27 +226,29 @@ static void t_trustlist_updated(ga_ctx *ctx, void *p) {
 static void t_auditing_flag(ga_ctx *ctx, void *p) {
     gds_target *t = p;
     bool on;
-    if(!auditing(ctx, t, &on))
+    if(!gev_auditing(ctx, t, &on))
         return;
-    ev_watch w;
+    gev_watch w;
     UA_StatusCode r = watch(t, UA_NODEID_NUMERIC(0, UA_NS0ID_AUDITEVENTTYPE), false, &w);
     if(r != UA_STATUSCODE_GOOD) {
-        ga_fail(ctx, "event subscription -> %s", UA_StatusCode_name(r));
+        gev_refused(ctx, on, r);
         return;
     }
     char uri[URI_LEN];
     UA_NodeId id;
     r = gt_register(t, UA_APPLICATIONTYPE_CLIENT, uri, sizeof(uri), &id);
-    UA_NodeId_clear(&id);
-    if(r == UA_STATUSCODE_GOOD)
-        drain(t, &w, 1);
-    unwatch(t, &w);
+    if(r == UA_STATUSCODE_GOOD) {
+        gt_unregister(t, ctx, &id);
+        UA_NodeId_clear(&id);
+        gev_wait(t, &w, 1);
+    }
+    gev_end(t, &w);
     if(r != UA_STATUSCODE_GOOD)
         ga_not_tested(ctx, "setup: RegisterApplication -> %s", UA_StatusCode_name(r));
     else if(!on && w.sink.hits > 0)
         ga_fail(ctx, "%zu audit event(s) raised while Server.Auditing is FALSE", w.sink.hits);
-    else if(!on)
-        ga_not_supported(ctx, "Server.Auditing FALSE and no audit event");
+    else if(gev_silent(ctx, t, on, w.sink.hits))
+        (void)0; /* decided */
     else if(w.sink.hits == 0)
         ga_warn(ctx, "Server.Auditing TRUE but RegisterApplication raised no audit event");
     else
@@ -460,14 +306,14 @@ static void t_group_alarms(ga_ctx *ctx, void *p) {
 /* KeyCredential audit events (§8.5.9 - §8.5.11) with the ResourceUri of
  * KeyCredentialAuditEventType (§8.5.8). */
 typedef struct {
-    ev_watch req, del, rev;
+    gev_watch req, del, rev;
     UA_String got[3]; /* the ResourceUri each watch saw */
 } kc_watch;
 
 static void kc_verdict_requested(ga_ctx *ctx, const kc_watch *w, const spec_kc_run *run) {
     if(w->req.sink.hits < 2)
         ga_fail(ctx, "%zu KeyCredentialRequested event(s) for one accepted and one refused "
-                     "request, expected 2", w->req.sink.hits);
+                     "request, expected 2" GEV_RIGHTS, w->req.sink.hits);
     else if(w->req.sink.good < 1 || w->req.sink.bad < 1)
         ga_fail(ctx, "KeyCredentialRequested Status should be TRUE once and FALSE once (%zu/%zu)",
                 w->req.sink.good, w->req.sink.bad);
@@ -485,7 +331,7 @@ static void kc_verdict_revoked(ga_ctx *ctx, const kc_watch *w, const spec_kc_run
     if(run->revoke != UA_STATUSCODE_GOOD)
         ga_not_tested(ctx, "setup: Revoke -> %s", UA_StatusCode_name(run->revoke));
     else if(w->rev.sink.hits < 1)
-        ga_fail(ctx, "no KeyCredentialRevoked event after a successful Revoke");
+        ga_fail(ctx, "no KeyCredentialRevoked event after a successful Revoke" GEV_RIGHTS);
     else if(!w->rev.sink.strOk)
         ga_fail(ctx, "ResourceUri is not the service's ('%s')", run->resourceUri);
     else
@@ -495,14 +341,14 @@ static void kc_verdict_revoked(ga_ctx *ctx, const kc_watch *w, const spec_kc_run
 static UA_StatusCode kc_watch_all(gds_target *t, kc_watch *w) {
     UA_QualifiedName qRes = UA_QUALIFIEDNAME(0, "ResourceUri");
     memset(w, 0, sizeof(*w));
-    UA_StatusCode r = watch_field(t, gt_node(t, UA_GDSID_KEYCREDENTIALREQUESTEDAUDITEVENTTYPE),
-                                  &qRes, &w->req);
+    UA_StatusCode r = gev_start(t, gt_node(t, UA_GDSID_KEYCREDENTIALREQUESTEDAUDITEVENTTYPE),
+                                &qRes, &w->req);
     if(r == UA_STATUSCODE_GOOD)
-        r = watch_field(t, gt_node(t, UA_GDSID_KEYCREDENTIALDELIVEREDAUDITEVENTTYPE), &qRes,
-                        &w->del);
+        r = gev_start(t, gt_node(t, UA_GDSID_KEYCREDENTIALDELIVEREDAUDITEVENTTYPE), &qRes,
+                      &w->del);
     if(r == UA_STATUSCODE_GOOD)
-        r = watch_field(t, gt_node(t, UA_GDSID_KEYCREDENTIALREVOKEDAUDITEVENTTYPE), &qRes,
-                        &w->rev);
+        r = gev_start(t, gt_node(t, UA_GDSID_KEYCREDENTIALREVOKEDAUDITEVENTTYPE), &qRes,
+                      &w->rev);
     w->req.sink.wantStr = &w->got[0];
     w->del.sink.wantStr = &w->got[1];
     w->rev.sink.wantStr = &w->got[2];
@@ -510,36 +356,37 @@ static UA_StatusCode kc_watch_all(gds_target *t, kc_watch *w) {
 }
 
 static void kc_unwatch_all(gds_target *t, kc_watch *w) {
-    unwatch(t, &w->req);
-    unwatch(t, &w->del);
-    unwatch(t, &w->rev);
+    gev_end(t, &w->req);
+    gev_end(t, &w->del);
+    gev_end(t, &w->rev);
     for(size_t i = 0; i < 3; i++)
         UA_String_clear(&w->got[i]);
 }
 
 static void t_keycred(ga_ctx *ctx, gds_target *t, bool revoked) {
     bool on;
-    if(!auditing(ctx, t, &on))
+    if(!gev_auditing(ctx, t, &on))
         return;
     kc_watch w;
     spec_kc_run run;
     UA_StatusCode r = kc_watch_all(t, &w);
     if(r != UA_STATUSCODE_GOOD) {
-        ga_fail(ctx, "event subscriptions -> %s", UA_StatusCode_name(r));
+        gev_refused(ctx, on, r);
     } else if(spec_kc_exercise(ctx, t, revoked, &run)) {
-        drain(t, &w.req, 2);
-        drain(t, &w.del, 1);
+        gev_wait(t, &w.req, 2);
+        gev_wait(t, &w.del, 1);
         if(revoked)
-            drain(t, &w.rev, 1);
+            gev_wait(t, &w.rev, 1);
         UA_String res = UA_STRING(run.resourceUri);
-        ev_watch *each[3] = {&w.req, &w.del, &w.rev};
+        gev_watch *each[3] = {&w.req, &w.del, &w.rev};
         for(size_t i = 0; i < 3; i++)
             if(w.got[i].length && !UA_String_equal(&w.got[i], &res))
                 each[i]->sink.strOk = false;
         ga_note(ctx, "refused StartRequest -> %s; Revoke -> %s", UA_StatusCode_name(run.refused),
                 UA_StatusCode_name(run.revoke));
-        none_if_off(ctx, on, w.req.sink.hits + w.del.sink.hits + w.rev.sink.hits);
-        if(revoked)
+        if(gev_silent(ctx, t, on, w.req.sink.hits + w.del.sink.hits + w.rev.sink.hits))
+            (void)0; /* decided */
+        else if(revoked)
             kc_verdict_revoked(ctx, &w, &run);
         else
             kc_verdict_requested(ctx, &w, &run);

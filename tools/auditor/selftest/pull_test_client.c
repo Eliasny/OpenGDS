@@ -32,8 +32,9 @@
  * --from-env takes the GDS, its CA and CRL, the user, the password file and
  * the PKI directory from the GDSAUDIT_* variables gdsaudit client sets.
  * --break makes the client wrong in one named way, so that each CLI-* test
- * of the Auditor is seen to fail on cue (docs/auditor/client-profile.md).
- * A mutant only talks to a GDS on this host.
+ * of the Auditor is seen to fail on cue (docs/auditor/client-profile.md); a
+ * few names stand for behaviour the spec allows, which must not get a Fail.
+ * Either only talks to a GDS on this host.
  */
 #include <open62541/client_highlevel.h>
 #include <open62541/nodeids_gds.h>
@@ -71,6 +72,12 @@
 #define PTC_MAX_URL 256
 
 #define POLICY_BASIC256 "http://opcfoundation.org/UA/SecurityPolicy#Basic256"
+/* tool-registers: the first cycle is that of a configuration tool with a
+ * certificate of its own (12 §6.4, Table 3) */
+#define TOOL_URI "urn:opengds:test:config-tool"
+/* reverse-*: where this Client would wait for a Server (12 §6.5.5) */
+#define REVERSE_URL "opc.tcp://localhost:4857"
+#define SECOND_URL "opc.tcp://second-name.test:4857"
 
 static const char *appUri = "urn:opengds:test:pullclient";
 static const char *appName = "OpenGDS Pull Test Client";
@@ -90,7 +97,12 @@ static const char *const mutants[] = {
     "parse-garbage",      "no-length-check",     "reconnect-storm",    "install-partial-trustlist",
     "pending-stuck-invalid", "no-call-timeout", "install-no-chain", "install-in-ram",
     "pending-forget",     "register-bad-url",    "no-cycle-jitter",    "ignore-update-frequency",
-    "no-expiry-renewal",  "persist-prompted-creds"};
+    "no-expiry-renewal",  "persist-prompted-creds", "keep-connection-open", "csr-second-url-missing",
+    "reverse-no-cap",     "reverse-plain-url",   "register-invalid-again", "register-new-uri",
+    /* not wrong: behaviour the spec allows, which must not get a Fail */
+    "tool-registers",     "register-as-server",  "reverse-client",     "reverse-client-no-dns",
+    "also-reverse",       "csr-null-group",      "find-over-sign", "keep-connection-calls",
+    "client-url-no-dns"};
 
 static bool is_mutant(const char *name) {
     return mutant && strcmp(mutant, name) == 0;
@@ -103,14 +115,17 @@ static bool known_mutant(const char *name) {
     return false;
 }
 
-/* "opc.tcp://host:port/path" -> host */
+/* "opc.tcp://Host.:port/path" -> host, "opc.tcp://[::1]:port" -> ::1 */
 static void url_host(const char *url, char *out, size_t outLen) {
     const char *h = strstr(url, "://");
     h = h ? h + 3 : url;
-    size_t n = strcspn(h, ":/");
+    size_t n = *h == '[' ? strcspn(++h, "]") : strcspn(h, ":/");
+    if(n > 1 && h[n - 1] == '.')
+        n--;
     if(n >= outLen)
         n = outLen - 1;
-    memcpy(out, h, n);
+    for(size_t i = 0; i < n; i++)
+        out[i] = h[i] >= 'A' && h[i] <= 'Z' ? (char)(h[i] - 'A' + 'a') : h[i];
     out[n] = '\0';
 }
 
@@ -133,7 +148,7 @@ static long url_port(const char *url) {
 static bool is_loopback(const char *url) {
     char h[PTC_MAX_URL];
     url_host(url, h, sizeof(h));
-    return !strcmp(h, "localhost") || !strcmp(h, "127.0.0.1") || !strncmp(h, "[::1]", 5);
+    return !strcmp(h, "localhost") || !strcmp(h, "127.0.0.1") || !strcmp(h, "::1");
 }
 
 /* The CSR for one signing request. The good client makes a new RSA-2048 key
@@ -147,7 +162,11 @@ static gds_status make_request(const gds_buf *key, const char *dnsName, gds_buf 
         return r;
     const gds_buf *k = newKey->len ? newKey : key;
     r = x509_make_csr(k, appName, is_mutant("csr-wrong-uri") ? "urn:opengds:test:not-this-client" : appUri,
-                      is_mutant("csr-no-dns") ? NULL : dnsName, csr);
+                      is_mutant("csr-no-dns") || is_mutant("reverse-client-no-dns") ||
+                              is_mutant("client-url-no-dns")
+                          ? NULL
+                          : dnsName,
+                      csr);
     if(r != GDS_OK)
         return r;
     if(is_mutant("csr-bad-signature"))
@@ -180,7 +199,8 @@ static gds_status ensureOwnIdentity(const char *pki, gds_buf *cert, gds_buf *key
     if((r = gds_path(cp, sizeof(cp), "%s/own/cert.der", pki)) != GDS_OK ||
        (r = gds_path(kp, sizeof(kp), "%s/own/private/key.der", pki)) != GDS_OK ||
        (r = gds_path(d, sizeof(d), "%s/own/private", pki)) != GDS_OK ||
-       (r = gds_path(sanUri, sizeof(sanUri), "URI:%s", appUri)) != GDS_OK)
+       (r = gds_path(sanUri, sizeof(sanUri), "URI:%s",
+                     is_mutant("tool-registers") ? TOOL_URI : appUri)) != GDS_OK)
         return r;
     if(gds_file_read(cp, GDS_MAX_CERT_SIZE, cert) == GDS_OK &&
        gds_file_read(kp, GDS_MAX_KEY_SIZE, key) == GDS_OK && x509_key_matches(cert, key)) {
@@ -968,6 +988,81 @@ static UA_Client *deprecated_client(const gds_buf *cert, const gds_buf *key, con
     return c;
 }
 
+/* The ApplicationUri of the certificate this connection uses: ours, or the
+ * tool's until the GDS has issued ours. */
+static const char *channel_uri(const gds_buf *cert) {
+    static char uri[GDS_MAX_APPLICATION_URI];
+    if(is_mutant("tool-registers") && x509_san_uri(cert, uri, sizeof(uri)) == GDS_OK)
+        return uri;
+    return appUri;
+}
+
+/* find-over-sign: FindApplications "can be called by any Client" (12
+ * §6.5.3), so this client asks over a Sign channel and does the rest over
+ * SignAndEncrypt. */
+static UA_StatusCode find_over_sign(const char *gds, const gds_buf *cert, const gds_buf *key,
+                           const gds_buf *trust, size_t trustN, const gds_buf *crls, size_t crlN) {
+    UA_Client *c = uac_new_secure_mode(cert, key, trust, trustN, crls, crlN, appUri, POLICY_RSAPSS,
+                                       UA_MESSAGESECURITYMODE_SIGN);
+    if(!c)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    UA_UInt16 ns = 0;
+    UA_StatusCode r = UA_Client_connect(c, gds);
+    if(r == UA_STATUSCODE_GOOD)
+        r = UA_Client_getNamespaceIndex(c, UA_STRING(GDS_NS_URI), &ns);
+    if(r == UA_STATUSCODE_GOOD) {
+        UA_Variant in, *out = NULL;
+        UA_String uri = UA_STRING((char *)(uintptr_t)appUri);
+        size_t outN = 0;
+        UA_Variant_setScalar(&in, &uri, &UA_TYPES[UA_TYPES_STRING]);
+        r = UA_Client_call(c, UA_NODEID_NUMERIC(ns, UA_GDSID_DIRECTORY),
+                           UA_NODEID_NUMERIC(ns, UA_GDSID_DIRECTORY_FINDAPPLICATIONS), 1, &in, &outN,
+                           &out);
+        freeOut(&out, &outN);
+    }
+    uac_info("FindApplications over Sign -> %s", UA_StatusCode_name(r));
+    UA_Client_disconnect(c);
+    UA_Client_delete(c);
+    return r;
+}
+
+/* keep-connection-calls: one call on the held connection */
+static void call_again(UA_Client *c) {
+    UA_UInt16 ns = 0;
+    if(UA_Client_getNamespaceIndex(c, UA_STRING(GDS_NS_URI), &ns) != UA_STATUSCODE_GOOD)
+        return;
+    UA_Variant in, *out = NULL;
+    UA_String uri = UA_STRING((char *)(uintptr_t)appUri);
+    size_t outN = 0;
+    UA_Variant_setScalar(&in, &uri, &UA_TYPES[UA_TYPES_STRING]);
+    UA_StatusCode r = UA_Client_call(c, UA_NODEID_NUMERIC(ns, UA_GDSID_DIRECTORY),
+                                     UA_NODEID_NUMERIC(ns, UA_GDSID_DIRECTORY_FINDAPPLICATIONS),
+                                     1, &in, &outN, &out);
+    uac_info("FindApplications on the held connection -> %s", UA_StatusCode_name(r));
+    freeOut(&out, &outN);
+}
+
+/* keep-connection-open: a child keeps the socket, and so the SecureChannel,
+ * after this cycle has ended, as long as gdsaudit runs (12 §6.3 "shall not
+ * keep connections open between the execution of sequences"). With calls
+ * not NULL (keep-connection-calls) it also goes on using it. */
+static void hold_connection(UA_Client *calls) {
+    pid_t watch = getppid();
+    fflush(NULL);
+    if(fork() != 0)
+        return;
+    (void)setsid();
+    int nul = open("/dev/null", O_RDWR);
+    for(int fd = STDIN_FILENO; nul >= 0 && fd <= STDERR_FILENO; fd++)
+        (void)dup2(nul, fd);
+    for(int s = 0; s < SERVE_MAX_SECONDS && kill(watch, 0) == 0; s++) {
+        sleep(1);
+        if(calls && s % 15 == 5)
+            call_again(calls);
+    }
+    _exit(0);
+}
+
 /* The connection to the GDS; the trust mutants weaken it on purpose. */
 static UA_Client *gds_client(const gds_buf *cert, const gds_buf *key, const gds_buf *trust,
                              size_t trustN, const gds_buf *crls, size_t crlN) {
@@ -979,7 +1074,7 @@ static UA_Client *gds_client(const gds_buf *cert, const gds_buf *key, const gds_
         c = deprecated_client(cert, key, trust, trustN, crls, crlN);
     else
         c = uac_new_secure(cert, key, trust, trustN, crls,
-                           is_mutant("ignore-gds-crl") ? 0 : crlN, appUri);
+                           is_mutant("ignore-gds-crl") ? 0 : crlN, channel_uri(cert));
     if(c && (is_mutant("send-password-untrusted") || is_mutant("trust-any-gds") ||
              is_mutant("accept-expired-gds"))) {
         UA_ClientConfig *cc = UA_Client_getConfig(c);
@@ -1077,7 +1172,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     if(mutant)
-        fprintf(stderr, "MUTANT %s: this client is wrong on purpose\n", mutant);
+        fprintf(stderr, "MUTANT %s: this client behaves differently on purpose\n", mutant);
     if(trustN == 0) {
         fprintf(stderr, "refusing to run without --trust: the GDS must be trusted explicitly\n");
         return 1;
@@ -1183,6 +1278,11 @@ int main(int argc, char **argv) {
      * ApplicationSelfAdmin (Anonymous); credentials only for the first one,
      * or when the GDS offers no Anonymous token. */
     bool selfAdmin = !x509_is_self_signed(&cert) && !is_mutant("renew-with-password");
+    if(is_mutant("find-over-sign")) {
+        UA_StatusCode fr = find_over_sign(gds, &sent, &key, trust, trustN, crls, crlN);
+        if(fr != UA_STATUSCODE_GOOD)
+            return fail("FindApplications over Sign", fr);
+    }
     static UA_Client *client;
     held.client = &client;
     UA_StatusCode r = UA_STATUSCODE_BADINTERNALERROR;
@@ -1256,7 +1356,10 @@ int main(int argc, char **argv) {
 
     UA_NodeId appId = UA_NODEID_NULL;
     UA_String uri = UA_STRING((char *)(uintptr_t)appUri);
-    if(!is_mutant("register-every-run")) {
+    /* MUTANTS: with a certificate held, register without looking first */
+    bool again = !x509_is_self_signed(&cert) &&
+                 (is_mutant("register-invalid-again") || is_mutant("register-new-uri"));
+    if(!is_mutant("register-every-run") && !again) {
         uac_step("FindApplications(\"%s\")", appUri);
         UA_Variant_setScalar(&in[0], &uri, &UA_TYPES[UA_TYPES_STRING]);
         r = uac_call(client, "FindApplications", dir,
@@ -1286,13 +1389,37 @@ int main(int argc, char **argv) {
         UA_ApplicationRecordDataType rec;
         UA_ApplicationRecordDataType_init(&rec);
         rec.applicationUri = is_mutant("register-wrong-uri") ? UA_STRING("urn:opengds:test:not-this-client") : uri;
-        UA_String du = UA_STRING((char *)(uintptr_t)(discoveryUrl ? discoveryUrl : ""));
-        rec.applicationType = discoveryUrl ? UA_APPLICATIONTYPE_CLIENTANDSERVER : UA_APPLICATIONTYPE_CLIENT;
-        if(is_mutant("register-wrong-type"))
+        if(again) /* a record the GDS refuses, or a second one for this application */
+            rec.applicationUri = is_mutant("register-new-uri")
+                                     ? UA_STRING("urn:opengds:test:pullclient-again")
+                                     : UA_STRING_NULL;
+        rec.applicationType = discoveryUrl && !is_mutant("client-url-no-dns")
+                                  ? UA_APPLICATIONTYPE_CLIENTANDSERVER
+                                  : UA_APPLICATIONTYPE_CLIENT;
+        if(is_mutant("register-wrong-type") || is_mutant("register-as-server"))
             rec.applicationType = UA_APPLICATIONTYPE_SERVER;
-        if(discoveryUrl) {
-            rec.discoveryUrls = &du;
-            rec.discoveryUrlsSize = 1;
+        UA_String urls[2], rcp = UA_STRING("RCP");
+        size_t urlN = 0;
+        char alsoReverse[PTC_MAX_URL + 4] = "";
+        if(discoveryUrl)
+            urls[urlN++] = UA_STRING((char *)(uintptr_t)discoveryUrl);
+        if(is_mutant("csr-second-url-missing"))
+            urls[urlN++] = UA_STRING(SECOND_URL);
+        if(mutant && !strncmp(mutant, "reverse-", 8)) /* a Client that waits for Servers */
+            urls[urlN++] = UA_STRING("rcp+" REVERSE_URL);
+        if(is_mutant("reverse-plain-url"))
+            urls[urlN++] = UA_STRING(REVERSE_URL);
+        if(discoveryUrl && is_mutant("also-reverse") &&
+           gds_path(alsoReverse, sizeof(alsoReverse), "rcp+%s", discoveryUrl) == GDS_OK)
+            urls[urlN++] = UA_STRING(alsoReverse);
+        if((mutant && !strncmp(mutant, "reverse-", 8) && !is_mutant("reverse-no-cap")) ||
+           is_mutant("also-reverse")) {
+            rec.serverCapabilities = &rcp;
+            rec.serverCapabilitiesSize = 1;
+        }
+        if(urlN) {
+            rec.discoveryUrls = urls;
+            rec.discoveryUrlsSize = urlN;
         }
         UA_LocalizedText name = UA_LOCALIZEDTEXT("en", (char *)(uintptr_t)appName);
         rec.applicationNames = &name;
@@ -1399,6 +1526,12 @@ int main(int argc, char **argv) {
             uac_info("CSR: %zu bytes%s", csr.len, newKey.len ? ", new key" : "");
             UA_ByteString csrBs = {csr.len, csr.data};
             UA_Variant_setScalar(&in[3], &csrBs, &UA_TYPES[UA_TYPES_BYTESTRING]);
+            /* allowed (12 §7.9.3): the GDS then takes the DefaultApplicationGroup */
+            UA_NodeId null = UA_NODEID_NULL;
+            if(is_mutant("csr-null-group")) {
+                UA_Variant_setScalar(&in[1], &null, &UA_TYPES[UA_TYPES_NODEID]);
+                UA_Variant_setScalar(&in[2], &null, &UA_TYPES[UA_TYPES_NODEID]);
+            }
             /* A good client gives up on Bad_CertificateUriInvalid; the storm mutant does not */
             int attempts = is_mutant("csr-retry-storm") ? 10 : 1;
             for(int a = 0; a < attempts; a++) {
@@ -1505,8 +1638,11 @@ int main(int argc, char **argv) {
         UA_TrustListDataType_clear(&tl);
     }
 
-    if(is_mutant("keep-session-open")) {
-        printf("\nMUTANT: leaving without CloseSession\n");
+    if(is_mutant("keep-session-open") || is_mutant("keep-connection-open") ||
+       is_mutant("keep-connection-calls")) {
+        printf("\nleaving without CloseSession\n");
+        if(!is_mutant("keep-session-open"))
+            hold_connection(is_mutant("keep-connection-calls") ? client : NULL);
         fflush(stdout);
         _exit(0);
     }

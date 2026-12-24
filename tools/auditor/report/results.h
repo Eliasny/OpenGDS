@@ -101,6 +101,12 @@ const char *ga_unit_outcome(const ga_unit_row *u);
  * nothing after it (depth-limited). */
 void ga_json_put_string(FILE *f, const char *s);
 bool ga_json_valid(const char *s, size_t len);
+/* One member of the JSON object [s, s+len). False when the text is not one
+ * valid object, has no such member of that type, or outLen is too small. */
+bool ga_json_string(const char *s, size_t len, const char *key, char *out, size_t outLen);
+bool ga_json_number(const char *s, size_t len, const char *key, double *out);
+/* want is the member's string, or one of the strings in its array. */
+bool ga_json_has_string(const char *s, size_t len, const char *key, const char *want);
 
 /* The run's verdict summary for people: "Passed", "Failed", "Incomplete"
  * (no Fail but some Not tested), "Aborted", "Did not finish". */

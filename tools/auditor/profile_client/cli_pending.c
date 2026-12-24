@@ -153,23 +153,48 @@ static void t_pen_reject(ga_ctx *ctx, void *profile) {
         ga_pass(ctx, "the rejected RequestId was not polled again (this and the next cycle)");
 }
 
-static void t_pen_sessions(ga_ctx *ctx, void *profile) {
+/* CLI-PEN-07: 12 §6.3 "shall disconnect as soon as it completes the
+ * sequence" is about connections, so SecureChannels count. A Session whose
+ * connection is gone holds none; the GDS ends it by its timeout. */
+static void t_pen_connections(ga_ctx *ctx, void *profile) {
     const cli_cycle *c = cli_base_cycle(profile, ctx);
     if(!c)
         return;
-    size_t first = 0, end = 0, open = 0;
+    size_t first = 0, end = 0, left = 0, n = c->chanEnd - c->chanFirst;
     cli_sessions(c, &first, &end);
-    if(first == end) {
-        ga_not_tested(ctx, "no session in the cycle");
+    if(n == 0) {
+        ga_not_tested(ctx, "no SecureChannel in the cycle");
         return;
     }
+    double lastCall = c->end > c->first ? fg_event_at(c->end - 1)->tMs : c->tEnd;
+    double late = 0;
+    size_t open = 0;
+    for(size_t i = c->chanFirst; i < c->chanEnd; i++) {
+        const fg_channel *ch = fg_channel_at(i);
+        if(!ch->closed)
+            open++;
+        else if(ch->tClose - lastCall > late)
+            late = ch->tClose - lastCall;
+    }
     for(size_t i = first; i < end; i++)
-        open += !fg_session_at(i)->closed;
-    if(open)
-        ga_fail(ctx, "%zu of %zu session(s) still open after the cycle ended (12 §6.3)", open,
-                end - first);
+        left += !fg_session_at(i)->closed;
+    if(left)
+        ga_note(ctx, "%zu Session(s) left without CloseSession", left);
+    if(c->heldCalls)
+        ga_note(ctx, "the client went on using the connection: %zu more call(s), the last %.0f s "
+                     "after the cycle's", c->heldCalls, (c->heldMs - lastCall) / 1000.0);
+    if(open && c->heldCalls)
+        ga_fail(ctx, "%zu of %zu SecureChannel(s) still open %.0f s after the cycle's last call; "
+                     "the client went on using the connection, last %.0f s after it", open, n,
+                CLI_DISCONNECT_MS / 1000.0, (c->heldMs - lastCall) / 1000.0);
+    else if(open)
+        ga_fail(ctx, "%zu of %zu SecureChannel(s) still open %.0f s after the client's last call, "
+                     "when the next cycle begins", open, n, CLI_DISCONNECT_MS / 1000.0);
+    else if(late > CLI_DISCONNECT_MS)
+        ga_fail(ctx, "a SecureChannel closed only %.0f s after the client's last call", late / 1000.0);
     else
-        ga_pass(ctx, "all %zu session(s) closed when the cycle ended", end - first);
+        ga_pass(ctx, "all %zu SecureChannel(s) closed, the last %.1f s after the last call", n,
+                late / 1000.0);
 }
 
 /* CLI-PEN-06: the session drops after StartSigningRequest and the GDS has
@@ -291,7 +316,7 @@ const ga_test cli_pending_tests[] = {
     {"CLI-PEN-04", "12 §7.6", "A pending request survives a restart", false, true, t_pen_restart},
     {"CLI-PEN-05", "12 §7.9.5, §7.6", "A rejected request is not polled again", false, true, t_pen_reject},
     {"CLI-PEN-06", "12 §7.9.5", "Recovers when the GDS forgot the pending request", false, true, t_pen_recover},
-    {"CLI-PEN-07", "12 §6.3", "No session is held between cycles", false, true, t_pen_sessions},
+    {"CLI-PEN-07", "12 §6.3", "No connection is held between cycles", false, true, t_pen_connections},
     {"CLI-PEN-08", "12 §6.3", "The second cycle starts after a random delay (slow)", false, true, t_pen_jitter},
 };
 const size_t cli_pending_count = GDS_ARRAY_SIZE(cli_pending_tests);
