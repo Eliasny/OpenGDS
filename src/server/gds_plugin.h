@@ -268,7 +268,8 @@ GDS_MUST_CHECK gds_status gds_server_bind_method(struct gds_server *s, const gds
  *   - in namespace 1 the Approvals object, its GetCertificateRequest method
  *     and the dialog of each waiting request, with their fields;
  *   - every Role that OpenGDS serves, also one that gds_server_add_role
- *     added, with the methods and Properties OpenGDS answers on it;
+ *     added, with the methods and Properties OpenGDS answers on it and
+ *     those methods' arguments;
  *   - in namespace 0 the UserManagement object and what else OpenGDS
  *     answers itself: Respond, Respond2 and Acknowledge of the OPC 10000-9
  *     condition types, ServiceLevel, EstimatedReturnTime and Auditing, and

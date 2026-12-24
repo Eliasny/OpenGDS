@@ -103,14 +103,13 @@ static void walk_up(gds_server *s, const UA_NodeId *variable, owner_walk *w) {
     UA_BrowseResult_clear(&br);
 }
 
-/* In namespaces 0 and 1, where OpenGDS creates nodes, the Variables of a
- * marked node belong to it: the fields of a dialog, a method's arguments. */
+/* The Variables of a marked node belong to it: the fields of a dialog, a
+ * method's arguments, also those of a Role in an embedder's namespace. */
 bool gds_node_owned(gds_server *s, const UA_NodeId *nodeId) {
     if(is_marked(s, nodeId))
         return true;
     UA_NodeClass nc = UA_NODECLASS_UNSPECIFIED;
-    if(nodeId->namespaceIndex > 1 ||
-       UA_Server_readNodeClass(s->ua, *nodeId, &nc) != UA_STATUSCODE_GOOD ||
+    if(UA_Server_readNodeClass(s->ua, *nodeId, &nc) != UA_STATUSCODE_GOOD ||
        nc != UA_NODECLASS_VARIABLE)
         return false;
     owner_walk w;

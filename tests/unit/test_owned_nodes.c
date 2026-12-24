@@ -34,6 +34,7 @@
 #define OWN_OBJ 1
 #define ROLE_OBJ 2
 #define TL_GROUP 3
+#define NODESET_ROLE 4
 #define FRESH 100 /* never created */
 
 static gds_session admin, approver;
@@ -347,6 +348,12 @@ static void test_other_nodes(gds_server *s) {
     UA_NodeId role = UA_NODEID_NUMERIC(ns, ROLE_OBJ);
     refused(s, "an embedder Role", role);
     refused_child(s, role, "Identities", NULL);
+    /* a Role that came with its methods, outside namespaces 0 and 1 */
+    UA_NodeId nodeset = UA_NODEID_NUMERIC(ns, NODESET_ROLE);
+    UA_NodeId args = child(s, nodeset, 0, "RemoveIdentity", "InputArguments");
+    CHECK(args.namespaceIndex == ns);
+    refused(s, "its InputArguments", args);
+    UA_NodeId_clear(&args);
     /* the header's older promises */
     UA_NodeId gdsNode = UA_NODEID_NUMERIC(s->ns, FRESH), objects = UA_NS0ID(OBJECTSFOLDER);
     CHECK(gds_server_add_object(s, &gdsNode, &objects, "Gds", NULL) == GDS_EINVAL);
@@ -620,6 +627,22 @@ static void setup(gds_server *s, const char *dir) {
     CHECK(gds_server_add_object(s, &obj, &objects, "Embedder", NULL) == GDS_OK);
     UA_NodeId role = UA_NODEID_NUMERIC(ns, ROLE_OBJ);
     CHECK(gds_server_add_role(s, "RegistrarAdmin", &role) == GDS_OK);
+    /* as a NodeSet defines a Role: the Object with a method of its own */
+    UA_NodeId nodeset = UA_NODEID_NUMERIC(ns, NODESET_ROLE);
+    CHECK(gds_server_add_object(s, &nodeset, &objects, "SoftwareUpdateAdmin", NULL) == GDS_OK);
+    UA_Argument in;
+    UA_Argument_init(&in);
+    in.name = UA_STRING("RuleToRemove");
+    in.dataType = UA_NS0ID(UINT32);
+    in.valueRank = UA_VALUERANK_SCALAR;
+    /* its InputArguments has a NodeId of that namespace, as theirs have */
+    CHECK(UA_Server_addMethodNodeEx(
+              gds_server_ua(s), UA_NODEID_NUMERIC(ns, NODESET_ROLE + 1), nodeset,
+              UA_NS0ID(HASCOMPONENT), UA_QUALIFIEDNAME(0, "RemoveIdentity"),
+              UA_MethodAttributes_default, NULL, 1, &in,
+              UA_NODEID_NUMERIC(ns, NODESET_ROLE + 2), NULL, 0, NULL, UA_NODEID_NULL, NULL, NULL,
+              NULL) == UA_STATUSCODE_GOOD);
+    CHECK(gds_server_add_role(s, "SoftwareUpdateAdmin", &nodeset) == GDS_OK);
     gds_method_def m = method_def(UA_NS0ID(FILETYPE_GETPOSITION), UA_NODEID_NULL);
     CHECK(gds_server_bind_method(s, &m) == GDS_OK);
     char pki[1024];
