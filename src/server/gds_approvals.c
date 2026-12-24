@@ -197,9 +197,10 @@ void gds_respond_audit(gds_server *s, const gds_respond_record *rec) {
     UA_String name = UA_STRING(rec->respond2 ? "Method/Respond2" : "Method/Respond");
     UA_Int32 resp = rec->response;
     UA_UInt32 selected = resp >= 0 ? (UA_UInt32)resp : 0;
+    gds_cut_comment buf;
     UA_LocalizedText comment = {UA_STRING_NULL, UA_STRING_NULL};
     if(rec->comment)
-        comment = *rec->comment;
+        comment = *gds_audit_comment(rec->comment, &buf);
     UA_Variant args[2];
     UA_Variant_setScalar(&args[0], &resp, &UA_TYPES[UA_TYPES_INT32]);
     UA_Variant_setScalar(&args[1], &comment, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]);

@@ -425,11 +425,34 @@ static void check_dialog(const UA_NodeId *dialog, bool kc) {
     }
 }
 
+/* A refused answer whose Comment and LocaleId are over what the store takes
+ * in one record: it holds both cut, at a whole UTF-8 sequence, and says so. */
+#define CUT_MARK " [cut: 68976 bytes]"
+static char cutComment[1023 + sizeof(CUT_MARK)];
+
+static void check_cut(UA_Client *ra, const UA_NodeId *d) {
+    static char text[70000], locale[70000];
+    memset(text, 'x', sizeof(text) - 1);
+    memcpy(text + 1023, "\xc3\xa9", 2); /* over the limit's 1,024th byte */
+    memset(locale, 'l', sizeof(locale) - 1);
+    memset(cutComment, 'x', 1023);
+    memcpy(cutComment + 1023, CUT_MARK, sizeof(CUT_MARK));
+    seen_reset();
+    CHECK_EQ_INT(respond(ra, d, 0, locale, text), UA_STATUSCODE_BADINVALIDARGUMENT);
+    answer refused = {d, true, false, 0, "BadInvalidArgument", cutComment};
+    check_answer(&refused);
+    const UA_Variant *args = &W[0].ev[0].f[F_ARGS];
+    if(W[0].n && args->arrayLength == 2) {
+        const UA_LocalizedText *lt = ((const UA_Variant *)args->data)[1].data;
+        CHECK_EQ_INT(lt->locale.length, 64 + strlen(" [cut: 69935 bytes]"));
+    }
+}
+
 /* ---- the audit log ---- */
 
 typedef struct {
     size_t n, good;
-    char comments[256];
+    char comments[2048];
 } log_rows;
 
 static bool field_named(const UA_String *name, const char *want) {
@@ -478,13 +501,15 @@ static bool count_row(void *ctx, const gds_audit_row *row) {
 static void check_log(gds_store *st) {
     static log_rows l;
     CHECK(gds_store_audit_scan(st, 1, count_row, &l) == GDS_OK);
-    /* two refused answers and three decisions */
-    CHECK_EQ_INT(l.n, 5);
+    /* three refused answers and three decisions */
+    CHECK_EQ_INT(l.n, 6);
     CHECK_EQ_INT(l.good, 3);
-    CHECK(strcmp(l.comments, "seven;long locale;known device;") == 0);
+    char want[sizeof(l.comments)];
+    (void)snprintf(want, sizeof(want), "seven;long locale;%s;known device;", cutComment);
+    CHECK(strcmp(l.comments, want) == 0);
     int64_t rows = 0, bad = -1;
     CHECK(gds_store_audit_verify(st, &rows, &bad) == GDS_OK);
-    CHECK(rows >= 5);
+    CHECK(rows >= 6);
 }
 
 #ifdef UA_ENABLE_HISTORIZING
@@ -526,8 +551,8 @@ static void check_history(UA_Client *c) {
             }
         }
     }
-    CHECK_EQ_INT(found, 5);
-    CHECK_EQ_INT(named, 5);
+    CHECK_EQ_INT(found, 6);
+    CHECK_EQ_INT(named, 6);
     UA_HistoryReadResponse_clear(&res);
 }
 #endif
@@ -573,6 +598,7 @@ static void test_answers(UA_Client *ca, UA_UInt16 ns, const UA_Guid *app,
     refused.comment = "long locale";
     CHECK_EQ_INT(respond(ra, &a, 0, over, "long locale"), UA_STATUSCODE_BADINVALIDARGUMENT);
     check_answer(&refused);
+    check_cut(ra, &a);
 
     seen_reset();
     answer approved = {&a, true, true, 0,

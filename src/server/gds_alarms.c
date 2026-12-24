@@ -505,6 +505,8 @@ static void ack_audit(gds_alarm *a, const gds_session *ss, const UA_ByteString *
     /* SourceName and the call, as OPC 10000-9 §5.10.2 has an audit event */
     UA_String name = UA_STRING("Method/Acknowledge");
     UA_NodeId method = UA_NS0ID(ACKNOWLEDGEABLECONDITIONTYPE_ACKNOWLEDGE);
+    gds_cut_comment buf;
+    comment = gds_audit_comment(comment, &buf);
     UA_Variant args[2];
     UA_Variant_setScalar(&args[0], (void *)(uintptr_t)eventId, &UA_TYPES[UA_TYPES_BYTESTRING]);
     UA_Variant_setScalar(&args[1], (void *)(uintptr_t)comment, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]);

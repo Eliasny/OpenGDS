@@ -517,6 +517,17 @@ UA_StatusCode gds_dialog_respond(gds_server *s, const UA_NodeId *sessionId, void
 bool gds_comment_ok(const UA_LocalizedText *comment);
 #define GDS_MAX_COMMENT 1024       /* bytes; Part 9 §5.6.4: Bad_InvalidArgument beyond */
 #define GDS_MAX_COMMENT_LOCALE 64  /* bytes of its LocaleId, as for names (gds_validate.c) */
+/* A Comment as an audit record holds it: `c` itself when gds_comment_ok.
+ * Else (a refused call) a copy in `buf`, its text and its LocaleId each cut
+ * to the limit and followed by " [cut: N bytes]", N the bytes left out, so
+ * that no comment makes the record too large for the store. */
+#define GDS_CUT_MARK 40 /* room for that mark */
+typedef struct {
+    UA_LocalizedText value;
+    char text[GDS_MAX_COMMENT + GDS_CUT_MARK];
+    char locale[GDS_MAX_COMMENT_LOCALE + GDS_CUT_MARK];
+} gds_cut_comment;
+const UA_LocalizedText *gds_audit_comment(const UA_LocalizedText *c, gds_cut_comment *buf);
 /* One Respond or Respond2 call on a dialog, for its audit record. */
 typedef struct {
     const UA_NodeId *dialog;         /* the ConditionId */

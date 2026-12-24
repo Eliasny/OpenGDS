@@ -170,9 +170,14 @@ static void test_long_comment(gds_server *s, const UA_NodeId *c, const UA_ByteSt
                  UA_STATUSCODE_BADINVALIDARGUMENT);
     CHECK_EQ_INT(ack_with(s, &admin, c, eventId, UA_LOCALIZEDTEXT(locale, "seen")),
                  UA_STATUSCODE_BADINVALIDARGUMENT);
+    /* over what the store takes: the record holds it cut */
+    static char huge[70000];
+    memset(huge, 'x', sizeof(huge) - 1);
+    CHECK_EQ_INT(ack_with(s, &admin, c, eventId, UA_LOCALIZEDTEXT("en", huge)),
+                 UA_STATUSCODE_BADINVALIDARGUMENT);
     CHECK(!flag(s, c, "AckedState", "Id"));
     CHECK(flag(s, c, "Retain", NULL));
-    CHECK_EQ_INT(audit_rows(s), rows + 2);
+    CHECK_EQ_INT(audit_rows(s), rows + 3);
 }
 
 /* ---- setup ---- */
@@ -302,7 +307,7 @@ static void test_acked(gds_server *s, gds_alarm *a) {
     CHECK(flag(s, &c, "AckedState", "Id"));
     CHECK(!flag(s, &c, "Retain", NULL));
     /* the refused and the accepted acknowledgements, not the denied call */
-    CHECK_EQ_INT(audit_rows(s), rows + 4);
+    CHECK_EQ_INT(audit_rows(s), rows + 5);
     check_ack_record(s);
     UA_ByteString_clear(&eventId);
     CHECK(gds_alarm_last_event_id(a, &eventId) == UA_STATUSCODE_GOOD && eventId.length > 0);
