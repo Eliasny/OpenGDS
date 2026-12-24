@@ -455,6 +455,23 @@ Each text line holds the UTC time, the severity, the EventType, the source and t
 
 If ConditionRefresh fails, `gdsadm watch` says so on stderr and shows new events only.
 
+## Checking the audit trail
+
+`gdsctl verify-audit` checks the hash chains of the store's audit log and of the signer's issuance journal, and that the certificates in the store and in the journal are the same ones. As root on the GDS host:
+
+```sh
+gdsctl verify-audit --store /var/lib/opengds/opengds.db \
+    --journal /var/lib/opengds-signer/ca/issuance.journal
+```
+
+With several signers for one store, give `--journal` once for each of them.
+
+A certificate in a journal that is not in the store is a finding, "signed, not committed": the signer answered, and the store does not know the certificate. UnregisterApplication also removes certificates from the store, after it has revoked them (OPC 10000-12 §6.5.8). `verify-audit` recognises those by the CA's CRLs: it takes `ca.crl` and `ca.der` from the directory of each journal and from its `nistP256/` and `nistP384/`. A certificate that is on a CRL and no longer in the store is counted as "revoked, record removed" and is no finding. The age of a CRL does not matter for this.
+
+For a journal that was copied without them, give the CRLs with `--crl FILE` (DER, once per file). A CRL counts only when a CA certificate verifies it: the `ca.der` beside a journal, or one given with `--ca-cert FILE`. It has to be a CA certificate that may sign CRLs. `verify-audit` believes these certificates as they are, since nothing ties them to the store: keep a copied journal in a directory that only the administrator can write, or somebody else could put a CRL and a CA certificate of their own beside it and hide a finding. Without any CRL, `verify-audit` says so, and reports removed certificates as "signed, not committed".
+
+Exit code 0: everything verifies. 1: findings. 2: it could not check, for example because a CRL cannot be read or no CA certificate verifies it.
+
 ## Backup and restore
 
 `gdsctl backup` writes the store and the CA directory into one encrypted archive. `opengdsd` and the signer can keep running. As root on the GDS host:
@@ -507,7 +524,7 @@ install -d -m 0700 -o opengds-ca -g opengds-ca /var/lib/opengds-signer
 
 The CRLs in the archive are as old as the backup. With them, every certificate revoked since then is valid again. That is why the newest CRLs are copied over them before the start. If the old CA directory is lost, take the CRLs from an application that has updated its trust list since the last revocation. `openssl crl -inform DER -in FILE -noout -issuer -crlnumber` shows the CA of a CRL and its number; the highest number is the newest. The signer does not start with a CRL that its CA did not sign.
 
-Before it puts anything in place, `gdsctl restore` authenticates the archive and checks it as `gdsctl verify-audit` does. A certificate that is in no journal stops the restore; if other nodes signed for the same store, give their journals with `--journal FILE`. "signed, not committed" does not stop it: the signer had signed that certificate, but the store did not have it yet when the backup was made.
+Before it puts anything in place, `gdsctl restore` authenticates the archive and checks it as `gdsctl verify-audit` does. A certificate that is in no journal stops the restore; if other nodes signed for the same store, give their journals with `--journal FILE`. "signed, not committed" does not stop it: the signer had signed that certificate, but the store did not have it yet when the backup was made. Certificates that were revoked and removed before the backup are found on the CRLs in the archive and in the directories of the `--journal` files, and counted separately. A CRL there that cannot be verified does not stop the restore: it warns, and uses no CRL.
 
 | Exit code | `gdsctl backup` | `gdsctl restore` |
 |---|---|---|
