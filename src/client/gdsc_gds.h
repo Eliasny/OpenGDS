@@ -43,17 +43,18 @@ GDS_MUST_CHECK UA_StatusCode gdsc_register_application(UA_Client *c, UA_UInt16 n
  * GDS has no record with this ApplicationUri.
  *   Good                  registered; *applicationId is set
  *   Bad_EntryExists,      there is a record. *found is a copy of it, or stays
- *   Bad_AlreadyExists     empty when the GDS does not show it, also when the
- *                         record it returns has another ApplicationUri (byte
- *                         for byte); then nothing is registered
+ *   Bad_AlreadyExists     empty when the GDS does not show it
  *   Bad_TooManyMatches    more than one record, "a fatal error" in Table 3;
  *                         this call has made none
  *   other                 the answer of RegisterApplication; or that of a
  *                         FindApplications after which it was not called, and
- *                         then *findFailed is true
+ *                         then *findFailed is true. A FindApplications that
+ *                         answers with the record of another ApplicationUri
+ *                         (compared byte for byte) is such a case:
+ *                         Bad_UnexpectedError
  * RegisterApplication follows a failed FindApplications only when the Method
- * answers Bad_UserAccessDenied, Bad_NotSupported, Bad_NotImplemented or
- * Bad_MethodInvalid: the GDS will not tell this caller.
+ * answers Bad_UserAccessDenied, Bad_NotSupported, Bad_NotImplemented,
+ * Bad_MethodInvalid or Bad_NotExecutable: the GDS will not tell this caller.
  * found and findFailed may be NULL. Clear found afterwards. */
 GDS_MUST_CHECK UA_StatusCode gdsc_register_new(UA_Client *c, UA_UInt16 ns,
                                                const UA_ApplicationRecordDataType *rec,

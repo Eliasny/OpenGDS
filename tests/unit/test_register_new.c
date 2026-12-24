@@ -148,8 +148,8 @@ static void case_new_and_known(void) {
 
     printf("a record with another ApplicationUri\n");
     a = register_new(UA_STRING(KNOWN), (gds_faults){.otherUri = true}, true);
-    CHECK_EQ_INT(a.status, UA_STATUSCODE_BADENTRYEXISTS);
-    CHECK(is_empty(&a) && !a.findFailed);
+    CHECK_EQ_INT(a.status, UA_STATUSCODE_BADUNEXPECTEDERROR);
+    CHECK(is_empty(&a) && a.findFailed);
     CHECK_EQ_INT(a.calls.find, 1);
     CHECK_EQ_INT(a.calls.reg, 0);
     answer_clear(&a);
@@ -196,16 +196,26 @@ static void case_without_found(void) {
     answer_clear(&a);
 }
 
-/* A GDS that does not let this user look still takes a registration */
+/* A GDS that does not let this user look, or whose Method cannot be called,
+ * still takes a registration */
 static void case_find_refused(void) {
-    printf("FindApplications refused\n");
-    answer a = register_new(UA_STRING("urn:opengds:test:find-refused"),
-                            (gds_faults){.find = UA_STATUSCODE_BADUSERACCESSDENIED}, true);
-    CHECK_EQ_INT(a.status, UA_STATUSCODE_GOOD);
-    CHECK_EQ_INT(a.calls.find, 1);
-    CHECK_EQ_INT(a.calls.reg, 1);
-    CHECK(!a.findFailed);
-    answer_clear(&a);
+    static const struct {
+        const char *uri;
+        UA_StatusCode find;
+    } cases[] = {
+        {"urn:opengds:test:find-refused", UA_STATUSCODE_BADUSERACCESSDENIED},
+        {"urn:opengds:test:find-not-executable", UA_STATUSCODE_BADNOTEXECUTABLE},
+    };
+    for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        printf("FindApplications refused: %s\n", UA_StatusCode_name(cases[i].find));
+        answer a = register_new(UA_STRING((char *)(uintptr_t)cases[i].uri),
+                                (gds_faults){.find = cases[i].find}, true);
+        CHECK_EQ_INT(a.status, UA_STATUSCODE_GOOD);
+        CHECK_EQ_INT(a.calls.find, 1);
+        CHECK_EQ_INT(a.calls.reg, 1);
+        CHECK(!a.findFailed);
+        answer_clear(&a);
+    }
 }
 
 /* No usable answer to FindApplications, or an error that does not say the GDS
