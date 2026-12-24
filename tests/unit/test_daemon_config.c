@@ -91,6 +91,15 @@ static void test_hosts(void) {
     CHECK(parse(BASE "push_hostname_check = off\n", &c, &line) == GDS_EINVAL && line == 5);
 }
 
+/* The refused entry of hostname is named, without the spaces around it */
+static void test_refused_host(void) {
+    gdsd_config c;
+    unsigned line = 0;
+    CHECK(parse(BASE "hostname = gds.example, -old ,192.0.2.7\n", &c, &line) == GDS_EINVAL &&
+          c.hostRefused && strcmp(c.refusedHost, "-old") == 0);
+    CHECK(parse(BASE "port = 70000\n", &c, &line) == GDS_EINVAL && !c.hostRefused);
+}
+
 /* Values a key does not accept. */
 static void test_bad_values(void) {
     gdsd_config c;
@@ -213,6 +222,7 @@ int main(void) {
     test_keycred();
     test_mdns();
     test_hosts();
+    test_refused_host();
     test_bad_values();
     test_refused();
     return CHECK_DONE();

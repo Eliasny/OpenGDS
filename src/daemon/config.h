@@ -145,6 +145,9 @@ typedef struct {
     char moreHosts[GDSD_MAX_HOSTS - 1][GDS_MAX_HOST + 1]; /* the rest of `hostname` */
     uint8_t nMoreHosts;
     bool pushEnforceHostname; /* push_hostname_check = enforce */
+    /* gdsd_config_parse failed on this entry of `hostname`, cut if too long */
+    bool hostRefused;
+    char refusedHost[GDS_MAX_HOST + 1];
 } gdsd_config;
 
 #define GDSD_PASSWORD_MIN_DEFAULT 15

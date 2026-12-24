@@ -169,8 +169,12 @@ static bool set_hosts(const char *v, gdsd_config *c) {
         const char *b = v, *e = comma ? comma : end;
         trim(&b, &e);
         char host[GDS_MAX_HOST + 1];
-        if(!host_entry(b, e, host))
+        if(!host_entry(b, e, host)) {
+            const size_t n = (size_t)(e - b) < GDS_MAX_HOST ? (size_t)(e - b) : GDS_MAX_HOST;
+            memcpy(c->refusedHost, b, n); /* zeroed by defaults() */
+            c->hostRefused = true;
             return false;
+        }
         if(i == 0)
             memcpy(c->hostname, host, strlen(host) + 1);
         else
