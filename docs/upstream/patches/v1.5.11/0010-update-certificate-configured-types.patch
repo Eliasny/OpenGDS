@@ -1,0 +1,44 @@
+From 7afb21f7e02cce9cbf619f3bab825a20dcb6f558 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Elias=20Nyk=C3=A4nen?=
+ <61413159+Eliasny@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 08:00:00 +0000
+Subject: [PATCH] feat(server): updateCertificate for every configured
+ certificate type
+
+UA_Server_updateCertificate takes RsaSha256ApplicationCertificateType
+only, so the certificate of an ECC SecurityPolicy cannot be exchanged at
+runtime.
+
+Take every certificate type that a configured SecurityPolicy has. The null
+NodeId, the type of the #None policy, stays Bad_InvalidArgument.
+---
+ src/server/ua_server.c | 13 +++++++++----
+ 1 file changed, 9 insertions(+), 4 deletions(-)
+
+diff --git a/src/server/ua_server.c b/src/server/ua_server.c
+index dbd413f..3ae52ed 100644
+--- a/src/server/ua_server.c
++++ b/src/server/ua_server.c
+@@ -972,10 +972,15 @@ UA_Server_updateCertificate(UA_Server *server,
+         return UA_STATUSCODE_BADINVALIDARGUMENT;
+     }
+ 
+-    /* The server currently only supports the following certificate type */
+-    /* UA_NodeId certTypRsaMin = UA_NODEID_NUMERIC(0, UA_NS0ID_RSAMINAPPLICATIONCERTIFICATETYPE); */
+-    UA_NodeId certTypRsaSha256 = UA_NODEID_NUMERIC(0, UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE);
+-    if(!UA_NodeId_equal(&certificateTypeId, &certTypRsaSha256)) {
++    /* The type of one of the configured SecurityPolicies. The #None policy
++     * has a null type, which matches no certificate. */
++    UA_Boolean configuredType = false;
++    for(size_t i = 0; i < server->config.securityPoliciesSize; i++) {
++        if(UA_NodeId_equal(&server->config.securityPolicies[i].certificateTypeId,
++                           &certificateTypeId))
++            configuredType = true;
++    }
++    if(UA_NodeId_isNull(&certificateTypeId) || !configuredType) {
+         unlockServer(server);
+         return UA_STATUSCODE_BADINVALIDARGUMENT;
+     }
+-- 
+2.43.0
+

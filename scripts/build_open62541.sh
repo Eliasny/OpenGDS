@@ -60,7 +60,11 @@ fi
 # ConditionRefresh keeping the original EventId (Part 9, 5.5.7), FindServers
 # peers (Part 4, 6.6.2.4.5.1), access control for receiving events (Part 3, 8.55),
 # DER CRLs shorter than 256 bytes (ECC CAs),
-# ConditionRefresh before the first Condition (Part 9, 5.5.7).
+# ConditionRefresh before the first Condition (Part 9, 5.5.7),
+# a certificate exchange skips channels without a SecurityPolicy,
+# updateCertificate for every configured certificate type,
+# issuer certificates in OpenSecureChannel (Part 6, 6.7.2.3),
+# empty Variants as null Method arguments (Part 6, 5.1.9).
 # A cached source tree may already have them; apply each patch only once.
 PATCHES="$(cd "$(dirname "$0")/.." && pwd)/docs/upstream/patches/v1.5.11"
 for p in "$PATCHES"/*.patch; do
