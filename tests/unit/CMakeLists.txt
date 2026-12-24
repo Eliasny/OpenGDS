@@ -20,6 +20,9 @@
 #   19000 unit_plugin_tl         28000, 29000 unit_x509_users
 #         (up to 20001)          30000 unit_authz
 #   21000 unit_alarms            31000 unit_sandbox (31000 and 31001 only)
+# and these have fewer than 1000:
+#   31100 unit_revoked_app (400)
+#   31500, 32000 unit_own_config (500 each)
 add_executable(test_store test_store.c)
 target_link_libraries(test_store PRIVATE gds_store)
 add_test(NAME unit_store COMMAND test_store "${CMAKE_CURRENT_BINARY_DIR}/store-run")
