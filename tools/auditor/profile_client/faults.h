@@ -38,6 +38,7 @@ typedef enum {
     FAULT_UPDATE_FREQUENCY, /* TrustList UpdateFrequency set (the run sets the value) */
     FAULT_ISSUE_SHORT,    /* a new request; a certificate that expires soon (the run sets when) */
     FAULT_REFUSE_ANONYMOUS, /* ActivateSession refuses Anonymous: the client needs credentials */
+    FAULT_GDS_WRONG_HOST, /* gds-wronghost: the GDS cert names another host than its URL */
     FAULT_COUNT
 } fault_id;
 
