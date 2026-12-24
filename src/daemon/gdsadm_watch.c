@@ -54,6 +54,10 @@ static size_t utf8_len(const unsigned char *p, size_t n) {
     for(size_t i = 1; i < len; i++)
         if((p[i] & 0xc0) != 0x80)
             return 0;
+    /* overlong forms, surrogates and beyond U+10FFFF (RFC 3629 §4) */
+    if((c == 0xe0 && p[1] < 0xa0) || (c == 0xed && p[1] > 0x9f) ||
+       (c == 0xf0 && p[1] < 0x90) || (c == 0xf4 && p[1] > 0x8f))
+        return 0;
     return len;
 }
 

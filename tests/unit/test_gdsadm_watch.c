@@ -174,7 +174,30 @@ static void test_c1(void) {
     free(buf);
 }
 
+/* A comment is a user's text: overlong forms, surrogates and code points
+ * beyond U+10FFFF are malformed (RFC 3629 §4), their neighbours are not */
+static void test_utf8(void) {
+    static const char good[] = "\xe0\xa0\x80\xed\x9f\xbf\xf0\x90\x80\x80\xf4\x8f\xbf\xbf";
+    static const char bad[] = "\xe0\x9f\xbf|\xed\xa0\x80|\xf0\x8f\xbf\xbf|\xf4\x90\x80\x80";
+#define R "\\ufffd"
+    static const char want[] =
+        "\"" R R R "|" R R R "|" R R R R "|" R R R R "\"";
+    UA_Variant f[GW_NFIELDS];
+    memset(f, 0, sizeof(f));
+    UA_String text = {sizeof(bad) - 1, (UA_Byte *)(uintptr_t)bad};
+    UA_Variant_setScalar(&f[GW_MESSAGE], &text, &UA_TYPES[UA_TYPES_STRING]);
+    char *j = render(true, f, NULL, false);
+    CHECK(j && strstr(j, want));
+    free(j);
+    text.data = (UA_Byte *)(uintptr_t)good;
+    text.length = sizeof(good) - 1;
+    j = render(true, f, NULL, false);
+    CHECK(j && strstr(j, good));
+    free(j);
+}
+
 int main(void) {
+    test_utf8();
     test_audit();
     test_condition();
     test_answer();
