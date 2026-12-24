@@ -2,7 +2,9 @@
 # examples/pull_agent replaces its files as one set (OPC 10000-12 §7.6 Table
 # 21, "Persist TrustList": "They must be persisted at the same time to ensure a
 # consistent setup"), against opengdsd. pull_agent_stop is the example with the
-# steps of its save counted (stop_hook.h).
+# steps of its save counted (stop_hook.h). Three parts, with an opengdsd and a
+# pair of ports each, so that they run side by side: part 1 is 1 to 3 below,
+# part 2 is 4, part 3 is 5 to 7.
 #   1. a first run, and a second one that changes nothing
 #   2. a first run that fails at connect leaves no key behind
 #   3. a stop at every step of a save that replaces the certificate
@@ -11,13 +13,15 @@
 #   6. a second run on the same folder is refused
 #   7. folders the agent refuses, and leaves as they are
 # "settled" in 3 to 6: the next start finds the former state or the new one.
-# Usage: run_pull_agent_files.sh <build-dir> <work-dir>
+# Usage: run_pull_agent_files.sh <build-dir> <work-dir> <part>
 # SPDX-License-Identifier: MPL-2.0
 set -u
 . "$(dirname "$0")/../../listening.sh" # listening()
 B=$(cd "${1:?build dir}" && pwd)
 W=${2:?work dir}
-PORT=${OPENGDS_PORT:-5930}
+PART=${3:?part}
+case $PART in 1 | 2 | 3) ;; *) echo "no part $PART"; exit 2 ;; esac
+PORT=${OPENGDS_PORT:-$((5928 + 2 * PART))} # 5930, 5932, 5934
 DEAD_PORT=$((PORT + 1)) # nothing listens here
 GDSD="$B/src/daemon/opengdsd"
 SIGNER="$B/src/signer/opengds-signer"
@@ -121,29 +125,13 @@ settled() {
     [ ! -e "$1/pending-id" ] && [ ! -e "$1/pending-key.der" ] || fail "a pending request in $1"
 }
 
-echo "=============== 1. a first run, then one that changes nothing ==============="
-D="$W/first"
-mkdir "$D"
-run "$AGENT" "$D" first || fail "first run"
 openssl x509 -inform DER -in "$W/ca/ca.der" -out "$W/ca.pem" || fail "openssl x509"
-[ "$(stat -c %a "$D/key.der")" = 600 ] && [ "$(stat -c %a "$D/lock")" = 600 ] \
-    || fail "key.der or lock is not 0600"
-only_names "$D"
-pair_fits "$D"
-cp -pR "$D" "$W/first.copy"
-run "$AGENT" "$D" first || fail "second run"
-said "update required: no" || fail "the second run renewed"
-diff -r "$D" "$W/first.copy" > /dev/null || fail "the second run changed files"
-echo "ok"
-
-echo "=============== 2. a first run that fails ==============="
-D="$W/unreached"
-mkdir "$D"
-run "$AGENT" "$D" unreached "opc.tcp://127.0.0.1:$DEAD_PORT"
-[ $? -eq 1 ] && said "failed at connect" || fail "a run without a GDS"
-[ "$(ls -A "$D")" = lock ] || fail "a failed first run left files"
-run "$AGENT" "$D" unreached || fail "the run after it"
-echo "ok"
+# first_run: $W/first, the folder of a first run; D is set to it
+first_run() {
+    D="$W/first"
+    mkdir "$D"
+    run "$AGENT" "$D" first || fail "first run"
+}
 
 # A folder with a self-signed pair and, as a version before could leave it, a
 # key.der.tmp
@@ -214,12 +202,45 @@ every_step() {
 $NEW_STATES times; $INSIDE times stopped in the recovery too"
 }
 
+if [ "$PART" = 1 ]; then
+
+echo "=============== 1. a first run, then one that changes nothing ==============="
+first_run
+[ "$(stat -c %a "$D/key.der")" = 600 ] && [ "$(stat -c %a "$D/lock")" = 600 ] \
+    || fail "key.der or lock is not 0600"
+only_names "$D"
+pair_fits "$D"
+cp -pR "$D" "$W/first.copy"
+run "$AGENT" "$D" first || fail "second run"
+said "update required: no" || fail "the second run renewed"
+diff -r "$D" "$W/first.copy" > /dev/null || fail "the second run changed files"
+echo "ok"
+
+echo "=============== 2. a first run that fails ==============="
+D="$W/unreached"
+mkdir "$D"
+run "$AGENT" "$D" unreached "opc.tcp://127.0.0.1:$DEAD_PORT"
+[ $? -eq 1 ] && said "failed at connect" || fail "a run without a GDS"
+[ "$(ls -A "$D")" = lock ] || fail "a failed first run left files"
+run "$AGENT" "$D" unreached || fail "the run after it"
+echo "ok"
+
 echo "=============== 3. a stop at every step, replacing ==============="
 every_step STOP
+
+fi # part 1
+
+if [ "$PART" = 2 ]; then
+
 echo "=============== 4. a failure at every step, replacing ==============="
 every_step FAIL
 
+fi # part 2
+
+if [ "$PART" = 3 ]; then
+
 echo "=============== 5. a stop at every step, removing ==============="
+first_run
 rm -rf "$W/pending"
 cp -pR "$W/first" "$W/pending"
 run "$AGENT" "$W/pending" first || fail "the run before"
@@ -329,5 +350,7 @@ refused "a trustlist.bin above its limit" "pull_agent: reading the files: input 
 fresh
 head -c 513 /dev/zero > "$D/app-id"
 refused "an app-id above its limit" "pull_agent: reading the files: input above limit"
+
+fi # part 3
 
 echo "PULL AGENT FILES PASSED"
