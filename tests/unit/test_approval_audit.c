@@ -598,6 +598,7 @@ static void check_no_nodes(void) {
 typedef struct {
     size_t n, good;
     char comments[2048];
+    char responses[64]; /* the SelectedResponse of each row, "7;0;" */
 } log_rows;
 
 static bool field_named(const UA_String *name, const char *want) {
@@ -626,7 +627,13 @@ static bool count_row(void *ctx, const gds_audit_row *row) {
         const UA_Variant *values = item[8].data;
         bool response = false;
         for(size_t i = 0; i < item[7].arrayLength; i++) {
-            response |= field_named(&names[i], "SelectedResponse");
+            if(field_named(&names[i], "SelectedResponse") &&
+               CHECK(UA_Variant_hasScalarType(&values[i], &UA_TYPES[UA_TYPES_UINT32]))) {
+                response = true;
+                size_t used = strlen(l->responses);
+                (void)snprintf(l->responses + used, sizeof(l->responses) - used, "%u;",
+                               (unsigned)*(const UA_UInt32 *)values[i].data);
+            }
             if(!field_named(&names[i], "InputArguments") || values[i].arrayLength != 2)
                 continue;
             const UA_Variant *c = &((const UA_Variant *)values[i].data)[1];
@@ -643,18 +650,24 @@ static bool count_row(void *ctx, const gds_audit_row *row) {
     return true;
 }
 
-static void check_log(gds_store *st) {
+static void check_log(gds_server *s) {
     static log_rows l;
-    CHECK(gds_store_audit_scan(st, 1, count_row, &l) == GDS_OK);
+    int64_t rows = 0, bad = -1;
+    /* the server runs: one thread at a time in the store */
+    gds_lock(s);
+    CHECK(gds_store_audit_scan(s->store, 1, count_row, &l) == GDS_OK);
+    CHECK(gds_store_audit_verify(s->store, &rows, &bad) == GDS_OK);
+    gds_unlock(s);
     /* three refused answers and three decisions */
     CHECK_EQ_INT(l.n, 6);
     CHECK_EQ_INT(l.good, 3);
     char want[sizeof(l.comments)];
-    (void)snprintf(want, sizeof(want), "seven;long locale;%s;known device;", cutComment);
+    (void)snprintf(want, sizeof(want), "seven;long locale;%s;known device;unknown device;",
+                   cutComment);
     CHECK(strcmp(l.comments, want) == 0);
-    int64_t rows = 0, bad = -1;
-    CHECK(gds_store_audit_verify(st, &rows, &bad) == GDS_OK);
     CHECK(rows >= 6);
+    /* refused 7, then two refused approvals, approve, reject, approve */
+    CHECK(strcmp(l.responses, "7;0;0;0;1;0;") == 0);
 }
 
 #ifdef UA_ENABLE_HISTORIZING
@@ -754,9 +767,9 @@ static void test_answers(UA_Client *ca, UA_UInt16 ns, const UA_Guid *app,
     check_answer(&approved);
 
     seen_reset();
-    answer rejected = {&b, false, true, 1,
-                       text_of(&b, false, "rejected", text, sizeof(text)), NULL};
-    CHECK_EQ_INT(respond(ra, &b, 1, "", NULL), UA_STATUSCODE_GOOD);
+    answer rejected = {&b, true, true, 1,
+                       text_of(&b, false, "rejected", text, sizeof(text)), "unknown device"};
+    CHECK_EQ_INT(respond(ra, &b, 1, "en", "unknown device"), UA_STATUSCODE_GOOD);
     check_answer(&rejected);
 
     seen_reset();
@@ -782,7 +795,7 @@ static void stop_cb(UA_Server *ua, void *data) {
     *(UA_Boolean *)data = false;
 }
 
-static void served(gds_server *s, gds_store *st, UA_ByteString *serverCert, UA_UInt16 port,
+static void served(gds_server *s, UA_ByteString *serverCert, UA_UInt16 port,
                    const UA_Guid *app, const UA_NodeId *kcDialog) {
     UA_UInt16 ns = s->ns;
     pthread_t loop;
@@ -798,7 +811,7 @@ static void served(gds_server *s, gds_store *st, UA_ByteString *serverCert, UA_U
     UA_Client *ca = connect_as("ca", url, serverCert);
     if(CHECK(ok && ca)) {
         test_answers(ca, ns, app, kcDialog);
-        check_log(st);
+        check_log(s);
 #ifdef UA_ENABLE_HISTORIZING
         check_history(W[0].c);
 #endif
@@ -930,7 +943,7 @@ int main(int argc, char **argv) {
     UA_NodeId kc = UA_NODEID_NULL;
     gds_server *s = NULL;
     if(prepare(&cfg, st, &app, &kc) && CHECK(gds_server_new(&cfg, &s) == GDS_OK) && s)
-        served(s, st, &cert, port, &app, &kc);
+        served(s, &cert, port, &app, &kc);
     gds_server_delete(s);
 
     gds_store_close(st);
