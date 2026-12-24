@@ -908,6 +908,7 @@ static void save_to(Aud *a, const char *path) {
         g_free(a->planFile);
         a->planFile = keep;
         update_title(a);
+        page_tests_update_props(a); /* they name the file */
         char *m = g_strdup_printf("Saved. The same run headless: gdsaudit run %s", keep);
         aud_log(a, NULL, "Plan saved", m);
         g_free(m);
@@ -917,6 +918,12 @@ static void save_to(Aud *a, const char *path) {
         g_free(m);
     }
     g_clear_error(&e);
+}
+
+void win_main_save_plan(GtkWindow *win, const char *path) {
+    Aud *a = aud_from_window(win);
+    if(a)
+        save_to(a, path);
 }
 
 static void on_plan_saved(GObject *src, GAsyncResult *res, gpointer data) {

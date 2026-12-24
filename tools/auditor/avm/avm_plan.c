@@ -39,6 +39,25 @@ const char *avm_preset_description(AvmPreset p) {
     return (size_t)p < AVM_PRESET_COUNT ? presetDescriptions[p] : "";
 }
 
+gboolean avm_plan_slow_left_out(const AvmPlan *p) {
+    /* a client's slow tests are not this field's, and a gds profile has none */
+    return p->profile == AVM_PROFILE_SERVER && p->preset != AVM_PRESET_QUICK && !p->slow;
+}
+
+#define BUT_SLOW "except the slow ones (tests.slow is off in this plan)"
+
+const char *avm_plan_description(const AvmPlan *p) {
+    if(!avm_plan_slow_left_out(p))
+        return avm_preset_description(p->preset);
+    if(p->preset == AVM_PRESET_FULL)
+        return "Runs every test, including those that change the target, " BUT_SLOW
+               ". The Auditor saves the target's trust list and certificates first and restores "
+               "them at the end.";
+    return "Runs every test with changes allowed " BUT_SLOW ", and needs the hooks for operator "
+           "steps, so a run with any Not tested result is marked Incomplete. Self-test, not OPC "
+           "Foundation certification.";
+}
+
 void avm_plan_extra_free(gpointer x) {
     AvmPlanExtra *e = x;
     g_free(e->key);

@@ -473,11 +473,30 @@ static gboolean plan_tests(void) {
     return TRUE;
 }
 
+#define SLOW_OFF "except the slow ones (tests.slow is off in this plan)"
+
+/* The root of the tests tree starts with who. */
+static gboolean tree_of(const char *who) {
+    char *s = g_strdup_printf("%s (server profile)", who);
+    gboolean ok = find_label(c.a->navPlan, s) != NULL;
+    g_free(s);
+    return ok;
+}
+
 /* A plan opened while the Tests tab is shown. */
 static gboolean plan_replaced(void) {
     CHECK(says(c.a->propsBox, "No") && !says(c.a->propsBox, "Yes"));
+    CHECK(tree_of("Line 3") && !find_label(c.a->propsBox, SLOW_OFF));
+    open_plan("cert.toml"); /* changes allowed, and no tests.slow */
+    CHECK(find_label(c.a->propsBox, SLOW_OFF) != NULL);
+    CHECK(find_label(c.a->page[AUD_TAB_TESTS], "Slow tests off") != NULL);
     open_plan("full.toml");
     CHECK(says(c.a->propsBox, "Full run") && says(c.a->propsBox, "Yes"));
+    CHECK(find_label(c.a->propsBox, SLOW_OFF) != NULL);
+    CHECK(!find_label(c.a->page[AUD_TAB_TESTS], "Slow tests off"));
+    const char *tip = gtk_widget_get_tooltip_text(card(AUD_TAB_TESTS, "Full run"));
+    CHECK(tip && strstr(tip, SLOW_OFF));
+    CHECK(tree_of(c.a->plan.url)); /* a plan without a name */
     return TRUE;
 }
 
@@ -500,6 +519,15 @@ static gboolean plan_of_client(void) {
 
 /* A plan file's name stays through the tabs and a save. */
 static gboolean plan_saved(void) {
+    /* "Save plan as": the properties name the file */
+    char *other = file_of("line4.toml");
+    win_main_save_plan(c.win, other);
+    CHECK(says(c.a->propsBox, other));
+    g_free(other);
+    other = file_of("line3.toml");
+    win_main_save_plan(c.win, other);
+    CHECK(says(c.a->propsBox, other));
+    g_free(other);
     action("save-plan");
     CHECK(!any_dialog());
     char *plan = file_of("line3.toml");
@@ -521,6 +549,8 @@ static gboolean panel_none(void) {
 
 static gboolean panel_preset(void) {
     CHECK(says(c.a->propsBox, "Yes") && says(c.a->propsBox, "Full run"));
+    /* pressed by hand, a full run takes the slow tests */
+    CHECK(c.a->plan.slow && !find_label(c.a->propsBox, SLOW_OFF));
     CHECK(press(test_box(0, NULL)));
     return TRUE;
 }

@@ -12,11 +12,14 @@
 
 #include "common/banned.h"
 
+#define CERT_LINE "Every test, with all operator steps."
+
 enum { T_TITLE = 0, T_CLAUSE, T_DOES, T_CHECK, T_N };
 
 struct AudTests {
     Aud *a;
     GtkCheckButton *preset[AVM_PRESET_COUNT];
+    GtkLabel *certLine; /* the certification card's line */
     GtkWidget *table, *nav;
     GtkLabel *note, *changesNote;
     GHashTable *chosen; /* test ids (borrowed from a->tests) */
@@ -137,12 +140,17 @@ void page_tests_update_tree(Aud *a) {
     g_ptr_array_unref(groups);
 }
 
+/* The tree's root names the plan's target; g_free it. */
+static char *root_label(const Aud *a) {
+    return g_strdup_printf("%s (%s profile)", aud_target_name(a),
+                           avm_profile_name(a->plan.profile));
+}
+
 static void fill_tree(Aud *a) {
     AudTests *t = a->testsPage;
     t->syncing = TRUE;
     ogui_nav_clear(t->nav);
-    char *label = g_strdup_printf("%s (%s profile)", aud_target_name(a),
-                                  avm_profile_name(a->plan.profile));
+    char *label = root_label(a);
     OguiNavItem *root = ogui_nav_add(t->nav, NULL, "plan",
                                      a->plan.profile == AVM_PROFILE_GDS ? "server" : "cpu", label);
     g_free(label);
@@ -192,7 +200,7 @@ static void show_plan_props(Aud *a) {
     g_free(n);
     ogui_props_row(props, "Changes allowed", a->plan.allowChanges ? "Yes" : "No", OGUI_PROP_TEXT);
     ogui_props_row(props, "Specification", "OPC 10000-12, v1.05.07", OGUI_PROP_DIM);
-    ogui_props_note(props, avm_preset_description(a->plan.preset));
+    ogui_props_note(props, avm_plan_description(&a->plan));
     if(a->planFile) {
         ogui_props_group(props, "Plan file");
         ogui_props_row(props, "File", a->planFile, OGUI_PROP_MONO | OGUI_PROP_WRAP);
@@ -202,8 +210,24 @@ static void show_plan_props(Aud *a) {
     t->planProps = TRUE;
 }
 
-/* The plan's properties follow the choice; a test's stay. */
-static void update_plan_props(Aud *a) {
+/* The cards say what their preset runs; the plan's own one, what this plan
+ * runs. */
+static void describe_presets(Aud *a) {
+    AudTests *t = a->testsPage;
+    for(int i = 0; i < AVM_PRESET_COUNT; i++)
+        gtk_widget_set_tooltip_text(GTK_WIDGET(t->preset[i]),
+                                    i == (int)a->plan.preset
+                                        ? avm_plan_description(&a->plan)
+                                        : avm_preset_description((AvmPreset)i));
+    const char *line = a->plan.preset == AVM_PRESET_CERT && avm_plan_slow_left_out(&a->plan)
+                           ? "Slow tests off. All operator steps."
+                           : CERT_LINE;
+    gtk_label_set_text(t->certLine, line);
+    gtk_widget_set_tooltip_text(GTK_WIDGET(t->certLine), line);
+}
+
+/* The plan's properties follow the plan and the choice; a test's stay. */
+void page_tests_update_props(Aud *a) {
     if(a->testsPage->planProps && a->tab == AUD_TAB_TESTS)
         show_plan_props(a);
 }
@@ -217,7 +241,7 @@ static void write_only(Aud *a) {
     g_free(only);
     page_tests_update_tree(a);
     aud_refresh(a);
-    update_plan_props(a);
+    page_tests_update_props(a);
 }
 
 static void on_toggle(OguiRow *r, gboolean on, gpointer data) {
@@ -274,9 +298,10 @@ static void on_preset(GtkCheckButton *b, gpointer data) {
     for(int i = 0; i < AVM_PRESET_COUNT; i++)
         if(t->preset[i] == b)
             avm_plan_apply_preset(&a->plan, (AvmPreset)i);
+    describe_presets(a);
     fill_table(a);
     aud_refresh(a);
-    update_plan_props(a);
+    page_tests_update_props(a);
 }
 
 static void read_chosen(Aud *a) {
@@ -294,10 +319,17 @@ void page_tests_sync(Aud *a) {
     t->syncing = TRUE;
     gtk_check_button_set_active(t->preset[a->plan.preset], TRUE);
     t->syncing = FALSE;
+    describe_presets(a);
     read_chosen(a);
     fill_table(a);
     page_tests_update_tree(a);
-    update_plan_props(a);
+    OguiNavItem *root = ogui_nav_find(t->nav, "plan");
+    if(root) {
+        char *label = root_label(a);
+        ogui_nav_item_set_label(root, label);
+        g_free(label);
+    }
+    page_tests_update_props(a);
 }
 
 void page_tests_reload(Aud *a) {
@@ -367,14 +399,16 @@ GtkWidget *page_tests_new(Aud *a) {
     static const char *const lines[AVM_PRESET_COUNT] = {
         "Only reads. Changes nothing.",
         "Changes certificates, then restores them.",
-        "Every test, with all operator steps.",
+        CERT_LINE,
     };
     for(int i = 0; i < AVM_PRESET_COUNT; i++) {
         GtkCheckButton *rb = NULL;
-        gtk_box_append(GTK_BOX(cards), aud_card_new(i ? t->preset[0] : NULL,
-                                                    avm_preset_label((AvmPreset)i), lines[i], &rb));
+        GtkWidget *card = aud_card_new(i ? t->preset[0] : NULL, avm_preset_label((AvmPreset)i),
+                                       lines[i], &rb);
+        gtk_box_append(GTK_BOX(cards), card);
         t->preset[i] = rb;
-        gtk_widget_set_tooltip_text(GTK_WIDGET(rb), avm_preset_description((AvmPreset)i));
+        if(i == AVM_PRESET_CERT) /* the card's text is its last child */
+            t->certLine = GTK_LABEL(gtk_widget_get_last_child(gtk_widget_get_last_child(card)));
         g_signal_connect(rb, "toggled", G_CALLBACK(on_preset), a);
     }
     gtk_box_append(GTK_BOX(page), cards);

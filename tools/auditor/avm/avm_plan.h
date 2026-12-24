@@ -66,6 +66,12 @@ typedef struct {
     char **values; /* NULL-terminated; one item unless the key is an array */
 } AvmPlanExtra;
 
+/* TRUE for a server plan shown as a full run or as preparation for
+ * certification whose slow tests are off. */
+gboolean avm_plan_slow_left_out(const AvmPlan *p);
+/* The description of p's preset, true also when the slow tests are off. */
+const char *avm_plan_description(const AvmPlan *p);
+
 void avm_plan_init(AvmPlan *p);
 void avm_plan_extra_free(gpointer x);
 /* Keep key with values (takes the vector) in p->extra, replacing it. */

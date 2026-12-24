@@ -138,6 +138,7 @@ void page_target_save(Aud *a);     /* Save target... */
 GtkWidget *page_tests_new(Aud *a);
 void page_tests_reload(Aud *a);    /* the profile's tests changed */
 void page_tests_sync(Aud *a);      /* plan (preset, tests.only) -> view */
+void page_tests_update_props(Aud *a); /* when the plan's are shown */
 void page_tests_selected(Aud *a);
 void page_tests_free(Aud *a);
 /* The test plan tree: groups of the tests the plan chooses, with counts;

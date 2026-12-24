@@ -246,6 +246,8 @@ Incomplete; and the checklist of tests), Run, Results (each test's evidence,
 notes, clause and ConformanceUnit; Copy as bug report) and Compare runs (a run
 next to the one of the same target before it). The checklist is saved as
 `tests.only`, so the plan runs the same tests headless.
+A server plan runs its slow tests only with `tests.slow = true`; where a full
+run or a certification preparation leaves them out, the window says so.
 
 ## 8. Reading the results
 
