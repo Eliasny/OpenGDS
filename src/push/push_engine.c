@@ -163,7 +163,9 @@ typedef struct {
 
 /* The Server's CSR, signed by the GDS CA for the target's record (decision
  * G5: every field from the record). The engine is the approver: the
- * administrator approved the target when adding it. */
+ * administrator approved the target when adding it. The names are the
+ * record's, so while an application is a target it cannot add any itself
+ * (gds_directory.c, write_record). */
 static gds_status sign_cb(void *ctx, const gds_buf *csrDer, gds_buf *certOut,
                           gds_buf *issuersOut, size_t *issuersN) {
     sign_ctx *sc = ctx;

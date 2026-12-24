@@ -9,7 +9,9 @@
  * With certificates the GDS issued, applications update and unregister their
  * own records and no other (ApplicationSelfAdmin, §6.5.7, §6.5.8), and a
  * renewal waits for an administrator when the certificate would name more
- * than the one before (approval "renewals").
+ * than the one before (approval "renewals"). An application that is a push
+ * target adds no name at all, and none joins a certificate the embedder's
+ * approval hook is asked about.
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/client_config_default.h>
 #include <open62541/client_highlevel.h>
@@ -28,6 +30,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "ca.h"
@@ -865,6 +868,137 @@ static void test_open_request(fixture *f) {
     pair_clear(&a.p);
 }
 
+/* A push target's certificate is signed from its record without anyone
+ * asking (push_engine.c), so only a DiscoveryAdmin may give it a new name. */
+static bool set_target(fixture *f, const application *a, bool on) {
+    const UA_Guid *id = &a->r.rec.applicationId.identifier.guid;
+    gds_lock(f->s);
+    gds_status st = on ? gds_store_push_target_put(f->store, id, "opc.tcp://p.example:4840", true)
+                       : gds_store_push_target_delete(f->store, id);
+    gds_unlock(f->s);
+    return CHECK(st == GDS_OK);
+}
+
+static void test_push_target(fixture *f) {
+    application a;
+    if(!enrol(f, &a, "push", UA_APPLICATIONTYPE_SERVER, "opc.tcp://push.example:4840",
+              "opc.tcp://push2.example:4840") ||
+       !set_target(f, &a, true)) {
+        pair_clear(&a.p);
+        return;
+    }
+    set_url(&a, 2, "opc.tcp://bank.example:4840");
+    CHECK_EQ_INT(self_update(f, &a), UA_STATUSCODE_BADUSERACCESSDENIED);
+    CHECK(stored_urls(f, a.uri,
+                      LIST("opc.tcp://push.example:4840", "opc.tcp://push2.example:4840")));
+    /* what adds no name is taken */
+    a.r.rec.discoveryUrlsSize = 1;
+    a.r.caps[0] = UA_STRING("HD");
+    CHECK_EQ_INT(self_update(f, &a), UA_STATUSCODE_GOOD);
+    CHECK(stored_urls(f, a.uri, LIST("opc.tcp://push.example:4840")));
+    /* a DiscoveryAdmin adds the name */
+    set_url(&a, 1, "opc.tcp://admin.example:4840");
+    CHECK_EQ_INT(update_app(f, f->admin, &a.r), UA_STATUSCODE_GOOD);
+    /* with policy "auto" nothing is held back */
+    set_url(&a, 2, "opc.tcp://auto.example:4840");
+    f->s->approval = GDS_APPROVE_ALL;
+    CHECK_EQ_INT(self_update(f, &a), UA_STATUSCODE_GOOD);
+    f->s->approval = GDS_APPROVE_RENEWALS;
+    /* no push target: it may, and the renewal waits (test_renewals) */
+    if(set_target(f, &a, false)) {
+        set_url(&a, 3, "opc.tcp://own.example:4840");
+        CHECK_EQ_INT(self_update(f, &a), UA_STATUSCODE_GOOD);
+    }
+    pair_clear(&a.p);
+}
+
+/* ---- the embedder's approval hook ---- */
+
+/* While hold is set, the hook waits for it to clear and then says yes;
+ * otherwise it says no at once. */
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+    bool hold, asked;
+} hook = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, false, false};
+
+static bool approve(void *ctx, const gds_caller *caller, const UA_NodeId *app) {
+    (void)ctx, (void)caller, (void)app;
+    pthread_mutex_lock(&hook.lock);
+    bool yes = hook.hold;
+    hook.asked = yes;
+    pthread_cond_broadcast(&hook.changed);
+    while(hook.hold)
+        pthread_cond_wait(&hook.changed, &hook.lock);
+    pthread_mutex_unlock(&hook.lock);
+    return yes;
+}
+
+static void hook_hold(bool on) {
+    pthread_mutex_lock(&hook.lock);
+    hook.hold = on;
+    pthread_cond_broadcast(&hook.changed);
+    pthread_mutex_unlock(&hook.lock);
+}
+
+static bool hook_asked(void) {
+    struct timespec until;
+    if(clock_gettime(CLOCK_REALTIME, &until) != 0)
+        return false;
+    until.tv_sec += 20;
+    int r = 0;
+    pthread_mutex_lock(&hook.lock);
+    while(!hook.asked && r == 0)
+        r = pthread_cond_timedwait(&hook.changed, &hook.lock, &until);
+    bool asked = hook.asked;
+    pthread_mutex_unlock(&hook.lock);
+    return asked;
+}
+
+typedef struct {
+    fixture *f;
+    application *a;
+    bool ok, approved;
+} renewal;
+
+static void *renew_main(void *arg) {
+    renewal *r = arg;
+    r->ok = renew(r->f, r->a, &r->approved);
+    return NULL;
+}
+
+/* The request the hook is asked about is not stored yet, and is signed from
+ * the record as it is after the hook's yes. */
+static void test_hook_request(fixture *f) {
+    application a;
+    if(!enrol(f, &a, "hook", UA_APPLICATIONTYPE_SERVER, "opc.tcp://hook.example:4840", NULL)) {
+        pair_clear(&a.p);
+        return;
+    }
+    set_url(&a, 0, "opc.tcp://hook2.example:4840");
+    set_url(&a, 1, "opc.tcp://hook3.example:4840");
+    CHECK_EQ_INT(update_app(f, f->admin, &a.r), UA_STATUSCODE_GOOD);
+    UA_Client *c = connect_as(f, &a.p, a.uri, NULL);
+    renewal r = {f, &a, false, false};
+    pthread_t t;
+    hook_hold(true);
+    if(CHECK(c != NULL) && CHECK(pthread_create(&t, NULL, renew_main, &r) == 0)) {
+        if(CHECK(hook_asked())) {
+            a.r.rec.discoveryUrlsSize = 1;
+            CHECK_EQ_INT(update_app(f, c, &a.r), UA_STATUSCODE_GOOD);
+            set_url(&a, 1, "opc.tcp://bank.example:4840");
+            CHECK_EQ_INT(update_app(f, c, &a.r), UA_STATUSCODE_BADINVALIDSTATE);
+        }
+        hook_hold(false);
+        (void)pthread_join(t, NULL);
+        CHECK(r.ok && r.approved);
+        CHECK(cert_hosts(&a.p.cert, "DNS:hook2.example"));
+    }
+    hook_hold(false);
+    drop(c);
+    pair_clear(&a.p);
+}
+
 /* ---- the server ---- */
 
 static UA_Boolean running = true;
@@ -914,6 +1048,8 @@ static void serve(fixture *f, UA_UInt16 port) {
         test_renewals(f);
         test_renewals_with_less(f);
         test_open_request(f);
+        test_push_target(f);
+        test_hook_request(f);
     }
     drop(f->admin);
     (void)UA_Server_addTimedCallback(gds_server_ua(f->s), stop_cb, &running,
@@ -950,7 +1086,8 @@ static void test_served(fixture *f, const char *dir) {
     cfg.ca = f->ca;
     cfg.users = &users;
     cfg.approval = GDS_APPROVE_RENEWALS;
-    if(CHECK(gds_server_new(&cfg, &f->s) == GDS_OK))
+    if(CHECK(gds_server_new(&cfg, &f->s) == GDS_OK) &&
+       CHECK(gds_server_set_approval_hook(f->s, approve, NULL) == GDS_OK))
         serve(f, cfg.port);
     gds_server_delete(f->s);
 }

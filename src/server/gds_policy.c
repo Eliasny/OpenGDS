@@ -8,10 +8,10 @@
 #include "gds_internal.h"
 #include "common/banned.h"
 
-/* Would the certificate issued now name no more than der does? The record it
- * is built from may have changed since, also by the application itself
- * (UpdateApplication). Names that only disappear are fine: the new
- * certificate can do less than the old one. */
+/* Would the certificate issued now name no more than der does, and be one
+ * for a server only if der is? The record it is built from may have changed
+ * since, also by the application itself (UpdateApplication). Names that only
+ * disappear are fine: the new certificate can do less than the old one. */
 static gds_status names_no_more(gds_server *s, const UA_Guid *appId, const gds_buf *der,
                                 bool *out) {
     UA_ApplicationRecordDataType rec;
@@ -30,7 +30,7 @@ static gds_status names_no_more(gds_server *s, const UA_Guid *appId, const gds_b
 /* A renewal by the holder of the prior certificate (docs/architecture.md):
  * the application's newest unrevoked certificate of this group and type has
  * not expired, the caller's secure channel uses it, and the new one would
- * name no more. A request made by an administrator, or over an older or
+ * name no more (names_no_more). A request made by an administrator, or over an older or
  * revoked certificate, waits. */
 static gds_status is_renewal(gds_server *s, const void *sessionContext, const gds_request *q,
                              bool *out) {

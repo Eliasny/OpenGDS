@@ -321,8 +321,11 @@ gds_status cax_names_in_cert(const UA_ApplicationRecordDataType *rec, const gds_
     X509 *have = d2i_X509(NULL, &p, (long)der->len);
     X509 *want = NULL;
     gds_status r = have ? record_names(rec, &want) : GDS_ECRYPTO;
+    /* without the extension the key may be used for anything */
     if(r == GDS_OK)
-        *covered = names_within(want, have);
+        *covered = names_within(want, have) &&
+                   (rec->applicationType == UA_APPLICATIONTYPE_CLIENT ||
+                    (X509_get_extended_key_usage(have) & XKU_SSL_SERVER) != 0);
     X509_free(want);
     X509_free(have);
     return r;

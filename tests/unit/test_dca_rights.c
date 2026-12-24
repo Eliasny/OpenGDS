@@ -101,13 +101,17 @@ static void stop_cb(UA_Server *ua, void *data) {
 
 /* ---- clients ---- */
 
-static bool make_cert(const char *uri, pair *p) {
+static bool make_named_cert(const char *cn, const char *dns, const char *uri, pair *p) {
     char sanUri[128];
     (void)snprintf(sanUri, sizeof(sanUri), "URI:%s", uri);
-    UA_String subject[] = {UA_STRING_STATIC("CN=device"), UA_STRING_STATIC("O=OpenGDS")};
-    UA_String san[] = {UA_STRING(sanUri), UA_STRING_STATIC("DNS:localhost")};
+    UA_String subject[] = {UA_STRING((char *)(uintptr_t)cn), UA_STRING_STATIC("O=OpenGDS")};
+    UA_String san[] = {UA_STRING(sanUri), UA_STRING((char *)(uintptr_t)dns)};
     return UA_CreateCertificate(UA_Log_Stdout, subject, 2, san, 2, UA_CERTIFICATEFORMAT_DER,
                                 NULL, &p->key, &p->cert) == UA_STATUSCODE_GOOD;
+}
+
+static bool make_cert(const char *uri, pair *p) {
+    return make_named_cert("CN=device", "DNS:localhost", uri, p);
 }
 
 static UA_Client *connect_as(const pair *p, const char *uri, const char *url) {
@@ -473,7 +477,8 @@ static void test_agent(gds_server *s, const char *url) {
     UA_ByteString old = UA_BYTESTRING_NULL;
     gdsc_pull_state st;
     memset(&st, 0, sizeof(st));
-    if(!CHECK(make_cert(AGENT_URI, &agent)) ||
+    /* the names app_record gives: a renewal that adds one waits */
+    if(!CHECK(make_named_cert("CN=Device", "DNS:device", AGENT_URI, &agent)) ||
        !CHECK(issue(&agent.cert, -336 * DAY, 29 * DAY, &old)) ||
        !store_cert(s, &agentApp, &old, -336 * DAY, 29 * DAY) ||
        !CHECK(gds_buf_dup(old.data, old.length, &st.cert) == GDS_OK) ||

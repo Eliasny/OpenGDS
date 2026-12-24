@@ -114,35 +114,55 @@ static bool adds_names(const UA_ApplicationRecordDataType *rec,
 typedef struct {
     const UA_Guid *app;
     bool found;
-} open_request;
+} app_search;
 
 static bool find_request(void *ctx, const gds_request *q) {
-    open_request *o = ctx;
-    o->found = UA_Guid_equal(&q->appId, o->app);
-    return !o->found;
+    app_search *a = ctx;
+    a->found = UA_Guid_equal(&q->appId, a->app);
+    return !a->found;
+}
+
+static bool find_target(void *ctx, const gds_push_target_row *row) {
+    app_search *a = ctx;
+    a->found = UA_Guid_equal(&row->appId, a->app);
+    return !a->found;
 }
 
 /* Stores the record. A certificate is built from the record when it is signed
- * (gds_certmgr.c), which may be after this call. So while a request of the
- * application waits for that, or for an administrator, the application itself
- * cannot add names: they would get into a certificate that was approved for
- * the old ones. holdNames: such a change. storeLock keeps the signing worker
- * from reading the record between the check and the change. */
+ * (gds_certmgr.c), which may be after this call. selfAdds: the application
+ * itself adds names. That is refused
+ * - with Bad_InvalidState while a request of the application waits to be
+ *   signed or for an administrator, or the approval hook is asked about it:
+ *   the names would get into a certificate that was approved for the old ones;
+ * - with Bad_UserAccessDenied (§6.5.7) when the application is a push target:
+ *   the push engine signs from the record without asking anyone
+ *   (push_engine.c), so only a DiscoveryAdmin may give it a new name.
+ * storeLock keeps the signing worker from reading the record between the
+ * check and the change. */
 static UA_StatusCode write_record(gds_server *s, const UA_ApplicationRecordDataType *rec,
-                                  bool holdNames) {
+                                  bool selfAdds) {
     const UA_Guid *id = &rec->applicationId.identifier.guid;
-    open_request o = {id, false};
+    if(selfAdds && gds_embed_approval_open(s, id))
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    app_search open = {id, false}, pushed = {id, false};
     gds_status st = GDS_OK;
     gds_lock(s);
-    if(holdNames) {
-        st = gds_store_req_scan(s->store, GDS_REQ_PENDING, find_request, &o);
-        if(st == GDS_OK && !o.found)
-            st = gds_store_req_scan(s->store, GDS_REQ_RECEIVED, find_request, &o);
+    if(selfAdds) {
+        st = gds_store_req_scan(s->store, GDS_REQ_PENDING, find_request, &open);
+        if(st == GDS_OK && !open.found)
+            st = gds_store_req_scan(s->store, GDS_REQ_RECEIVED, find_request, &open);
+        if(st == GDS_OK && !open.found) {
+            st = gds_store_push_target_scan(s->store, find_target, &pushed);
+            if(st == GDS_EUNSUPPORTED) /* a store without push targets */
+                st = GDS_OK;
+        }
     }
-    if(st == GDS_OK && !o.found)
+    if(st == GDS_OK && !open.found && !pushed.found)
         st = gds_store_app_update(s->store, id, rec);
     gds_unlock(s);
-    return o.found ? UA_STATUSCODE_BADINVALIDSTATE : app_status(st);
+    if(open.found)
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    return pushed.found ? UA_STATUSCODE_BADUSERACCESSDENIED : app_status(st);
 }
 
 /* The record the input names, and its stored state */

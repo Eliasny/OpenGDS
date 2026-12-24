@@ -264,6 +264,9 @@ GDS_MUST_CHECK UA_StatusCode gds_embed_defer_approval(gds_server *s, UA_MethodCa
                                                       const UA_NodeId *objectId, const UA_Guid *app,
                                                       size_t inputSize, const UA_Variant *input,
                                                       size_t outputSize, UA_Variant *output);
+/* Is the approval hook asked about a request of app that is not stored yet?
+ * Server thread. */
+bool gds_embed_approval_open(const gds_server *s, const UA_Guid *app);
 /* The AuditUpdateMethodEvent of a GDS method (gds_registrar.c): MethodId,
  * InputArguments and the extra fields, visible to SecurityAdmin and the
  * GDS role gdsRole (a UA_GDSID_WELLKNOWNROLE_*), logged before it is raised. */
@@ -585,8 +588,8 @@ typedef enum {
 
 /* Binds cb to a method node of the GDS namespace (the node context becomes
  * s) and records its callers; roles are GDS_ROLE_* bits, with
- * GDS_CALLERS_ROLES and GDS_CALLERS_ROLES_OR_APP only. Every GDS method is bound here, so none is left
- * without an answer. Before the server runs. */
+ * GDS_CALLERS_ROLES and GDS_CALLERS_ROLES_OR_APP only. Every GDS method is
+ * bound here, so none is left without an answer. Before the server runs. */
 GDS_MUST_CHECK UA_StatusCode gds_bind_method(gds_server *s, const UA_NodeId *method,
                                              UA_MethodCallback cb, gds_callers callers,
                                              unsigned roles);

@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include "ca.h"
+#include "ca_x509.h"
 #include "check.h"
 #include "common/buf.h"
 #include "common/ids.h"
@@ -575,6 +576,49 @@ static void check_ecc_key_pair(gds_ca *ca, const UA_ApplicationRecordDataType *r
     CHECK(gds_ca_new_key_pair(ca, &subj, &kr, &out, &key) == GDS_EUNSUPPORTED);
 }
 
+/* A certificate that names what rec does, with clientAuth and perhaps
+ * serverAuth, such as one an earlier version issued to a Client */
+static gds_status hand_made(EVP_PKEY *key, const UA_ApplicationRecordDataType *rec,
+                            bool serverAuth, gds_buf *out) {
+    X509 *x = X509_new();
+    X509_NAME *n = NULL;
+    int64_t now = (int64_t)time(NULL);
+    gds_status r = x ? cax_make_name(&rec->applicationNames[0].text, NULL, &n) : GDS_ENOMEM;
+    if(r == GDS_OK && (X509_set_subject_name(x, n) != 1 || X509_set_issuer_name(x, n) != 1 ||
+                       X509_set_pubkey(x, key) != 1))
+        r = GDS_ECRYPTO;
+    if(r == GDS_OK)
+        r = cax_set_validity(x, now - 60, now + 3600);
+    if(r == GDS_OK)
+        r = cax_add_san(x, rec);
+    if(r == GDS_OK)
+        r = cax_add_ext_key_usage(x, serverAuth, true);
+    if(r == GDS_OK && X509_sign(x, key, EVP_sha256()) <= 0)
+        r = GDS_ECRYPTO;
+    if(r == GDS_OK)
+        r = cax_cert_der(x, out);
+    X509_NAME_free(n);
+    X509_free(x);
+    return r;
+}
+
+/* A certificate that may not be used as a server does not cover a record
+ * that is one's, whatever names it has (policy "renewals", gds_policy.c) */
+static void test_server_usage(EVP_PKEY *key, const UA_ApplicationRecordDataType *rec) {
+    for(int serverAuth = 0; serverAuth <= 1; serverAuth++) {
+        gds_buf der = {0};
+        bool covered = !serverAuth;
+        if(CHECK(hand_made(key, rec, serverAuth, &der) == GDS_OK)) {
+            CHECK(cax_names_in_cert(rec, &der, &covered) == GDS_OK);
+            CHECK_EQ_INT(covered, serverAuth);
+            UA_ApplicationRecordDataType client = *rec; /* borrows everything */
+            client.applicationType = UA_APPLICATIONTYPE_CLIENT;
+            CHECK(cax_names_in_cert(&client, &der, &covered) == GDS_OK && covered);
+        }
+        gds_buf_free(&der);
+    }
+}
+
 int main(int argc, char **argv) {
     if(argc < 2) {
         fprintf(stderr, "usage: %s <dir>\n", argv[0]);
@@ -614,6 +658,7 @@ int main(int argc, char **argv) {
     CHECK(key && make_csr(key, &csr) == GDS_OK);
 
     test_issue(ca, &subj, &csr);
+    test_server_usage(key, &rec);
     test_refusals(ca, &subj, &csr);
     test_small_key(ca, &subj);
     test_pre_sign(&subj, &csr);

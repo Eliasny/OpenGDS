@@ -43,7 +43,9 @@ GDS_MUST_CHECK gds_status cax_add_san(X509 *x, const UA_ApplicationRecordDataTyp
 /* Is every name that a certificate built from rec would get (the commonName,
  * the URI, each DNS and IP entry) already in the certificate der, or in one
  * built from had? The organization of the subject is the CA's configuration,
- * not the record's, and is not compared. */
+ * not the record's, and is not compared. cax_names_in_cert is false, too,
+ * when rec is not a Client's and der may not be used as a server (it has an
+ * extendedKeyUsage without id-kp-serverAuth). */
 GDS_MUST_CHECK gds_status cax_names_in_cert(const UA_ApplicationRecordDataType *rec,
                                             const gds_buf *der, bool *covered);
 GDS_MUST_CHECK gds_status cax_names_in_record(const UA_ApplicationRecordDataType *rec,
