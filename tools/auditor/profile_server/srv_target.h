@@ -36,6 +36,8 @@ typedef struct {
     const char *userName;      /* the `user` fixture: authenticated, no SecurityAdmin (NULL: none) */
     const char *appUri;        /* announced when the certificate names none */
     UA_Client *client;         /* the admin session; it holds the transaction across tests */
+    void (*onWait)(void *ctx); /* st_on_wait */
+    void *onWaitCtx;
     gds_buf cert, key;         /* the Auditor's plain application identity (no SecurityAdmin) */
     gds_buf adminCert, adminKey; /* the application identity the target maps to SecurityAdmin */
     gds_buf pinned;            /* the target's certificate, trusted at the start of the run */
@@ -69,6 +71,7 @@ typedef struct {
     long requestSec;           /* --request-timeout, default 30 */
     bool roleKnown;            /* asked whether the admin identity has SecurityAdmin */
     bool noRole;               /* it has not: st_admin fails */
+    bool inRestore;            /* st_restore runs: its reconnects are st_admin_recover */
     const char *restartCmd;    /* --restart-cmd: restarts the target (SRV-PER-*) */
     bool restarted;            /* SRV-PER-01 restarted the target */
     bool lutKnown;             /* lutBefore/lutAfter read around that restart */
@@ -224,12 +227,17 @@ bool st_apply_pending(UA_Client *c);
  * (Good). After a Good ApplyChanges the admin session is closed and the
  * target is waited for. The status is that of ApplyChanges. */
 GDS_MUST_CHECK UA_StatusCode st_finish(srv_target *t, ga_ctx *ctx, UA_Client *c);
+/* While the Auditor waits for the target, fn(ctx) is called once per poll
+ * round, for what must be serviced meanwhile. NULL clears it. */
+void st_on_wait(srv_target *t, void (*fn)(void *ctx), void *ctx);
 /* Wait for GetEndpoints to answer, up to --settle-timeout. */
 void st_wait_server(const srv_target *t);
 /* When the response of the last change arrived (now, if none did), and the
  * same for a change made without one of the st_* helpers. */
 time_t st_changed_at(void);
 void st_mark_changed(void);
+/* The same on the monotonic clock */
+UA_DateTime st_changed_mono(void);
 /* Wait until the endpoint presents want, or the settle timeout. Both waits
  * count from st_changed_at(). *sec: the seconds it took. */
 GDS_MUST_CHECK bool st_wait_presented(const srv_target *t, const gds_buf *want, long *sec);

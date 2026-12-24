@@ -167,6 +167,7 @@ static void t_not_early(ga_ctx *ctx, void *p) {
  * verdict of SRV-TXN-03 (decision D7 for the time it took). */
 static void both_in_use(ga_ctx *ctx, srv_target *t, long firstSec) {
     long certSec = 0, listSec = 0;
+    st_close(t); /* no session idles through the waits; a new one reads */
     bool cert = st_wait_presented(t, &t->tGood, &certSec);
     char tp[X509_THUMBPRINT_LEN] = "?";
     if(x509_thumbprint(&t->tGood, tp) != GDS_OK)
@@ -177,7 +178,6 @@ static void both_in_use(ga_ctx *ctx, srv_target *t, long firstSec) {
         return;
     }
     char why[160] = "";
-    st_close(t); /* a new connection */
     bool list = st_wait_trustlist(t, &t->queued, &listSec, why, sizeof(why));
     long sec = certSec > listSec ? certSec : listSec;
     sec = firstSec > sec ? firstSec : sec;
@@ -218,6 +218,7 @@ static void t_apply_both(ga_ctx *ctx, void *p) {
             ga_fail(ctx, "ApplyChanges for t-good -> %s", UA_StatusCode_name(r));
             return;
         }
+        st_close(t);
         if(!st_wait_presented(t, &t->tGood, &firstSec)) {
             ga_fail(ctx, "the endpoint does not present t-good after %ld s", firstSec);
             return;
@@ -523,14 +524,17 @@ static void t_fail_keeps(ga_ctx *ctx, void *p) {
         r = st_write_trustlist(t->client, &t->pushed, 4096, &acr, ctx);
     if(r != UA_STATUSCODE_GOOD) {
         gds_buf_free(&wk);
-        (void)cancel(t->client);
+        st_close(t); /* what is queued goes with the Session (§7.10.2) */
         ga_not_tested(ctx, "setup: t-wrongkey and a queued trust list -> %s", UA_StatusCode_name(r));
         return;
     }
     UA_StatusCode bad = st_update_cert(t, t->client, &wk, &t->caDer, 1, &acr);
     gds_buf_free(&wk);
     if(bad == UA_STATUSCODE_GOOD) {
-        (void)cancel(t->client);
+        ga_note(ctx, "CancelChanges -> %s", UA_StatusCode_name(cancel(t->client)));
+        /* CancelChanges may be missing or refused: a later ApplyChanges on
+         * this Session would put the wrong certificate in use (§7.10.2) */
+        st_close(t);
         ga_not_tested(ctx, "UpdateCertificate(t-wrongkey) was accepted (SRV-UPD-02 reports it)");
         return;
     }

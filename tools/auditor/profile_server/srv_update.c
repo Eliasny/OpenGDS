@@ -55,8 +55,8 @@ static void t_update_valid(ga_ctx *ctx, void *p) {
     long sec = 0;
     bool inUse = true;
     if(!acr) { /* in use at once, on new connections from here on */
-        inUse = st_wait_presented(t, &t->tGood, &sec);
         st_close(t);
+        inUse = st_wait_presented(t, &t->tGood, &sec);
         r = st_admin(t);
         if(inUse && r != UA_STATUSCODE_GOOD) {
             ga_not_tested(ctx, "setup: admin session after the change -> %s",
@@ -160,9 +160,9 @@ static void put_back(ga_ctx *ctx, srv_target *t, bool acr) {
         r = st_finish(t, ctx, t->client);
     if(r == UA_STATUSCODE_GOOD && (changed || !acr)) {
         long sec = 0;
+        st_close(t);
         if(!st_wait_presented(t, &t->tGood, &sec))
             r = UA_STATUSCODE_BADINVALIDSTATE;
-        st_close(t);
     }
     if(r != UA_STATUSCODE_GOOD) {
         ga_note(ctx, "putting t-good back -> %s", UA_StatusCode_name(r));
@@ -328,6 +328,10 @@ static void t_update_any_type(ga_ctx *ctx, void *p) {
     }
     bool acr = false;
     r = st_update_cert_as(t->client, type, &t->tGood, &acr);
+    /* queued under another type, t-good queued again would not replace it:
+     * it goes with the Session (§7.10.2) */
+    if(r == UA_STATUSCODE_GOOD)
+        st_close(t);
     static const UA_StatusCode ok[] = {UA_STATUSCODE_BADINVALIDARGUMENT};
     expect_refused(ctx, t, r, acr, "t-good under a CertificateTypeId the group does not list", ok, 1);
 }

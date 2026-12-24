@@ -505,13 +505,19 @@ bool st_apply_pending(UA_Client *c) {
 /* When the response of the last change arrived: what the waits after it
  * count from (decision D7), the time the target is away included */
 static time_t changedAt;
+static UA_DateTime changedMono;
 
 time_t st_changed_at(void) {
     return changedAt ? changedAt : time(NULL);
 }
 
+UA_DateTime st_changed_mono(void) {
+    return changedMono ? changedMono : UA_DateTime_nowMonotonic();
+}
+
 void st_mark_changed(void) {
     changedAt = time(NULL);
+    changedMono = UA_DateTime_nowMonotonic();
 }
 
 static void acr_seen(UA_Client *c, bool v, const char *what) {
@@ -726,6 +732,18 @@ static void nap_ms(long ms) {
     nanosleep(&ts, NULL);
 }
 
+void st_on_wait(srv_target *t, void (*fn)(void *ctx), void *ctx) {
+    t->onWait = fn;
+    t->onWaitCtx = ctx;
+}
+
+/* Between two polls of a wait */
+static void idle_ms(const srv_target *t, long ms) {
+    if(t->onWait)
+        t->onWait(t->onWaitCtx);
+    nap_ms(ms);
+}
+
 void st_wait_server(const srv_target *t) {
     UA_StatusCode kept = unanswered; /* polls may go unanswered */
     time_t start = time(NULL);
@@ -736,7 +754,7 @@ void st_wait_server(const srv_target *t) {
         UA_Array_delete(eps, n, &UA_TYPES[UA_TYPES_ENDPOINTDESCRIPTION]);
         if(r == UA_STATUSCODE_GOOD || (long)(time(NULL) - start) > t->settleSec)
             break;
-        nap_ms(500);
+        idle_ms(t, 500);
     }
     unanswered = kept;
 }
@@ -769,7 +787,7 @@ bool st_wait_presented(const srv_target *t, const gds_buf *want, long *sec) {
         *sec = (long)(time(NULL) - start);
         if(seen || *sec > t->settleSec)
             break;
-        nap_ms(200);
+        idle_ms(t, 200);
     }
     unanswered = kept;
     return seen;
@@ -783,7 +801,7 @@ bool st_wait_trustlist(srv_target *t, const UA_TrustListDataType *want, long *se
     for(;;) {
         UA_TrustListDataType back;
         UA_TrustListDataType_init(&back);
-        UA_StatusCode r = st_admin(t);
+        UA_StatusCode r = t->inRestore ? st_admin_recover(t) : st_admin(t);
         if(r == UA_STATUSCODE_GOOD)
             r = st_read_trustlist(t->client, ST_MASK_ALL, &back);
         if(r == UA_STATUSCODE_GOOD)
@@ -795,7 +813,7 @@ bool st_wait_trustlist(srv_target *t, const UA_TrustListDataType *want, long *se
         if(equal || *sec > t->settleSec)
             break;
         st_close(t); /* each try on a new connection */
-        nap_ms(500);
+        idle_ms(t, 500);
     }
     unanswered = kept;
     return equal;
@@ -1107,7 +1125,7 @@ static UA_StatusCode restore_admin(srv_target *t) {
                 ST_SESSION_MS / 1000u + 30u);
     while(r == UA_STATUSCODE_BADTOOMANYSESSIONS &&
           (long)(time(NULL) - start) < (long)(ST_SESSION_MS / 1000u + 30u)) {
-        nap_ms(2000);
+        idle_ms(t, 2000);
         r = st_admin_recover(t);
     }
     return r;
@@ -1120,7 +1138,7 @@ static UA_StatusCode presented_within_settle(const srv_target *t, gds_buf *out) 
         UA_StatusCode r = st_presented(t, out);
         if(r == UA_STATUSCODE_GOOD || (long)(time(NULL) - start) > t->settleSec)
             return r;
-        nap_ms(500);
+        idle_ms(t, 500);
     }
 }
 
@@ -1175,14 +1193,16 @@ static UA_StatusCode restore(srv_target *t, char *why, size_t whyLen) {
      * the old one (12 §7.10.2) */
     st_close(t);
     st_wait_server(t); /* a change may have restarted it */
+    /* asked before the session opens, which would idle through this wait */
+    gds_buf now = {0};
+    UA_StatusCode pr = presented_within_settle(t, &now);
     UA_StatusCode r = restore_admin(t);
     if(r != UA_STATUSCODE_GOOD) {
+        gds_buf_free(&now);
         say(why, whyLen, "cannot connect as SecurityAdmin: %s", UA_StatusCode_name(r));
         return r;
     }
-    gds_buf now = {0};
     UA_StatusCode rc = UA_STATUSCODE_GOOD;
-    UA_StatusCode pr = presented_within_settle(t, &now);
     bool certChanged = pr == UA_STATUSCODE_GOOD && !same_bytes(&now, &t->snapCert);
     gds_buf_free(&now);
     bool keptKey = certChanged && t->keyReplaced;
@@ -1200,10 +1220,10 @@ static UA_StatusCode restore(srv_target *t, char *why, size_t whyLen) {
         say(why, whyLen, "trust list not restored: %s after %ld s", diff, sec);
         return UA_STATUSCODE_BADINVALIDSTATE;
     }
+    st_close(t);
     if(r == UA_STATUSCODE_GOOD && rc == UA_STATUSCODE_GOOD && certChanged &&
        !st_wait_presented(t, &t->snapCert, &sec))
         rc = UA_STATUSCODE_BADINVALIDSTATE;
-    st_close(t);
     if(r != UA_STATUSCODE_GOOD) {
         say(why, whyLen, "trust list not restored: %s", UA_StatusCode_name(r));
         return r;
@@ -1232,7 +1252,9 @@ static UA_StatusCode restore(srv_target *t, char *why, size_t whyLen) {
 }
 
 UA_StatusCode st_restore(srv_target *t, char *why, size_t whyLen) {
+    t->inRestore = true;
     UA_StatusCode r = restore(t, why, whyLen);
+    t->inRestore = false;
     if(r != UA_STATUSCODE_GOOD)
         say_expired(t, why, whyLen);
     return r;
@@ -1554,8 +1576,7 @@ static UA_StatusCode hook(srv_target *t, const char *cmd, const char *option, co
         UA_Array_delete(eps, n, &UA_TYPES[UA_TYPES_ENDPOINTDESCRIPTION]);
         if(r == UA_STATUSCODE_GOOD || (long)(time(NULL) - start) > t->settleSec)
             break;
-        struct timespec ts = {0, 500000000L};
-        nanosleep(&ts, NULL);
+        idle_ms(t, 500);
     }
     unanswered = kept;
     ga_note(ctx, "target back after %ld s (GetEndpoints -> %s)", (long)(time(NULL) - start),

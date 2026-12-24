@@ -439,14 +439,17 @@ static void t_set_closed(ga_ctx *ctx, void *p) {
 
 /* Poll State and ShutdownReason until the session is lost or the wait
  * ends: the settle timeout from the response, as 12 §7.10.13 names no time,
- * or, once the notice was seen, SHUTDOWN_WAIT_SEC. *notice: State Shutdown
+ * or, once the notice was seen, SHUTDOWN_WAIT_SEC from then. *notice: State Shutdown
  * seen with a ShutdownReason text. *lost: the session went, so the server did
  * shut down. A read the server refuses is neither. */
 static void watch_shutdown(srv_target *t, bool *notice, bool *lost, ga_ctx *ctx) {
     *notice = *lost = false;
+    time_t noticed = 0;
     for(;;) {
-        long sec = (long)(time(NULL) - st_changed_at());
-        if(sec > (*notice ? SHUTDOWN_WAIT_SEC : t->settleSec))
+        time_t now = time(NULL);
+        long sec = (long)(now - st_changed_at());
+        if(*notice ? now - noticed > SHUTDOWN_WAIT_SEC || sec > t->settleSec + SHUTDOWN_WAIT_SEC
+                   : sec > t->settleSec)
             return;
         UA_ServerState s = UA_SERVERSTATE_UNKNOWN;
         UA_LocalizedText why;
@@ -458,6 +461,7 @@ static void watch_shutdown(srv_target *t, bool *notice, bool *lost, ga_ctx *ctx)
         if(r == UA_STATUSCODE_GOOD && s == UA_SERVERSTATE_SHUTDOWN && why.text.length &&
            !*notice) {
             *notice = true;
+            noticed = time(NULL);
             ga_note(ctx, "State Shutdown, ShutdownReason \"%.*s\"", (int)why.text.length,
                     (const char *)why.text.data);
         }

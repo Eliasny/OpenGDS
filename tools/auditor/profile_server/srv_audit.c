@@ -69,6 +69,7 @@ typedef enum { KIND_UNKNOWN, KIND_TRUSTLIST, KIND_CERTIFICATE, KIND_OTHER } even
 typedef struct {
     UA_NodeId type;
     event_kind kind;
+    UA_DateTime at; /* when it arrived, monotonic */
     unsigned have; /* bit k: field k came with a value */
     bool sourceIsConfig, tlIsDefault;
 } event;
@@ -84,6 +85,7 @@ typedef struct {
     unsigned tlMissing, certMissing; /* fields an event lacked */
     bool tlWrongList;
     long lateSec; /* the longest wait for an event that came */
+    long waitSec; /* how long after its change an event is waited for */
 } watcher;
 
 static void on_event(UA_Client *client, UA_UInt32 subId, void *subContext, UA_UInt32 monId,
@@ -99,6 +101,7 @@ static void on_event(UA_Client *client, UA_UInt32 subId, void *subContext, UA_UI
     }
     event *e = &w->ev[w->n];
     memset(e, 0, sizeof(*e));
+    e->at = UA_DateTime_nowMonotonic();
     if(UA_NodeId_copy(fields.map[F_TYPE].value.data, &e->type) != UA_STATUSCODE_GOOD)
         return;
     for(size_t k = 0; k < F_COUNT; k++)
@@ -231,24 +234,31 @@ static void pump(watcher *w, long ms) {
             nap_ms(50);
 }
 
-/* Pump until an event of the kind looked for is there, up to the settle
- * timeout from the response of the change (a Server that works
- * asynchronously raises it late, §7.8.2.13), then for SETTLE_MS in case there
- * is another. */
-static void await_events(const srv_target *t, watcher *w, bool cert) {
+/* Seconds from the response of the last change to `at` */
+static long since_change(UA_DateTime at) {
+    return (long)((at - st_changed_mono()) / UA_DATETIME_SEC);
+}
+
+/* Pump until an event of the kind looked for is there, up to w->waitSec from
+ * the response of the change (a Server that works asynchronously raises it
+ * late, §7.8.2.13), then for SETTLE_MS in case there is another. The admin
+ * session is closed: it would idle through the wait and time out. */
+static void await_events(srv_target *t, watcher *w, bool cert) {
+    st_close(t);
     for(;;) {
         tally(w);
-        long sec = (long)(time(NULL) - st_changed_at());
-        if(cert ? w->cert : w->tl) {
-            w->lateSec = sec > w->lateSec ? sec : w->lateSec;
-            break;
-        }
-        if(sec > t->settleSec)
+        if((cert ? w->cert : w->tl) || since_change(UA_DateTime_nowMonotonic()) > w->waitSec)
             break;
         pump(w, 200);
     }
     pump(w, SETTLE_MS);
     tally(w);
+    for(size_t i = 0; i < w->n; i++) /* how late the first one arrived */
+        if(w->ev[i].kind == (cert ? KIND_CERTIFICATE : KIND_TRUSTLIST)) {
+            long late = since_change(w->ev[i].at);
+            w->lateSec = late > w->lateSec ? late : w->lateSec;
+            break;
+        }
 }
 
 /* After a certificate change the server closed the watcher's channel and
@@ -299,11 +309,19 @@ static UA_StatusCode apply_watching(UA_Client *c, watcher *w) {
     return r;
 }
 
+/* The watcher's Session, while the Auditor waits for the target */
+static void keep_watching(void *ctx) {
+    pump(ctx, 200);
+}
+
 static UA_StatusCode watch(srv_target *t, watcher *w) {
     memset(w, 0, sizeof(*w));
+    w->waitSec = t->settleSec;
+    st_close(t); /* it would idle from here to the first change */
     UA_StatusCode r = st_admin_fresh(t, true, &w->c);
     if(r != UA_STATUSCODE_GOOD)
         return r;
+    st_on_wait(t, keep_watching, w);
     UA_CreateSubscriptionRequest sreq = UA_CreateSubscriptionRequest_default();
     sreq.requestedPublishingInterval = 100.0;
     UA_CreateSubscriptionResponse sres = UA_Client_Subscriptions_create(w->c, sreq, NULL, NULL, NULL);
@@ -344,7 +362,8 @@ static UA_StatusCode watch(srv_target *t, watcher *w) {
     return r;
 }
 
-static void unwatch(watcher *w) {
+static void unwatch(srv_target *t, watcher *w) {
+    st_on_wait(t, NULL, NULL);
     st_client_free(w->c);
     w->c = NULL;
     counts_reset(w);
@@ -387,7 +406,9 @@ static gds_status aud_peer(gds_buf *cert) {
 static UA_StatusCode call2(UA_Client *c, UA_UInt32 method, const UA_Variant *in) {
     size_t outN = 0;
     UA_Variant *out = NULL;
-    UA_StatusCode r = st_seen(c, UA_Client_call(c, ns0(TLOBJ), ns0(method), 2, in, &outN, &out), "the audited change");
+    UA_StatusCode r = st_seen(c, UA_Client_call(c, ns0(TLOBJ), ns0(method), 2, in, &outN, &out),
+                              method == TLM(ADDCERTIFICATE) ? "AddCertificate"
+                                                            : "RemoveCertificate");
     UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
     return r;
 }
@@ -406,12 +427,10 @@ static bool subscribed(watcher *w) {
     return ok;
 }
 
-/* After a step with no TrustListUpdated event: why the Auditor's own trouble
- * may be the reason. channel: the status of its new channel, if it needed
- * one. */
+/* Why the Auditor's own trouble may be the reason that a step got no
+ * TrustListUpdated event. channel: the status of its new channel, if it
+ * needed one. */
 static void may_be_lost(watcher *w, UA_StatusCode channel, const char **why) {
-    if(w->tl)
-        return;
     if(unclassified(w))
         *why = "an event arrived whose type the Auditor could not browse";
     else if(channel != UA_STATUSCODE_GOOD || !subscribed(w))
@@ -429,11 +448,37 @@ static void in_use(srv_target *t, ga_ctx *ctx, const UA_TrustListDataType *want,
     }
 }
 
+/* SRV-AUD-01's steps so far. The first one without an event decides what
+ * that means; the ones after it only add to the evidence. */
+typedef struct {
+    bool noEvent;     /* a step got none */
+    const char *lost; /* why that one may be no fault of the target */
+} aud_steps;
+
+/* The events of one step, whose change puts `want` in use */
+static size_t step_events(srv_target *t, ga_ctx *ctx, watcher *w, const UA_TrustListDataType *want,
+                          UA_StatusCode channel, aud_steps *s) {
+    const char *why = NULL;
+    in_use(t, ctx, want, &why);
+    await_events(t, w, false);
+    if(!w->tl && !s->noEvent) {
+        s->noEvent = true;
+        may_be_lost(w, channel, &why);
+        s->lost = why;
+        /* a later event would be a Warn anyway: a Server that raises none
+         * is not waited for in full four times */
+        if(w->waitSec > ST_SLOW_SEC) {
+            w->waitSec = ST_SLOW_SEC;
+            ga_note(ctx, "after the first missing event the later steps waited %d s", ST_SLOW_SEC);
+        }
+    }
+    return w->tl;
+}
+
 /* A change: the applied list plus a new TEST certificate, then the list as it
- * was. *write: the events of the first. *lost: why an event may be missing
- * through no fault of the target. */
+ * was. *write and *back: the events of each. */
 static UA_StatusCode aud_change_list(srv_target *t, ga_ctx *ctx, watcher *w, size_t *write,
-                                     const char **lost) {
+                                     size_t *back, aud_steps *s) {
     UA_TrustListDataType l, more;
     UA_TrustListDataType_init(&l);
     UA_TrustListDataType_init(&more);
@@ -458,11 +503,7 @@ static UA_StatusCode aud_change_list(srv_target *t, ga_ctx *ctx, watcher *w, siz
         if(r == UA_STATUSCODE_GOOD) {
             st_wait_server(t); /* the change may have restarted it */
             UA_StatusCode rc = rechannel(w, t->url); /* or closed the channels */
-            in_use(t, ctx, step ? &l : &more, lost);
-            await_events(t, w, false);
-            may_be_lost(w, rc, lost);
-            if(step == 0)
-                *write = w->tl;
+            *(step ? back : write) = step_events(t, ctx, w, step ? &l : &more, rc, s);
         }
         counts_reset(w);
     }
@@ -476,7 +517,7 @@ static UA_StatusCode aud_change_list(srv_target *t, ga_ctx *ctx, watcher *w, siz
 /* AddCertificate and RemoveCertificate of a TEST certificate, and the events
  * of each. False: not both done. */
 static bool aud_add_remove(srv_target *t, ga_ctx *ctx, watcher *w, size_t *add, size_t *rem,
-                           const char **lost) {
+                           aud_steps *s) {
     UA_TrustListDataType l, more;
     UA_TrustListDataType_init(&l);
     UA_TrustListDataType_init(&more);
@@ -498,10 +539,7 @@ static bool aud_add_remove(srv_target *t, ga_ctx *ctx, watcher *w, size_t *add, 
         ra = call2(t->client, TLM(ADDCERTIFICATE), in);
         if(ra == UA_STATUSCODE_GOOD) {
             st_mark_changed();
-            in_use(t, ctx, &more, lost);
-            await_events(t, w, false);
-            may_be_lost(w, UA_STATUSCODE_GOOD, lost);
-            *add = w->tl;
+            *add = step_events(t, ctx, w, &more, UA_STATUSCODE_GOOD, s);
         }
         counts_reset(w);
         char tp[X509_THUMBPRINT_LEN] = "";
@@ -514,10 +552,7 @@ static bool aud_add_remove(srv_target *t, ga_ctx *ctx, watcher *w, size_t *add, 
                 rr = call2(t->client, TLM(REMOVECERTIFICATE), in);
             if(rr == UA_STATUSCODE_GOOD) {
                 st_mark_changed();
-                in_use(t, ctx, &l, lost);
-                await_events(t, w, false);
-                may_be_lost(w, UA_STATUSCODE_GOOD, lost);
-                *rem = w->tl;
+                *rem = step_events(t, ctx, w, &l, UA_STATUSCODE_GOOD, s);
             }
         }
         ga_note(ctx, "AddCertificate -> %s, RemoveCertificate -> %s", UA_StatusCode_name(ra),
@@ -528,6 +563,35 @@ static bool aud_add_remove(srv_target *t, ga_ctx *ctx, watcher *w, size_t *add, 
     UA_TrustListDataType_clear(&more);
     gds_buf_free(&peer);
     return addDone;
+}
+
+/* SRV-AUD-01's verdict. n: the events of the write, of writing it back, of
+ * AddCertificate and of RemoveCertificate. */
+static void aud_trustlist_verdict(ga_ctx *ctx, const size_t n[4], bool addDone,
+                                  const aud_steps *s, const watcher *w) {
+    size_t write = n[0], back = n[1], add = n[2], rem = n[3];
+    bool twice = write > 1 || add > 1 || rem > 1; /* a Fail whatever was lost */
+    bool ok = write == 1 && (!addDone || (add == 1 && rem == 1)) && !(s->noEvent && !s->lost);
+    unsigned missing = w->tlMissing;
+    if(w->overflow)
+        ga_not_tested(ctx, "more events arrived than the Auditor holds: the counts may be wrong");
+    else if(!ok && !twice && s->lost)
+        ga_not_tested(ctx, "no event, but %s: it may be lost", s->lost);
+    else if(ok && (missing & 1u << F_TRUSTLIST))
+        ga_fail(ctx, "the TrustListUpdatedAuditEventType has no TrustListId (§7.8.2.13)");
+    else if(ok && w->tlWrongList)
+        ga_fail(ctx, "TrustListId does not name the TrustList that was changed");
+    else if(ok && missing)
+        ga_warn(ctx, "one event per update, but without %s", field_list(missing));
+    else if(ok && w->lateSec > ST_SLOW_SEC)
+        ga_warn(ctx, "one event per update, but one came only %ld s after its change", w->lateSec);
+    else if(ok)
+        ga_pass(ctx, "one TrustListUpdatedAuditEventType per update (write%s)",
+                addDone ? ", AddCertificate, RemoveCertificate" : "; Add/RemoveCertificate not done");
+    else
+        ga_fail(ctx, "TrustListUpdatedAuditEventType: %zu for the write, %zu for writing it back, "
+                     "%zu for AddCertificate, %zu for RemoveCertificate (one each expected)",
+                write, back, add, rem);
 }
 
 /* SRV-AUD-01 (12 §7.8.2.13): one TrustListUpdatedAuditEventType per
@@ -542,48 +606,32 @@ static void t_aud_trustlist(ga_ctx *ctx, void *p) {
     if(r == UA_STATUSCODE_GOOD)
         r = watch(t, &w);
     if(r != UA_STATUSCODE_GOOD) {
-        unwatch(&w);
+        unwatch(t, &w);
         ga_not_tested(ctx, "setup: snapshot and event subscription -> %s", UA_StatusCode_name(r));
         return;
     }
     pump(&w, EARLIER_MS);
     counts_reset(&w);
-    size_t write = 0, add = 0, rem = 0;
-    const char *lost = NULL;
-    r = aud_change_list(t, ctx, &w, &write, &lost);
+    size_t write = 0, back = 0, add = 0, rem = 0;
+    aud_steps s = {false, NULL};
+    r = aud_change_list(t, ctx, &w, &write, &back, &s);
     if(r != UA_STATUSCODE_GOOD) {
-        unwatch(&w);
-        ga_not_tested(ctx, "setup: change the trust list and put it back -> %s (SRV-TL-02 checks "
-                           "it)",
-                      UA_StatusCode_name(r));
+        unwatch(t, &w);
+        if(s.noEvent && !s.lost)
+            ga_fail(ctx, "no TrustListUpdatedAuditEventType for a change; a later step failed: %s",
+                    UA_StatusCode_name(r));
+        else
+            ga_not_tested(ctx, "setup: change the trust list and put it back -> %s (SRV-TL-02 "
+                               "checks it)",
+                          UA_StatusCode_name(r));
         return;
     }
-    bool addDone = aud_add_remove(t, ctx, &w, &add, &rem, &lost);
-    long late = w.lateSec;
-    unsigned missing = w.tlMissing;
-    bool wrongList = w.tlWrongList, overflow = w.overflow;
-    unwatch(&w);
-    ga_note(ctx, "TrustListUpdatedAuditEventType: write %zu, add %zu, remove %zu", write, add, rem);
-    bool ok = write == 1 && (!addDone || (add == 1 && rem == 1));
-    if(overflow)
-        ga_not_tested(ctx, "more events arrived than the Auditor holds: the counts may be wrong");
-    else if(!ok && lost)
-        ga_not_tested(ctx, "no event, but %s: it may be lost", lost);
-    else if(ok && (missing & 1u << F_TRUSTLIST))
-        ga_fail(ctx, "the TrustListUpdatedAuditEventType has no TrustListId (§7.8.2.13)");
-    else if(ok && wrongList)
-        ga_fail(ctx, "TrustListId does not name the TrustList that was changed");
-    else if(ok && missing)
-        ga_warn(ctx, "one event per update, but without %s", field_list(missing));
-    else if(ok && late > ST_SLOW_SEC)
-        ga_warn(ctx, "one event per update, but one came only %ld s after its change", late);
-    else if(ok)
-        ga_pass(ctx, "one TrustListUpdatedAuditEventType per update (write%s)",
-                addDone ? ", AddCertificate, RemoveCertificate" : "; Add/RemoveCertificate not done");
-    else
-        ga_fail(ctx, "TrustListUpdatedAuditEventType: %zu for the write, %zu for AddCertificate, "
-                     "%zu for RemoveCertificate (one each expected)",
-                write, add, rem);
+    bool addDone = aud_add_remove(t, ctx, &w, &add, &rem, &s);
+    unwatch(t, &w); /* what it counted stays in w */
+    ga_note(ctx, "TrustListUpdatedAuditEventType: write %zu, write back %zu, add %zu, remove %zu",
+            write, back, add, rem);
+    const size_t n[4] = {write, back, add, rem};
+    aud_trustlist_verdict(ctx, n, addDone, &s, &w);
 }
 
 /* UpdateCertificate with a CA-issued certificate for a key the target does
@@ -618,7 +666,7 @@ static void t_aud_cert(ga_ctx *ctx, void *p) {
     watcher w = {0};
     UA_StatusCode r = watch(t, &w);
     if(r != UA_STATUSCODE_GOOD) {
-        unwatch(&w);
+        unwatch(t, &w);
         ga_not_tested(ctx, "setup: event subscription -> %s", UA_StatusCode_name(r));
         return;
     }
@@ -630,7 +678,7 @@ static void t_aud_cert(ga_ctx *ctx, void *p) {
     UA_StatusCode bad = update_wrong_key(t);
     if(bad == UA_STATUSCODE_GOOD) { /* accepted: SRV-UPD-02 fails it; undo */
         st_close(t);
-        unwatch(&w);
+        unwatch(t, &w);
         ga_not_tested(ctx, "UpdateCertificate accepted t-aud-wrongkey (SRV-UPD-02 checks it)");
         return;
     }
@@ -655,7 +703,7 @@ static void t_aud_cert(ga_ctx *ctx, void *p) {
             UA_StatusCode_name(bad), UA_StatusCode_name(r));
     if(r != UA_STATUSCODE_GOOD) {
         gds_buf_free(&good);
-        unwatch(&w);
+        unwatch(t, &w);
         ga_not_tested(ctx, "setup: put t-aud-02 in use -> %s (SRV-TXN-03 checks it)",
                       UA_StatusCode_name(r));
         return;
@@ -680,7 +728,7 @@ static void t_aud_cert(ga_ctx *ctx, void *p) {
                                        unclassified(&w));
     bool overflow = w.overflow;
     long late = w.lateSec;
-    unwatch(&w);
+    unwatch(t, &w);
     ga_note(ctx, "CertificateUpdatedAuditEventType: failed call %zu, change %zu (SourceNode not "
                  "ServerConfiguration: %zu)",
             onFailure, changed, wrongSource);
