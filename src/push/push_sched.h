@@ -33,6 +33,8 @@ typedef struct {
     UA_DateTime notBefore;    /* no job before this (back-off, jitter) */
     UA_DateTime jitter;       /* this target's delay for the next event */
     uint32_t failures;        /* consecutive */
+    /* a renewal that is held back is looked at again then; 0: not held */
+    UA_DateTime certHeldUntil;
 } push_state;
 
 /* notAfter - lifetime / 3: the renewal time of a certificate. */

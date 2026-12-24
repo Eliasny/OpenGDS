@@ -23,6 +23,7 @@
 #include "client/gdsc_session.h"
 #include "common/limits.h"
 #include "common/url_host.h"
+#include "gds_internal.h" /* gds_load_app */
 #include "gds_plugin.h"
 #include "push_rejected.h"
 #include "push_sched.h"
@@ -51,6 +52,10 @@ typedef struct {
     push_state st;
     UA_StatusCode lastResult;
     uint64_t jobs, tlPushes, certPushes, harvests;
+    /* a renewal held back: the host the record lacks and why, "" if none.
+     * heldHost outlasts a new endpoint, so the hold's end is still logged */
+    char heldHost[GDS_MAX_HOST + 1];
+    char held[PUSH_HELD_LEN];
 } target;
 
 struct push_engine {
@@ -147,6 +152,7 @@ typedef struct {
     uint32_t reasons;
     push_state st; /* the state when the job started */
     gds_buf cert, key; /* the GDS's own pair, this job's copy */
+    char heldHost[GDS_MAX_HOST + 1];
 } job_in;
 
 typedef struct {
@@ -157,6 +163,9 @@ typedef struct {
     bool tlValid;
     uint8_t tlSent[PUSH_HASH_LEN];
     bool harvested, tlPushed, certPushed;
+    bool holdSeen; /* the job decided whether the renewal is held back */
+    char heldHost[GDS_MAX_HOST + 1];
+    char held[PUSH_HELD_LEN];
 } job_out;
 
 typedef struct {
@@ -277,25 +286,21 @@ static void run_push(push_engine *e, UA_Client *c, const job_in *in, UA_TrustLis
     push_report_clear(&rep);
 }
 
-/* The Server's certificate does not name the host of its endpoint and that was
- * let pass: an AuditCertificateDataMismatchEventType (OPC 10000-5), whether or
- * not the session then came up (OPC 10000-4 §6.1.3) */
-static void audit_host(const push_engine *e, const job_in *in, const char *host,
-                       const gds_buf *cert, bool connected) {
+/* An AuditCertificateDataMismatchEventType (OPC 10000-5) for host; cert: the
+ * certificate that does not name it, NULL when there is none */
+static void audit_mismatch(const push_engine *e, const job_in *in, const char *host,
+                           const gds_buf *cert, const char *msg) {
     UA_StatusCode code = UA_STATUSCODE_BADCERTIFICATEHOSTNAMEINVALID;
-    UA_ByteString der = {cert->len, cert->data};
+    UA_ByteString der = {cert ? cert->len : 0, cert ? cert->data : NULL};
     UA_String name = UA_STRING((char *)(uintptr_t)host);
     gds_event_field f[3] = {{0, "StatusCodeId", {0}},
-                            {0, "Certificate", {0}},
-                            {0, "InvalidHostname", {0}}};
+                            {0, "InvalidHostname", {0}},
+                            {0, "Certificate", {0}}};
     UA_Variant_setScalar(&f[0].value, &code, &UA_TYPES[UA_TYPES_STATUSCODE]);
-    UA_Variant_setScalar(&f[1].value, &der, &UA_TYPES[UA_TYPES_BYTESTRING]);
-    UA_Variant_setScalar(&f[2].value, &name, &UA_TYPES[UA_TYPES_STRING]);
+    UA_Variant_setScalar(&f[1].value, &name, &UA_TYPES[UA_TYPES_STRING]);
+    UA_Variant_setScalar(&f[2].value, &der, &UA_TYPES[UA_TYPES_BYTESTRING]);
     const UA_NodeId visible =
         UA_NODEID_NUMERIC(0, UA_NS0ID_WELLKNOWNROLE_SECURITYADMIN);
-    char msg[GDS_MAX_APPLICATION_URI + GDS_MAX_HOST + 128];
-    (void)snprintf(msg, sizeof(msg), "push to %s: its certificate does not name the host %s; %s",
-                   in->uri, host, connected ? "connected" : "let pass, but no session came up");
     gds_audit_event ev;
     memset(&ev, 0, sizeof(ev));
     ev.abi_major = GDS_PLUGIN_ABI_MAJOR;
@@ -306,7 +311,7 @@ static void audit_host(const push_engine *e, const job_in *in, const char *host,
     ev.message = msg;
     ev.status = false; /* the certificate did not pass the check */
     ev.fields = f;
-    ev.fieldsSize = 3;
+    ev.fieldsSize = cert ? 3 : 2;
     ev.visibleTo = &visible;
     ev.visibleToSize = 1;
     gds_caller caller;
@@ -319,6 +324,17 @@ static void audit_host(const push_engine *e, const job_in *in, const char *host,
     if(st != GDS_OK)
         fprintf(stderr, "opengds: push: %s: the audit event was not written: %s\n", in->uri,
                 gds_status_name(st));
+}
+
+/* The Server's certificate does not name the host of its endpoint and that was
+ * let pass: audited whether or not the session then came up (OPC 10000-4
+ * §6.1.3) */
+static void audit_host(const push_engine *e, const job_in *in, const char *host,
+                       const gds_buf *cert, bool connected) {
+    char msg[GDS_MAX_APPLICATION_URI + GDS_MAX_HOST + 128];
+    (void)snprintf(msg, sizeof(msg), "push to %s: its certificate does not name the host %s; %s",
+                   in->uri, host, connected ? "connected" : "let pass, but no session came up");
+    audit_mismatch(e, in, host, cert, msg);
 }
 
 /* cert does not name the endpoint's host: log it, and audit it unless
@@ -405,6 +421,62 @@ static bool in_setup(gdsc_session *dev, const job_in *in, job_out *out) {
     return true;
 }
 
+/* The renewal is held back, the record naming `names` and the engine dialling
+ * host: the status text, and a log line and an event when the hold begins */
+static void hold_renewal(const push_engine *e, const job_in *in, const char *host,
+                         const char *names, job_out *out) {
+    memcpy(out->heldHost, host, strlen(host) + 1);
+    (void)snprintf(out->held, sizeof(out->held),
+                   "its certificate is not renewed: the record names %s and the engine dials %s; "
+                   "add the address to the record or change the endpoint",
+                   names[0] ? names : "no host", host);
+    if(strcmp(in->heldHost, host) == 0)
+        return;
+    fprintf(stderr, "opengds: push: %s: %s\n", in->uri, out->held);
+    char msg[GDS_MAX_APPLICATION_URI + PUSH_HELD_LEN + 16];
+    (void)snprintf(msg, sizeof(msg), "push to %s: %s", in->uri, out->held);
+    audit_mismatch(e, in, host, NULL, msg);
+}
+
+/* push_hostname_check = enforce: a certificate that would not name the host of
+ * the endpoint is not asked for, or no later job could connect to the Server.
+ * due: the certificate is to be renewed. Returns whether to renew it now. */
+static bool may_renew(const push_engine *e, const job_in *in, bool due, job_out *out) {
+    char host[GDS_MAX_HOST + 1] = "", names[512] = "";
+    bool named = true;
+    if(due) {
+        bool isIp = false;
+        const UA_String url = UA_STRING((char *)(uintptr_t)in->endpoint);
+        gds_status st = gds_url_host(&url, host, sizeof(host), &isIp);
+        UA_ApplicationRecordDataType rec;
+        UA_ApplicationRecordDataType_init(&rec);
+        UA_StatusCode r = st == GDS_OK
+                              ? gds_load_app(e->cfg.server, &in->appId.identifier.guid, &rec)
+                              : UA_STATUSCODE_BADTCPENDPOINTURLINVALID;
+        if(r == UA_STATUSCODE_GOOD)
+            st = gds_record_names_host(&rec, host, &named, names, sizeof(names));
+        UA_ApplicationRecordDataType_clear(&rec);
+        if(r == UA_STATUSCODE_GOOD && st == GDS_ENOMEM)
+            r = UA_STATUSCODE_BADOUTOFMEMORY;
+        if(r != UA_STATUSCODE_GOOD) {
+            out->result = r; /* unchecked, so not renewed */
+            fprintf(stderr, "opengds: push: %s: the record was not checked for the host: %s\n",
+                    in->uri, UA_StatusCode_name(r));
+            return false;
+        }
+        if(st != GDS_OK)
+            return true; /* the CA refuses such a record, and says why */
+    }
+    out->holdSeen = true;
+    if(!named) {
+        hold_renewal(e, in, host, names, out);
+        return false;
+    }
+    if(in->heldHost[0])
+        fprintf(stderr, "opengds: push: %s: its certificate is no longer held back\n", in->uri);
+    return due;
+}
+
 static void run_job(push_engine *e, const job_in *in, job_out *out) {
     memset(out, 0, sizeof(*out));
     out->result = UA_STATUSCODE_GOOD;
@@ -430,6 +502,8 @@ static void run_job(push_engine *e, const job_in *in, job_out *out) {
     UA_DateTime now = UA_DateTime_now();
     bool needCert = !out->certOurs || now >= push_renew_at(out->notBefore, out->notAfter);
     bool needTl = !out->tlValid || memcmp(out->tlSent, cur, PUSH_HASH_LEN) != 0;
+    if(e->cfg.enforceHostName)
+        needCert = may_renew(e, in, needCert, out);
     if(needTl && !in->st.tlValid) {
         /* nothing known: the Server may hold the list already */
         UA_TrustListDataType dev_tl;
@@ -558,6 +632,7 @@ static void merge(push_engine *e, listing *l, UA_DateTime now) {
             if(t->endpoint[0] && strcmp(t->endpoint, x->endpoint) != 0) {
                 t->st = state_new(e, now);
                 t->lastResult = UA_STATUSCODE_GOOD;
+                t->held[0] = '\0';
             }
             memcpy(t->uri, x->uri, sizeof(t->uri));
             memcpy(t->endpoint, x->endpoint, sizeof(t->endpoint));
@@ -574,6 +649,61 @@ static void listing_clear(listing *l) {
     for(size_t i = 0; i < l->n; i++)
         UA_NodeId_clear(&l->v[i].id);
     free(l->v);
+}
+
+/* ---- held renewals ---- */
+
+typedef struct {
+    UA_NodeId appId;
+    char host[GDS_MAX_HOST + 1];
+    bool named; /* the record names host now */
+} held_look;
+
+/* The held targets that wait, into v (e->n entries). Lock held. */
+static size_t collect_held(const push_engine *e, held_look *v) {
+    size_t n = 0;
+    for(size_t i = 0; i < e->n; i++) {
+        const target *t = e->targets[i];
+        if(!t->enabled || t->running || !t->st.certHeldUntil ||
+           UA_NodeId_copy(&t->appId, &v[n].appId) != UA_STATUSCODE_GOOD)
+            continue;
+        memcpy(v[n].host, t->heldHost, sizeof(v[n].host));
+        n++;
+    }
+    return n;
+}
+
+/* false also when the record cannot be read */
+static bool record_names(const push_engine *e, const UA_NodeId *id, const char *host) {
+    UA_ApplicationRecordDataType rec;
+    UA_ApplicationRecordDataType_init(&rec);
+    char names[512];
+    bool named = false;
+    if(gds_load_app(e->cfg.server, &id->identifier.guid, &rec) == UA_STATUSCODE_GOOD &&
+       gds_record_names_host(&rec, host, &named, names, sizeof(names)) != GDS_OK)
+        named = false;
+    UA_ApplicationRecordDataType_clear(&rec);
+    return named;
+}
+
+/* A held target whose record names the host now is due at once, not only at
+ * its next job. Costs one read of the record per held target per tick. */
+static void release_holds(push_engine *e) {
+    pthread_mutex_lock(&e->lock);
+    held_look *v = e->n ? calloc(e->n, sizeof(*v)) : NULL; /* NULL: next tick */
+    size_t n = v ? collect_held(e, v) : 0;
+    pthread_mutex_unlock(&e->lock);
+    for(size_t i = 0; i < n; i++) /* the store is never read under the lock */
+        v[i].named = record_names(e, &v[i].appId, v[i].host);
+    pthread_mutex_lock(&e->lock);
+    for(size_t i = 0; i < n; i++) {
+        target *t = v[i].named ? find_target(e, &v[i].appId) : NULL;
+        if(t && !t->running && strcmp(t->heldHost, v[i].host) == 0)
+            t->st.certHeldUntil = 0;
+        UA_NodeId_clear(&v[i].appId);
+    }
+    pthread_mutex_unlock(&e->lock);
+    free(v);
 }
 
 /* ---- the tick ---- */
@@ -670,6 +800,8 @@ static void tick(push_engine *e) {
     haveTl = haveTl && tl_hash(&tl, cur);
     if(haveTl || tl.trustedCertificatesSize)
         UA_TrustListDataType_clear(&tl);
+    if(e->cfg.enforceHostName)
+        release_holds(e);
     UA_DateTime now = UA_DateTime_now();
     pthread_mutex_lock(&e->lock);
     if(e->wasStandby) {
@@ -730,6 +862,11 @@ static void finish(push_engine *e, target *t, const job_in *in, const job_out *o
         if(out->tlValid)
             t->st.tlChangedAt = 0;
     }
+    if(out->holdSeen) {
+        memcpy(t->heldHost, out->heldHost, sizeof(t->heldHost));
+        memcpy(t->held, out->held, sizeof(t->held));
+        t->st.certHeldUntil = out->held[0] ? now + e->timing.backoffMax : 0;
+    }
     if(out->harvested)
         t->st.lastRejected = now;
     push_after_job(&t->st, &e->timing, ok, now, rnd64());
@@ -757,6 +894,7 @@ static void *worker_main(void *p) {
         memcpy(in.endpoint, t->endpoint, sizeof(in.endpoint));
         in.reasons = t->reasons;
         in.st = t->st;
+        memcpy(in.heldHost, t->heldHost, sizeof(in.heldHost));
         gds_push_job done;
         memset(&done, 0, sizeof(done));
         pthread_mutex_unlock(&e->lock);
@@ -954,6 +1092,7 @@ gds_status push_engine_status(push_engine *e, const char *uri, push_target_statu
         out->trustListPushes = t->tlPushes;
         out->certificatePushes = t->certPushes;
         out->rejectedHarvests = t->harvests;
+        memcpy(out->certHeld, t->held, sizeof(out->certHeld));
         st = GDS_OK;
         break;
     }

@@ -224,7 +224,12 @@ GDS_MUST_CHECK gds_status gds_server_sign_own_cert(gds_server *s, const char *ac
                                                    const UA_ByteString *csr, uint32_t timeoutMs,
                                                    UA_ByteString *cert);
 
-/* The underlying open62541 server (tests). */
+/* The underlying open62541 server (tests). Two callbacks of its configuration
+ * are OpenGDS's own: serviceNotificationCallback and
+ * secureChannelNotificationCallback count the sign-ins that the library
+ * refuses itself (gds_access.c). A program that sets one of them must call
+ * the function it found there, or that counting stops; the library's
+ * globalNotificationCallback is free. */
 UA_Server *gds_server_ua(gds_server *s);
 
 #endif

@@ -103,8 +103,8 @@ the Roles; opengdsd lets a SecurityAdmin configure them over SignAndEncrypt.
 
 | Spec item | Rule | Clause | Tests |
 |---|---|---|---|
-| Lock out a client application after five failures, in ActivateSession, FinishRequestToken and ChangePassword. Partly: at ActivateSession open62541 refuses a password that does not decrypt, a wrong user token signature and an untrusted user certificate before opengdsd is asked, and these are not counted | M | §7.40.2.1 | `unit_lockout`, `unit_authz` |
-| Protection against repeated attempts with invalid user identity tokens: lock-out per client (the ApplicationUri of a registered application, else the certificate), and one check every ten seconds for all unknown certificates together; the same tokens are not counted | M | §5.7.3.1 | `unit_lockout` |
+| Lock out a client application after five failures, in ActivateSession, FinishRequestToken and ChangePassword, including a password that does not decrypt, a wrong user token signature and an untrusted user certificate, which open62541 refuses itself. Not counted: a token that fits no UserTokenPolicy of the endpoint | M | §7.40.2.1 | `unit_lockout`, `unit_authz` |
+| Protection against repeated attempts with invalid user identity tokens: lock-out per client (the ApplicationUri of a registered application, else the certificate), and one check every ten seconds for all unknown certificates together | M | §5.7.3.1 | `unit_lockout` |
 
 ## Push side (Auditor server profile, `docs/auditor/server-profile.md`)
 
@@ -138,7 +138,8 @@ OpenGDS as the CertificateManager and Administration Component that pushes
 | The pushed TrustList must trust the one who pushes it | 12 §7.7.2 (Table 22) | `unit_push_trust`; `integration_push_vs_opengdsd` step 3b; `spec_annex_g_vs_opengdsd` step 6 |
 | The session with the GDS ends with the last call to it | 12 §6.3 | `integration_push_vs_opengdsd` step 4 |
 | No push to a Server in the application setup state | 12 Annex G.2, §7.10.3 | `integration_push_engine` case `setup-state`; `spec_annex_g_vs_opengdsd` step 6 |
-| RegisterApplication for an ApplicationUri that has a record: Bad_EntryExists; the record is used | 12 §6.4 (Table 3), §6.5.6 | `integration_push_vs_fake_gds` steps 2, 3 |
+| FindApplications first: RegisterApplication only when the GDS has no record with the ApplicationUri; more than one record is an error; a record that differs is reported, and an answer with the record of another ApplicationUri counts as a failed FindApplications; after a failed FindApplications only a refusal of the question leads to RegisterApplication | 12 §6.4 (Table 3), §6.5.4 | `unit_register_new`; `integration_push_vs_fake_gds` steps 2, 3; `integration_push_vs_opengdsd` steps 11, 12; `spec_annex_g_vs_opengdsd` step 6 |
+| RegisterApplication for an ApplicationUri that has a record: Bad_EntryExists; the record is used | 12 §6.4 (Table 3), §6.5.6 | `unit_register_new` |
 | ProductUri of a record: the product's or none | 12 §6.5.5 | `integration_push_vs_opengdsd` step 3; `integration_push_vs_fake_gds` step 3 |
 
 ## Application setup (Annex G) and Reverse Connect (`tests/spec/`)

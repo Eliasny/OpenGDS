@@ -2,7 +2,7 @@
 
 OpenGDS manages devices that cannot pull their own certificates with the push model of OPC 10000-12 v1.05.07 §7.7. An administrator can start a push with `gdsadm push now`, and `opengdsd` can push on its own schedule (see Scheduled pushes below).
 
-`gdsadm` is an Administration Component, as Part 12 calls it. It uses only standard OPC UA methods on the GDS and on the device, so any vendor's admin tool could do the same, and `gdsadm` works with any GDS and any push-capable Server. For example, it takes both Bad_EntryExists (§6.5.6) and the Bad_AlreadyExists that earlier versions of `opengdsd` answered as "this ApplicationUri is registered already".
+`gdsadm` is an Administration Component, as Part 12 calls it. It uses only standard OPC UA methods on the GDS and on the device, so any vendor's admin tool could do the same, and `gdsadm` works with any GDS and any push-capable Server. Before it registers an application (`apps register`, `apps import`, `push setup`), `gdsadm` looks for the record with FindApplications (§6.4 Table 3), and registers only when it is shown none. A second `apps register` run after the first is therefore refused with Bad_EntryExists when the GDS shows the record, and only a new record needs DiscoveryAdmin (§6.5.6). Two clients that register at the same moment, or a GDS that hides the record from this user, can still end with two records at a GDS that does not refuse the second one itself. If FindApplications fails, nothing is registered, unless the Method answers Bad_UserAccessDenied, Bad_NotSupported, Bad_NotImplemented, Bad_MethodInvalid or Bad_NotExecutable: that GDS will not tell this caller, so RegisterApplication decides. A GDS that answers with the record of another ApplicationUri than the one asked for has not answered the question: the command stops with `FindApplications: BadUnexpectedError` and registers nothing. More than one record stops `apps register` and `push setup`; `apps import` reports that line as failed and goes on. When RegisterApplication itself says there is a record, `gdsadm` takes both Bad_EntryExists (§6.5.6) and the Bad_AlreadyExists that earlier versions of `opengdsd` answered.
 
 ## What `gdsadm push now` does
 
@@ -98,7 +98,17 @@ A certificate that was trusted here before its application became a push target 
 
 With `push = true` the sandbox allows `opengdsd` outgoing TCP connections.
 
-The engine compares the certificate with the ApplicationUri in every case. A host name the certificate lacks (see "Host names" above) does not stop it by default: the engine trusts only certificates its trust list vouches for, it pins the ApplicationUri, it sends no password, and a device that was given another address must still get its renewal. It logs the names the certificate has and raises an AuditCertificateDataMismatchEventType (OPC 10000-5; OPC 10000-4 §6.1.3: a suppressed validation error is always reported by auditing), which SecurityAdmin sees, whether or not the session then comes up. With `push_hostname_check = enforce` the job fails with Bad_CertificateHostNameInvalid and nothing is pushed. Before choosing `enforce`, see that every target's record names the address the engine dials (the target's endpoint). A renewal is built from the record, and the engine installs it also when it lacks that address; from then on every job to that device fails, until the endpoint is changed to an address the certificate names, or the record is corrected and the device is pushed once by hand with `gdsadm push now` and `--suppress-device-hostname-invalid`.
+The engine compares the certificate with the ApplicationUri in every case. A host name the certificate lacks (see "Host names" above) does not stop it by default: the engine trusts only certificates its trust list vouches for, it pins the ApplicationUri, it sends no password, and a device that was given another address must still get its renewal. It logs the names the certificate has and raises an AuditCertificateDataMismatchEventType (OPC 10000-5; OPC 10000-4 §6.1.3: a suppressed validation error is always reported by auditing), which SecurityAdmin sees, whether or not the session then comes up. With `push_hostname_check = enforce` the job fails with Bad_CertificateHostNameInvalid and nothing is pushed.
+
+With `enforce` the engine also does not install a certificate it could not reach the device with. A renewal is built from the record, so before it has one signed the engine checks that the certificate would name the host of the target's endpoint, the address it dials. If it would not, the certificate is not renewed: nothing is signed, the device keeps the one it has, and the trust list is pushed as usual, so revocations still reach it. The job succeeds, so nothing is retried faster. When the hold begins for a target the engine logs
+
+```
+opengds: push: URI: its certificate is not renewed: the record names A, B and the engine dials H; add the address to the record or change the endpoint
+```
+
+and raises one AuditCertificateDataMismatchEventType with H as InvalidHostname and no Certificate, as none was issued. When the hold ends it logs that the certificate is no longer held back. Add the address to the record as a DiscoveryUrl, or set the target's endpoint to an address that the record and the device's present certificate both name. The engine looks at the record of a held device at every tick (`push_interval`), without connecting to it, and renews the certificate at the device's next job once the record names the address. A changed endpoint is noticed at the next tick, as before. Without a correction the device's next job comes `push_backoff_max`, plus the jitter, after the last, unless something else, a new trust list for example, is due sooner. The engine keeps the hold in memory only: after a restart it logs and audits it again. `report` holds nothing back.
+
+The certificate of a held device still expires. An expired certificate fails the validity period check (OPC 10000-4 §6.1.3 Table 100), which the engine suppresses in neither setting of `push_hostname_check`: it opens no session, so it pushes nothing, the trust list neither, and the job fails and is retried with the back-off. Correcting the record does not help from then on, because the engine cannot connect. End the hold while the certificate is valid.
 
 ### Replacing the schedule
 
@@ -126,9 +136,11 @@ gdsadm push setup --server-url opc.tcp://press7.example:4840 \
    device is in the setup state. InApplicationSetup decides (§7.10.3); the
    State does for a device without that optional Property.
 3. Registers the device in the GDS from the ApplicationDescription it gives
-   (RegisterApplication), without a ProductUri if it gives none. If the
-   ApplicationUri is registered already, that record is used, and the
-   certificate comes from it. `gdsadm` then prints a line for each of
+   (FindApplications, then RegisterApplication), without a ProductUri if it
+   gives none. If the ApplicationUri is registered already, that record is
+   used, and the certificate comes from it; DiscoveryAdmin is not needed then.
+   If the GDS does not show the record, shows one with another
+   ApplicationUri, or has more than one, the setup stops (§6.4 Table 3). `gdsadm` then prints a line for each of
    ApplicationType, ApplicationName, ProductUri and DiscoveryUrls that is not
    what the device says, for example `the GDS's record differs: ProductUri
    none (device: http://vendor.example/press)`. Registration comes first
@@ -363,4 +375,4 @@ its own issue callback.
 | `tests/integration/test_push_flow.c` | Push engine against `push_test_server`: refusals, cancel, a full push |
 | `tests/integration/test_push_engine.c` | The scheduler against `push_test_server`: renewal, trust list, rejected dialog, back-off, standby, issuer list, setup state |
 | `tests/unit/test_push_trust.c` | Trusted and issuer lists, chains, CRLs, our own certificate |
-| `tests/integration/push/` | End to end: opengdsd, then `gdsadm push now`, then `push_test_server`; `gdsadm` with a GDS that answers Bad_EntryExists |
+| `tests/integration/push/` | End to end: opengdsd, then `gdsadm push now`, then `push_test_server`; `gdsadm` with a GDS that is not `opengdsd` (the Auditor's fake GDS) |

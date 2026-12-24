@@ -5,6 +5,7 @@
 #define OPENGDS_COMMON_URL_HOST_H
 
 #include <open62541/types.h>
+#include <open62541/types_gds_generated.h>
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -39,5 +40,14 @@ GDS_MUST_CHECK bool gds_cert_names_host(const uint8_t *der, size_t len, const ch
  * b"; anything but printable ASCII is '?', and "..." stands for what does not
  * fit. "" if it has none. */
 void gds_cert_host_list(const uint8_t *der, size_t len, char *out, size_t outLen);
+
+/* Would a certificate the GDS CA issues for rec name host, as
+ * gds_cert_names_host says it with ignoreLocal false? The hosts are those the
+ * CA writes (src/ca/ca_x509.c cax_add_san): of the DiscoveryUrls, "rcp+"
+ * removed, none for a Client. list gets them as gds_cert_host_list would.
+ * GDS_EINVAL, GDS_ETOOBIG: the CA issues no certificate for such URLs. */
+GDS_MUST_CHECK gds_status gds_record_names_host(const UA_ApplicationRecordDataType *rec,
+                                                const char *host, bool *named, char *list,
+                                                size_t listLen);
 
 #endif

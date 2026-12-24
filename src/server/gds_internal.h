@@ -86,6 +86,8 @@ typedef struct {
  * all unknown certificates share. Its own leaf lock; any thread. */
 #define GDS_MAX_LOCKOUTS 64 /* entries of each table */
 #define GDS_MARK_LEN     8  /* of the identity a failure was made with */
+/* what gds_server.c lets the server have, at most */
+#define GDS_MAX_CHANNELS (GDS_MAX_SESSIONS + GDS_MAX_SESSIONS / 10)
 typedef struct gds_lockout gds_lockout;
 typedef UA_DateTime (*gds_clock_fn)(void);
 gds_lockout *gds_lockout_new(void);
@@ -105,10 +107,18 @@ void gds_lockout_failed(gds_lockout *l, const uint8_t client[32], bool unknown,
                         const uint8_t mark[GDS_MARK_LEN], const char *who);
 void gds_lockout_succeeded(gds_lockout *l, const uint8_t client[32], bool unknown,
                            const uint8_t mark[GDS_MARK_LEN]);
+/* The client certificate of each open SecureChannel, for the failures that
+ * open62541 finds itself (gds_access.c). When the table is full the oldest
+ * goes. The server thread only, so no lock; the certificate is valid until
+ * the next opened or closed, NULL for a channel that is not there. */
+void gds_lockout_channel_opened(gds_lockout *l, uint32_t channel, const UA_ByteString *cert);
+void gds_lockout_channel_closed(gds_lockout *l, uint32_t channel);
+const UA_ByteString *gds_lockout_channel_cert(const gds_lockout *l, uint32_t channel);
 /* The same for a SecureChannel's client certificate; id is the user name as
- * it was sent, or the user certificate. refused: do not look at the identity
- * token. These take storeLock and may ask the CA. */
-typedef enum { GDS_ID_USERNAME = 1, GDS_ID_X509 = 2 } gds_id_kind;
+ * it was sent, or the user certificate. GDS_ID_NONE, with an empty id: a
+ * failure with no identity, which no success forgets. refused: do not look
+ * at the identity token. These take storeLock and may ask the CA. */
+typedef enum { GDS_ID_USERNAME = 1, GDS_ID_X509 = 2, GDS_ID_NONE = 3 } gds_id_kind;
 bool gds_signin_refused(gds_server *s, const UA_ByteString *cert);
 void gds_signin_failed(gds_server *s, const UA_ByteString *cert, gds_id_kind kind,
                        const UA_ByteString *id);
@@ -250,9 +260,14 @@ struct gds_server {
     /* the AuthorizationService (gds_authz.c); NULL when not configured */
     struct gds_authz *authz;
     gds_lockout *lockout;
+    /* securityRejectedSessionCount before the ActivateSession in work, and
+     * whether the access control plugin was asked in it (gds_access.c); the
+     * server thread only */
+    size_t signinRejections;
     /* OPC 10000-18 (gds_roles.c, gds_users.c); fixed at gds_server_new */
     unsigned passwordMinLength;
     bool singleAdmin;
+    bool signinAsked;
     /* the GDS methods that not every session may call, for the UserExecutable
      * attribute (gds_bind_method); fixed before the server runs */
     gds_role_method roleMethods[GDS_MAX_ROLE_METHODS];
