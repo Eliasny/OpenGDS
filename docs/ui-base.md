@@ -164,7 +164,7 @@ does not show them as new.
 Every modal window closes on Escape, which is Cancel: `ogui_confirm`, the
 messages, the certificate viewer and the sign-in dialog do, and a window a
 program makes itself gets it with `ogui_dialog_escape`. A long name or word
-in a dialog wraps.
+in a dialog wraps, also in a banner and in the sign-in dialog's error line.
 
 ## Error texts
 

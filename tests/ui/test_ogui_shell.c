@@ -816,7 +816,7 @@ static void fits(GtkWindow *main, const char *what) {
     printf("%s: %d x %d, %d px below the buttons\n", what, width, height, below);
     CHECK(width > 0 && width <= DIALOG_WIDTH_MAX);
     CHECK(below <= 8);
-    /* the content needs no more than the window has: nothing is out of reach */
+    /* no empty height: the content is as high as it needs at this width */
     int least = 0;
     gtk_widget_measure(gtk_window_get_child(w), GTK_ORIENTATION_VERTICAL, width, NULL, &least, NULL,
                        NULL);
@@ -884,6 +884,19 @@ static void test_dialog_sizes(GtkApplication *app) {
     ogui_confirm_spec long_body = {.title = "Remove?", .body = body, .confirm = "Remove"};
     ogui_confirm(main, &long_body, ignore_answer, NULL);
     fits(main, "a long word in the body");
+
+    /* a banner shows names from the other side ("Trust this server?"): one
+     * long word must not set its width */
+    char *host = repeated('h', 300);
+    char *names = g_strdup_printf("It names: %s.", host);
+    GtkWidget *banner = g_object_ref_sink(ogui_banner_new(1, names));
+    int narrowest = 0;
+    gtk_widget_measure(banner, GTK_ORIENTATION_HORIZONTAL, -1, &narrowest, NULL, NULL, NULL);
+    printf("a banner with a word of 300 characters: %d px at least\n", narrowest);
+    CHECK(narrowest > 0 && narrowest <= 200);
+    g_object_unref(banner);
+    g_free(names);
+    g_free(host);
 
     g_free(body);
     g_free(title);

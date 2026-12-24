@@ -101,6 +101,9 @@ GtkWidget *ogui_banner_new(int priority, const char *markup) {
     GtkWidget *l = gtk_label_new(NULL);
     gtk_label_set_markup(GTK_LABEL(l), markup);
     gtk_label_set_wrap(GTK_LABEL(l), TRUE);
+    /* a banner can show a name from the other side: one long word must not
+     * set the width of the window */
+    gtk_label_set_wrap_mode(GTK_LABEL(l), PANGO_WRAP_WORD_CHAR);
     gtk_label_set_xalign(GTK_LABEL(l), 0);
     gtk_widget_set_hexpand(l, TRUE);
     gtk_box_append(GTK_BOX(b), l);
