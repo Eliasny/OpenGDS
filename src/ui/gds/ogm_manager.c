@@ -602,9 +602,16 @@ static void on_event(OguiSession *s, OguiEvent *e, gpointer data) {
             ogm_changed(m);
         }
     }
-    /* the event list shows what happens; a refresh replays what was there */
-    if(m->events && (!e->refresh || e->retain))
+    /* the event list shows what happens; a refresh replays what was there,
+     * and a later one (a Role gained) also what is listed already */
+    if(m->events &&
+       (!e->refresh ||
+        (e->retain && !(e->conditionId && g_hash_table_contains(m->listed, e->conditionId)))))
         ogui_event_list_add(m->events, e);
+    if(e->conditionId && e->retain)
+        g_hash_table_add(m->listed, g_strdup(e->conditionId));
+    else if(e->conditionId)
+        g_hash_table_remove(m->listed, e->conditionId);
     for(guint i = 0; i < m->pages->len; i++) {
         OgmPage *p = g_ptr_array_index(m->pages, i);
         if(p->event)
@@ -727,6 +734,7 @@ void ogm_manager_connected(OgmManager *m) {
     g_hash_table_foreach_remove(m->pending, of_another_connection, m);
     if(m->events)
         ogui_event_list_clear(m->events);
+    g_hash_table_remove_all(m->listed);
     ogui_signin_status(m->session, m->stEndpoint, m->stSecurity, m->stUser);
     ogm_server_job *j = g_new0(ogm_server_job, 1);
     ogm_run(m, ogm_job_server, j, server_job_free, on_server, NULL);
@@ -818,6 +826,7 @@ static void manager_free(gpointer p) {
     if(m->apps)
         g_ptr_array_unref(m->apps);
     g_hash_table_unref(m->pending);
+    g_hash_table_unref(m->listed);
     g_free(m->serverName);
     g_object_unref(m->session);
     g_object_unref(m->gone);
@@ -832,6 +841,7 @@ static OgmManager *manager_alloc(GtkApplication *app, OguiShell *shell, OguiSess
     m->gone = g_cancellable_new();
     m->pages = g_ptr_array_new();
     m->pending = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, pending_free);
+    m->listed = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     g_object_set_data_full(G_OBJECT(ogui_shell_window(shell)), "ogm-manager", m, manager_free);
     return m;
 }

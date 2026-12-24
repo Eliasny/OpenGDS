@@ -66,6 +66,7 @@ struct _OgmManager {
     UA_StatusCode appsStatus;
     gboolean appsLoading;
     GHashTable *pending;        /* conditionId -> ogm_pending */
+    GHashTable *listed;         /* ConditionIds the Events panel has listed on this connection */
     GPtrArray *listeners;       /* OgmPage, told when apps or requests change */
     gulong eventHandler, lostHandler, replacedHandler;
     guint generation;           /* bumped on every connect: late job results are dropped */

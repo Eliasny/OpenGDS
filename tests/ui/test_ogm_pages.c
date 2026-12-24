@@ -1326,6 +1326,19 @@ static void set_approver(const UA_NodeId *role, ogm_user_op op) {
     ogm_user_job_free(j);
 }
 
+/* The rows of the Events panel that say a request awaits approval. */
+static guint listed_requests(void) {
+    GListModel *st = G_LIST_MODEL(ogui_table_store(T.m->events));
+    guint n = 0;
+    for(guint i = 0; i < g_list_model_get_n_items(st); i++) {
+        OguiRow *r = g_list_model_get_item(st, i);
+        const char *message = ogui_row_get_text(r, 3);
+        n += message && strstr(message, "awaits approval") != NULL;
+        g_object_unref(r);
+    }
+    return n;
+}
+
 /* The waiting requests are told to two Roles only: a session that gets one
  * sees them after Refresh, and one that loses it shows no stale list. */
 static void test_role_given(void) {
@@ -1349,6 +1362,16 @@ static void test_role_given(void) {
     ogm_manager_refresh(T.m);
     CHECK(wait_for(no_requests));
     CHECK(!ogm_knows_requests(T.m));
+    /* given again: the server replays what the Events panel has listed */
+    CHECK_EQ_INT(listed_requests(), 2);
+    set_approver(&role, OGM_ROLE_ADD_IDENTITY);
+    ogm_manager_refresh(T.m);
+    CHECK(wait_for(two_requests));
+    run_for(200);
+    CHECK_EQ_INT(listed_requests(), 2);
+    set_approver(&role, OGM_ROLE_REMOVE_IDENTITY);
+    ogm_manager_refresh(T.m);
+    CHECK(wait_for(no_requests));
     UA_NodeId_clear(&role);
     sign_out();
     sign_in("admin");
