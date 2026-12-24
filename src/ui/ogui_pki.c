@@ -296,13 +296,117 @@ guint ogui_pki_add_issuers(GBytes *chain, GError **error) {
     return stored;
 }
 
+/* The bytes of the first URI SubjectAltName, or NULL */
+static GBytes *application_uri(X509 *x) {
+    GENERAL_NAMES *names = X509_get_ext_d2i(x, NID_subject_alt_name, NULL, NULL);
+    GBytes *uri = NULL;
+    for(int i = 0; names && !uri && i < sk_GENERAL_NAME_num(names); i++) {
+        const GENERAL_NAME *g = sk_GENERAL_NAME_value(names, i);
+        if(g->type == GEN_URI && ASN1_STRING_length(g->d.uniformResourceIdentifier) > 0)
+            uri = g_bytes_new(ASN1_STRING_get0_data(g->d.uniformResourceIdentifier),
+                              (gsize)ASN1_STRING_length(g->d.uniformResourceIdentifier));
+    }
+    GENERAL_NAMES_free(names);
+    return uri;
+}
+
+/* x has the ApplicationUri uri */
+static gboolean is_of(X509 *x, GBytes *uri) {
+    GBytes *other = x ? application_uri(x) : NULL;
+    const gboolean same = other && g_bytes_equal(other, uri);
+    if(other)
+        g_bytes_unref(other);
+    return same;
+}
+
+/* Removes the file p if it holds a certificate of uri that is older than x */
+static gboolean remove_older(const char *p, GBytes *uri, const X509 *x, GError **error) {
+    GBytes *b = ogui_pki_load_der(p, NULL);
+    X509 *old = b ? x509_of(b) : NULL;
+    gboolean ok = TRUE;
+    if(is_of(old, uri) && ASN1_TIME_compare(X509_get0_notBefore(old), X509_get0_notBefore(x)) == -1 &&
+       g_remove(p) != 0) {
+        g_set_error(error, pki_error(), 3, "cannot remove %s: %s", p, g_strerror(errno));
+        ok = FALSE;
+    }
+    X509_free(old);
+    if(b)
+        g_bytes_unref(b);
+    return ok;
+}
+
+static gboolean retire_in(const char *dir, GBytes *uri, const X509 *x, GError **error) {
+    GDir *d = g_dir_open(dir, 0, NULL);
+    const char *n;
+    gboolean ok = TRUE;
+    while(ok && d && (n = g_dir_read_name(d))) {
+        if(!g_str_has_suffix(n, ".der"))
+            continue;
+        char *p = g_build_filename(dir, n, NULL);
+        ok = remove_older(p, uri, x, error);
+        g_free(p);
+    }
+    if(d)
+        g_dir_close(d);
+    return ok;
+}
+
+/* Removes the other trusted certificates of leaf's application that are older */
+static gboolean retire(GBytes *leaf, GError **error) {
+    X509 *x = x509_of(leaf);
+    GBytes *uri = x ? application_uri(x) : NULL;
+    char *dir = pki_dir("trusted");
+    const gboolean ok = !uri || retire_in(dir, uri, x, error);
+    g_free(dir);
+    if(uri)
+        g_bytes_unref(uri);
+    X509_free(x);
+    return ok;
+}
+
+gboolean ogui_pki_known_application(GBytes *chain, ogui_cert_info *old, gboolean *sameCa,
+                                    gboolean *newer) {
+    *sameCa = *newer = FALSE;
+    GPtrArray *a = ogui_pki_split_chain(chain), *pins = ogui_pki_trusted();
+    X509 *leaf = a->len ? x509_of(a->pdata[0]) : NULL, *best = NULL;
+    GBytes *uri = leaf ? application_uri(leaf) : NULL, *bestDer = NULL;
+    for(guint i = 0; uri && i < pins->len; i++) {
+        X509 *x = g_bytes_equal(pins->pdata[i], a->pdata[0]) ? NULL : x509_of(pins->pdata[i]);
+        if(is_of(x, uri) &&
+           (!best || ASN1_TIME_compare(X509_get0_notBefore(x), X509_get0_notBefore(best)) == 1)) {
+            X509_free(best);
+            best = x;
+            bestDer = pins->pdata[i];
+        } else {
+            X509_free(x);
+        }
+    }
+    gsize len = 0;
+    const unsigned char *d = bestDer ? g_bytes_get_data(bestDer, &len) : NULL;
+    const gboolean found = d && ogui_cert_parse(d, len, old);
+    if(found) {
+        X509 *ca = a->len > 1 ? x509_of(a->pdata[1]) : NULL;
+        *sameCa = ca && X509_check_ca(ca) != 0 && signed_by(leaf, ca) && signed_by(best, ca);
+        *newer = ASN1_TIME_compare(X509_get0_notBefore(leaf), X509_get0_notBefore(best)) == 1;
+        X509_free(ca);
+    }
+    if(uri)
+        g_bytes_unref(uri);
+    X509_free(best);
+    X509_free(leaf);
+    g_ptr_array_unref(a);
+    g_ptr_array_unref(pins);
+    return found;
+}
+
 gboolean ogui_pki_trust(GBytes *chain, GError **error) {
     GPtrArray *a = ogui_pki_split_chain(chain);
     gboolean ok = a->len > 0;
     guint stored = 0;
     if(!ok)
         g_set_error(error, pki_error(), 4, "not a certificate");
-    ok = ok && store("trusted", a->pdata[0], error) && store_issuers(a, &stored, error);
+    ok = ok && store("trusted", a->pdata[0], error) && store_issuers(a, &stored, error) &&
+         retire(a->pdata[0], error);
     g_ptr_array_unref(a);
     return ok;
 }

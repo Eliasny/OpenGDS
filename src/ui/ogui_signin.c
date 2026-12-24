@@ -154,6 +154,12 @@ static void signin_free(gpointer p) {
     "above it. Choose the missing CA certificate in the field Trust and connect again, or "  \
     "ask the server's administrator for it."
 
+/* A list in the field Revocation list is used for every CA */
+#define NO_CRL                                                                            \
+    "A revocation list is missing for a CA of this server's certificate: none of the "    \
+    "lists in the field Revocation list comes from that CA. Choose that CA's revocation " \
+    "list, or clear the field, and connect again."
+
 /* Each thing that is missing is a sentence of its own. */
 static void add_err(GString *err, const char *text) {
     if(err->len)
@@ -372,6 +378,9 @@ static void take_answer(signin *st, guint32 status) {
                                 "longer. (BadUserAccessDenied)";
     else if((status & 0xFFFF0000u) == 0x810D0000u && st->askedTrust)
         text = NEEDS_CA; /* right after "Trust this server" */
+    else if(((status & 0xFFFF0000u) == 0x801B0000u || (status & 0xFFFF0000u) == 0x801C0000u) &&
+            *gtk_editable_get_text(GTK_EDITABLE(st->crl)))
+        text = NO_CRL; /* Bad_Certificate(Issuer)RevocationUnknown */
     if((status & 0xFFFF0000u) == 0x80160000u) { /* BadCertificateHostNameInvalid */
         char *url = address(st);
         char *what = host_refused_text(url, ogui_session_host_names(st->session));

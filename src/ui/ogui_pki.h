@@ -36,12 +36,21 @@ GPtrArray *ogui_pki_trusted(void);
 GPtrArray *ogui_pki_issuers(void);
 /* Trust a server certificate: `chain` is its DER, optionally followed by
  * its issuers' (as servers send it). The first is trusted, the issuers among
- * the rest are stored (ogui_pki_add_issuers). */
+ * the rest are stored (ogui_pki_add_issuers). Trusted certificates with the
+ * same ApplicationUri and an earlier notBefore are removed: a renewed or
+ * newly set up server retires its old key. */
 gboolean ogui_pki_trust(GBytes *chain, GError **error);
 /* Store the issuers of `chain` that are not stored yet and return how many:
  * each certificate after the first that is a CA and whose key verifies the one
  * before it; the first that is not ends the chain. */
 guint ogui_pki_add_issuers(GBytes *chain, GError **error);
+/* Whether another certificate of the application is trusted: one, not equal
+ * to the first of `chain`, with the same ApplicationUri; of several `old` is
+ * the one with the latest notBefore. sameCa: the second certificate of
+ * `chain` is a CA whose key verifies both. newer: the certificate of `chain`
+ * has the later notBefore. */
+gboolean ogui_pki_known_application(GBytes *chain, ogui_cert_info *old, gboolean *sameCa,
+                                    gboolean *newer);
 /* Whether the first certificate of `chain` is trusted one by one. */
 gboolean ogui_pki_is_trusted(GBytes *chain);
 /* The certificates of a DER chain, in order (GBytes), at most 8 of at most

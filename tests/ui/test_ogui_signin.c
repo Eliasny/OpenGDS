@@ -754,6 +754,19 @@ static char *shown_thumbprint(void) {
     return joined;
 }
 
+static void trust_the_server(void) {
+    dialog d = {0};
+    if(open_with(&d, "", "")) {
+        press(d.connect);
+        GtkWidget *trust = NULL;
+        if(CHECK(wait_for(asked)) && CHECK((trust = answer("Trust this server")) != NULL))
+            press(trust);
+        CHECK(wait_for(no_dialog));
+        CHECK(connected());
+    }
+    g_clear_weak_pointer(&d.win);
+}
+
 static void sign_in_without_question(void) {
     dialog d = {0};
     sign_out();
@@ -819,6 +832,56 @@ static void test_trust_without_file(void) {
     CHECK_EQ_INT(test_pki("issuers", FALSE), 1);
     sign_out();
     test_pki_empty();
+}
+
+/* Files of a CA that is not the server's, with its revocation list */
+static gboolean foreign_files(char **ca, char **crl) {
+    test_cert c = {0};
+    *ca = g_build_filename(g_get_user_config_dir(), "foreign-ca.der", NULL);
+    *crl = g_build_filename(g_get_user_config_dir(), "foreign-ca.crl", NULL);
+    gboolean ok = test_cert_make(&c, "Foreign CA", NULL, NULL, -60, 0);
+    GBytes *list = ok ? test_crl_make(&c) : NULL;
+    gsize cl = 0, ll = 0;
+    const void *cd = c.der ? g_bytes_get_data(c.der, &cl) : NULL;
+    const void *ld = list ? g_bytes_get_data(list, &ll) : NULL;
+    ok = cd && ld && g_file_set_contents(*ca, cd, (gssize)cl, NULL) &&
+         g_file_set_contents(*crl, ld, (gssize)ll, NULL);
+    if(list)
+        g_bytes_unref(list);
+    test_cert_free(&c);
+    return ok;
+}
+
+static void missing_list_then_cleared(const char *ca, const char *crl) {
+    dialog d = {0};
+    sign_out();
+    if(open_with(&d, ca, crl)) {
+        press(d.connect);
+        check_said(NO_CRL);
+        CHECK(!asked());
+        CHECK(fill(GTK_WIDGET(d.win), "Its revocation list (optional)", ""));
+        press(d.connect);
+        CHECK(wait_for(no_dialog));
+        CHECK(connected());
+    }
+    g_clear_weak_pointer(&d.win);
+}
+
+static void test_missing_crl(void) {
+    printf("=== 12. a revocation list of no CA of the server\n");
+    char *ca = NULL, *crl = NULL;
+    if(CHECK(foreign_files(&ca, &crl))) {
+        test_pki_empty();
+        sign_out();
+        trust_the_server();
+        missing_list_then_cleared(ca, crl);
+        test_pki_empty(); /* nothing trusted, the GDS's CA in the field Trust */
+        missing_list_then_cleared(T.ca, crl);
+        sign_out();
+        test_pki_empty();
+    }
+    g_free(ca);
+    g_free(crl);
 }
 
 /* ---- a server that does not send its CA's certificate ---- */
@@ -977,6 +1040,7 @@ static void on_activate(GtkApplication *app, gpointer data) {
         test_failed_reading();
         test_wrong_host();
         test_texts();
+        test_missing_crl();
     }
 
     gtk_window_destroy(ogui_shell_window(T.shell));
