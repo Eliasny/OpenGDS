@@ -15,21 +15,38 @@ typedef struct {
     int rows;
 } form;
 
+#define FORM_WIDTH 560
+#define TITLE_CHARS 60
+
 static GtkWidget *form_new(form *f, GtkWindow *parent, const char *title, const char *okLabel) {
     f->win = gtk_window_new();
-    gtk_window_set_title(GTK_WINDOW(f->win), title);
+    if(g_utf8_strlen(title, -1) > TITLE_CHARS) { /* a name of the server's in it */
+        char *start = g_utf8_substring(title, 0, TITLE_CHARS);
+        char *cut = g_strconcat(start, "…", NULL);
+        gtk_window_set_title(GTK_WINDOW(f->win), cut);
+        g_free(cut);
+        g_free(start);
+    } else {
+        gtk_window_set_title(GTK_WINDOW(f->win), title);
+    }
     gtk_window_set_transient_for(GTK_WINDOW(f->win), parent);
     gtk_window_set_modal(GTK_WINDOW(f->win), TRUE);
     /* a form left behind would act for a manager that is gone */
     gtk_window_set_destroy_with_parent(GTK_WINDOW(f->win), TRUE);
     gtk_window_set_resizable(GTK_WINDOW(f->win), FALSE);
-    gtk_window_set_default_size(GTK_WINDOW(f->win), 560, -1);
+    gtk_window_set_default_size(GTK_WINDOW(f->win), FORM_WIDTH, -1);
     gtk_widget_add_css_class(f->win, "ogui");
     gtk_widget_add_css_class(f->win, "ogui-dialog");
     ogui_dialog_escape(GTK_WINDOW(f->win));
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    /* a window that cannot be resized takes its height from its content at
+     * the content's narrowest, where every help text is many lines high */
+    gtk_widget_set_size_request(box, FORM_WIDTH, -1);
     GtkWidget *head = gtk_label_new(title);
     gtk_label_set_xalign(GTK_LABEL(head), 0);
+    gtk_label_set_wrap(GTK_LABEL(head), TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(head), 60);
+    gtk_label_set_wrap_mode(GTK_LABEL(head), PANGO_WRAP_WORD_CHAR);
     gtk_widget_add_css_class(head, "ogui-heading");
     gtk_widget_set_margin_start(head, 16);
     gtk_widget_set_margin_top(head, 14);
@@ -278,6 +295,7 @@ void ogm_app_form(OgmManager *m, const ogm_app *app, OgmFormAfter after, gpointe
     gtk_widget_add_css_class(a->urls, "ogui-mono");
     gtk_widget_add_css_class(a->urls, "ogui-input");
     gtk_widget_set_size_request(a->urls, -1, 64);
+    gtk_text_view_set_accepts_tab(GTK_TEXT_VIEW(a->urls), FALSE);
     if(app && app->discoveryUrls) {
         char *t = g_strjoinv("\n", app->discoveryUrls);
         gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(a->urls)), t, -1);
