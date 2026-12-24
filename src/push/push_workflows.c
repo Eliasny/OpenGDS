@@ -87,8 +87,8 @@ static gds_status update_certificate(UA_Client *c, const push_job *job, push_rep
     const gds_buf *iss = rep->issuersN ? rep->issuers : job->issuers;
     size_t issN = rep->issuersN ? rep->issuersN : job->issuersN;
     bool a = false;
-    UA_StatusCode r = gdsc_update_certificate(c, &job->certificateGroup, &job->certificateType, &rep->issued,
-                                iss, issN, &a);
+    UA_StatusCode r = gdsc_update_certificate(c, &job->certificateGroup, &job->certificateType,
+                                              &rep->issued, iss, issN, &a);
     if(r != UA_STATUSCODE_GOOD)
         return failed(rep, PUSH_STEP_UPDATE_CERT, r);
     rep->certificateUpdated = true;
