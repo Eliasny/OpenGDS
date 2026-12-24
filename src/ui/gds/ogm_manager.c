@@ -201,8 +201,7 @@ static void keep_typed(OgmManager *m) {
     if(!m->current || !m->current->find)
         return;
     const char *typed = gtk_editable_get_text(GTK_EDITABLE(ogui_shell_search(m->shell, NULL)));
-    /* NULL: the window is being destroyed */
-    if(typed && strcmp(typed, find_text(m->current)) != 0)
+    if(strcmp(typed, find_text(m->current)) != 0)
         ogm_page_set_find(m->current, typed);
 }
 
@@ -238,7 +237,11 @@ void ogm_open_page(OgmManager *m, OgmPage *p) {
 }
 
 static void on_switch_page(GtkNotebook *nb, GtkWidget *w, guint n, gpointer data) {
-    (void)nb, (void)n;
+    (void)n;
+    /* A window that closes takes its tabs away one by one, and each removal
+     * opens the next tab: by then the tree and the search field are gone. */
+    if(!gtk_widget_get_root(GTK_WIDGET(nb)))
+        return;
     OgmManager *m = data;
     OgmPage *p = g_object_get_data(G_OBJECT(w), "ogm-page");
     if(!p && m->embedded) {
