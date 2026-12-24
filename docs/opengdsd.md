@@ -79,15 +79,28 @@ A renewal is logged as
 opengdsd: the GDS's own certificate was renewed; valid until 2027-11-24T10:00:00Z
 ```
 
-**If it fails**, the log says at which step and why, and the old certificate stays in use:
+**If it fails**, the log says at which step and why. What happens then depends on whether the new pair was written.
+
+*Before the new pair is written* (the key, the GDS's record and the signing, or the writing) the old certificate stays in use, and the next try is in an hour:
 
 ```
 opengdsd: renewing the GDS's own certificate: signing: access denied; the old certificate stays in use, next try in an hour
 ```
 
-See to the step that is named (for signing: the signer runs, and its own log says why it refused; for `writing data_dir/own/`: the disk is not full and the directory is writable by `opengdsd`) before the certificate expires. `opengdsd` tries again every hour; a restart tries at once.
+See to the step that is named before the certificate expires. For `signing`: the signer runs, and the log says why it refused; a request that is not signed in time is marked Failed and is not signed later. For `writing data_dir/own/`: the disk is not full and the directory is writable by `opengdsd`. A restart tries at once.
 
-At start `opengdsd` also gets a new certificate when the key in `data_dir/own/` is not the certificate's, and when the CA it uses did not sign it, for instance when the data directory came together with another CA directory. If a new certificate is wanted and cannot be had, but the present one has not expired, fits its key and was signed by this CA, `opengdsd` starts with it, says so, and tries again after an hour. Only a certificate that has expired, does not fit its key or is from another CA stops the start then.
+*After it is written* the same pair is handed to the server, then to the push engine, again every minute until it is taken. The server may serve the new certificate already, and a restart serves the pair that is on disk:
+
+```
+opengdsd: renewing the GDS's own certificate: the server: remote error; handing the same pair over again in a minute
+opengdsd: renewing the GDS's own certificate: the push engine: out of memory; handing the same pair over again in a minute
+```
+
+Handing over a pair that the server has already changes nothing and closes no SecureChannel. Only a pair that the server refuses as no pair is dropped, and a new one is made after an hour.
+
+**The write.** Both new files (`key.der.new`, `cert.der.new`) are complete before either replaces the old one. If the program is stopped in between, the next start finishes the write: with `cert.der.new` there, the new pair takes the place of the old one; a `key.der.new` alone is removed. If that fails, `opengdsd` does not start and names the file.
+
+At start `opengdsd` also gets a new certificate when the key in `data_dir/own/` is not the certificate's, and when the CA it uses did not sign it, for instance when the data directory came together with another CA directory. If a new certificate is wanted and cannot be had, for instance because the signer refuses to sign, but the present one has not expired, fits its key and was signed by this CA, `opengdsd` starts with it, says so, and tries again after an hour. A certificate that has expired, does not fit its key or is from another CA stops the start then. A signer that does not answer ends the start in any case: the CA certificate cannot be asked for.
 
 The certificate cannot be managed by push (OPC 10000-12 §7.10): `Server.ServerConfiguration` has no push Methods and no CertificateGroups, which §7.10.1 asks for only from a Server that supports PushManagement. The Object itself stays for MulticastDnsEnabled and UserManagement.
 
