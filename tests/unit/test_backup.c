@@ -1527,6 +1527,25 @@ typedef struct {
     const char *path, *what;      /* expected on stderr */
 } wrong_call;
 
+/* The arguments of a right call: a wrong_call replaces one of them. */
+typedef struct {
+    const char *gdsctl, *db, *ca, *out, *pf, *rdb, *rca, *err;
+} wrong_base;
+
+static bool wrong_call_says(const wrong_base *b, const wrong_call *c) {
+    char *backup[] = {ARG(b->gdsctl), ARG("backup"), ARG("--store"),
+                      ARG(c->store ? c->store : b->db), ARG("--ca-dir"), ARG(c->ca ? c->ca : b->ca),
+                      ARG("--out"), ARG(c->out ? c->out : b->out), ARG("--passphrase-file"),
+                      ARG(b->pf), ARG("--kdf-cost"), ARG("10"), NULL};
+    char *restore[] = {ARG(b->gdsctl), ARG("restore"), ARG("--archive"), ARG(c->archive),
+                       ARG("--passphrase-file"), ARG(c->pass ? c->pass : b->pf), ARG("--store"),
+                       ARG(b->rdb), ARG("--ca-dir"), ARG(b->rca),
+                       c->journal ? ARG("--journal") : NULL, ARG(c->journal), NULL};
+    if(!CHECK_EQ_INT(run_to(c->archive ? restore : backup, b->err), 2))
+        return false;
+    return CHECK(says(b->err, c->path, c->what));
+}
+
 static void test_named(const paths *p) {
     path dir, db, ca, out, pf, wf, good, err, rdb, rca, empty, junk, none, endless, torn, locked,
         secret, caSlash;
@@ -1584,21 +1603,12 @@ static void test_named(const paths *p) {
         {.archive = good, .journal = none, .path = none, .what = ": No such file or directory"},
         {.archive = good, .journal = dir, .path = dir, .what = ": Is a directory"},
     };
+    const wrong_base base = {p->gdsctl, db, ca, out, pf, rdb, rca, err};
     for(size_t i = 0; i < GDS_ARRAY_SIZE(calls); i++) {
-        const wrong_call *c = &calls[i];
-        if(c->ca == locked && geteuid() == 0)
+        if(calls[i].ca == locked && geteuid() == 0)
             continue; /* root reads every file */
-        char *backup[] = {ARG(p->gdsctl), ARG("backup"), ARG("--store"),
-                          ARG(c->store ? c->store : db), ARG("--ca-dir"), ARG(c->ca ? c->ca : ca),
-                          ARG("--out"), ARG(c->out ? c->out : out), ARG("--passphrase-file"),
-                          ARG(pf), ARG("--kdf-cost"), ARG("10"), NULL};
-        char *restore[] = {ARG(p->gdsctl), ARG("restore"), ARG("--archive"), ARG(c->archive),
-                           ARG("--passphrase-file"), ARG(c->pass ? c->pass : pf), ARG("--store"),
-                           ARG(rdb), ARG("--ca-dir"), ARG(rca),
-                           c->journal ? ARG("--journal") : NULL, ARG(c->journal), NULL};
-        if(!CHECK_EQ_INT(run_to(c->archive ? restore : backup, err), 2) ||
-           !CHECK(says(err, c->path, c->what)))
-            fprintf(stderr, "  case %zu:%s\n", i, c->what);
+        if(!wrong_call_says(&base, &calls[i]))
+            fprintf(stderr, "  case %zu:%s\n", i, calls[i].what);
         no_archive(out);
         nothing_left(rdb, rca);
     }
