@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "ca.h"
@@ -129,6 +130,89 @@ static void test_more_names(gdsd_own_params p, gds_store *st, gds_ca *ca,
     start_with(&p, st, ca, certPath, -HOUR, 365 * DAY, false);
 }
 
+/* ---- the write of a new pair ---- */
+
+typedef struct {
+    char cert[1100], key[1100], newCert[1100], newKey[1100], tmpCert[1100];
+    gds_buf c[2], k[2]; /* the present pair and a new one */
+} pairs;
+
+static bool load(const char *certPath, const char *keyPath, gds_buf *cert, gds_buf *key) {
+    return CHECK(gds_file_read(certPath, GDS_MAX_CERT_SIZE, cert) == GDS_OK) &&
+           CHECK(gds_file_read(keyPath, GDS_MAX_CERT_SIZE, key) == GDS_OK);
+}
+
+static bool same(const gds_buf *a, const gds_buf *b) {
+    return a->len == b->len && a->len > 0 && memcmp(a->data, b->data, a->len) == 0;
+}
+
+static bool put(const char *path, const gds_buf *b) {
+    return CHECK(gds_file_write_atomic(path, b->data, b->len, 0600) == GDS_OK);
+}
+
+/* The files in place are pair i, and no new one is left */
+static bool in_place(const pairs *f, int i) {
+    gds_buf cert = {0}, key = {0};
+    bool ok = load(f->cert, f->key, &cert, &key) && same(&cert, &f->c[i]) && same(&key, &f->k[i]) &&
+              access(f->newCert, F_OK) != 0 && access(f->newKey, F_OK) != 0;
+    gds_buf_free(&cert);
+    gds_buf_free_secret(&key);
+    return ok;
+}
+
+/* The start of opengdsd finds this: it takes pair want */
+static void start_after(const gdsd_own_params *p, gds_store *st, gds_ca *ca, const pairs *f,
+                        int want, const char *state) {
+    gds_buf cert = {0}, key = {0};
+    if(!CHECK(gdsd_own_cert(p, st, ca, &cert, &key, NULL) == GDS_OK) ||
+       !CHECK(same(&cert, &f->c[want]) && same(&key, &f->k[want]) && in_place(f, want)))
+        fprintf(stderr, "  with %s\n", state);
+    gds_buf_free(&cert);
+    gds_buf_free_secret(&key);
+}
+
+static void test_write(const gdsd_own_params *p, gds_store *st, gds_ca *ca) {
+    pairs f;
+    memset(&f, 0, sizeof(f));
+    if(!CHECK(gds_path(f.cert, sizeof(f.cert), "%s/own/cert.der", p->dataDir) == GDS_OK) ||
+       !CHECK(gds_path(f.key, sizeof(f.key), "%s/own/key.der", p->dataDir) == GDS_OK) ||
+       !CHECK(gds_path(f.newCert, sizeof(f.newCert), "%s.new", f.cert) == GDS_OK) ||
+       !CHECK(gds_path(f.newKey, sizeof(f.newKey), "%s.new", f.key) == GDS_OK) ||
+       !CHECK(gds_path(f.tmpCert, sizeof(f.tmpCert), "%s.tmp", f.newCert) == GDS_OK))
+        return;
+    (void)rmdir(f.tmpCert); /* of an earlier run */
+    /* two pairs that serve: the present one, and the one a renewal made */
+    gds_buf had = {0}, cert = {0}, key = {0};
+    bool ok = load(f.cert, f.key, &f.c[0], &f.k[0]) &&
+              redate_own(f.cert, -336 * DAY, 29 * DAY, &had) &&
+              CHECK(gdsd_own_cert(p, st, ca, &cert, &key, NULL) == GDS_OK) &&
+              load(f.cert, f.key, &f.c[1], &f.k[1]) && CHECK(!same(&f.k[0], &f.k[1]));
+    gds_buf_free(&had);
+    gds_buf_free(&cert);
+    gds_buf_free_secret(&key);
+
+    /* the certificate's file cannot be written: the old pair stays */
+    if(ok && put(f.cert, &f.c[0]) && put(f.key, &f.k[0]) && CHECK(mkdir(f.tmpCert, 0700) == 0)) {
+        CHECK(gdsd_own_write(p, &f.c[1], &f.k[1]) != GDS_OK);
+        CHECK(in_place(&f, 0));
+        CHECK(rmdir(f.tmpCert) == 0);
+        CHECK(gdsd_own_write(p, &f.c[1], &f.k[1]) == GDS_OK);
+        CHECK(in_place(&f, 1));
+    }
+    /* a write that the program's stop interrupted */
+    if(ok && put(f.cert, &f.c[0]) && put(f.key, &f.k[0]) && put(f.newKey, &f.k[1]) &&
+       put(f.newCert, &f.c[1]))
+        start_after(p, st, ca, &f, 1, "both new files");
+    if(ok && put(f.cert, &f.c[0]) && put(f.key, &f.k[1]) && put(f.newCert, &f.c[1]))
+        start_after(p, st, ca, &f, 1, "cert.der.new beside the new key");
+    if(ok && put(f.cert, &f.c[0]) && put(f.key, &f.k[0]) && put(f.newKey, &f.k[1]))
+        start_after(p, st, ca, &f, 0, "key.der.new alone");
+    for(int i = 0; i < 2; i++) {
+        gds_buf_free(&f.c[i]);
+        gds_buf_free_secret(&f.k[i]);
+    }
+}
+
 static void test_own_cert(const char *dir, gds_store *st, gds_ca *ca) {
     char data[1024], certPath[1100], caKey[1100];
     if(!CHECK(gds_path(data, sizeof(data), "%s/data", dir) == GDS_OK) ||
@@ -155,6 +239,8 @@ static void test_own_cert(const char *dir, gds_store *st, gds_ca *ca) {
     p.renewBeforeDays = 60;
     start_with(&p, st, ca, certPath, -306 * DAY, 59 * DAY, true);
     test_more_names(p, st, ca, certPath);
+    p.renewBeforeDays = 0;
+    test_write(&p, st, ca);
 }
 
 /* The start with a signer that is a socket and nothing behind it: *said is

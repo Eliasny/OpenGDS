@@ -5,13 +5,15 @@
  *               certificate, the old SecureChannel is closed, a client
  *               connects with each SecurityPolicy, and an X509IdentityToken of
  *               StartRequestToken is signed over the new certificate (§9.6.6)
- *   connecting  a renewal while clients are in every state of connecting (TCP
- *               only, Hello sent, a Session) leaves the server running and
- *               answering
+ *   connecting  a renewal while clients are connecting (a TCP connection only,
+ *               Hello acknowledged, a SecureChannel without a Session, a
+ *               Session created and not activated, an activated Session)
+ *               leaves the server running and answering
  * Usage: test_renew_live <dir> exchange|connecting
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/client_config_default.h>
 #include <open62541/client_highlevel.h>
+#include <open62541/client_highlevel_async.h>
 #include <open62541/nodeids.h>
 #include <open62541/nodeids_gds.h>
 #include <open62541/plugin/create_certificate.h>
@@ -159,8 +161,8 @@ static void on_state(UA_Client *c, UA_SecureChannelState channel, UA_SessionStat
         dropped = true;
 }
 
-/* The application of the GDS CA, over policy; user NULL: anonymous */
-static UA_Client *connect_app(fixture *f, const char *policy, const char *user) {
+/* The application of the GDS CA, over policy, not connected yet */
+static UA_Client *app_client(fixture *f, const char *policy) {
     UA_ClientConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.logging = UA_Log_Stdout_new(UA_LOGLEVEL_ERROR);
@@ -177,10 +179,16 @@ static UA_Client *connect_app(fixture *f, const char *policy, const char *user) 
     UA_String_clear(&cfg.clientDescription.applicationUri);
     cfg.clientDescription.applicationUri = UA_STRING_ALLOC(CLIENT_URI);
     UA_Client *c = UA_Client_newWithConfig(&cfg);
-    if(!c) {
+    if(!c)
         UA_ClientConfig_clear(&cfg);
+    return c;
+}
+
+/* user NULL: anonymous */
+static UA_Client *connect_app(fixture *f, const char *policy, const char *user) {
+    UA_Client *c = app_client(f, policy);
+    if(!c)
         return NULL;
-    }
     UA_StatusCode r = user ? UA_Client_connectUsername(c, f->url, user, PASSWORD)
                            : UA_Client_connect(c, f->url);
     if(r != UA_STATUSCODE_GOOD) {
@@ -226,6 +234,47 @@ static bool endpoints_show(fixture *f, const UA_ByteString *cert) {
     UA_Array_delete(eps, n, &UA_TYPES[UA_TYPES_ENDPOINTDESCRIPTION]);
     UA_Client_delete(c);
     return ok && none;
+}
+
+/* A SecureChannel without a Session */
+static UA_Client *open_channel(fixture *f) {
+    UA_Client *c = app_client(f, B256);
+    if(c && UA_Client_connectSecureChannel(c, f->url) != UA_STATUSCODE_GOOD) {
+        UA_Client_delete(c);
+        return NULL;
+    }
+    return c;
+}
+
+static void on_created(UA_Client *c, void *out, UA_UInt32 requestId, void *response) {
+    (void)c, (void)requestId;
+    const UA_CreateSessionResponse *res = response;
+    *(int *)out = res->responseHeader.serviceResult == UA_STATUSCODE_GOOD &&
+                          !UA_NodeId_isNull(&res->sessionId)
+                      ? 1
+                      : -1;
+}
+
+/* A Session on it that is not activated */
+static bool create_session(fixture *f, UA_Client *c) {
+    uint8_t nonce[32];
+    memset(nonce, 3, sizeof(nonce));
+    UA_CreateSessionRequest req;
+    UA_CreateSessionRequest_init(&req);
+    req.clientDescription.applicationUri = UA_STRING(CLIENT_URI);
+    req.clientDescription.applicationType = UA_APPLICATIONTYPE_CLIENT;
+    req.endpointUrl = UA_STRING(f->url);
+    req.clientNonce = (UA_ByteString){sizeof(nonce), nonce};
+    req.clientCertificate = f->app.cert;
+    req.requestedSessionTimeout = 60000;
+    int created = 0;
+    if(__UA_Client_AsyncService(c, &req, &UA_TYPES[UA_TYPES_CREATESESSIONREQUEST], on_created,
+                                &UA_TYPES[UA_TYPES_CREATESESSIONRESPONSE], &created,
+                                NULL) != UA_STATUSCODE_GOOD)
+        return false;
+    for(int i = 0; i < 300 && created == 0; i++)
+        (void)UA_Client_run_iterate(c, 100);
+    return created == 1;
 }
 
 /* ---- StartRequestToken with an X509IdentityToken (§9.6.6) ---- */
@@ -425,12 +474,31 @@ static void test_exchange(fixture *f, gds_server *s) {
         }
         drop(c);
     }
+
+    /* the pair that is in place: nothing is closed */
+    UA_Client *same = watched(f);
+    if(!CHECK(same != NULL))
+        return;
+    CHECK_EQ_INT(set_pair(s, &f->new.cert, &f->new.key), GDS_OK);
+    for(int i = 0; i < 20; i++)
+        (void)UA_Client_run_iterate(same, 100);
+    CHECK(!dropped);
+    CHECK_EQ_INT(read_state(same), UA_STATUSCODE_GOOD);
+    CHECK(!dropped);
+    /* and another one is exchanged as before */
+    CHECK_EQ_INT(set_pair(s, &f->old.cert, &f->old.key), GDS_OK);
+    CHECK(cut_off(same));
+    UA_Client_getConfig(same)->stateCallback = NULL;
+    drop(same);
+    CHECK(endpoints_show(f, &f->old.cert));
 }
 
 static void test_connecting(fixture *f, gds_server *s) {
     int silent = tcp_connect(f->port), greeted = tcp_connect(f->port);
-    UA_Client *held = watched(f); /* accepted after the two above */
-    if(CHECK(silent >= 0 && greeted >= 0 && held != NULL) && CHECK(hello(f, greeted))) {
+    UA_Client *channel = open_channel(f), *created = open_channel(f);
+    UA_Client *held = watched(f); /* accepted after those above */
+    if(CHECK(silent >= 0 && greeted >= 0 && channel != NULL && created != NULL && held != NULL) &&
+       CHECK(hello(f, greeted)) && CHECK(create_session(f, created))) {
         CHECK_EQ_INT(set_pair(s, &f->new.cert, &f->new.key), GDS_OK);
         CHECK(cut_off(held));
         UA_Client_getConfig(held)->stateCallback = NULL;
@@ -442,6 +510,8 @@ static void test_connecting(fixture *f, gds_server *s) {
         drop(c);
     }
     drop(held);
+    drop(created);
+    drop(channel);
     if(silent >= 0)
         (void)close(silent);
     if(greeted >= 0)
@@ -462,8 +532,13 @@ static void serve(fixture *f, gds_server *s, bool connecting) {
     (void)pthread_join(loop, NULL);
     /* no longer running: no answer after the 10 s, and nothing is left
      * behind (the address sanitizer's leak check) */
-    if(!connecting)
-        CHECK_EQ_INT(set_pair(s, &f->old.cert, &f->old.key), GDS_EREMOTE);
+    if(!connecting) {
+        CHECK_EQ_INT(set_pair(s, &f->new.cert, &f->new.key), GDS_EREMOTE);
+        /* while that one waits, another is refused at once */
+        const UA_DateTime before = UA_DateTime_nowMonotonic();
+        CHECK_EQ_INT(set_pair(s, &f->new.cert, &f->new.key), GDS_EREMOTE);
+        CHECK(UA_DateTime_nowMonotonic() - before < UA_DATETIME_SEC / 2);
+    }
 }
 
 static void test_served(fixture *f, const char *dir, bool connecting) {
