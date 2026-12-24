@@ -166,6 +166,17 @@ static UA_StatusCode load_entries(gds_server *s, UA_TrustListDataType *out) {
     return UA_STATUSCODE_GOOD;
 }
 
+bool gds_trustlist_holds(gds_server *s, const UA_ByteString *cert) {
+    UA_TrustListDataType t;
+    if(!cert || cert->length == 0 || load_entries(s, &t) != UA_STATUSCODE_GOOD)
+        return false;
+    bool found = false;
+    for(size_t i = 0; i < t.trustedCertificatesSize && !found; i++)
+        found = UA_ByteString_equal(&t.trustedCertificates[i], cert);
+    UA_TrustListDataType_clear(&t);
+    return found;
+}
+
 /* LastUpdateTime: when the list last changed, by an administrator or "in
  * other ways" (§7.8.2.1). It is made of what the file is made of: the latest
  * of the time stored with the entries, the CRLs' thisUpdate and the CA

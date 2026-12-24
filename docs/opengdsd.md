@@ -175,7 +175,7 @@ authorization_service = true
 
 - **Who may ask:** a client whose SecureChannel certificate this GDS CA issued and has not revoked (the AccessTokenRequestor privilege, §9.2), over an encrypted SecureChannel. Tokens issued before the revocation are not recalled: they end when they expire.
 - **For what:** the ResourceId is the ApplicationUri of a registered Server (any type except Client). Tokens are JWTs (OPC 10000-6 §6.5.2): `iss` is the ServiceUri, `aud` the ResourceId, `sub` the user or the client application, `roles` the user's roles from the users file, and `cnf` binds the token to the client certificate.
-- **UserTokenPolicies:** `opengds-session` (Anonymous: the Session's own user, or the client application when the Session has none), `opengds-username` (a user and password from the users file, sent inside the encrypted channel) and, when the users file has X.509 users, `opengds-x509`. Five failed identity checks lock the client certificate out for five minutes (OPC 10000-4 §7.40.2.1).
+- **UserTokenPolicies:** `opengds-session` (Anonymous: the Session's own user, or the client application when the Session has none), `opengds-username` (a user and password from the users file, sent inside the encrypted channel) and, when the users file has X.509 users, `opengds-x509`. Failed checks of a user name or user certificate count towards the lock-out under "Failed sign-ins"; `opengds-session` has no credentials and neither counts nor clears.
 - **Signing key:** an RSA 2048 key that lives in opengds-signer next to the CA keys (`ca_dir/token/`, encrypted under the CA passphrase). Its certificate is issued by the RSA CA for the ServiceUri and renewed automatically 30 days before it expires; ServiceCertificate is that certificate followed by the CA certificate. opengdsd only sends the signer the token to sign, and the signer signs nothing that is not an RS256 JWT.
 - **In memory only:** open requests (5 minutes, bound to their Session) and RefreshTokens. A restart or a switchover forgets them, and clients start again with StartRequestToken. Each RefreshToken works once and reads the user's roles again, so a removed user gets no new token. The standby refuses all token methods.
 - **Audit:** AccessTokenRequestedAuditEventType for each FinishRequestToken and AccessTokenIssuedAuditEventType for each token, visible to SecurityAdmin and AuthorizationServiceAdmin. Passwords, tokens and signatures never appear in the events.
@@ -262,6 +262,23 @@ urn:plant:hmi,HMI,Client,,
 A JSON file is `{"Applications": [...]}` with each element an ApplicationRecordDataType in the OPC UA JSON encoding (OPC 10000-6 §5.4), for example `{"ApplicationUri": "urn:plant:hmi", "ApplicationType": 1, "ApplicationNames": [{"Locale": "en", "Text": "HMI"}]}`. An ApplicationId in the file is ignored, because the GDS assigns it.
 
 The report has one tab-separated line per record: the line number in the file (or the element number in JSON), the ApplicationUri, and `registered` with the new ApplicationId, `exists`, `invalid` or `failed` with the status code. A record whose ApplicationUri is registered already (the GDS answers Bad_EntryExists, §6.5.6; Bad_AlreadyExists, which earlier versions of `opengdsd` answered, counts too) is left as it is, so an import can be run again after fixing the failed rows. The exit code is 1 when any record was invalid or failed. The file may hold at most 100,000 records and 16 MiB.
+
+## Failed sign-ins
+
+**One client application.** After five refused identity checks, opengdsd locks the client out for five minutes (OPC 10000-4 §7.40.2.1). A check is a user name and password or a user certificate, at sign-in (ActivateSession) or in FinishRequestToken. Only a check that succeeds clears the count; signing in Anonymous does not.
+
+While locked out, every password and user certificate from that client is refused with the answer a wrong password gets, without being looked at, and trying does not make the time longer. Anonymous sign-in still works, so an application can still renew its certificate, and sessions that are already open go on. AccessTokens are refused to a locked-out client.
+
+A client is the certificate of its SecureChannel. Several people at one program therefore share one count, and each program needs a certificate of its own. The log names the ApplicationUri (or the SHA-256 of the certificate) that is locked out. User names are not logged.
+
+**Unknown certificates together.** A new application makes its first contact with a certificate the GDS does not know, so anybody can connect with a new one for every guess. All unknown certificates therefore share a second count. A certificate is unknown when it is not the certificate of a registered application from this GDS (revoked and expired ones are unknown too) and is not a trusted certificate in the application trust list. After five failures, opengdsd checks at most one password or user certificate of unknown certificates every ten seconds and refuses all others at once. This ends after five minutes without a failure; a success does not end it. The log has a line when it starts and one when it ends, with the number of attempts refused.
+
+**What this costs.** While somebody is guessing, an administrator who signs in from a program the GDS does not know can be refused too, also with the right password. To avoid that, do one of these beforehand:
+
+- Trust the certificate of the administrator's program: a CertificateAuthorityAdmin adds it to the application trust list (AddCertificate, see "The application trust list"). The frontends keep theirs in `<config>/opengds/pki/own/cert.der`. Every application that pulls the trust list then trusts that certificate too.
+- Register the program as an application and give it a certificate from this GDS.
+
+Both counts are kept in memory only: a restart forgets them. The table holds 64 client certificates; when it is full, entries with the fewest failures go first and locked-out ones last.
 
 ## Roles and users
 

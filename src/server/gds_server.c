@@ -370,6 +370,11 @@ static UA_StatusCode install_auditing(gds_server *s) {
                                    : r;
 }
 
+static void lockout_tick(UA_Server *ua, void *data) {
+    (void)ua;
+    (void)gds_lockout_limiting(((gds_server *)data)->lockout);
+}
+
 static gds_status install(gds_server *s, const gds_authz_config *authz,
                           const gds_buf *ownCert, const gds_users *users) {
     size_t ns = 0;
@@ -402,6 +407,8 @@ static gds_status install(gds_server *s, const gds_authz_config *authz,
         r = gds_history_install(s);
     if(r == UA_STATUSCODE_GOOD)
         r = gds_authz_install(s, authz, ownCert);
+    if(r == UA_STATUSCODE_GOOD) /* so the log says when a limit has ended */
+        r = UA_Server_addRepeatedCallback(s->ua, lockout_tick, s, 1000.0, NULL);
     if(r == UA_STATUSCODE_GOOD)
         r = gds_roles_install(s, users);
     if(r != UA_STATUSCODE_GOOD) {
@@ -434,6 +441,11 @@ gds_status gds_server_new(const gds_server_config *cfg, gds_server **out) {
     pthread_mutex_init(&s->crlLock, NULL);
     pthread_mutex_init(&s->tlLock, NULL);
     pthread_cond_init(&s->plugCond, NULL);
+    s->lockout = gds_lockout_new();
+    if(!s->lockout) {
+        gds_server_delete(s);
+        return GDS_ENOMEM;
+    }
     s->store = cfg->store;
     s->ca = cfg->ca;
     s->approval = cfg->approval;
@@ -563,6 +575,7 @@ void gds_server_delete(gds_server *s) {
     gds_alarms_free(s);
     gds_ptl_free(s);
     gds_authz_free(s);
+    gds_lockout_free(s->lockout);
     gds_access_uninstall();
     gds_buf_free(&s->caCert);
     for(size_t i = 0; i < GDS_CA_ISSUERS; i++)

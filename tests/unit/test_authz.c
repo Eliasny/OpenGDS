@@ -590,16 +590,30 @@ static void test_username_policy(fixture *f, UA_Client *c) {
     /* a token of another policy */
     if(CHECK_EQ_INT(start(f, c, RESOURCE, "opengds-username", NULL, &id, NULL), UA_STATUSCODE_GOOD))
         CHECK_EQ_INT(finish(f, c, &id, NULL, 0, NULL, NULL, NULL, &t), UA_STATUSCODE_BADIDENTITYTOKENINVALID);
-    /* four more failures make five: locked out, the right password too */
+    /* three more: four failures */
     u.password = UA_BYTESTRING("wrong");
-    for(int i = 0; i < 4; i++)
+    for(int i = 0; i < 3; i++)
         if(CHECK_EQ_INT(start(f, c, RESOURCE, "opengds-username", NULL, &id, NULL), UA_STATUSCODE_GOOD))
             CHECK_EQ_INT(finish(f, c, &id, NULL, 0, &u, &UA_TYPES[UA_TYPES_USERNAMEIDENTITYTOKEN], NULL, &t),
                          UA_STATUSCODE_BADIDENTITYTOKENREJECTED);
+    /* the implicit policy has no credentials: its success does not clear
+     * the count, and what it refuses does not add to it */
+    if(CHECK_EQ_INT(start(f, c, RESOURCE, "opengds-session", NULL, &id, NULL), UA_STATUSCODE_GOOD))
+        CHECK_EQ_INT(finish(f, c, &id, NULL, 0, NULL, NULL, NULL, &t), UA_STATUSCODE_GOOD);
+    tokens_clear(&t);
+    if(CHECK_EQ_INT(start(f, c, RESOURCE, "opengds-session", NULL, &id, NULL), UA_STATUSCODE_GOOD))
+        CHECK_EQ_INT(finish(f, c, &id, NULL, 0, &u, &UA_TYPES[UA_TYPES_USERNAMEIDENTITYTOKEN], NULL, &t),
+                     UA_STATUSCODE_BADIDENTITYTOKENINVALID);
+    /* the fifth failure locks the certificate out: the right password too,
+     * here and at ActivateSession */
+    if(CHECK_EQ_INT(start(f, c, RESOURCE, "opengds-username", NULL, &id, NULL), UA_STATUSCODE_GOOD))
+        CHECK_EQ_INT(finish(f, c, &id, NULL, 0, &u, &UA_TYPES[UA_TYPES_USERNAMEIDENTITYTOKEN], NULL, &t),
+                     UA_STATUSCODE_BADIDENTITYTOKENREJECTED);
     u.password = UA_BYTESTRING(PASSWORD);
     if(CHECK_EQ_INT(start(f, c, RESOURCE, "opengds-username", NULL, &id, NULL), UA_STATUSCODE_GOOD))
         CHECK_EQ_INT(finish(f, c, &id, NULL, 0, &u, &UA_TYPES[UA_TYPES_USERNAMEIDENTITYTOKEN], NULL, &t),
                      UA_STATUSCODE_BADUSERACCESSDENIED);
+    CHECK(connect_as(f, &f->app2, CLIENT2_URI, true) == NULL);
 }
 
 /* Certificate policy: RSA-SHA256 over the GDS certificate || ServiceData. */
