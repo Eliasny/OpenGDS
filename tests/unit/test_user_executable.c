@@ -3,8 +3,9 @@
  * wire.
  *
  * One session per administrator Role, one with all four, one with the
- * Observer Role, the Anonymous one and one over Sign read the attribute and
- * are compared with the table below. Each of them then calls three of the
+ * Observer Role, the Anonymous one, one over Sign and one of an application,
+ * with a certificate of the GDS CA, read the attribute and are compared with
+ * the table below. The others have a certificate of their own making. Each of them then calls three of the
  * methods: a method that reads FALSE still answers the Call with its own
  * StatusCode, as before. Also what gds_bind_method refuses.
  * SPDX-License-Identifier: MPL-2.0 */
@@ -15,6 +16,8 @@
 #include <open62541/plugin/create_certificate.h>
 #include <open62541/plugin/log_stdout.h>
 #include <open62541/server_config_default.h>
+#include <openssl/evp.h>
+#include <openssl/x509.h>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -83,7 +86,9 @@ static const struct {
 
 #define B(m) (1u << (m))
 #define EVERYONE (B(TL_OPENMASKS) | B(QUERY))
-#define DISCOVERY (B(REGISTER) | B(UPDATE) | B(UNREGISTER))
+/* also for the application itself (§6.5.7, §6.5.8) */
+#define SELF (B(UPDATE) | B(UNREGISTER))
+#define DISCOVERY (B(REGISTER) | SELF)
 #define CA_ONLY (B(REVOKE) | B(TL_ADD) | B(TL_REMOVE) | B(TL_WRITE) | B(TL_UPDATE))
 
 /* who signs in (user NULL: Anonymous), what reads TRUE, and what the three
@@ -93,31 +98,35 @@ static const struct {
     UA_MessageSecurityMode mode;
     unsigned yes;
     UA_StatusCode reg, revoke, addUser;
+    bool issued; /* the certificate is one of the GDS CA */
 } sessions[] = {
     {"disco", "disco", UA_MESSAGESECURITYMODE_SIGNANDENCRYPT,
      EVERYONE | DISCOVERY | B(CHANGEPASSWORD), UA_STATUSCODE_GOOD,
-     UA_STATUSCODE_BADUSERACCESSDENIED, UA_STATUSCODE_BADUSERACCESSDENIED},
+     UA_STATUSCODE_BADUSERACCESSDENIED, UA_STATUSCODE_BADUSERACCESSDENIED, false},
     {"ca", "ca", UA_MESSAGESECURITYMODE_SIGNANDENCRYPT, EVERYONE | CA_ONLY | B(CHANGEPASSWORD),
      UA_STATUSCODE_BADUSERACCESSDENIED, UA_STATUSCODE_BADNOTFOUND,
-     UA_STATUSCODE_BADUSERACCESSDENIED},
+     UA_STATUSCODE_BADUSERACCESSDENIED, false},
     {"ra", "ra", UA_MESSAGESECURITYMODE_SIGNANDENCRYPT,
      EVERYONE | B(RESPOND2) | B(CHANGEPASSWORD), UA_STATUSCODE_BADUSERACCESSDENIED,
-     UA_STATUSCODE_BADUSERACCESSDENIED, UA_STATUSCODE_BADUSERACCESSDENIED},
+     UA_STATUSCODE_BADUSERACCESSDENIED, UA_STATUSCODE_BADUSERACCESSDENIED, false},
     {"sec", "sec", UA_MESSAGESECURITYMODE_SIGNANDENCRYPT,
      EVERYONE | B(ADDUSER) | B(CHANGEPASSWORD), UA_STATUSCODE_BADUSERACCESSDENIED,
-     UA_STATUSCODE_BADUSERACCESSDENIED, UA_STATUSCODE_GOOD},
+     UA_STATUSCODE_BADUSERACCESSDENIED, UA_STATUSCODE_GOOD, false},
     {"obs", "obs", UA_MESSAGESECURITYMODE_SIGNANDENCRYPT, EVERYONE | B(CHANGEPASSWORD),
      UA_STATUSCODE_BADUSERACCESSDENIED, UA_STATUSCODE_BADUSERACCESSDENIED,
-     UA_STATUSCODE_BADUSERACCESSDENIED},
+     UA_STATUSCODE_BADUSERACCESSDENIED, false},
     /* ChangePassword: its refusal here is Bad_InvalidState (§5.2.8), which
      * is no matter of rights */
     {"anonymous", NULL, UA_MESSAGESECURITYMODE_SIGNANDENCRYPT, EVERYONE | B(CHANGEPASSWORD),
      UA_STATUSCODE_BADUSERACCESSDENIED, UA_STATUSCODE_BADUSERACCESSDENIED,
-     UA_STATUSCODE_BADUSERACCESSDENIED},
+     UA_STATUSCODE_BADUSERACCESSDENIED, false},
     /* every Role, but not encrypted: the OPC 10000-18 methods are refused */
     {"sign", "all", UA_MESSAGESECURITYMODE_SIGN,
      EVERYONE | DISCOVERY | CA_ONLY | B(RESPOND2), UA_STATUSCODE_GOOD, UA_STATUSCODE_BADNOTFOUND,
-     UA_STATUSCODE_BADSECURITYMODEINSUFFICIENT},
+     UA_STATUSCODE_BADSECURITYMODEINSUFFICIENT, false},
+    {"application", NULL, UA_MESSAGESECURITYMODE_SIGNANDENCRYPT,
+     EVERYONE | SELF | B(CHANGEPASSWORD), UA_STATUSCODE_BADUSERACCESSDENIED,
+     UA_STATUSCODE_BADUSERACCESSDENIED, UA_STATUSCODE_BADUSERACCESSDENIED, true},
 };
 
 /* ---- clients ---- */
@@ -129,7 +138,7 @@ typedef struct {
 typedef struct {
     gds_store *store;
     gds_ca *ca;
-    pair own, app;
+    pair own, app, issued;
 } fixture;
 
 static bool make_pair(pair *p, const char *uri) {
@@ -144,13 +153,13 @@ static bool make_pair(pair *p, const char *uri) {
 /* A session that trusts the server's certificate, Anonymous when user is
  * NULL. */
 static UA_Client *sign_in(const char *url, const char *user, UA_MessageSecurityMode mode,
-                          const fixture *f) {
+                          const fixture *f, const pair *app) {
     UA_ClientConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.logging = UA_Log_Stdout_new(UA_LOGLEVEL_ERROR);
     UA_StatusCode r = UA_ClientConfig_setDefault(&cfg);
     if(r == UA_STATUSCODE_GOOD)
-        r = UA_ClientConfig_setDefaultEncryption(&cfg, f->app.cert, f->app.keyDer, &f->own.cert, 1,
+        r = UA_ClientConfig_setDefaultEncryption(&cfg, app->cert, app->keyDer, &f->own.cert, 1,
                                                  NULL, 0);
     if(!CHECK_EQ_INT(r, UA_STATUSCODE_GOOD)) {
         UA_ClientConfig_clear(&cfg);
@@ -234,7 +243,8 @@ static UA_StatusCode add_user(UA_Client *c, const char *who) {
 }
 
 static void test_session(const char *url, const fixture *f, size_t i) {
-    UA_Client *c = sign_in(url, sessions[i].user, sessions[i].mode, f);
+    UA_Client *c = sign_in(url, sessions[i].user, sessions[i].mode, f,
+                           sessions[i].issued ? &f->issued : &f->app);
     if(!c)
         return;
     UA_UInt16 ns = 0;
@@ -394,6 +404,40 @@ static bool write_users(const char *dir, gds_users *u) {
            CHECK(gds_users_load(path, u) == GDS_OK);
 }
 
+/* A certificate for CLIENT_URI from the GDS CA */
+static bool issue_pair(fixture *f) {
+    EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)2048);
+    X509_REQ *req = X509_REQ_new();
+    unsigned char *k = NULL, *c = NULL;
+    bool ok = key && req && X509_REQ_set_pubkey(req, key) == 1 &&
+              X509_REQ_sign(req, key, EVP_sha256()) > 0;
+    int kl = ok ? i2d_PrivateKey(key, &k) : -1, cl = ok ? i2d_X509_REQ(req, &c) : -1;
+    ok = kl > 0 && cl > 0;
+    UA_LocalizedText name = UA_LOCALIZEDTEXT("en", "an application");
+    UA_ApplicationRecordDataType rec;
+    UA_ApplicationRecordDataType_init(&rec);
+    rec.applicationUri = UA_STRING((char *)(uintptr_t)CLIENT_URI);
+    rec.applicationType = UA_APPLICATIONTYPE_CLIENT;
+    rec.applicationNames = &name;
+    rec.applicationNamesSize = 1;
+    static const UA_Guid request = {1, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0}};
+    gds_ca_subject subj = {&request, &rec, 0, UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE};
+    gds_ca_issued issued;
+    memset(&issued, 0, sizeof(issued));
+    gds_buf csr = {c, cl > 0 ? (size_t)cl : 0};
+    ok = ok && gds_ca_sign_csr(f->ca, &subj, &csr, &issued) == GDS_OK;
+    UA_ByteString cert = {issued.der.len, issued.der.data};
+    UA_ByteString keyDer = {kl > 0 ? (size_t)kl : 0, k};
+    ok = ok && UA_ByteString_copy(&cert, &f->issued.cert) == UA_STATUSCODE_GOOD &&
+         UA_ByteString_copy(&keyDer, &f->issued.keyDer) == UA_STATUSCODE_GOOD;
+    gds_ca_issued_clear(&issued);
+    OPENSSL_free(k);
+    OPENSSL_free(c);
+    X509_REQ_free(req);
+    EVP_PKEY_free(key);
+    return ok;
+}
+
 static bool make_fixture(fixture *f, const char *dir) {
     char db[1024], caDir[1024];
     CHECK(gds_mkdirs(dir, 0700) == GDS_OK);
@@ -409,11 +453,12 @@ static bool make_fixture(fixture *f, const char *dir) {
     cc.keyPassphrase = &pass;
     return CHECK(gds_ca_openssl_open(&cc, &f->ca) == GDS_OK) &&
            CHECK(gds_store_open(db, &f->store) == GDS_OK) &&
-           CHECK(make_pair(&f->own, TEST_URI)) && CHECK(make_pair(&f->app, CLIENT_URI));
+           CHECK(make_pair(&f->own, TEST_URI)) && CHECK(make_pair(&f->app, CLIENT_URI)) &&
+           CHECK(issue_pair(f));
 }
 
 static void fixture_clear(fixture *f) {
-    pair *pairs[] = {&f->own, &f->app};
+    pair *pairs[] = {&f->own, &f->app, &f->issued};
     for(size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++) {
         UA_ByteString_clear(&pairs[i]->cert);
         UA_ByteString_clear(&pairs[i]->keyDer);

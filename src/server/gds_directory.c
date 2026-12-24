@@ -1,14 +1,15 @@
 /* OpenGDS - Directory methods (OPC 10000-12 §6.5): FindApplications,
  * RegisterApplication, UpdateApplication, UnregisterApplication,
  * GetApplication, QueryApplications, QueryServers.
- * Access: changes need DiscoveryAdmin; GetApplication needs DiscoveryAdmin
- * or the application itself; Find and Query are open to every session on
- * an encrypted channel (§6.2).
+ * Access: RegisterApplication needs DiscoveryAdmin; Update, Unregister and
+ * GetApplication need DiscoveryAdmin or the application itself; Find and
+ * Query are open to every session on an encrypted channel (§6.2).
  * SPDX-License-Identifier: MPL-2.0 */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "ca_x509.h"
 #include "common/ids.h"
 #include "common/limits.h"
 #include "gds_internal.h"
@@ -51,8 +52,8 @@ static GDS_METHOD(find_applications) {
 /* ---- RegisterApplication / UpdateApplication / UnregisterApplication ---- */
 
 /* ApplicationRegistrationChangedAuditEventType (§6.5.12) for a Register,
- * Update or Unregister an administrator was allowed to make, with its
- * outcome in Status. */
+ * Update or Unregister the caller was allowed to make, with its outcome in
+ * Status. */
 static void audit_registration(gds_server *s, void *sessionContext, UA_UInt32 method,
                                size_t inputSize, const UA_Variant *input, UA_StatusCode r) {
     if(!gds_audit_result(r))
@@ -101,46 +102,113 @@ static UA_StatusCode register_impl(gds_server *s, void *sessionContext, size_t i
     return UA_Variant_setScalarCopy(&output[0], &nid, &UA_TYPES[UA_TYPES_NODEID]);
 }
 
+/* Does a certificate built from rec name something that one built from stored
+ * does not? A record that names cannot be made from counts as one that does. */
+static bool adds_names(const UA_ApplicationRecordDataType *rec,
+                       const UA_ApplicationRecordDataType *stored) {
+    bool covered = false;
+    return cax_names_in_record(rec, stored, &covered) != GDS_OK || !covered;
+}
+
+typedef struct {
+    const UA_Guid *app;
+    bool found;
+} open_request;
+
+static bool find_request(void *ctx, const gds_request *q) {
+    open_request *o = ctx;
+    o->found = UA_Guid_equal(&q->appId, o->app);
+    return !o->found;
+}
+
+/* Stores the record. A certificate is built from the record when it is signed
+ * (gds_certmgr.c), which may be after this call. So while a request of the
+ * application waits for that, or for an administrator, the application itself
+ * cannot add names: they would get into a certificate that was approved for
+ * the old ones. holdNames: such a change. storeLock keeps the signing worker
+ * from reading the record between the check and the change. */
+static UA_StatusCode write_record(gds_server *s, const UA_ApplicationRecordDataType *rec,
+                                  bool holdNames) {
+    const UA_Guid *id = &rec->applicationId.identifier.guid;
+    open_request o = {id, false};
+    gds_status st = GDS_OK;
+    gds_lock(s);
+    if(holdNames) {
+        st = gds_store_req_scan(s->store, GDS_REQ_PENDING, find_request, &o);
+        if(st == GDS_OK && !o.found)
+            st = gds_store_req_scan(s->store, GDS_REQ_RECEIVED, find_request, &o);
+    }
+    if(st == GDS_OK && !o.found)
+        st = gds_store_app_update(s->store, id, rec);
+    gds_unlock(s);
+    return o.found ? UA_STATUSCODE_BADINVALIDSTATE : app_status(st);
+}
+
+/* The record the input names, and its stored state */
+static UA_StatusCode named_record(gds_server *s, size_t inputSize, const UA_Variant *input,
+                                  const UA_ApplicationRecordDataType **rec,
+                                  UA_ApplicationRecordDataType *stored) {
+    UA_StatusCode r = gds_in_record(inputSize, input, 0, rec);
+    if(r != UA_STATUSCODE_GOOD)
+        return r;
+    if((*rec)->applicationId.identifierType != UA_NODEIDTYPE_GUID ||
+       (*rec)->applicationId.namespaceIndex != s->ns)
+        return UA_STATUSCODE_BADNOTFOUND;
+    return gds_load_app(s, &(*rec)->applicationId.identifier.guid, stored);
+}
+
 static UA_StatusCode update_impl(gds_server *s, void *sessionContext, size_t inputSize,
                                  const UA_Variant *input) {
     if(gds_refuse_on_standby(s) != UA_STATUSCODE_GOOD)
         return UA_STATUSCODE_BADINVALIDSTATE;
-    if(!gds_session_has(sessionContext, GDS_ROLE_DISCOVERY_ADMIN))
+    bool admin = gds_session_has(sessionContext, GDS_ROLE_DISCOVERY_ADMIN);
+    if(!admin && !gds_session_app_uri(sessionContext))
         return UA_STATUSCODE_BADUSERACCESSDENIED;
     const UA_ApplicationRecordDataType *rec = NULL;
-    UA_StatusCode r = gds_in_record(inputSize, input, 0, &rec);
-    if(r != UA_STATUSCODE_GOOD)
-        return r;
-    if(rec->applicationId.identifierType != UA_NODEIDTYPE_GUID ||
-       rec->applicationId.namespaceIndex != s->ns)
-        return UA_STATUSCODE_BADNOTFOUND;
     UA_ApplicationRecordDataType stored;
     UA_ApplicationRecordDataType_init(&stored);
-    r = gds_load_app(s, &rec->applicationId.identifier.guid, &stored);
+    UA_StatusCode r = named_record(s, inputSize, input, &rec, &stored);
+    /* the application itself: the stored record's ApplicationUri counts, and
+     * whatever does not name its own record is refused alike */
+    if(!admin && !(r == UA_STATUSCODE_GOOD &&
+                   gds_session_is_app(sessionContext, &stored.applicationUri)))
+        r = UA_STATUSCODE_BADUSERACCESSDENIED;
     /* "the ApplicationUri cannot be changed" (§6.5.7), whatever the new one
      * is */
     if(r == UA_STATUSCODE_GOOD &&
        !UA_String_equal(&stored.applicationUri, &rec->applicationUri))
         r = UA_STATUSCODE_BADWRITENOTSUPPORTED;
-    UA_ApplicationRecordDataType_clear(&stored);
     if(r == UA_STATUSCODE_GOOD)
         r = gds_validate_record(rec);
-    if(r != UA_STATUSCODE_GOOD)
-        return r;
-    gds_lock(s);
-    gds_status st = gds_store_app_update(s->store, &rec->applicationId.identifier.guid, rec);
-    gds_unlock(s);
-    return app_status(st);
+    /* with policy "auto" nothing waits for an administrator anyway */
+    if(r == UA_STATUSCODE_GOOD)
+        r = write_record(s, rec,
+                         !admin && s->approval != GDS_APPROVE_ALL && adds_names(rec, &stored));
+    UA_ApplicationRecordDataType_clear(&stored);
+    return r;
+}
+
+/* The application of the session's certificate is the record's */
+static bool own_record(gds_server *s, const void *sessionContext, const UA_Guid *id) {
+    UA_ApplicationRecordDataType stored;
+    UA_ApplicationRecordDataType_init(&stored);
+    bool own = gds_load_app(s, id, &stored) == UA_STATUSCODE_GOOD &&
+               gds_session_is_app(sessionContext, &stored.applicationUri);
+    UA_ApplicationRecordDataType_clear(&stored);
+    return own;
 }
 
 static UA_StatusCode unregister_impl(gds_server *s, void *sessionContext, size_t inputSize,
                                      const UA_Variant *input) {
     if(gds_refuse_on_standby(s) != UA_STATUSCODE_GOOD)
         return UA_STATUSCODE_BADINVALIDSTATE;
-    if(!gds_session_has(sessionContext, GDS_ROLE_DISCOVERY_ADMIN))
+    bool admin = gds_session_has(sessionContext, GDS_ROLE_DISCOVERY_ADMIN);
+    if(!admin && !gds_session_app_uri(sessionContext))
         return UA_STATUSCODE_BADUSERACCESSDENIED;
     UA_Guid id;
     UA_StatusCode r = gds_in_guid(s, inputSize, input, 0, &id);
+    if(!admin && !(r == UA_STATUSCODE_GOOD && own_record(s, sessionContext, &id)))
+        return UA_STATUSCODE_BADUSERACCESSDENIED;
     if(r != UA_STATUSCODE_GOOD)
         return r;
     /* §6.5.8: its certificates are revoked first; deleting the record
@@ -493,21 +561,20 @@ static GDS_METHOD(query_servers) {
 }
 
 /* The callers are what the UserExecutable attribute answers
- * (gds_bind_method); each method checks them itself as well. Register,
- * Update and Unregister are for DiscoveryAdmin only today. When a
- * Privilege of §6.2 Table 2 is honoured for them (§6.5.6 - §6.5.8), they
- * become GDS_CALLERS_ANY; the OpenGDS Manager, which names DiscoveryAdmin
- * from RegisterApplication's answer (src/ui/gds/ogm_data.c), changes then.
- * GetApplication is for the application itself too. */
+ * (gds_bind_method); each method checks them itself as well. Update and
+ * Unregister are for DiscoveryAdmin and the application itself (§6.5.7,
+ * §6.5.8), Register for DiscoveryAdmin (§6.5.6). The ApplicationAdmin
+ * Privilege (§6.2 Table 2) is not honoured. GetApplication is for the
+ * application itself too. */
 UA_StatusCode gds_directory_install(gds_server *s) {
     static const gds_method_entry m[] = {
         {UA_GDSID_DIRECTORY_FINDAPPLICATIONS, find_applications, GDS_CALLERS_ANY, 0},
         {UA_GDSID_DIRECTORY_REGISTERAPPLICATION, register_application, GDS_CALLERS_ROLES,
          GDS_ROLE_DISCOVERY_ADMIN},
-        {UA_GDSID_DIRECTORY_UPDATEAPPLICATION, update_application, GDS_CALLERS_ROLES,
+        {UA_GDSID_DIRECTORY_UPDATEAPPLICATION, update_application, GDS_CALLERS_ROLES_OR_APP,
          GDS_ROLE_DISCOVERY_ADMIN},
-        {UA_GDSID_DIRECTORY_UNREGISTERAPPLICATION, unregister_application, GDS_CALLERS_ROLES,
-         GDS_ROLE_DISCOVERY_ADMIN},
+        {UA_GDSID_DIRECTORY_UNREGISTERAPPLICATION, unregister_application,
+         GDS_CALLERS_ROLES_OR_APP, GDS_ROLE_DISCOVERY_ADMIN},
         {UA_GDSID_DIRECTORY_GETAPPLICATION, get_application, GDS_CALLERS_ANY, 0},
         {UA_GDSID_DIRECTORY_QUERYAPPLICATIONS, query_applications, GDS_CALLERS_ANY, 0},
         {UA_GDSID_DIRECTORY_QUERYSERVERS, query_servers, GDS_CALLERS_ANY, 0},

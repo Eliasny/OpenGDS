@@ -5,6 +5,11 @@
  * (§6.5.5, "rcp+" DiscoveryUrls) and records that break a rule. A second
  * ApplicationUri is Bad_EntryExists, a changed one Bad_WriteNotSupported.
  * The certificates the GDS builds from the records are read back.
+ *
+ * With certificates the GDS issued, applications update and unregister their
+ * own records and no other (ApplicationSelfAdmin, §6.5.7, §6.5.8), and a
+ * renewal waits for an administrator when the certificate would name more
+ * than the one before (approval "renewals").
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/client_config_default.h>
 #include <open62541/client_highlevel.h>
@@ -461,6 +466,325 @@ static void test_find(fixture *f) {
     UA_Variant_clear(&v);
 }
 
+/* ---- the application itself (ApplicationSelfAdmin) ---- */
+
+static bool audit_count_cb(void *ctx, const gds_audit_row *row) {
+    (void)row;
+    (*(size_t *)ctx)++;
+    return true;
+}
+
+static size_t audit_rows(fixture *f) {
+    size_t n = 0;
+    gds_lock(f->s);
+    CHECK(gds_store_audit_scan(f->store, 0, audit_count_cb, &n) == GDS_OK);
+    gds_unlock(f->s);
+    return n;
+}
+
+static UA_StatusCode unregister_app(fixture *f, UA_Client *c, const UA_NodeId *id) {
+    UA_Variant in;
+    UA_Variant_setScalar(&in, (void *)(uintptr_t)id, &UA_TYPES[UA_TYPES_NODEID]);
+    return directory(f, c, UA_GDSID_DIRECTORY_UNREGISTERAPPLICATION, 1, &in, 0, NULL);
+}
+
+/* An application with its record and a certificate of the GDS */
+typedef struct {
+    char uri[128];
+    record r;
+    pair p;
+} application;
+
+/* url0 and url1 may be NULL; strings must outlive a */
+static bool enrol(fixture *f, application *a, const char *name, UA_ApplicationType type,
+                  const char *url0, const char *url1) {
+    memset(a, 0, sizeof(*a));
+    (void)snprintf(a->uri, sizeof(a->uri), TEST_URI ":app:%s", name);
+    const char *const *urls = LIST(url0, url1);
+    make_record(&a->r, type, a->uri, urls,
+                type == UA_APPLICATIONTYPE_CLIENT ? NULL : LIST("DA"));
+    UA_NodeId id = UA_NODEID_NULL;
+    return CHECK_EQ_INT(register_app(f, f->admin, &a->r, &id), UA_STATUSCODE_GOOD) &&
+           issue(f, &id, &a->p);
+}
+
+/* What an application may not do: nothing of it is stored or audited */
+static void refused(fixture *f, UA_Client *c, application *own, application *other) {
+    size_t before = audit_rows(f);
+    record r = other->r; /* borrows other's strings */
+    r.rec.applicationNames = r.names;
+    r.rec.discoveryUrls = r.urls;
+    r.rec.serverCapabilities = r.caps;
+    r.rec.productUri = UA_STRING("urn:opengds:test:taken");
+    CHECK_EQ_INT(update_app(f, c, &r), UA_STATUSCODE_BADUSERACCESSDENIED);
+    /* its own ApplicationUri does not open another's record */
+    r.rec.applicationUri = own->r.rec.applicationUri;
+    CHECK_EQ_INT(update_app(f, c, &r), UA_STATUSCODE_BADUSERACCESSDENIED);
+    CHECK_EQ_INT(unregister_app(f, c, &other->r.rec.applicationId),
+                 UA_STATUSCODE_BADUSERACCESSDENIED);
+    UA_NodeId unknown =
+        UA_NODEID_GUID(f->ns, UA_GUID("01020304-0506-0708-090a-0b0c0d0e0f10"));
+    r.rec.applicationId = unknown;
+    CHECK_EQ_INT(update_app(f, c, &r), UA_STATUSCODE_BADUSERACCESSDENIED);
+    CHECK_EQ_INT(unregister_app(f, c, &unknown), UA_STATUSCODE_BADUSERACCESSDENIED);
+    record n;
+    make_record(&n, UA_APPLICATIONTYPE_CLIENT, TEST_URI ":app:new", NULL, NULL);
+    CHECK_EQ_INT(register_app(f, c, &n, NULL), UA_STATUSCODE_BADUSERACCESSDENIED);
+    CHECK_EQ_INT(audit_rows(f), before);
+}
+
+static void test_self(fixture *f) {
+    application a, b;
+    if(!enrol(f, &a, "a", UA_APPLICATIONTYPE_SERVER, "opc.tcp://a.example:4840", NULL) ||
+       !enrol(f, &b, "b", UA_APPLICATIONTYPE_SERVER, "opc.tcp://b.example:4840", NULL))
+        return;
+    /* a certificate of one's own making that claims a's ApplicationUri */
+    pair fake = {0};
+    if(CHECK(make_cert("CN=Fake", a.uri, &fake))) {
+        UA_Client *c = connect_as(f, &fake, a.uri, NULL);
+        if(CHECK(c != NULL)) {
+            CHECK_EQ_INT(update_app(f, c, &a.r), UA_STATUSCODE_BADUSERACCESSDENIED);
+            CHECK_EQ_INT(unregister_app(f, c, &a.r.rec.applicationId),
+                         UA_STATUSCODE_BADUSERACCESSDENIED);
+            refused(f, c, &a, &b);
+        }
+        drop(c);
+    }
+    pair_clear(&fake);
+
+    UA_Client *c = connect_as(f, &a.p, a.uri, NULL);
+    if(CHECK(c != NULL)) {
+        refused(f, c, &a, &b);
+        CHECK(stored_urls(f, b.uri, LIST("opc.tcp://b.example:4840")));
+        /* its own record */
+        size_t before = audit_rows(f);
+        a.r.rec.productUri = UA_STRING("urn:opengds:test:product2");
+        CHECK_EQ_INT(update_app(f, c, &a.r), UA_STATUSCODE_GOOD);
+        CHECK_EQ_INT(audit_rows(f), before + 1);
+        record r;
+        make_record(&r, UA_APPLICATIONTYPE_SERVER, TEST_URI ":app:other",
+                    LIST("opc.tcp://a.example:4840"), NULL);
+        r.rec.applicationId = a.r.rec.applicationId;
+        CHECK_EQ_INT(update_app(f, c, &r), UA_STATUSCODE_BADWRITENOTSUPPORTED);
+        r.rec.applicationUri = a.r.rec.applicationUri;
+        r.rec.applicationNamesSize = 0;
+        CHECK_EQ_INT(update_app(f, c, &r), UA_STATUSCODE_BADINVALIDARGUMENT);
+        /* a revoked certificate is no application any more */
+        UA_Variant in[2];
+        UA_Variant_setScalar(&in[0], &a.r.rec.applicationId, &UA_TYPES[UA_TYPES_NODEID]);
+        UA_Variant_setScalar(&in[1], &a.p.cert, &UA_TYPES[UA_TYPES_BYTESTRING]);
+        CHECK_EQ_INT(directory(f, f->admin, UA_GDSID_DIRECTORY_REVOKECERTIFICATE, 2, in, 0, NULL),
+                     UA_STATUSCODE_GOOD);
+        CHECK_EQ_INT(update_app(f, c, &a.r), UA_STATUSCODE_BADUSERACCESSDENIED);
+        CHECK_EQ_INT(unregister_app(f, c, &a.r.rec.applicationId),
+                     UA_STATUSCODE_BADUSERACCESSDENIED);
+    }
+    drop(c);
+
+    UA_Client *d = connect_as(f, &b.p, b.uri, NULL);
+    if(CHECK(d != NULL)) {
+        CHECK_EQ_INT(unregister_app(f, d, &b.r.rec.applicationId), UA_STATUSCODE_GOOD);
+        UA_Variant v;
+        size_t n = 9;
+        CHECK(find(f, f->admin, b.uri, &v, &n) == UA_STATUSCODE_GOOD && n == 0);
+        UA_Variant_clear(&v);
+    }
+    drop(d);
+    pair_clear(&a.p);
+    pair_clear(&b.p);
+}
+
+/* ---- renewals ---- */
+
+/* The application asks for a new certificate over a channel with the one it
+ * has (StartSigningRequest). Approved on arrival: it gets it, and a->p is the
+ * new one. Else the request waits. */
+static bool renew(fixture *f, application *a, bool *approved) {
+    *approved = false;
+    pair neu = {0};
+    UA_ByteString csr = UA_BYTESTRING_NULL;
+    UA_Client *c = connect_as(f, &a->p, a->uri, NULL);
+    bool ok = CHECK(c != NULL) && CHECK(make_csr(&neu.key, &csr));
+    UA_Variant request, cert;
+    UA_Variant_init(&request);
+    if(ok) {
+        UA_NodeId none = UA_NODEID_NULL;
+        UA_Variant in[4];
+        UA_Variant_setScalar(&in[0], &a->r.rec.applicationId, &UA_TYPES[UA_TYPES_NODEID]);
+        UA_Variant_setScalar(&in[1], &none, &UA_TYPES[UA_TYPES_NODEID]);
+        UA_Variant_setScalar(&in[2], &none, &UA_TYPES[UA_TYPES_NODEID]);
+        UA_Variant_setScalar(&in[3], &csr, &UA_TYPES[UA_TYPES_BYTESTRING]);
+        ok = CHECK_EQ_INT(directory(f, c, UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST, 4, in, 0,
+                                    &request),
+                          UA_STATUSCODE_GOOD) &&
+             CHECK(UA_Variant_hasScalarType(&request, &UA_TYPES[UA_TYPES_NODEID]));
+    }
+    gds_request q;
+    memset(&q, 0, sizeof(q));
+    if(ok) {
+        const UA_NodeId *id = request.data;
+        gds_lock(f->s);
+        ok = CHECK(gds_store_req_get(f->store, &id->identifier.guid, &q) == GDS_OK);
+        gds_unlock(f->s);
+    }
+    if(ok && q.state != GDS_REQ_PENDING) {
+        UA_Variant in[2];
+        UA_Variant_setScalar(&in[0], &a->r.rec.applicationId, &UA_TYPES[UA_TYPES_NODEID]);
+        in[1] = request;
+        UA_StatusCode r = UA_STATUSCODE_BADNOTHINGTODO;
+        UA_Variant_init(&cert);
+        for(int i = 0; i < 500 && r == UA_STATUSCODE_BADNOTHINGTODO; i++) {
+            r = directory(f, c, UA_GDSID_DIRECTORY_FINISHREQUEST, 2, in, 0, &cert);
+            if(r == UA_STATUSCODE_BADNOTHINGTODO)
+                (void)usleep(20000);
+        }
+        ok = CHECK_EQ_INT(r, UA_STATUSCODE_GOOD) &&
+             CHECK(UA_ByteString_copy(cert.data, &neu.cert) == UA_STATUSCODE_GOOD);
+        UA_Variant_clear(&cert);
+        if(ok) {
+            *approved = true;
+            pair_clear(&a->p);
+            a->p = neu;
+            memset(&neu, 0, sizeof(neu));
+        }
+    }
+    gds_request_clear(&q);
+    UA_Variant_clear(&request);
+    UA_ByteString_clear(&csr);
+    pair_clear(&neu);
+    drop(c);
+    return ok;
+}
+
+static bool renews(fixture *f, application *a, bool want) {
+    bool approved = false;
+    return renew(f, a, &approved) && CHECK(approved == want);
+}
+
+/* The application itself writes its record */
+static UA_StatusCode self_update(fixture *f, application *a) {
+    UA_Client *c = connect_as(f, &a->p, a->uri, NULL);
+    UA_StatusCode r = CHECK(c != NULL) ? update_app(f, c, &a->r) : UA_STATUSCODE_BADNOTCONNECTED;
+    drop(c);
+    return r;
+}
+
+static void set_url(application *a, size_t i, const char *url) {
+    a->r.urls[i] = UA_STRING((char *)(uintptr_t)url);
+    if(a->r.rec.discoveryUrlsSize <= i)
+        a->r.rec.discoveryUrlsSize = i + 1;
+}
+
+static void test_renewals(fixture *f) {
+    application a;
+    /* nothing changes: on arrival, also with what no certificate shows */
+    if(enrol(f, &a, "same", UA_APPLICATIONTYPE_SERVER, "opc.tcp://same.example:4840", NULL)) {
+        CHECK(renews(f, &a, true));
+        a.r.rec.productUri = UA_STRING("urn:opengds:test:product2");
+        set_url(&a, 1, "opc.tcp://SAME.example:4841"); /* the same host */
+        CHECK_EQ_INT(self_update(f, &a), UA_STATUSCODE_GOOD);
+        CHECK(renews(f, &a, true));
+        CHECK(cert_hosts(&a.p.cert, "DNS:same.example"));
+    }
+    pair_clear(&a.p);
+
+    /* one host more, added by the application itself */
+    if(enrol(f, &a, "more", UA_APPLICATIONTYPE_SERVER, "opc.tcp://more.example:4840", NULL)) {
+        set_url(&a, 1, "opc.tcp://bank.example:4840");
+        CHECK_EQ_INT(self_update(f, &a), UA_STATUSCODE_GOOD);
+        CHECK(renews(f, &a, false));
+    }
+    pair_clear(&a.p);
+
+    /* another host, an IP address; an administrator's change counts the same */
+    if(enrol(f, &a, "other", UA_APPLICATIONTYPE_SERVER, "opc.tcp://other.example:4840", NULL)) {
+        set_url(&a, 0, "opc.tcp://192.0.2.7:4840");
+        CHECK_EQ_INT(update_app(f, f->admin, &a.r), UA_STATUSCODE_GOOD);
+        CHECK(renews(f, &a, false));
+    }
+    pair_clear(&a.p);
+
+    /* another name: another subject */
+    if(enrol(f, &a, "name", UA_APPLICATIONTYPE_SERVER, "opc.tcp://name.example:4840", NULL)) {
+        a.r.names[0] = UA_LOCALIZEDTEXT("en", "The plant's GDS");
+        CHECK_EQ_INT(self_update(f, &a), UA_STATUSCODE_GOOD);
+        CHECK(renews(f, &a, false));
+    }
+    pair_clear(&a.p);
+
+    /* hosts only disappear: on arrival */
+    if(enrol(f, &a, "less", UA_APPLICATIONTYPE_SERVER, "opc.tcp://less.example:4840",
+             "opc.tcp://192.0.2.1:4840")) {
+        CHECK(cert_hosts(&a.p.cert, "DNS:less.example IP:4"));
+        a.r.rec.discoveryUrlsSize = 1;
+        CHECK_EQ_INT(self_update(f, &a), UA_STATUSCODE_GOOD);
+        CHECK(renews(f, &a, true));
+        CHECK(cert_hosts(&a.p.cert, "DNS:less.example"));
+    }
+    pair_clear(&a.p);
+
+    /* A Client with the certificate it got as a Server, as one issued before
+     * Clients lost their DomainNames (§7.9.4): it loses them on arrival */
+    if(enrol(f, &a, "client", UA_APPLICATIONTYPE_SERVER, "opc.tcp://client.example:4840",
+             NULL)) {
+        a.r.rec.applicationType = UA_APPLICATIONTYPE_CLIENT;
+        a.r.rec.serverCapabilitiesSize = 0;
+        CHECK_EQ_INT(update_app(f, f->admin, &a.r), UA_STATUSCODE_GOOD);
+        CHECK(cert_hosts(&a.p.cert, "DNS:client.example"));
+        CHECK(renews(f, &a, true));
+        CHECK(cert_hosts(&a.p.cert, ""));
+        CHECK(renews(f, &a, true));
+    }
+    pair_clear(&a.p);
+}
+
+/* A certificate is built when it is signed, from the record of then. So an
+ * application cannot add names while a request of its own is not finished. */
+static void test_open_request(fixture *f) {
+    application a;
+    if(!enrol(f, &a, "open", UA_APPLICATIONTYPE_SERVER, "opc.tcp://open.example:4840", NULL)) {
+        pair_clear(&a.p);
+        return;
+    }
+    /* approved on arrival, not signed yet */
+    gds_worker_stop(f->s);
+    UA_ByteString key = UA_BYTESTRING_NULL, csr = UA_BYTESTRING_NULL;
+    UA_Client *c = connect_as(f, &a.p, a.uri, NULL);
+    if(CHECK(c != NULL) && CHECK(make_csr(&key, &csr))) {
+        UA_NodeId none = UA_NODEID_NULL;
+        UA_Variant in[4];
+        UA_Variant_setScalar(&in[0], &a.r.rec.applicationId, &UA_TYPES[UA_TYPES_NODEID]);
+        UA_Variant_setScalar(&in[1], &none, &UA_TYPES[UA_TYPES_NODEID]);
+        UA_Variant_setScalar(&in[2], &none, &UA_TYPES[UA_TYPES_NODEID]);
+        UA_Variant_setScalar(&in[3], &csr, &UA_TYPES[UA_TYPES_BYTESTRING]);
+        CHECK_EQ_INT(directory(f, c, UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST, 4, in, 0, NULL),
+                     UA_STATUSCODE_GOOD);
+        set_url(&a, 1, "opc.tcp://bank.example:4840");
+        CHECK_EQ_INT(update_app(f, c, &a.r), UA_STATUSCODE_BADINVALIDSTATE);
+        CHECK(stored_urls(f, a.uri, LIST("opc.tcp://open.example:4840")));
+        /* what adds no name is taken */
+        set_url(&a, 1, "opc.tcp://open.example:4841");
+        CHECK_EQ_INT(update_app(f, c, &a.r), UA_STATUSCODE_GOOD);
+    }
+    f->s->workStop = false;
+    CHECK(gds_worker_start(f->s) == GDS_OK);
+    drop(c);
+    UA_ByteString_clear(&key);
+    UA_ByteString_clear(&csr);
+    pair_clear(&a.p);
+
+    /* waiting for an administrator */
+    if(enrol(f, &a, "waiting", UA_APPLICATIONTYPE_SERVER, "opc.tcp://w.example:4840", NULL)) {
+        set_url(&a, 0, "opc.tcp://w2.example:4840");
+        CHECK_EQ_INT(self_update(f, &a), UA_STATUSCODE_GOOD);
+        CHECK(renews(f, &a, false));
+        set_url(&a, 0, "opc.tcp://bank.example:4840");
+        CHECK_EQ_INT(self_update(f, &a), UA_STATUSCODE_BADINVALIDSTATE);
+        CHECK_EQ_INT(update_app(f, f->admin, &a.r), UA_STATUSCODE_GOOD);
+    }
+    pair_clear(&a.p);
+}
+
 /* ---- the server ---- */
 
 static UA_Boolean running = true;
@@ -505,6 +829,9 @@ static void serve(fixture *f, UA_UInt16 port) {
         test_capabilities(f);
         test_uri_rules(f);
         test_find(f);
+        test_self(f);
+        test_renewals(f);
+        test_open_request(f);
     }
     drop(f->admin);
     (void)UA_Server_addTimedCallback(gds_server_ua(f->s), stop_cb, &running,

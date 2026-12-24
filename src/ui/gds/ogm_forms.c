@@ -200,7 +200,7 @@ void ogm_app_form(OgmManager *m, const ogm_app *app, OgmAppFormDone done, gpoint
         g_free(t);
     }
     field(&a->f, "_Discovery URLs", a->urls,
-          "One per line. The GDS puts their host names in the certificate.");
+          "One per line. The GDS puts the host names of a server in its certificate.");
     char *caps = app && app->capabilities ? g_strjoinv(", ", app->capabilities) : NULL;
     a->caps = entry(&a->f, "_Capabilities", caps, "Server capability identifiers, such as DA, AC (OPC 10000-12 Annex D).");
     g_free(caps);

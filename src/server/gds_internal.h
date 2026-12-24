@@ -61,12 +61,13 @@ typedef struct {
 /* An entry not collected by FinishRequest within a day is dropped. */
 #define GDS_KEYPAIR_TTL ((UA_DateTime)24 * 3600 * UA_DATETIME_SEC)
 
-/* A method of the GDS namespace that only some Roles may call
- * (gds_bind_method). */
+/* A method of the GDS namespace that only some Roles, and perhaps an
+ * application with a certificate of the GDS CA, may call (gds_bind_method). */
 #define GDS_MAX_ROLE_METHODS 32
 typedef struct {
     UA_NodeId id;
     unsigned roles; /* GDS_ROLE_* bits */
+    bool apps;      /* GDS_CALLERS_ROLES_OR_APP */
 } gds_role_method;
 
 /* An issuing CA's CRL as the CA slot last gave it (gds_crl.c). */
@@ -201,7 +202,7 @@ struct gds_server {
     /* OPC 10000-18 (gds_roles.c, gds_users.c); fixed at gds_server_new */
     unsigned passwordMinLength;
     bool singleAdmin;
-    /* the GDS methods that only Roles may call, for the UserExecutable
+    /* the GDS methods that not every session may call, for the UserExecutable
      * attribute (gds_bind_method); fixed before the server runs */
     gds_role_method roleMethods[GDS_MAX_ROLE_METHODS];
     size_t nRoleMethods;
@@ -572,12 +573,16 @@ typedef enum {
     /* every session may try: the arguments, the application's own
      * certificate, a hook or the node role decide */
     GDS_CALLERS_ANY,
-    GDS_CALLERS_ROLES /* only a session that holds one of the Roles */
+    GDS_CALLERS_ROLES, /* only a session that holds one of the Roles */
+    /* a session that holds one of the Roles, or whose SecureChannel
+     * certificate the GDS CA issued to an application (ApplicationSelfAdmin;
+     * whose record it is, the method checks) */
+    GDS_CALLERS_ROLES_OR_APP
 } gds_callers;
 
 /* Binds cb to a method node of the GDS namespace (the node context becomes
  * s) and records its callers; roles are GDS_ROLE_* bits, with
- * GDS_CALLERS_ROLES only. Every GDS method is bound here, so none is left
+ * GDS_CALLERS_ROLES and GDS_CALLERS_ROLES_OR_APP only. Every GDS method is bound here, so none is left
  * without an answer. Before the server runs. */
 GDS_MUST_CHECK UA_StatusCode gds_bind_method(gds_server *s, const UA_NodeId *method,
                                              UA_MethodCallback cb, gds_callers callers,

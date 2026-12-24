@@ -178,7 +178,8 @@ UA_StatusCode gds_load_app(gds_server *s, const UA_Guid *id, UA_ApplicationRecor
 
 /* ---- method wiring ---- */
 
-/* The place of a method only Roles may call; s->nRoleMethods if it is none. */
+/* The place of a method not every session may call; s->nRoleMethods if it is
+ * none. */
 static size_t role_method(const gds_server *s, const UA_NodeId *method) {
     for(size_t i = 0; i < s->nRoleMethods; i++)
         if(UA_NodeId_equal(&s->roleMethods[i].id, method))
@@ -188,7 +189,7 @@ static size_t role_method(const gds_server *s, const UA_NodeId *method) {
 
 UA_StatusCode gds_bind_method(gds_server *s, const UA_NodeId *method, UA_MethodCallback cb,
                               gds_callers callers, unsigned roles) {
-    bool forRoles = callers == GDS_CALLERS_ROLES;
+    bool forRoles = callers == GDS_CALLERS_ROLES || callers == GDS_CALLERS_ROLES_OR_APP;
     /* the callers are not stated, or the Roles do not fit them */
     if((!forRoles && callers != GDS_CALLERS_ANY) || forRoles != (roles != 0) ||
        method->namespaceIndex != s->ns)
@@ -219,6 +220,7 @@ UA_StatusCode gds_bind_method(gds_server *s, const UA_NodeId *method, UA_MethodC
         s->nRoleMethods++;
     }
     s->roleMethods[i].roles = roles;
+    s->roleMethods[i].apps = callers == GDS_CALLERS_ROLES_OR_APP;
     return UA_STATUSCODE_GOOD;
 }
 
@@ -229,7 +231,11 @@ int gds_own_user_executable(const gds_server *s, const void *sessionContext,
     size_t i = role_method(s, methodId);
     if(i == s->nRoleMethods)
         return -1;
-    return gds_session_has(sessionContext, s->roleMethods[i].roles) ? 1 : 0;
+    const gds_role_method *m = &s->roleMethods[i];
+    return gds_session_has(sessionContext, m->roles) ||
+                   (m->apps && gds_session_app_uri(sessionContext))
+               ? 1
+               : 0;
 }
 
 void gds_methods_free(gds_server *s) {
