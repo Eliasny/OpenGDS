@@ -411,6 +411,21 @@ static UA_StatusCode remove_user(gds_server *s, const UA_NodeId *sessionId, cons
     return r;
 }
 
+/* The old password of ChangePassword is a password check like a sign-in's
+ * (gds_lockout.c); a locked-out client gets the answer of a wrong one. */
+static UA_StatusCode old_password(gds_server *s, const gds_session *ss, const char *credential,
+                                  const UA_String *oldPw) {
+    if(gds_signin_refused(s, &ss->clientCert))
+        return UA_STATUSCODE_BADIDENTITYTOKENINVALID;
+    UA_String me = UA_STRING((char *)(uintptr_t)ss->user);
+    if(!gds_password_verify(credential, oldPw)) {
+        gds_signin_failed(s, &ss->clientCert, GDS_ID_USERNAME, &me);
+        return UA_STATUSCODE_BADIDENTITYTOKENINVALID;
+    }
+    gds_signin_succeeded(s, &ss->clientCert, GDS_ID_USERNAME, &me);
+    return UA_STATUSCODE_GOOD;
+}
+
 /* ChangePassword (OldPassword, NewPassword), §5.2.8: the session's own
  * user, any Role, USERNAME token over an encrypted channel */
 static UA_StatusCode change_password(gds_server *s, const void *ctx, size_t n,
@@ -437,8 +452,8 @@ static UA_StatusCode change_password(gds_server *s, const void *ctx, size_t n,
     }
     if(r == UA_STATUSCODE_GOOD && (u->config & GDS_USER_NO_CHANGE_BY_USER))
         r = UA_STATUSCODE_BADNOTSUPPORTED;
-    if(r == UA_STATUSCODE_GOOD && !gds_password_verify(u->credential, oldPw))
-        r = UA_STATUSCODE_BADIDENTITYTOKENINVALID;
+    if(r == UA_STATUSCODE_GOOD)
+        r = old_password(s, ss, u->credential, oldPw);
     if(r == UA_STATUSCODE_GOOD && UA_String_equal(oldPw, newPw))
         r = UA_STATUSCODE_BADALREADYEXISTS;
     if(r == UA_STATUSCODE_GOOD && !password_ok(newPw))
