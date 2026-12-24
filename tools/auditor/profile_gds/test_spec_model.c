@@ -3,7 +3,6 @@
  * CertificateGroupType (§7.8.3.1) and TrustListType (§7.8.2.1) on the
  * well-known Directory Object.
  * SPDX-License-Identifier: MPL-2.0 */
-#include <open62541/client_highlevel.h>
 #include <open62541/nodeids_gds.h>
 
 #include <string.h>
@@ -38,6 +37,8 @@ static size_t missing(gds_target *t, UA_NodeId parent, const member *m, size_t n
     return miss;
 }
 
+/* The members of Table 5 always; those of §7.9.2 only for a Directory of
+ * CertificateDirectoryType: a GDS need not be a CertificateManager (§3.1.8). */
 static void t_directory(ga_ctx *ctx, void *p) {
     gds_target *t = p;
     UA_StatusCode r = gt_session(t);
@@ -45,21 +46,33 @@ static void t_directory(ga_ctx *ctx, void *p) {
         ga_not_tested(ctx, "session -> %s", UA_StatusCode_name(r));
         return;
     }
-    static const member m[] = {
+    static const member dir[] = {
         {"Applications", false},          {"FindApplications", false},
         {"RegisterApplication", false},   {"UpdateApplication", false},
         {"UnregisterApplication", false}, {"GetApplication", false},
-        {"QueryApplications", false},     {"QueryServers", false},
-        {"CertificateGroups", false},     {"StartSigningRequest", false},
+        {"QueryApplications", false},     {"QueryServers", false}};
+    static const member mgr[] = {
+        {"CertificateGroups", false},      {"StartSigningRequest", false},
         {"StartNewKeyPairRequest", false}, {"FinishRequest", false},
-        {"GetCertificateGroups", false},  {"GetTrustList", false},
+        {"GetCertificateGroups", false},   {"GetTrustList", false},
         {"GetCertificateStatus", false}};
-    char list[512];
-    size_t miss = missing(t, gt_node(t, UA_GDSID_DIRECTORY), m, GDS_ARRAY_SIZE(m), list, sizeof(list));
-    if(miss)
-        ga_fail(ctx, "Directory lacks %zu Mandatory member(s): %s", miss, list);
-    else
+    const UA_NodeId obj = gt_node(t, UA_GDSID_DIRECTORY);
+    gt_dir_kind kind = gt_directory_kind(t);
+    char l1[512], l2[512] = "";
+    size_t m1 = missing(t, obj, dir, GDS_ARRAY_SIZE(dir), l1, sizeof(l1)), m2 = 0;
+    if(kind == GT_DIR_MANAGER)
+        m2 = missing(t, obj, mgr, GDS_ARRAY_SIZE(mgr), l2, sizeof(l2));
+    if(m1 || m2)
+        ga_fail(ctx, "Directory lacks Mandatory members: DirectoryType [%s] "
+                     "CertificateDirectoryType [%s]", l1, l2);
+    else if(kind == GT_DIR_PLAIN)
+        ga_pass(ctx, "Directory has every Mandatory member of its type DirectoryType; this GDS "
+                     "is no CertificateManager");
+    else if(kind == GT_DIR_MANAGER)
         ga_pass(ctx, "Directory has every Mandatory member of DirectoryType and CertificateDirectoryType");
+    else
+        ga_warn(ctx, "Directory has every Mandatory member of DirectoryType, but its type cannot "
+                     "be followed to DirectoryType (12 §6.5.2 Table 4)");
 }
 
 static void t_certificate_group(ga_ctx *ctx, void *p) {
@@ -86,34 +99,23 @@ static void t_certificate_group(ga_ctx *ctx, void *p) {
         return;
     }
     /* CertificateTypes lists what StartSigningRequest accepts for the group */
-    UA_NodeId ct;
-    UA_Variant v;
-    UA_Variant_init(&v);
-    r = uac_find_child(t->client, gt_default_group(t), "CertificateTypes", &ct);
-    if(r == UA_STATUSCODE_GOOD)
-        r = UA_Client_readValueAttribute(t->client, ct, &v);
-    UA_NodeId_clear(&ct);
     bool rsa = false;
     size_t n = 0;
-    if(r == UA_STATUSCODE_GOOD && v.type == &UA_TYPES[UA_TYPES_NODEID]) {
-        UA_NodeId want = gt_rsa_type();
-        n = UA_Variant_isScalar(&v) ? 1 : v.arrayLength;
-        for(size_t i = 0; i < n; i++)
-            rsa |= UA_NodeId_equal(&((UA_NodeId *)v.data)[i], &want);
-    }
-    if(r != UA_STATUSCODE_GOOD || v.type != &UA_TYPES[UA_TYPES_NODEID])
+    r = gt_group_types(t, &n, &rsa);
+    if(r != UA_STATUSCODE_GOOD)
         ga_fail(ctx, "DefaultApplicationGroup.CertificateTypes unreadable or not NodeIds (%s)",
                 UA_StatusCode_name(r));
-    else if(!rsa)
-        ga_warn(ctx, "CertificateTypes (%zu entries) does not list "
-                     "RsaSha256ApplicationCertificateType, which the signing tests request", n);
+    else if(n == 0)
+        ga_warn(ctx, "CertificateTypes is empty: the group allows no certificate for an "
+                     "application (12 §7.8.3.1)");
     else
-        ga_pass(ctx, "DefaultApplicationGroup and its TrustList have every Mandatory member");
-    UA_Variant_clear(&v);
+        ga_pass(ctx, "DefaultApplicationGroup and its TrustList have every Mandatory member%s",
+                rsa ? "" : "; the group does not list RsaSha256ApplicationCertificateType, so the "
+                           "tests that request a certificate cannot run");
 }
 
 const ga_test spec_model_tests[] = {
-    {"gds.model.directory", "12 §6.5.3, §7.9.2", "The Directory Object has every Mandatory Method and Object",
+    {"gds.model.directory", "12 §6.5.2, §6.5.3, §7.9.2", "The Directory Object has every Mandatory Method and Object of its type",
      false, false, t_directory},
     {"gds.model.certificate_group", "12 §7.8.3.1, §7.8.2.1", "DefaultApplicationGroup and its TrustList have every Mandatory member",
      false, false, t_certificate_group},

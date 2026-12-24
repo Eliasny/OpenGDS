@@ -1,7 +1,8 @@
 #!/bin/sh
 # Run the client profile (gdsaudit client) against the pull test client:
 # once as the good client against the pinned verdicts, then once per
-# --break mutant, each of which must trip its test with its verdict.
+# --break mutant, each of which must trip its test with its verdict, and per
+# variant of allowed behaviour, which must get the verdict in mutants.csv.
 # "slow" runs the slow tests (the client's own schedule, a 20 s cycle
 # period) for the good client and their mutants, from slow.csv. They measure
 # times, which load disturbs both ways, so a line of "slow" without its verdict
@@ -52,7 +53,7 @@ run_line() { # workdir: the current line of the CSV; the report stays in workdir
         copy_cas "$W/cas" "$1" || return 1
     fi
     # shellcheck disable=SC2086 # brk and extra are option lists
-    run "$1" $SLOW --only "$test" --expect "$W/$test-$mutant.csv" -- \
+    run "$1" $SLOW --only "$test" --expect "$EXP" -- \
         "$B/pull_test_client" --from-env $brk $extra > "$1.tap"
     rc=$?
     cat "$1.tap"
@@ -91,13 +92,14 @@ fi
 IDX=0
 grep -v '^#' "$CSV" | while IFS=, read -r mutant test verdict extra; do
     [ -z "$mutant" ] && continue
-    IDX=$((IDX + 1))
+    IDX=$((IDX + 1)) # one work directory per line: a name may have several
     [ $(( (IDX - 1) % SN + 1 )) -ne "$SK" ] && continue
-    printf '%s,%s\n' "$test" "$verdict" > "$W/$test-$mutant.csv"
+    D="$W/$IDX-$mutant-$test"
+    EXP=$D.csv
+    printf '%s,%s\n' "$test" "$verdict" > "$EXP"
     if [ "$mutant" = - ]; then brk=""; else brk="--break $mutant"; fi
     extra=$(printf '%s' "$extra" | sed "s/@CLIENT_PORT@/$((PORT + 2))/")
     echo "# mutant $mutant: $test must be $verdict"
-    D=$W/$mutant-$test
     run_line "$D"
     RC=$?
     if [ $RC -ne 0 ] && [ "$WHAT" = slow ]; then

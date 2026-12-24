@@ -1,0 +1,226 @@
+# Verdicts of gdsaudit gds against variants of the mock GDS
+# (run_mock_variants.sh; the variants are in profile_client/mock_gds.h).
+# Clauses are of OPC 10000-12 v1.05.07.
+
+# The mock with everything these tests need, and no fault
+@ full
+gds.sec.none_session,pass
+gds.sec.anonymous_register,pass
+gds.dir.register_server_no_urls,warn
+gds.qry.paging,pass
+gds.cm.groups,pass
+gds.cm.signing_flow,pass
+gds.cm.check_good,pass
+gds.cm.check_bad_signature,pass
+gds.tl.get_trustlist,pass
+gds.kc.service,pass
+gds.kc.start_unknown_uri,pass
+gds.kc.request_flow,pass
+gds.kc.policy_without_key,pass
+gds.kc.finish_unknown,pass
+gds.kc.cancel,pass
+gds.kc.revoke,pass
+gds.kc.revoke_unknown,pass
+gds.kc.sign_only,pass
+gds.az.service,pass
+gds.az.description,pass
+gds.az.start_unknown_resource,pass
+gds.az.finish_unknown,pass
+gds.az.refresh_rejected,pass
+gds.az.sign_only,pass
+gds.az.token_flow,pass
+gds.az.token_refresh,pass
+gds.az.audit_requested,pass
+gds.az.audit_issued,pass
+gds.ev.registration_changed,pass
+gds.ev.auditing_flag,pass
+gds.acc.unregister_other,pass
+gds.acc.update_other,pass
+gds.acc.sign_other,pass
+gds.acc.get_certificates_other,pass
+gds.acc.revoke_needs_ca_admin,pass
+gds.acc.tl_add_needs_ca_admin,pass
+gds.acc.sign_sign_only,pass
+gds.model.directory,pass
+gds.model.certificate_group,pass
+
+# ---- behaviour the specification leaves open: never a Fail ----
+
+# A None Session that gets FindApplications only (§6.5.3 "any Client"); a
+# Server needs DiscoveryUrls; MaxRecordsToReturn counts the records looked at;
+# an intermediate CA, the root first (§7.9.5 names no order); nothing in the
+# TrustList; no group yet (§7.9.7); a bad signature as Method result
+# (§7.9.11); a KeyCredential only for the caller's certificate (§8.5.5); the
+# ServiceCertificate without its chain (§9.6.4); a JWT with white space
+@ none-session server-needs-urls query-scan issuer-order trustlist-empty no-groups check-result kc-own-cert az-leaf jwt-spaced
+gds.sec.none_session,pass
+gds.dir.register_server_no_urls,pass
+gds.qry.paging,pass
+gds.cm.groups,warn
+gds.cm.signing_flow,pass
+gds.cm.check_good,pass
+gds.cm.check_bad_signature,warn
+gds.tl.get_trustlist,warn
+gds.kc.request_flow,pass
+gds.az.description,pass
+gds.az.token_flow,pass
+gds.az.token_refresh,pass
+# A registration held back until it is approved (§6.4 Table 3); a PublicKey
+# that is not the caller's is refused; a policy without a key is accepted; no
+# AccessToken for this Client (§9.3)
+@ visitor-hidden kc-no-cert kc-policy-alone az-denied
+gds.sec.anonymous_register,warn
+gds.kc.request_flow,warn
+gds.kc.policy_without_key,warn
+gds.az.start_unknown_resource,pass
+gds.az.finish_unknown,pass
+gds.az.refresh_rejected,pass
+gds.az.token_flow,not_tested
+gds.az.token_refresh,not_tested
+gds.az.audit_requested,not_tested
+gds.az.audit_issued,not_tested
+# "The current configuration ... does not allow the request" (§7.9.3, §7.9.4);
+# the --user lacks a Role
+@ sign-not-allowed keypair-not-allowed kc-denied az-no-description
+gds.cm.signing_flow,not_supported
+gds.cm.keypair_pfx,not_supported
+gds.cm.keypair_pem,not_supported
+gds.kc.request_flow,not_tested
+gds.kc.policy_without_key,not_tested
+gds.kc.cancel,not_tested
+gds.az.description,not_tested
+gds.az.start_unknown_resource,pass
+# The --user lacks a Role; only ECC policies; audit events the user may not see
+# (§6.5.12)
+@ sign-denied keypair-denied kc-no-rsa audit-hidden
+gds.cm.signing_flow,not_tested
+gds.cm.keypair_pfx,not_tested
+gds.cm.keypair_pem,not_tested
+gds.kc.request_flow,not_tested
+gds.kc.cancel,not_tested
+gds.ev.registration_changed,not_tested
+gds.ev.auditing_flag,not_tested
+# The administrator rejects the request (§7.9.5)
+@ finish-rejected
+gds.cm.signing_flow,not_tested
+# A group with an ECC type only (§7.8.3.3); Server.Auditing FALSE
+@ ecc-only audit-refused
+gds.cm.signing_flow,not_tested
+gds.cm.keypair_pfx,not_tested
+gds.acc.sign_other,not_tested
+gds.az.token_flow,not_tested
+gds.model.certificate_group,pass
+gds.ev.registration_changed,not_supported
+gds.ev.auditing_flag,not_supported
+# A GDS that is no CertificateManager (§3.1.8)
+@ plain-directory
+gds.model.directory,pass
+gds.model.certificate_group,not_supported
+gds.dir.find_unknown,pass
+gds.dir.register_valid,pass
+gds.dir.unregister_revokes,not_supported
+gds.cm.groups,not_supported
+gds.cm.signing_flow,not_supported
+gds.cm.keypair_pfx,not_supported
+gds.tl.get_trustlist,not_supported
+gds.acc.unregister_other,pass
+gds.acc.sign_other,not_supported
+gds.acc.tl_add_needs_ca_admin,not_supported
+gds.az.token_flow,not_tested
+# ResourceId is only "usually" an ApplicationUri (§9.6.6)
+@ az-unknown
+gds.az.start_unknown_resource,pass
+gds.az.token_flow,not_tested
+gds.az.token_refresh,not_tested
+gds.az.audit_requested,not_tested
+# A signature algorithm the Auditor cannot check; no iss (6 §6.5.2.3)
+@ jwt-ps256
+gds.az.token_flow,warn
+@ jwt-no-iss
+gds.az.token_flow,warn
+# Audit events the user may not see, or that the GDS does not have
+@ audit-hidden
+gds.az.audit_requested,not_tested
+gds.az.audit_issued,not_tested
+gds.ev.certificate_requested_delivered,not_tested
+gds.ev.certificate_revoked,not_tested
+gds.ev.trustlist_updated,not_tested
+gds.ev.keycred_requested_delivered,not_tested
+gds.ev.keycred_revoked,not_tested
+@ audit-refused
+gds.az.audit_requested,not_supported
+gds.az.audit_issued,not_supported
+gds.ev.certificate_requested_delivered,not_supported
+gds.ev.keycred_requested_delivered,not_supported
+# No outsider: Anonymous is refused, or it is the administrator's identity
+@ full no-anonymous no-outsider
+gds.sec.anonymous_register,not_tested
+gds.acc.unregister_other,not_tested
+gds.acc.update_other,not_tested
+gds.acc.sign_other,not_tested
+gds.acc.get_certificates_other,not_tested
+gds.acc.revoke_needs_ca_admin,not_tested
+gds.acc.tl_add_needs_ca_admin,not_tested
+@ full no-user
+gds.sec.anonymous_register,not_tested
+gds.acc.unregister_other,not_tested
+gds.acc.update_other,not_tested
+gds.acc.sign_other,not_tested
+gds.acc.get_certificates_other,not_tested
+gds.acc.revoke_needs_ca_admin,not_tested
+gds.acc.tl_add_needs_ca_admin,not_tested
+# With --outsider-user they can run on a GDS that refuses Anonymous
+@ full no-anonymous
+gds.sec.anonymous_register,pass
+gds.acc.unregister_other,pass
+gds.acc.revoke_needs_ca_admin,pass
+
+# ---- faults: each must be caught ----
+
+@ none-register query-endless issuer-wrong trustlist-garbage check-any kc-broken az-other-cert visitor-may
+gds.sec.none_session,fail
+gds.sec.anonymous_register,fail
+gds.qry.paging,fail
+gds.cm.signing_flow,fail
+gds.cm.check_bad_signature,fail
+gds.tl.get_trustlist,fail
+gds.kc.request_flow,fail
+gds.az.description,fail
+gds.acc.unregister_other,fail
+gds.acc.update_other,fail
+gds.acc.sign_other,fail
+gds.acc.get_certificates_other,fail
+gds.acc.revoke_needs_ca_admin,fail
+gds.acc.tl_add_needs_ca_admin,fail
+@ none-sign query-lost issuer-no-root az-open
+gds.sec.none_session,fail
+gds.qry.paging,fail
+gds.cm.signing_flow,fail
+gds.az.start_unknown_resource,fail
+gds.az.finish_unknown,fail
+gds.az.refresh_rejected,fail
+@ none-trustlist no-status-method jwt-unsigned
+gds.sec.none_session,fail
+gds.model.directory,fail
+gds.az.token_flow,fail
+@ sign-broken
+gds.cm.signing_flow,fail
+gds.cm.keypair_pfx,fail
+gds.cm.keypair_pem,fail
+@ jwt-forged
+gds.az.token_flow,fail
+@ jwt-expired
+gds.az.token_flow,fail
+@ jwt-other-aud
+gds.az.token_flow,fail
+# Audit events for registrations only: the user sees those, so the others are
+# missing; the issued event is a Warn (§9.6.11 says it in two ways)
+@ audit-partial
+gds.ev.registration_changed,pass
+gds.az.audit_requested,fail
+gds.az.audit_issued,warn
+gds.ev.certificate_requested_delivered,fail
+gds.ev.certificate_revoked,fail
+gds.ev.trustlist_updated,fail
+gds.ev.keycred_requested_delivered,fail
+gds.ev.keycred_revoked,fail

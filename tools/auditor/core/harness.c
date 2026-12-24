@@ -290,7 +290,7 @@ static ga_verdict run_one(const ga_test *t, size_t k, void *profile, const ga_ru
         ga_not_tested(&ctx, "changes the target; run with --allow-changes");
     else if(t->needsOperator && !opt->operatorAvailable)
         ga_not_tested(&ctx, "needs an operator or hook (not available in this run)");
-    else
+    else if(!opt->ready || opt->ready(&ctx, t, profile))
         t->fn(&ctx, profile);
     if(!ctx.decided)
         ga_fail(&ctx, "test ended without a verdict (harness bug)");

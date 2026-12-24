@@ -44,7 +44,8 @@ static void t_get_trustlist(ga_ctx *ctx, void *p) {
     } else if((r = uac_read_trustlist(t->client, *tl, &data)) != UA_STATUSCODE_GOOD) {
         ga_fail(ctx, "reading the returned TrustList failed: %s", UA_StatusCode_name(r));
     } else if(data.trustedCertificatesSize + data.issuerCertificatesSize == 0) {
-        ga_fail(ctx, "trust list has no CA certificate for the application to trust");
+        ga_warn(ctx, "the TrustList is readable but holds no certificate for the application to "
+                     "trust; 12 §7.9.9 does not forbid that");
     } else {
         if(data.trustedCrlsSize + data.issuerCrlsSize == 0)
             ga_note(ctx, "no CRL in the trust list (clients cannot check revocation)");

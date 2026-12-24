@@ -51,6 +51,10 @@ typedef struct {
     bool allowChanges;     /* else needsWrite tests are Not tested */
     const char *expectCsv; /* compare verdicts with "id,verdict" lines */
     bool operatorAvailable; /* a person or hook is there: run needsOperator tests */
+    /* Asked before each test that would run (NULL: every test runs). False:
+     * the target cannot give the test what it needs, and the verdict that
+     * says so is recorded. */
+    bool (*ready)(ga_ctx *ctx, const ga_test *test, void *profile);
 } ga_run_options;
 /* Every run also emits its events to the sinks of include/gdsaudit/engine.h;
  * after ga_request_abort() the remaining tests are Not tested. */

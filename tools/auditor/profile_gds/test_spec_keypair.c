@@ -144,7 +144,8 @@ static void keypair_case(ga_ctx *ctx, gds_target *t, const char *format) {
     UA_StatusCode r = start_keypair(t, &id, format, PFX_PASSWORD, &req);
     (void)gt_absent(ctx, r, false, "StartNewKeyPairRequest");
     if(r != UA_STATUSCODE_GOOD) {
-        ga_fail(ctx, "StartNewKeyPairRequest(%s) -> %s", format, UA_StatusCode_name(r));
+        if(!gt_request_refused(ctx, t, r))
+            ga_fail(ctx, "StartNewKeyPairRequest(%s) -> %s", format, UA_StatusCode_name(r));
         UA_NodeId_clear(&id);
         return;
     }
@@ -154,6 +155,8 @@ static void keypair_case(ga_ctx *ctx, gds_target *t, const char *format) {
     bool pfxCert = false;
     if(r == UA_STATUSCODE_BADNOTHINGTODO)
         ga_not_tested(ctx, "request still pending after %u s (manual approval?)", t->pollSeconds);
+    else if(r != UA_STATUSCODE_GOOD && gt_request_refused(ctx, t, r))
+        ; /* verdict given */
     else if(r != UA_STATUSCODE_GOOD)
         ga_fail(ctx, "FinishRequest -> %s (a key pair request returns certificate and key)",
                 UA_StatusCode_name(r));

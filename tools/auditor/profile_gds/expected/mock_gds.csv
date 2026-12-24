@@ -1,6 +1,7 @@
 # Expected verdicts of gdsaudit gds against the mock GDS (profile_client/mock_gds.c).
 # The mock is a demo fixture, not a GDS: it implements only the pull thin path.
 # CI fails when any verdict changes, including a Fail turning into a Pass.
+# Variants of the mock, faulty and allowed ones: mock_variants.csv.
 gds.sec.endpoints,warn
 gds.sec.none_session,pass
 gds.sec.anonymous_register,pass
@@ -8,7 +9,7 @@ gds.dir.find_unknown,pass
 gds.dir.register_valid,pass
 gds.dir.register_no_uri,pass
 gds.dir.register_bad_type,fail
-gds.dir.register_server_no_urls,fail
+gds.dir.register_server_no_urls,warn
 gds.dir.register_no_names,fail
 gds.dir.get_application,fail
 gds.dir.get_unknown,fail
@@ -97,13 +98,14 @@ gds.ev.group_alarms,not_supported
 gds.acc.unregister_other,pass
 gds.acc.update_other,pass
 gds.acc.sign_other,pass
-gds.acc.get_certificates_other,pass
-gds.acc.revoke_needs_ca_admin,pass
+# the mock has neither GetCertificates nor RevokeCertificate
+gds.acc.get_certificates_other,not_supported
+gds.acc.revoke_needs_ca_admin,not_supported
 gds.acc.tl_add_needs_ca_admin,pass
 gds.acc.sign_sign_only,fail
 gds.acc.keypair_sign_only,warn
 gds.model.directory,pass
-gds.model.certificate_group,warn
+gds.model.certificate_group,pass
 gds.p18.identities_read,pass
 gds.p18.add_remove_identity,fail
 gds.p18.identity_needs_admin,pass

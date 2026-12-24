@@ -53,6 +53,8 @@ static const key_row keys[] = {
     {"identity.admin_password_file", {"--admin-password-file", NULL, NULL}, GA_PLAN_PATH},
     {"identity.user", {"--user", NULL, "--user"}, GA_PLAN_STRING},
     {"identity.password_file", {"--user-password-file", NULL, "--password-file"}, GA_PLAN_PATH},
+    {"identity.outsider_user", {NULL, NULL, "--outsider-user"}, GA_PLAN_STRING},
+    {"identity.outsider_password_file", {NULL, NULL, "--outsider-password-file"}, GA_PLAN_PATH},
     {"identity.client_user", {NULL, "--user", NULL}, GA_PLAN_STRING},
     {"tests.allow_changes", {"--allow-changes", NULL, "--allow-changes"}, GA_PLAN_BOOL},
     {"tests.only", ALL("--only"), GA_PLAN_STRING},

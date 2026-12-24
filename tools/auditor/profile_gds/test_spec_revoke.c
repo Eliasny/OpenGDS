@@ -287,7 +287,9 @@ static void t_check_revoked(ga_ctx *ctx, void *p) {
     issued_clear(&a);
 }
 
-/* The CertificateManager shall verify the Certificate's signature (§7.9.11) */
+/* "The CertificateManager shall check the Signature" (§7.9.11). What it found
+ * belongs into CertificateStatus; the clause does not say that the Method
+ * must not fail for such a Certificate. */
 static void t_check_bad_signature(ga_ctx *ctx, void *p) {
     gds_target *t = p;
     issued a;
@@ -303,7 +305,8 @@ static void t_check_bad_signature(ga_ctx *ctx, void *p) {
     UA_StatusCode r = check_status(t, &a.cert, &st);
     (void)gt_absent(ctx, r, true, "CheckRevocationStatus");
     if(r != UA_STATUSCODE_GOOD)
-        ga_fail(ctx, "CheckRevocationStatus -> %s", UA_StatusCode_name(r));
+        ga_warn(ctx, "broken signature refused with the Method result %s; 12 §7.9.11 reports the "
+                     "error in CertificateStatus", UA_StatusCode_name(r));
     else if(st == UA_STATUSCODE_GOOD)
         ga_fail(ctx, "a certificate with a broken signature is reported as Good");
     else

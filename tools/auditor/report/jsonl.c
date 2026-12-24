@@ -388,6 +388,80 @@ bool ga_json_valid(const char *s, size_t len) {
     return c.p == c.end;
 }
 
+/* v at the value of the member key of the object [s, s+len). A name that
+ * comes twice counts as its last (RFC 7519 §4, for the claims of a token). */
+static bool object_member(const char *s, size_t len, const char *key, cursor *v) {
+    if(!ga_json_valid(s, len))
+        return false;
+    cursor c = {s, s + len};
+    ws(&c);
+    if(!lit(&c, "{"))
+        return false;
+    ws(&c);
+    bool found = false;
+    while(c.p < c.end && *c.p == '"') { /* the text is valid: "}" ends the loop */
+        char *name = NULL;
+        if(!str(&c, &name))
+            return false;
+        bool hit = strcmp(name, key) == 0;
+        free(name);
+        ws(&c);
+        if(!lit(&c, ":"))
+            return false;
+        ws(&c);
+        if(hit) {
+            *v = c;
+            found = true;
+        }
+        if(!skip_value(&c, 1))
+            return false;
+        ws(&c);
+        if(!lit(&c, ","))
+            break;
+        ws(&c);
+    }
+    return found;
+}
+
+bool ga_json_string(const char *s, size_t len, const char *key, char *out, size_t outLen) {
+    cursor v;
+    char *val = NULL;
+    if(!object_member(s, len, key, &v) || !str(&v, &val))
+        return false;
+    size_t n = strlen(val);
+    bool ok = n < outLen;
+    if(ok)
+        memcpy(out, val, n + 1);
+    free(val);
+    return ok;
+}
+
+bool ga_json_number(const char *s, size_t len, const char *key, double *out) {
+    cursor v;
+    return object_member(s, len, key, &v) && num(&v, out);
+}
+
+bool ga_json_has_string(const char *s, size_t len, const char *key, const char *want) {
+    cursor v;
+    if(!object_member(s, len, key, &v))
+        return false;
+    bool list = lit(&v, "["), found = false;
+    do {
+        ws(&v);
+        char *val = NULL;
+        if(v.p < v.end && *v.p == '"') {
+            if(!str(&v, &val))
+                return false;
+            found |= strcmp(val, want) == 0;
+            free(val);
+        } else if(!skip_value(&v, 2)) { /* "]" of an empty list, or no string */
+            return false;
+        }
+        ws(&v);
+    } while(list && lit(&v, ","));
+    return found;
+}
+
 void ga_jsonl_strings_free(ga_jsonl_strings *strs) {
     for(size_t i = 0; i < sizeof(strs->s) / sizeof(strs->s[0]); i++) {
         free(strs->s[i]);

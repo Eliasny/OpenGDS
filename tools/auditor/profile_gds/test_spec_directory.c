@@ -131,6 +131,8 @@ static void t_register_bad_type(ga_ctx *ctx, void *p) {
     expect_refused(ctx, t, &rec, "ApplicationType 42");
 }
 
+/* §6.5.5 sets no minimum of DiscoveryUrls, so both answers conform; a Server
+ * record without one is of no use to a Client that looks for the Server. */
 static void t_register_server_no_urls(ga_ctx *ctx, void *p) {
     gds_target *t = p;
     if(!need_session(ctx, t))
@@ -143,7 +145,23 @@ static void t_register_server_no_urls(ga_ctx *ctx, void *p) {
     gt_record(&rec, uri, UA_APPLICATIONTYPE_SERVER, &name, &url);
     rec.discoveryUrls = NULL;
     rec.discoveryUrlsSize = 0;
-    expect_refused(ctx, t, &rec, "a Server record without DiscoveryUrls");
+    UA_Variant in;
+    UA_Variant_setScalar(&in, &rec, gt_record_type());
+    size_t outN = 0;
+    UA_Variant *out = NULL;
+    UA_StatusCode r = gt_call(t, UA_GDSID_DIRECTORY_REGISTERAPPLICATION, 1, &in, 0, &outN, &out);
+    if(r != UA_STATUSCODE_GOOD) {
+        if(r == UA_STATUSCODE_BADUSERACCESSDENIED)
+            ga_not_tested(ctx, "the --user may not register applications");
+        ga_pass(ctx, "refused with %s", UA_StatusCode_name(r));
+        return;
+    }
+    ga_warn(ctx, "a Server record without DiscoveryUrls is accepted: no clause forbids it "
+                 "(12 §6.5.5), but it leads no Client to the Server");
+    const UA_NodeId *id = uac_out_scalar(out, outN, 0, &UA_TYPES[UA_TYPES_NODEID]);
+    if(id)
+        gt_unregister(t, ctx, id);
+    gt_free_out(out, outN);
 }
 
 static void t_register_no_names(ga_ctx *ctx, void *p) {
@@ -411,7 +429,7 @@ const ga_test spec_directory_tests[] = {
      true, false, t_register_empty_uri},
     {"gds.dir.register_bad_type", "12 §6.5.6", "RegisterApplication refuses an invalid ApplicationType",
      true, false, t_register_bad_type},
-    {"gds.dir.register_server_no_urls", "12 §6.5.6", "RegisterApplication refuses a Server without DiscoveryUrls",
+    {"gds.dir.register_server_no_urls", "12 §6.5.5", "RegisterApplication refuses a Server without DiscoveryUrls",
      true, false, t_register_server_no_urls},
     {"gds.dir.register_no_names", "12 §6.5.6", "RegisterApplication refuses a record without ApplicationNames",
      true, false, t_register_no_names},

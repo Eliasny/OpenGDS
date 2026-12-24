@@ -16,6 +16,10 @@
 
 #define URI_LEN (GDS_MAX_APPLICATION_URI + 1)
 #define QMAX    16 /* records a test registers at most */
+#define PAGED   3  /* records of the paging test */
+#define PAGE_ROOM 32   /* calls beyond one per known application */
+#define COUNT_PAGE 500 /* counting the Directory: records per call, calls */
+#define COUNT_CALLS 200
 
 typedef struct {
     UA_DateTime reset;
@@ -261,15 +265,41 @@ static void t_name(ga_ctx *ctx, void *p) {
 }
 
 /* Records come back in increasing record id order; NextRecordId continues
- * the query; LastCounterResetTime does not change between pages. */
+ * the query and is 0 at the end; LastCounterResetTime does not change
+ * between pages. */
 typedef struct {
-    size_t got, calls;
+    size_t got, calls, limit;
     bool order, resetStable, ended;
+    bool seen[PAGED];
     UA_StatusCode r;
 } page_walk;
 
-/* One page of MaxRecordsToReturn 1; false ends the walk. Returns -1 when the
- * test already has its verdict. */
+/* The most calls a walk with pages of 1 can need: a GDS that counts every
+ * record it looks at, not only the matches, needs one per application of the
+ * Directory. Records this run removed again and some that other Clients add
+ * meanwhile come on top. */
+static size_t page_limit(gds_target *t) {
+    size_t held = 0;
+    UA_UInt32 start = 0;
+    bool more = true;
+    for(size_t calls = 0; more && calls < COUNT_CALLS; calls++) {
+        qres q;
+        if(query_apps(t, start, COUNT_PAGE, NULL, NULL, 0, NULL, NULL, 0, &q) !=
+           UA_STATUSCODE_GOOD) {
+            held = GDS_MAX_QUERY_RECORDS; /* not countable; the walk shows the status */
+            break;
+        }
+        held += q.n;
+        more = q.next > start;
+        start = q.next;
+        qres_clear(&q);
+    }
+    return held + t->seq + PAGE_ROOM;
+}
+
+/* One page of MaxRecordsToReturn 1; 0 ends the walk. Returns -1 when the
+ * test already has its verdict. A page may hold no record and still name a
+ * NextRecordId: only 0 says "no more records" (§6.5.10). */
 static int page_step(ga_ctx *ctx, gds_target *t, qset *s, UA_UInt32 *start,
                      UA_DateTime *reset0, page_walk *w) {
     qres q;
@@ -287,13 +317,9 @@ static int page_step(ga_ctx *ctx, gds_target *t, qset *s, UA_UInt32 *start,
         return -1;
     }
     if(q.n == 1) {
-        if(w->got >= 3) {
-            w->order = false;
-        } else {
-            UA_String want = UA_STRING(s->uri[w->got]);
-            if(!UA_String_equal(&q.apps[0].applicationUri, &want))
-                w->order = false;
-        }
+        w->order &= w->got < PAGED && has_uri(&q, s->uri[w->got]);
+        for(size_t i = 0; i < PAGED; i++)
+            w->seen[i] |= has_uri(&q, s->uri[i]);
         w->got++;
     }
     UA_UInt32 next = q.next;
@@ -310,37 +336,56 @@ static int page_step(ga_ctx *ctx, gds_target *t, qset *s, UA_UInt32 *start,
     return 1;
 }
 
+static void page_verdict(ga_ctx *ctx, const page_walk *w) {
+    if(w->r != UA_STATUSCODE_GOOD) {
+        ga_fail(ctx, "QueryApplications page %zu -> %s", w->calls, UA_StatusCode_name(w->r));
+        return;
+    }
+    char lost[32] = "";
+    for(size_t i = 0; i < PAGED; i++) {
+        size_t used = strlen(lost);
+        if(!w->seen[i] && gds_path(lost + used, sizeof(lost) - used, "%s%zu", used ? ", " : "",
+                                   i + 1) != GDS_OK)
+            break;
+    }
+    if(!w->ended)
+        ga_fail(ctx, "NextRecordId did not become 0 in %zu calls, more than the Directory holds "
+                     "applications%s%s", w->calls, lost[0] ? "; missing record " : "", lost);
+    else if(lost[0])
+        ga_fail(ctx, "paging with MaxRecordsToReturn 1 never returned record %s of %d, in %zu calls "
+                     "up to NextRecordId 0", lost, PAGED, w->calls);
+    else if(w->got != PAGED)
+        ga_fail(ctx, "paging with MaxRecordsToReturn 1 returned %zu records for the %d registered",
+                w->got, PAGED);
+    else if(!w->order)
+        ga_fail(ctx, "records not returned in creation (record id) order");
+    else if(!w->resetStable)
+        ga_warn(ctx, "LastCounterResetTime changed between pages without a reset");
+    else
+        ga_pass(ctx, "%d records on pages of 1 in record id order, then NextRecordId 0 (%zu calls)",
+                PAGED, w->calls);
+}
+
 static void t_paging(ga_ctx *ctx, void *p) {
     gds_target *t = p;
     qset s;
     if(!qset_init(ctx, t, &s))
         return;
-    if(!qset_add(ctx, t, &s, "1", UA_APPLICATIONTYPE_CLIENT, NULL, NULL, NULL, 0) ||
-       !qset_add(ctx, t, &s, "2", UA_APPLICATIONTYPE_CLIENT, NULL, NULL, NULL, 0) ||
-       !qset_add(ctx, t, &s, "3", UA_APPLICATIONTYPE_CLIENT, NULL, NULL, NULL, 0)) {
-        qset_clear(&s);
-        return;
+    static const char *const suffix[PAGED] = {"1", "2", "3"};
+    for(size_t i = 0; i < PAGED; i++) {
+        if(!qset_add(ctx, t, &s, suffix[i], UA_APPLICATIONTYPE_CLIENT, NULL, NULL, NULL, 0)) {
+            qset_clear(&s);
+            return;
+        }
     }
     UA_UInt32 start = 0;
     UA_DateTime reset0 = 0;
-    page_walk w = {0, 0, true, true, false, UA_STATUSCODE_GOOD};
+    page_walk w = {.limit = page_limit(t), .order = true, .resetStable = true};
     int step = 1;
-    while(step == 1 && w.calls < 6)
+    while(step == 1 && w.calls < w.limit)
         step = page_step(ctx, t, &s, &start, &reset0, &w);
-    if(step < 0)
-        ; /* verdict given */
-    else if(w.r != UA_STATUSCODE_GOOD)
-        ga_fail(ctx, "QueryApplications page %zu -> %s", w.calls, UA_StatusCode_name(w.r));
-    else if(w.got != 3)
-        ga_fail(ctx, "paging with MaxRecordsToReturn 1 returned %zu of 3 records", w.got);
-    else if(!w.order)
-        ga_fail(ctx, "records not returned in creation (record id) order");
-    else if(!w.ended)
-        ga_fail(ctx, "NextRecordId never became 0 after the last record");
-    else if(!w.resetStable)
-        ga_warn(ctx, "LastCounterResetTime changed between pages without a reset");
-    else
-        ga_pass(ctx, "3 pages of 1 record in record id order, then NextRecordId 0");
+    if(step >= 0)
+        page_verdict(ctx, &w);
     qset_clear(&s);
 }
 

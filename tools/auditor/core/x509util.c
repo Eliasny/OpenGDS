@@ -152,8 +152,12 @@ gds_status x509_make_csr(const gds_buf *keyDer, const char *commonName,
     char san[GDS_MAX_APPLICATION_URI + 300];
     if(!key || !req || !exts)
         goto cleanup;
-    if(gds_path(san, sizeof(san), "URI:%s%s%s", applicationUri, dnsName ? ",DNS:" : "",
-                dnsName ? dnsName : "") != GDS_OK) {
+    ASN1_OCTET_STRING *ip = dnsName ? a2i_IPADDRESS(dnsName) : NULL;
+    const char *kind = !dnsName ? "" : ip ? ",IP:" : ",DNS:";
+    ASN1_OCTET_STRING_free(ip);
+    ERR_clear_error(); /* a name is no address */
+    if(gds_path(san, sizeof(san), "URI:%s%s%s", applicationUri, kind, dnsName ? dnsName : "") !=
+       GDS_OK) {
         ret = GDS_ETOOBIG;
         goto cleanup;
     }

@@ -1,5 +1,7 @@
 #!/bin/sh
-# Run the GDS spec tests (gdsaudit gds) against the mock GDS.
+# Run the GDS spec tests (gdsaudit gds) against the mock GDS. The mock refuses
+# Anonymous Sessions, so the Role tests need --outsider-user: "visitor", a
+# user of the mock without rights.
 # Usage: run_vs_mock.sh <bindir> <workdir> [expected.csv]
 #   PLAN=1  run it from a plan file written to <workdir>/plan.toml
 # SPDX-License-Identifier: MPL-2.0
@@ -20,9 +22,10 @@ GDS=""
 trap '[ -n "$GDS" ] && kill "$GDS" 2>/dev/null; true' EXIT INT TERM
 
 printf 'secret\n' > "$W/registrar.pw"
-chmod 600 "$W/registrar.pw"
-"$B/mock_gds" --port "$PORT" --ca-dir "$W/ca" --user registrar:secret --approve-after 1 \
-    > "$W/mock_gds.log" 2>&1 &
+printf 'guest\n' > "$W/visitor.pw"
+chmod 600 "$W/registrar.pw" "$W/visitor.pw"
+"$B/mock_gds" --port "$PORT" --ca-dir "$W/ca" --user registrar:secret --visitor visitor:guest \
+    --approve-after 1 > "$W/mock_gds.log" 2>&1 &
 GDS=$!
 i=0
 until listening "$W/mock_gds.log"; do
@@ -39,7 +42,8 @@ if [ -n "${PLAN:-}" ]; then
         printf 'schema = "gdsaudit-plan"\nversion = 1\nprofile = "gds"\n\n'
         printf '[target]\nurl = "opc.tcp://127.0.0.1:%s"\n' "$PORT"
         printf 'trust = ["ca/ca.der"]\ncrl = ["ca/ca.crl"]\n\n'
-        printf '[identity]\nwork = "auditor"\nuser = "registrar"\npassword_file = "registrar.pw"\n\n'
+        printf '[identity]\nwork = "auditor"\nuser = "registrar"\npassword_file = "registrar.pw"\n'
+        printf 'outsider_user = "visitor"\noutsider_password_file = "visitor.pw"\n\n'
         printf '[tests]\nallow_changes = true\npoll_seconds = 10\n'
         [ -n "$EXPECT" ] && printf 'expect = "expected.csv"\n'
         printf '\n[report]\ndir = "results"\n'
@@ -48,8 +52,9 @@ if [ -n "${PLAN:-}" ]; then
     RC=$?
 else
     set -- --url "opc.tcp://127.0.0.1:$PORT" --trust "$W/ca/ca.der" --crl "$W/ca/ca.crl" \
-        --user registrar --password-file "$W/registrar.pw" --work "$W/auditor" \
-        --allow-changes --poll-seconds 10
+        --user registrar --password-file "$W/registrar.pw" --outsider-user visitor \
+        --outsider-password-file "$W/visitor.pw" --work "$W/auditor" --allow-changes \
+        --poll-seconds 10
     [ -n "$EXPECT" ] && set -- "$@" --expect "$EXPECT"
     "$GA" gds "$@"
     RC=$?

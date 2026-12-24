@@ -73,6 +73,8 @@ user names, test prefixes, the trigger's arguments) are passed as written.
 | `identity.admin_password_file` | path | `--admin-password-file` | | |
 | `identity.user` | string | `--user` | | `--user` |
 | `identity.password_file` | path | `--user-password-file` | | `--password-file` |
+| `identity.outsider_user` | string | | | `--outsider-user` |
+| `identity.outsider_password_file` | path | | | `--outsider-password-file` |
 | `identity.client_user` | string | | `--user` (the fake GDS's user) | |
 | `tests.allow_changes` | bool | `--allow-changes` | | `--allow-changes` |
 | `tests.only` | string (comma-separated id prefixes) | `--only` | `--only` | `--only` |

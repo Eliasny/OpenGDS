@@ -14,18 +14,20 @@
  * loopback interface unless --listen-any is given.
  *
  * Usage: mock_gds [--port 4850] [--ca-dir ./demo-ca] [--user registrar:secret]
- *                 [--approve-after 2] [--listen-any] [--anonymous]
+ *                 [--visitor user:password] [--approve-after 2] [--listen-any]
+ *                 [--anonymous] [--break NAME[,NAME...]]
  * --anonymous also accepts Anonymous sessions, as a GDS does for an
  * application that renews with its issued certificate (ApplicationSelfAdmin,
  * 12 §7.6 "Connect"); the mock has no roles, so it checks nothing more.
+ * --visitor adds a second user, who has no rights: FindApplications only.
+ * --break runs a variant of the mock (mock_gds.h), a faulty GDS or one that
+ * uses what the specification leaves open, for the tests of the GDS profile
+ * (profile_gds/run_mock_variants.sh).
  */
-#include <open62541/nodeids_gds.h>
 #include <open62541/plugin/accesscontrol_default.h>
 #include <open62541/plugin/certificategroup_default.h>
 #include <open62541/plugin/log_stdout.h>
-#include <open62541/server.h>
 #include <open62541/server_config_default.h>
-#include <open62541/types_gds_generated.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,30 +35,19 @@
 
 #include <openssl/rand.h>
 
-#include "common/limits.h"
 #include "common/safeint.h"
-#include "common/ua_args.h"
-#include "test_ca.h"
+#include "mock_gds.h"
 #include "common/banned.h"
 
 #define GDS_NS_URI "http://opcfoundation.org/UA/GDS/"
 #define GDS_APP_URI "urn:opengds:test:mockgds"
-#define MAX_APPS 512 /* the GDS spec tests register a few hundred records per run */
 #define MAX_REQS 32
 
 /* Single-threaded server: the state below is touched only from method
  * callbacks on the server thread. */
-static testca_t ca;
+mock_gds mock;
 static gds_buf crlDer; /* one for the whole run: a CRL holds the second it was made */
-static UA_UInt16 ns;
 static long approveAfter = 2;
-
-typedef struct {
-    UA_ApplicationRecordDataType rec;
-    UA_Boolean hasCert;
-} App;
-static App apps[MAX_APPS];
-static size_t appsN = 0;
 
 typedef struct {
     UA_NodeId requestId, appId;
@@ -76,42 +67,28 @@ static const UA_DataType *recType(void) {
     return &UA_TYPES_GDS[UA_TYPES_GDS_APPLICATIONRECORDDATATYPE];
 }
 
-static App *findApp(const UA_NodeId *id) {
-    for(size_t i = 0; i < appsN; i++)
-        if(UA_NodeId_equal(&apps[i].rec.applicationId, id))
-            return &apps[i];
+mock_app *mock_find_app(const UA_NodeId *id) {
+    for(size_t i = 0; i < mock.appsN; i++)
+        if(!mock.apps[i].gone && UA_NodeId_equal(&mock.apps[i].rec.applicationId, id))
+            return &mock.apps[i];
     return NULL;
 }
 
-#define METHOD(name)                                                                     \
-    static UA_StatusCode name(UA_Server *server, const UA_NodeId *sessionId,             \
-                              void *sessionContext, const UA_NodeId *methodId,           \
-                              void *methodContext, const UA_NodeId *objectId,            \
-                              void *objectContext, size_t inputSize,                     \
-                              const UA_Variant *input, size_t outputSize, UA_Variant *output)
-#define UNUSED_ARGS                                                                      \
-    (void)server; (void)sessionId; (void)sessionContext; (void)methodId;                 \
-    (void)methodContext; (void)objectId; (void)objectContext; (void)outputSize; \
-    (void)input; (void)output; (void)inputSize
-/* Every input checked before use (docs/architecture.md, input validation) */
-#define NEED_INPUTS(n)                                                                   \
-    if(inputSize < (n))                                                                  \
-        return UA_STATUSCODE_BADARGUMENTSMISSING;
-#define ARG(i, type, var)                                                                \
-    const type *var = NULL; /* NOLINT(bugprone-macro-parentheses): type name */          \
-    do {                                                                                 \
-        const void *p_ = NULL;                                                           \
-        UA_StatusCode r_ = gds_arg_scalar(&input[i], &UA_TYPES[UA_TYPES_##type##_IDX], &p_); \
-        if(r_ != UA_STATUSCODE_GOOD)                                                     \
-            return r_;                                                                   \
-        (var) = p_;                                                                      \
-    } while(0)
+UA_NodeId mock_node(UA_UInt32 id) {
+    return UA_NODEID_NUMERIC(mock.ns, id);
+}
 
-/* map from type name to UA_TYPES index for ARG() */
-#define UA_TYPES_UA_NodeId_IDX UA_TYPES_NODEID
-#define UA_TYPES_UA_Byte_IDX UA_TYPES_BYTE
-#define UA_TYPES_UA_UInt32_IDX UA_TYPES_UINT32
-#define UA_TYPES_UA_Int32_IDX UA_TYPES_INT32
+UA_StatusCode mock_channel(const void *sessionContext, UA_MessageSecurityMode least,
+                           mock_variant open) {
+    const mock_session *s = sessionContext;
+    if(!mock_is(MV_FULL) || mock_is(open) || (s && s->mode >= least))
+        return UA_STATUSCODE_GOOD;
+    return UA_STATUSCODE_BADSECURITYMODEINSUFFICIENT;
+}
+
+static bool named(const mock_app *a, const UA_String *uri) {
+    return !a->gone && UA_String_equal(&a->rec.applicationUri, uri);
+}
 
 METHOD(findApplications) {
     UNUSED_ARGS;
@@ -121,8 +98,8 @@ METHOD(findApplications) {
     if(r != UA_STATUSCODE_GOOD)
         return r;
     size_t n = 0;
-    for(size_t i = 0; i < appsN; i++)
-        if(UA_String_equal(&apps[i].rec.applicationUri, uri))
+    for(size_t i = 0; i < mock.appsN; i++)
+        if(named(&mock.apps[i], uri))
             n++;
     UA_ApplicationRecordDataType *res = NULL;
     if(n) {
@@ -130,9 +107,9 @@ METHOD(findApplications) {
         if(!res)
             return UA_STATUSCODE_BADOUTOFMEMORY;
         size_t k = 0;
-        for(size_t i = 0; i < appsN && r == UA_STATUSCODE_GOOD; i++)
-            if(UA_String_equal(&apps[i].rec.applicationUri, uri))
-                r = UA_copy(&apps[i].rec, &res[k++], recType());
+        for(size_t i = 0; i < mock.appsN && r == UA_STATUSCODE_GOOD; i++)
+            if(named(&mock.apps[i], uri))
+                r = UA_copy(&mock.apps[i].rec, &res[k++], recType());
         if(r != UA_STATUSCODE_GOOD) {
             UA_Array_delete(res, n, recType());
             return r;
@@ -150,38 +127,57 @@ METHOD(registerApplication) {
     UNUSED_ARGS;
     NEED_INPUTS(1);
     const void *p = NULL;
-    UA_StatusCode r = gds_arg_scalar(&input[0], recType(), &p);
+    UA_StatusCode r = mock_channel(sessionContext, UA_MESSAGESECURITYMODE_SIGN, MV_NONE_REGISTER);
+    if(r == UA_STATUSCODE_GOOD)
+        r = gds_arg_scalar(&input[0], recType(), &p);
     if(r != UA_STATUSCODE_GOOD)
         return r;
     const UA_ApplicationRecordDataType *in = p;
     if(in->applicationUri.length == 0 || in->applicationUri.length > GDS_MAX_APPLICATION_URI)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
-    if(appsN == MAX_APPS)
+    if(mock_is(MV_SERVER_NEEDS_URLS) && in->applicationType != UA_APPLICATIONTYPE_CLIENT &&
+       in->discoveryUrlsSize == 0)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    if(mock.appsN == MOCK_MAX_APPS)
         return UA_STATUSCODE_BADOUTOFMEMORY;
-    App *a = &apps[appsN];
+    mock_app *a = &mock.apps[mock.appsN];
     memset(a, 0, sizeof(*a));
     if((r = UA_copy(in, &a->rec, recType())) != UA_STATUSCODE_GOOD)
         return r;
     UA_NodeId_clear(&a->rec.applicationId);
-    a->rec.applicationId = UA_NODEID_GUID(ns, UA_Guid_random());
+    a->rec.applicationId = UA_NODEID_GUID(mock.ns, UA_Guid_random());
     if((r = UA_Variant_setScalarCopy(&output[0], &a->rec.applicationId,
                                      &UA_TYPES[UA_TYPES_NODEID])) != UA_STATUSCODE_GOOD) {
         UA_clear(&a->rec, recType());
         return r;
     }
-    appsN++;
+    const mock_session *who = sessionContext;
+    a->hidden = mock_is(MV_VISITOR_HIDDEN) && who && who->visitor;
+    mock.appsN++;
+    mock_audit(server, UA_GDSID_APPLICATIONREGISTRATIONCHANGEDAUDITEVENTTYPE);
     printf("[mock-gds] RegisterApplication(%.*s) -> new record\n",
            (int)a->rec.applicationUri.length, (const char *)a->rec.applicationUri.data);
     return UA_STATUSCODE_GOOD;
+}
+
+/* For the --visitor, who may not call it. The mock does not have the Method:
+ * the administrator gets the answer of a Method without a callback. */
+METHOD(notOffered) {
+    UNUSED_ARGS;
+    return UA_STATUSCODE_BADINTERNALERROR;
 }
 
 METHOD(getCertificateGroups) {
     UNUSED_ARGS;
     NEED_INPUTS(1);
     ARG(0, UA_NodeId, appId);
-    if(!findApp(appId))
+    if(!mock_find_app(appId))
         return UA_STATUSCODE_BADNOTFOUND;
-    UA_NodeId g = UA_NODEID_NUMERIC(ns, UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
+    if(mock_is(MV_NO_GROUPS)) {
+        UA_Variant_setArray(&output[0], UA_EMPTY_ARRAY_SENTINEL, 0, &UA_TYPES[UA_TYPES_NODEID]);
+        return UA_STATUSCODE_GOOD;
+    }
+    UA_NodeId g = mock_node(UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
     return UA_Variant_setArrayCopy(&output[0], &g, 1, &UA_TYPES[UA_TYPES_NODEID]);
 }
 
@@ -189,21 +185,36 @@ METHOD(getCertificateStatus) {
     UNUSED_ARGS;
     NEED_INPUTS(1);
     ARG(0, UA_NodeId, appId);
-    App *a = findApp(appId);
+    mock_app *a = mock_find_app(appId);
     if(!a)
         return UA_STATUSCODE_BADNOTFOUND;
     UA_Boolean update = !a->hasCert;
     return UA_Variant_setScalarCopy(&output[0], &update, &UA_TYPES[UA_TYPES_BOOLEAN]);
 }
 
+/* What StartSigningRequest answers in a variant that refuses the request */
+static UA_StatusCode sign_refused(void) {
+    if(mock_is(MV_SIGN_NOT_ALLOWED))
+        return UA_STATUSCODE_BADREQUESTNOTALLOWED;
+    if(mock_is(MV_SIGN_DENIED))
+        return UA_STATUSCODE_BADUSERACCESSDENIED;
+    return mock_is(MV_SIGN_BROKEN) ? UA_STATUSCODE_BADINTERNALERROR : UA_STATUSCODE_GOOD;
+}
+
 METHOD(startSigningRequest) {
     UNUSED_ARGS;
     NEED_INPUTS(4);
     ARG(0, UA_NodeId, appId);
-    if(!findApp(appId))
+    UA_StatusCode r =
+        mock_channel(sessionContext, UA_MESSAGESECURITYMODE_SIGNANDENCRYPT, MV_NONE_SIGN);
+    if(r == UA_STATUSCODE_GOOD)
+        r = sign_refused();
+    if(r != UA_STATUSCODE_GOOD)
+        return r;
+    if(!mock_find_app(appId))
         return UA_STATUSCODE_BADNOTFOUND;
     const UA_ByteString *csr = NULL;
-    UA_StatusCode r = gds_arg_bytes(&input[3], GDS_MAX_CSR_SIZE, &csr);
+    r = gds_arg_bytes(&input[3], GDS_MAX_CSR_SIZE, &csr);
     if(r != UA_STATUSCODE_GOOD)
         return r;
     if(csr->length == 0)
@@ -218,7 +229,7 @@ METHOD(startSigningRequest) {
         gds_buf_free(&q->csr);
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }
-    q->requestId = UA_NODEID_GUID(ns, UA_Guid_random());
+    q->requestId = UA_NODEID_GUID(mock.ns, UA_Guid_random());
     r = UA_Variant_setScalarCopy(&output[0], &q->requestId, &UA_TYPES[UA_TYPES_NODEID]);
     if(r != UA_STATUSCODE_GOOD) {
         gds_buf_free(&q->csr);
@@ -231,12 +242,30 @@ METHOD(startSigningRequest) {
     return UA_STATUSCODE_GOOD;
 }
 
+/* The IssuerCertificates output (§7.9.5) */
+static UA_StatusCode set_issuers(UA_Variant *out) {
+    const testca_t *cas[2] = {NULL, NULL};
+    gds_buf der[2] = {{0}, {0}};
+    UA_ByteString list[2];
+    size_t n = mock_issuers(cas);
+    UA_StatusCode r = UA_STATUSCODE_GOOD;
+    for(size_t i = 0; i < n && r == UA_STATUSCODE_GOOD; i++) {
+        r = gds_status_to_ua(testca_cert_der(cas[i], &der[i]));
+        list[i] = (UA_ByteString){der[i].len, der[i].data};
+    }
+    if(r == UA_STATUSCODE_GOOD)
+        r = UA_Variant_setArrayCopy(out, list, n, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    gds_buf_free(&der[0]);
+    gds_buf_free(&der[1]);
+    return r;
+}
+
 METHOD(finishRequest) {
     UNUSED_ARGS;
     NEED_INPUTS(2);
     ARG(0, UA_NodeId, appId);
     ARG(1, UA_NodeId, requestId);
-    App *a = findApp(appId);
+    mock_app *a = mock_find_app(appId);
     if(!a)
         return UA_STATUSCODE_BADNOTFOUND;
     Req *q = NULL;
@@ -251,6 +280,8 @@ METHOD(finishRequest) {
         q->polls++;
         return UA_STATUSCODE_BADNOTHINGTODO;
     }
+    if(mock_is(MV_FINISH_REJECTED))
+        return UA_STATUSCODE_BADREQUESTNOTALLOWED;
     printf("[mock-gds] request approved by (simulated) administrator\n");
 
     /* The SAN URI comes from the registered record, not from the CSR */
@@ -258,21 +289,15 @@ METHOD(finishRequest) {
     if(gds_path(uri, sizeof(uri), "%.*s", (int)a->rec.applicationUri.length,
                 (const char *)a->rec.applicationUri.data) != GDS_OK)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
-    gds_buf cert = {0}, caDer = {0};
-    if(testca_sign_csr(&ca, &q->csr, uri, TESTCA_MAX_DAYS, &cert) != GDS_OK)
+    gds_buf cert = {0};
+    if(testca_sign_csr(mock_signer(), &q->csr, uri, TESTCA_MAX_DAYS, &cert) != GDS_OK)
         return UA_STATUSCODE_BADREQUESTNOTALLOWED; /* CSR invalid / no proof of possession */
-    if(testca_cert_der(&ca, &caDer) != GDS_OK) {
-        gds_buf_free(&cert);
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
     UA_ByteString c = {cert.len, cert.data}, empty = UA_BYTESTRING_NULL;
-    UA_ByteString issuer = {caDer.len, caDer.data};
     UA_StatusCode r = UA_Variant_setScalarCopy(&output[0], &c, &UA_TYPES[UA_TYPES_BYTESTRING]);
     if(r == UA_STATUSCODE_GOOD) /* CSR flow: no private key */
         r = UA_Variant_setScalarCopy(&output[1], &empty, &UA_TYPES[UA_TYPES_BYTESTRING]);
     if(r == UA_STATUSCODE_GOOD)
-        r = UA_Variant_setArrayCopy(&output[2], &issuer, 1, &UA_TYPES[UA_TYPES_BYTESTRING]);
-    gds_buf_free(&caDer);
+        r = set_issuers(&output[2]);
     gds_buf_free(&cert);
     if(r != UA_STATUSCODE_GOOD)
         return r;
@@ -286,15 +311,43 @@ METHOD(getTrustList) {
     UNUSED_ARGS;
     NEED_INPUTS(1);
     ARG(0, UA_NodeId, appId);
-    if(!findApp(appId))
+    UA_StatusCode r = mock_channel(sessionContext, UA_MESSAGESECURITYMODE_SIGN, MV_NONE_TRUSTLIST);
+    if(r != UA_STATUSCODE_GOOD)
+        return r;
+    if(!mock_find_app(appId))
         return UA_STATUSCODE_BADNOTFOUND;
-    UA_NodeId tl =
-        UA_NODEID_NUMERIC(ns, UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST);
+    UA_NodeId tl = mock_node(UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST);
     return UA_Variant_setScalarCopy(&output[0], &tl, &UA_TYPES[UA_TYPES_NODEID]);
 }
 
 /* TrustList (FileType) read access: the file content is the binary encoded
  * TrustListDataType (OPC 10000-12 §7.8.2). */
+static UA_StatusCode tl_content(void) {
+    UA_ByteString_clear(&tlFile);
+    if(mock_is(MV_TRUSTLIST_GARBAGE)) {
+        tlFile = UA_BYTESTRING_ALLOC("this is no TrustListDataType");
+        return tlFile.length > 0 ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADOUTOFMEMORY;
+    }
+    gds_buf caDer = {0};
+    if(testca_cert_der(&mock.ca, &caDer) != GDS_OK) {
+        gds_buf_free(&caDer);
+        return UA_STATUSCODE_BADINTERNALERROR;
+    }
+    UA_ByteString c = {caDer.len, caDer.data}, l = {crlDer.len, crlDer.data};
+    UA_TrustListDataType tl;
+    UA_TrustListDataType_init(&tl);
+    tl.specifiedLists = UA_TRUSTLISTMASKS_ALL;
+    if(!mock_is(MV_TRUSTLIST_EMPTY)) {
+        tl.trustedCertificates = &c;
+        tl.trustedCertificatesSize = 1;
+        tl.trustedCrls = &l;
+        tl.trustedCrlsSize = 1;
+    }
+    UA_StatusCode res = UA_encodeBinary(&tl, &UA_TYPES[UA_TYPES_TRUSTLISTDATATYPE], &tlFile, NULL);
+    gds_buf_free(&caDer);
+    return res;
+}
+
 METHOD(tlOpen) {
     UNUSED_ARGS;
     NEED_INPUTS(1);
@@ -303,22 +356,7 @@ METHOD(tlOpen) {
         return UA_STATUSCODE_BADNOTWRITABLE; /* read only here */
     if(tlHandle)
         return UA_STATUSCODE_BADINVALIDSTATE;
-    gds_buf caDer = {0};
-    if(testca_cert_der(&ca, &caDer) != GDS_OK) {
-        gds_buf_free(&caDer);
-        return UA_STATUSCODE_BADINTERNALERROR;
-    }
-    UA_ByteString c = {caDer.len, caDer.data}, l = {crlDer.len, crlDer.data};
-    UA_TrustListDataType tl;
-    UA_TrustListDataType_init(&tl);
-    tl.specifiedLists = UA_TRUSTLISTMASKS_ALL;
-    tl.trustedCertificates = &c;
-    tl.trustedCertificatesSize = 1;
-    tl.trustedCrls = &l;
-    tl.trustedCrlsSize = 1;
-    UA_ByteString_clear(&tlFile);
-    UA_StatusCode res = UA_encodeBinary(&tl, &UA_TYPES[UA_TYPES_TRUSTLISTDATATYPE], &tlFile, NULL);
-    gds_buf_free(&caDer);
+    UA_StatusCode res = tl_content();
     if(res != UA_STATUSCODE_GOOD)
         return res;
     UA_UInt32 h = 0;
@@ -358,64 +396,208 @@ METHOD(tlClose) {
     return UA_STATUSCODE_GOOD;
 }
 
+/* ---- the logins ---- */
+
+static UA_AccessControl library; /* the library's own access control */
+static UA_String visitorName;    /* null without --visitor */
+/* The context of a Session, by its user and MessageSecurityMode */
+static const mock_session sessions[2][4] = {
+    {{false, UA_MESSAGESECURITYMODE_INVALID}, {false, UA_MESSAGESECURITYMODE_NONE},
+     {false, UA_MESSAGESECURITYMODE_SIGN}, {false, UA_MESSAGESECURITYMODE_SIGNANDENCRYPT}},
+    {{true, UA_MESSAGESECURITYMODE_INVALID}, {true, UA_MESSAGESECURITYMODE_NONE},
+     {true, UA_MESSAGESECURITYMODE_SIGN}, {true, UA_MESSAGESECURITYMODE_SIGNANDENCRYPT}}};
+
+static UA_StatusCode activate(UA_Server *server, UA_AccessControl *ac,
+                              const UA_EndpointDescription *endpoint, const UA_ByteString *cert,
+                              const UA_NodeId *sessionId, const UA_ExtensionObject *token,
+                              void **sessionContext) {
+    UA_StatusCode r = library.activateSession(server, ac, endpoint, cert, sessionId, token,
+                                              sessionContext);
+    if(r != UA_STATUSCODE_GOOD)
+        return r;
+    bool visitor = false;
+    if(token->encoding >= UA_EXTENSIONOBJECT_DECODED &&
+       token->content.decoded.type == &UA_TYPES[UA_TYPES_USERNAMEIDENTITYTOKEN]) {
+        const UA_UserNameIdentityToken *u = token->content.decoded.data;
+        visitor = visitorName.length > 0 && UA_String_equal(&u->userName, &visitorName);
+    }
+    size_t mode = (size_t)endpoint->securityMode;
+    *sessionContext = (void *)(uintptr_t)&sessions[visitor][mode < 4 ? mode : 0];
+    if(!cert || cert->length == 0)
+        return r; /* no security: no certificate */
+    gds_buf_free(&mock.clientCert);
+    return gds_status_to_ua(gds_buf_dup(cert->data, cert->length, &mock.clientCert));
+}
+
+/* The visitor has no Role: only FindApplications, "called by any Client"
+ * (§6.5.3), and what a variant opens. */
+static UA_Boolean may_call(UA_Server *server, UA_AccessControl *ac, const UA_NodeId *sessionId,
+                           void *sessionContext, const UA_NodeId *methodId, void *methodContext,
+                           const UA_NodeId *objectId, void *objectContext) {
+    (void)server, (void)ac, (void)sessionId, (void)methodContext, (void)objectId;
+    (void)objectContext;
+    const mock_session *s = sessionContext;
+    if(!s || !s->visitor || mock_is(MV_VISITOR_MAY))
+        return true;
+    const UA_NodeId find = mock_node(UA_GDSID_DIRECTORY_FINDAPPLICATIONS),
+                    reg = mock_node(UA_GDSID_DIRECTORY_REGISTERAPPLICATION);
+    return UA_NodeId_equal(methodId, &find) ||
+           (mock_is(MV_VISITOR_HIDDEN) && UA_NodeId_equal(methodId, &reg));
+}
+
+/* ---- start ---- */
+
+typedef struct {
+    long port;
+    const char *caDir;
+    char user[160], visitor[160]; /* user:password */
+    bool listenAny, anonymous;
+} options;
+
 static int usage(const char *argv0) {
-    fprintf(stderr, "usage: %s [--port N] [--ca-dir DIR] [--user u:p] [--approve-after N] [--listen-any] [--anonymous]\n",
+    fprintf(stderr, "usage: %s [--port N] [--ca-dir DIR] [--user u:p] [--visitor u:p] "
+                    "[--approve-after N] [--listen-any] [--anonymous] [--break NAME[,NAME...]]\n",
             argv0);
     return 2;
+}
+
+/* An option with the value v */
+static bool take_option(options *o, const char *a, const char *v) {
+    if(!strcmp(a, "--port"))
+        return gds_parse_long(v, 1, 65535, &o->port);
+    if(!strcmp(a, "--ca-dir")) {
+        o->caDir = v;
+        return true;
+    }
+    if(!strcmp(a, "--user"))
+        return gds_path(o->user, sizeof(o->user), "%s", v) == GDS_OK;
+    if(!strcmp(a, "--visitor"))
+        return gds_path(o->visitor, sizeof(o->visitor), "%s", v) == GDS_OK;
+    if(!strcmp(a, "--approve-after"))
+        return gds_parse_long(v, 0, 1000, &approveAfter);
+    return !strcmp(a, "--break") && mock_set_variants(v);
+}
+
+static bool parse_options(int argc, char **argv, options *o) {
+    for(int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if(!strcmp(a, "--listen-any"))
+            o->listenAny = true;
+        else if(!strcmp(a, "--anonymous"))
+            o->anonymous = true;
+        else if(i + 1 >= argc || !take_option(o, a, argv[++i]))
+            return false;
+    }
+    return true;
+}
+
+/* "user:password" as a login; the text is cut at the colon */
+static bool split_login(char *spec, UA_UsernamePasswordLogin *out) {
+    char *colon = strchr(spec, ':');
+    if(!colon || colon == spec)
+        return false;
+    *colon = '\0';
+    *out = (UA_UsernamePasswordLogin){UA_STRING(spec), UA_STRING(colon + 1)};
+    return true;
+}
+
+static UA_StatusCode configure_users(UA_ServerConfig *config, bool anonymous,
+                                     const UA_UsernamePasswordLogin *logins, size_t n) {
+    config->accessControl.clear(&config->accessControl);
+    UA_String policyUri = UA_STRING("http://opcfoundation.org/UA/SecurityPolicy#Aes256_Sha256_RsaPss");
+    UA_StatusCode r = UA_AccessControl_default(config, anonymous, &policyUri, n, logins);
+    if(n > 1)
+        visitorName = logins[1].username;
+    library = config->accessControl;
+    config->accessControl.activateSession = activate;
+    config->accessControl.getUserExecutableOnObject = may_call;
+    return r;
+}
+
+/* The CertificateTypes of the DefaultApplicationGroup: "one or more subtypes
+ * of ApplicationCertificateType" (§7.8.3.3) */
+static UA_StatusCode set_certificate_types(UA_Server *server) {
+    UA_NodeId type = UA_NODEID_NUMERIC(0, mock_is(MV_ECC_ONLY)
+                                              ? UA_NS0ID_ECCNISTP256APPLICATIONCERTIFICATETYPE
+                                              : UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE);
+    UA_Variant v;
+    UA_Variant_setArray(&v, &type, 1, &UA_TYPES[UA_TYPES_NODEID]);
+    return UA_Server_writeValue(
+        server,
+        mock_node(UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_CERTIFICATETYPES), v);
+}
+
+static UA_StatusCode install_methods(UA_Server *server) {
+    static const struct {
+        UA_UInt32 id;
+        UA_MethodCallback cb;
+    } m[] = {
+        {UA_GDSID_DIRECTORY_FINDAPPLICATIONS, findApplications},
+        {UA_GDSID_DIRECTORY_REGISTERAPPLICATION, registerApplication},
+        {UA_GDSID_DIRECTORY_GETCERTIFICATEGROUPS, getCertificateGroups},
+        {UA_GDSID_DIRECTORY_GETCERTIFICATESTATUS, getCertificateStatus},
+        {UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST, startSigningRequest},
+        {UA_GDSID_DIRECTORY_FINISHREQUEST, finishRequest},
+        {UA_GDSID_DIRECTORY_GETTRUSTLIST, getTrustList},
+        {UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_OPEN, tlOpen},
+        {UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_READ, tlRead},
+        {UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_CLOSE, tlClose},
+        {UA_GDSID_DIRECTORY_UNREGISTERAPPLICATION, notOffered},
+        {UA_GDSID_DIRECTORY_UPDATEAPPLICATION, notOffered},
+        {UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_ADDCERTIFICATE,
+         notOffered},
+    };
+    for(size_t i = 0; i < GDS_ARRAY_SIZE(m); i++) {
+        UA_StatusCode r = UA_Server_setMethodNodeCallback(server, mock_node(m[i].id), m[i].cb);
+        if(r != UA_STATUSCODE_GOOD) {
+            fprintf(stderr, "method ns=%u;i=%u: %s\n", mock.ns, m[i].id, UA_StatusCode_name(r));
+            return r;
+        }
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
+static void clear_state(void) {
+    UA_ByteString_clear(&tlFile);
+    for(size_t i = 0; i < mock.appsN; i++)
+        UA_clear(&mock.apps[i].rec, recType());
+    for(size_t i = 0; i < reqsN; i++) {
+        gds_buf_free(&reqs[i].csr);
+        UA_NodeId_clear(&reqs[i].requestId);
+        UA_NodeId_clear(&reqs[i].appId);
+    }
+    mock_clear_services();
+    mock_clear_variants();
+    gds_buf_free(&mock.clientCert);
+    gds_buf_free(&mock.cert);
+    gds_buf_free_secret(&mock.key);
+    gds_buf_free(&crlDer);
+    testca_free(&mock.ca);
 }
 
 /* Self-test main: one linear script of steps, kept in one place on purpose. */
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 int main(int argc, char **argv) {
-    long port = 4850;
-    const char *caDir = "./demo-ca";
-    char userSpec[160] = "registrar:secret";
-    bool listenAny = false, anonymous = false;
-    for(int i = 1; i < argc; i++) {
-        const char *a = argv[i];
-        if(!strcmp(a, "--listen-any")) {
-            listenAny = true;
-            continue;
-        }
-        if(!strcmp(a, "--anonymous")) {
-            anonymous = true;
-            continue;
-        }
-        const char *v = i + 1 < argc ? argv[++i] : NULL;
-        if(!v)
-            return usage(argv[0]);
-        if(!strcmp(a, "--port")) {
-            if(!gds_parse_long(v, 1, 65535, &port))
-                return usage(argv[0]);
-        } else if(!strcmp(a, "--ca-dir")) {
-            caDir = v;
-        } else if(!strcmp(a, "--user")) {
-            if(gds_path(userSpec, sizeof(userSpec), "%s", v) != GDS_OK)
-                return usage(argv[0]);
-        } else if(!strcmp(a, "--approve-after")) {
-            if(!gds_parse_long(v, 0, 1000, &approveAfter))
-                return usage(argv[0]);
-        } else {
-            return usage(argv[0]);
-        }
-    }
-    char *colon = strchr(userSpec, ':');
-    if(!colon || colon == userSpec) {
-        fprintf(stderr, "--user expects user:password\n");
+    options o = {.port = 4850, .caDir = "./demo-ca", .user = "registrar:secret"};
+    if(!parse_options(argc, argv, &o))
+        return usage(argv[0]);
+    UA_UsernamePasswordLogin logins[2];
+    memset(logins, 0, sizeof(logins));
+    if(!split_login(o.user, &logins[0]) || (o.visitor[0] && !split_login(o.visitor, &logins[1]))) {
+        fprintf(stderr, "--user and --visitor expect user:password\n");
         return 2;
     }
-    *colon = '\0';
     printf("[mock-gds] OpenGDS Auditor fixture, not a GDS\n");
 
-    if(testca_load_or_create(&ca, caDir, "OpenGDS Auditor TEST CA") != GDS_OK) {
+    if(testca_load_or_create(&mock.ca, o.caDir, "OpenGDS Auditor TEST CA") != GDS_OK) {
         fprintf(stderr, "test CA failed\n");
         return 1;
     }
     /* Export the CRL next to the CA so clients can pin both */
     {
         char path[GDS_MAX_PATH];
-        if(testca_crl_der(&ca, &crlDer) != GDS_OK ||
-           gds_path(path, sizeof(path), "%s/ca.crl", caDir) != GDS_OK ||
+        if(testca_crl_der(&mock.ca, &crlDer) != GDS_OK ||
+           gds_path(path, sizeof(path), "%s/ca.crl", o.caDir) != GDS_OK ||
            gds_file_write_atomic(path, crlDer.data, crlDer.len, 0644) != GDS_OK) {
             fprintf(stderr, "cannot write CRL\n");
             return 1;
@@ -423,8 +605,8 @@ int main(int argc, char **argv) {
     }
 
     /* Own application certificate, issued by the test CA */
-    gds_buf cert = {0}, key = {0};
-    if(testca_identity(&ca, caDir, "mockgds", "OpenGDS Mock GDS", GDS_APP_URI, &cert, &key) != GDS_OK) {
+    if(testca_identity(&mock.ca, o.caDir, "mockgds", "OpenGDS Mock GDS", GDS_APP_URI, &mock.cert,
+                       &mock.key) != GDS_OK) {
         fprintf(stderr, "cannot issue GDS certificate\n");
         return 1;
     }
@@ -433,16 +615,16 @@ int main(int argc, char **argv) {
     if(!server)
         return 1;
     UA_ServerConfig *config = UA_Server_getConfig(server);
-    UA_ByteString c = {cert.len, cert.data}, k = {key.len, key.data};
+    UA_ByteString c = {mock.cert.len, mock.cert.data}, k = {mock.key.len, mock.key.data};
     UA_StatusCode res = UA_ServerConfig_setDefaultWithSecureSecurityPolicies(
-        config, (UA_UInt16)port, &c, &k, NULL, 0, NULL, 0, NULL, 0);
+        config, (UA_UInt16)o.port, &c, &k, NULL, 0, NULL, 0, NULL, 0);
     if(res != UA_STATUSCODE_GOOD) {
         fprintf(stderr, "config: %s\n", UA_StatusCode_name(res));
         return 1;
     }
-    if(!listenAny) {
+    if(!o.listenAny) {
         char url[64];
-        if(gds_path(url, sizeof(url), "opc.tcp://127.0.0.1:%ld", port) != GDS_OK)
+        if(gds_path(url, sizeof(url), "opc.tcp://127.0.0.1:%ld", o.port) != GDS_OK)
             return 1;
         UA_Array_delete(config->serverUrls, config->serverUrlsSize, &UA_TYPES[UA_TYPES_STRING]);
         config->serverUrls = UA_String_new();
@@ -469,53 +651,28 @@ int main(int argc, char **argv) {
     config->sessionPKI.clear(&config->sessionPKI);
     UA_CertificateGroup_AcceptAll(&config->sessionPKI);
 
-    UA_UsernamePasswordLogin login = {UA_STRING(userSpec), UA_STRING(colon + 1)};
-    config->accessControl.clear(&config->accessControl);
-    UA_String policyUri = UA_STRING("http://opcfoundation.org/UA/SecurityPolicy#Aes256_Sha256_RsaPss");
-    if(UA_AccessControl_default(config, anonymous, &policyUri, 1, &login) != UA_STATUSCODE_GOOD)
+    if(mock_config_variants(config) != UA_STATUSCODE_GOOD ||
+       configure_users(config, o.anonymous, logins, o.visitor[0] ? 2 : 1) != UA_STATUSCODE_GOOD)
         return 1;
 
-    ns = UA_Server_addNamespace(server, GDS_NS_URI); /* returns the existing index */
-
-    struct {
-        UA_UInt32 id;
-        UA_MethodCallback cb;
-    } m[] = {
-        {UA_GDSID_DIRECTORY_FINDAPPLICATIONS, findApplications},
-        {UA_GDSID_DIRECTORY_REGISTERAPPLICATION, registerApplication},
-        {UA_GDSID_DIRECTORY_GETCERTIFICATEGROUPS, getCertificateGroups},
-        {UA_GDSID_DIRECTORY_GETCERTIFICATESTATUS, getCertificateStatus},
-        {UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST, startSigningRequest},
-        {UA_GDSID_DIRECTORY_FINISHREQUEST, finishRequest},
-        {UA_GDSID_DIRECTORY_GETTRUSTLIST, getTrustList},
-        {UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_OPEN, tlOpen},
-        {UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_READ, tlRead},
-        {UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_CLOSE, tlClose},
-    };
-    for(size_t i = 0; i < GDS_ARRAY_SIZE(m); i++) {
-        res = UA_Server_setMethodNodeCallback(server, UA_NODEID_NUMERIC(ns, m[i].id), m[i].cb);
-        if(res != UA_STATUSCODE_GOOD) {
-            fprintf(stderr, "method ns=%u;i=%u: %s\n", ns, m[i].id, UA_StatusCode_name(res));
-            return 1;
-        }
+    mock.ns = UA_Server_addNamespace(server, GDS_NS_URI); /* returns the existing index */
+    res = install_methods(server);
+    if(res == UA_STATUSCODE_GOOD)
+        res = set_certificate_types(server);
+    if(res == UA_STATUSCODE_GOOD && mock_is(MV_FULL))
+        res = mock_install_services(server);
+    if(res == UA_STATUSCODE_GOOD && mock_is(MV_FULL))
+        res = mock_install_variants(server);
+    if(res != UA_STATUSCODE_GOOD) {
+        fprintf(stderr, "installing the GDS methods: %s\n", UA_StatusCode_name(res));
+        return 1;
     }
     printf("[mock-gds] listening on opc.tcp://%s:%ld  (GDS ns=%u, approve after %ld polls)\n",
-           listenAny ? "0.0.0.0" : "127.0.0.1", port, ns, approveAfter);
+           o.listenAny ? "0.0.0.0" : "127.0.0.1", o.port, mock.ns, approveAfter);
     fflush(stdout);
 
     res = UA_Server_runUntilInterrupt(server);
     UA_Server_delete(server);
-    UA_ByteString_clear(&tlFile);
-    for(size_t i = 0; i < appsN; i++)
-        UA_clear(&apps[i].rec, recType());
-    for(size_t i = 0; i < reqsN; i++) {
-        gds_buf_free(&reqs[i].csr);
-        UA_NodeId_clear(&reqs[i].requestId);
-        UA_NodeId_clear(&reqs[i].appId);
-    }
-    gds_buf_free(&cert);
-    gds_buf_free_secret(&key);
-    gds_buf_free(&crlDer);
-    testca_free(&ca);
+    clear_state();
     return res == UA_STATUSCODE_GOOD ? 0 : 1;
 }

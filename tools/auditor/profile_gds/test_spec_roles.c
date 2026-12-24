@@ -1,10 +1,10 @@
 /* OpenGDS spec tests: roles, privileges and channel security of the
  * Directory and CertificateManager methods (OPC 10000-12 §6.2, §7.2 and the
  * per-method access rules of §6.5, §7.8.2, §7.9).
- * The "outsider" is a session with the Auditor's application certificate and
- * no user: it holds no Role and is not the application it acts on, so every
- * call below must be refused. A GDS that refuses anonymous sessions passes
- * those tests outright.
+ * The "outsider" is a Session with the Auditor's application certificate and
+ * a user without a Role (--outsider-user, or Anonymous): it is not the
+ * application it acts on, so every call below must be refused. Without such
+ * a Session nothing is called, and the tests are Not tested.
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/client_highlevel.h>
 #include <open62541/nodeids_gds.h>
@@ -28,21 +28,22 @@ typedef struct {
     UA_UInt16 ns;
 } victim;
 
-/* false: verdict recorded (setup problem, or the outsider was refused a session) */
+/* false: verdict recorded (setup problem, or no Session for the outsider) */
 static bool setup(ga_ctx *ctx, gds_target *t, victim *v, bool certify) {
     memset(v, 0, sizeof(*v));
     UA_StatusCode r = gt_session(t);
-    if(r == UA_STATUSCODE_GOOD)
-        r = certify ? gt_issue(t, ctx, v->uri, sizeof(v->uri), &v->id, &v->cert, &v->issuer)
-                    : gt_register(t, UA_APPLICATIONTYPE_CLIENT, v->uri, sizeof(v->uri), &v->id);
+    if(r != UA_STATUSCODE_GOOD) {
+        ga_not_tested(ctx, "setup: session -> %s", UA_StatusCode_name(r));
+        return false;
+    }
+    v->out = gt_outsider(t, ctx);
+    if(!v->out)
+        return false;
+    r = certify ? gt_issue(t, ctx, v->uri, sizeof(v->uri), &v->id, &v->cert, &v->issuer)
+                : gt_register(t, UA_APPLICATIONTYPE_CLIENT, v->uri, sizeof(v->uri), &v->id);
     if(r != UA_STATUSCODE_GOOD) {
         ga_not_tested(ctx, "setup: admin register%s -> %s", certify ? " and sign" : "",
                       UA_StatusCode_name(r));
-        return false;
-    }
-    v->out = gt_anon_session(t, &r);
-    if(!v->out) {
-        ga_pass(ctx, "a session without a user is refused (%s)", UA_StatusCode_name(r));
         return false;
     }
     r = UA_Client_getNamespaceIndex(v->out, UA_STRING(GDS_NS_URI), &v->ns);
@@ -73,7 +74,7 @@ static void judge(ga_ctx *ctx, UA_StatusCode r, bool optional, const char *what)
     if(r == UA_STATUSCODE_BADMETHODINVALID || r == UA_STATUSCODE_BADNOTIMPLEMENTED)
         (void)gt_absent(ctx, r, optional, what);
     else if(r == UA_STATUSCODE_GOOD)
-        ga_fail(ctx, "%s succeeded for a session without the Role or Privilege", what);
+        ga_fail(ctx, "%s succeeded for a Session without the Role or Privilege" GT_CERT_RIGHTS, what);
     else if(r == UA_STATUSCODE_BADUSERACCESSDENIED)
         ga_pass(ctx, "%s -> BadUserAccessDenied", what);
     else
