@@ -49,6 +49,11 @@
  *   host-name      an endpoint whose host the device's certificate lacks:
  *                  reported and pushed, or enforced and nothing pushed; let
  *                  pass it is audited also when no session comes up
+ *   held           enforce, a renewal due, and the record lacks the host the
+ *                  engine dials: the trust list is pushed, nothing is signed,
+ *                  logged and audited once, no further job while nothing is
+ *                  due, renewed as soon as the record names the host. By
+ *                  default it renews as before
  *   setup-state    a device whose self-signed certificate the GDS trusts,
  *                  but which is in the application setup state (Annex G.2):
  *                  the job fails and nothing is pushed
@@ -317,8 +322,9 @@ static bool push_cert_of(testca_t *ca, const gds_buf *now) {
     return ok;
 }
 
-static bool trusted_at(const char *url, const UA_ByteString *cert) {
-    gdsc_session *dev = open_at(url, &F.caDer, 1);
+/* The TrustList of the device at url, which `trust` vouches for, holds cert */
+static bool list_holds(const char *url, const gds_buf *trust, const UA_ByteString *cert) {
+    gdsc_session *dev = open_at(url, trust, 1);
     if(!dev)
         return false;
     UA_TrustListDataType tl;
@@ -331,6 +337,10 @@ static bool trusted_at(const char *url, const UA_ByteString *cert) {
     }
     gdsc_session_close(dev);
     return found;
+}
+
+static bool trusted_at(const char *url, const UA_ByteString *cert) {
+    return list_holds(url, &F.caDer, cert);
 }
 
 static bool device_trusts(const UA_ByteString *cert) {
@@ -849,6 +859,208 @@ static void case_host_name(long port) {
     UA_ByteString_clear(&second);
 }
 
+/* ---- a renewal held back (push_hostname_check = enforce) ---- */
+
+/* The record of the target, with the DiscoveryUrls disc from now on.
+ * Registering its ApplicationUri again gives the id and changes nothing */
+static bool set_record(const char *uri, UA_String *disc, size_t discN) {
+    UA_LocalizedText name = UA_LOCALIZEDTEXT("en", "Engine test device");
+    UA_ApplicationRecordDataType rec;
+    UA_ApplicationRecordDataType_init(&rec);
+    rec.applicationUri = UA_STRING((char *)(uintptr_t)uri);
+    rec.applicationType = UA_APPLICATIONTYPE_SERVER;
+    rec.productUri = UA_STRING("urn:opengds:test:product");
+    rec.applicationNames = &name;
+    rec.applicationNamesSize = 1;
+    rec.discoveryUrls = disc;
+    rec.discoveryUrlsSize = discN;
+    UA_NodeId id = UA_NODEID_NULL;
+    bool created = false;
+    bool ok = gds_server_register_application(F.server, "test", &rec, &id, &created) == GDS_OK;
+    gds_lock(F.server);
+    ok = ok && gds_store_app_update(F.store, &id.identifier.guid, &rec) == GDS_OK;
+    gds_unlock(F.server);
+    UA_NodeId_clear(&id);
+    return ok;
+}
+
+static bool count_cert(void *count, const gds_cert_row *row) {
+    (void)row;
+    (*(size_t *)count)++;
+    return true;
+}
+
+/* How many certificates the CA has issued; SIZE_MAX: the store cannot say */
+static size_t issued(void) {
+    size_t count = 0;
+    gds_lock(F.server);
+    const gds_status s = gds_store_cert_scan(F.store, count_cert, &count);
+    gds_unlock(F.server);
+    return s == GDS_OK ? count : SIZE_MAX;
+}
+
+/* How often text is in the file */
+static size_t in_file(const char *path, const char *text) {
+    gds_buf b = {0};
+    if(gds_file_read(path, (size_t)4 * 1024 * 1024, &b) != GDS_OK)
+        return SIZE_MAX;
+    const size_t n = strlen(text);
+    size_t count = 0;
+    for(size_t i = 0; b.len >= n && i <= b.len - n; i++)
+        count += memcmp(b.data + i, text, n) == 0;
+    gds_buf_free(&b);
+    return count;
+}
+
+/* stderr into <work>/<name>, so that the engine's lines can be counted;
+ * returns what to give log_back, -1: not redirected */
+static int log_to(const char *name, char *path, size_t len) {
+    if(gds_path(path, len, "%s/%s", F.work, name) != GDS_OK)
+        return -1;
+    (void)fflush(stderr);
+    const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0600);
+    int was = fd >= 0 ? dup(2) : -1;
+    if(was >= 0 && dup2(fd, 2) < 0) {
+        (void)close(was);
+        was = -1;
+    }
+    if(fd >= 0)
+        (void)close(fd);
+    return was;
+}
+
+static void log_back(int was) {
+    if(was < 0)
+        return;
+    (void)fflush(stderr);
+    if(dup2(was, 2) < 0)
+        printf("# stderr stays redirected\n");
+    (void)close(was);
+}
+
+static bool held_looked_twice(void) {
+    const push_target_status s = status_of(SERVER_URI);
+    return s.jobs >= jobsBefore + 2 && tl_pushed();
+}
+
+static bool held_said(void) {
+    const push_target_status s = status_of(SERVER_URI);
+    return s.jobs >= 1 && s.certHeld[0];
+}
+
+/* Held, the target gets no job however often the engine looks */
+static bool held_stays_quiet(unsigned long long *jobs, unsigned long long *after) {
+    *jobs = status_of(SERVER_URI).jobs;
+    for(int i = 0; i < 20; i++) {
+        push_engine_kick(F.engine);
+        nap_ms(100);
+    }
+    *after = status_of(SERVER_URI).jobs;
+    return *after == *jobs;
+}
+
+static bool cert_renewed(void) {
+    const push_target_status s = status_of(SERVER_URI);
+    return s.certificatePushes >= 1 && s.lastResult == UA_STATUSCODE_GOOD && !s.certHeld[0];
+}
+
+static bool mismatch_audited(void) {
+    return audited("does not name the host 127.0.0.1");
+}
+
+/* A new device takes the port of the one with room for one Session. It
+ * presents its self-signed certificate, which names 127.0.0.1, the endpoint.
+ * The record names localhost only. The test asks the device for its trust
+ * list only while no engine runs */
+static void case_held(const char *bin, long port) {
+    char url[64], named[64];
+    (void)snprintf(url, sizeof(url), "opc.tcp://127.0.0.1:%ld", port);
+    (void)snprintf(named, sizeof(named), "opc.tcp://localhost:%ld", port);
+    UA_String disc[2] = {UA_STRING(named), UA_STRING(url)};
+    static const char words[] = "its certificate is not renewed: the record names localhost and "
+                                "the engine dials 127.0.0.1";
+    static const char over[] = "its certificate is no longer held back";
+    push_engine_stop(F.engine);
+    F.engine = NULL;
+    char log[GDS_MAX_PATH];
+    const size_t before = issued();
+    if(F.fullDevice > 0) {
+        (void)kill(F.fullDevice, SIGTERM);
+        (void)waitpid(F.fullDevice, NULL, 0);
+        F.fullDevice = 0;
+    }
+    gds_buf_free(&F.fullSelf);
+    bool ok = start_device(bin, port, "held", NULL, NULL, &F.fullDevice) == GDS_OK &&
+              wait_device("held", named, &F.fullSelf);
+    const UA_ByteString self = {F.fullSelf.len, F.fullSelf.data};
+    ok = ok && gds_server_trust_certificate(F.server, "test", &self, 10000) == GDS_OK &&
+         set_record(SERVER_URI, disc, 1) && target(SERVER_URI, url);
+    const int was = log_to("engine-held.log", log, sizeof(log));
+    ok = ok && was >= 0 && restart_engine(true);
+    UA_ByteString friend = UA_BYTESTRING_NULL;
+    tlPushesWanted = 1;
+    ok = ok && wait_for(tl_pushed, WAIT_S);
+    jobsBefore = status_of(SERVER_URI).jobs;
+    tlPushesWanted = 2;
+    ok = ok && trust_new("while held", &friend) && wait_for(held_looked_twice, WAIT_S);
+    const push_target_status held = status_of(SERVER_URI);
+    push_engine_stop(F.engine);
+    F.engine = NULL;
+    result("held-trust-list", ok && list_holds(named, &F.fullSelf, &friend),
+           UA_StatusCode_name(held.lastResult));
+    result("held-nothing-signed",
+           ok && issued() == before && held.certificatePushes == 0 &&
+               gdsc_wait_presents(named, rsa_type(), &F.fullSelf, 0) == UA_STATUSCODE_GOOD,
+           NULL);
+    result("held-status", ok && held.lastResult == UA_STATUSCODE_GOOD && held.failures == 0 &&
+                              strncmp(held.certHeld, words, sizeof(words) - 1) == 0,
+           held.certHeld);
+    result("held-once", ok && in_file(log, words) == 1 && in_file(log, over) == 0 &&
+                            audit_count(words) == 1,
+           NULL);
+
+    /* the record gains the address; a new engine says the hold again, so
+     * this one holds first. No rejected list and a back-off of an hour: only
+     * the hold's end gives a job */
+    F.pc.rejectedS = 0;
+    F.pc.backoffMaxS = 3600;
+    ok = ok && restart_engine(true) && wait_for(held_said, WAIT_S);
+    unsigned long long jobs = 0, after = 0;
+    const bool quiet = ok && held_stays_quiet(&jobs, &after);
+    char d[64];
+    (void)snprintf(d, sizeof(d), "jobs %llu, then %llu", jobs, after);
+    result("held-quiet", quiet, d);
+    ok = ok && set_record(SERVER_URI, disc, 2) && wait_for(cert_renewed, WAIT_S);
+    log_back(was);
+    result("held-corrected",
+           ok && issued() == before + 1 && in_file(log, words) == 2 && in_file(log, over) == 1 &&
+               audit_count(words) == 2,
+           NULL);
+
+    /* by default the same record is renewed from, and the mismatch of what it
+     * gives is reported. The device's certificate counts as foreign here, so
+     * that a renewal is due */
+    push_engine_stop(F.engine);
+    F.engine = NULL;
+    F.pc.issuers = &F.outDer;
+    F.pc.rejectedS = 1;
+    F.pc.backoffMaxS = 2;
+    ok = ok && set_record(SERVER_URI, disc, 1) && !mismatch_audited();
+    const int again = log_to("engine-report.log", log, sizeof(log));
+    ok = ok && again >= 0 && restart_engine(false) && wait_for(cert_renewed, WAIT_S) &&
+         wait_for(mismatch_audited, WAIT_S);
+    push_engine_stop(F.engine);
+    F.engine = NULL;
+    log_back(again);
+    result("held-not-by-default",
+           ok && issued() > before + 1 && in_file(log, "is not renewed") == 0 &&
+               in_file(log, "does not name the host 127.0.0.1") > 0,
+           NULL);
+    F.pc.issuers = &F.caDer;
+    result("held-engine-back", restart_engine(true), NULL);
+    UA_ByteString_clear(&friend);
+}
+
 /* The target moves to a device in setup. Its self-signed certificate
  * is refused until the GDS trusts it: a trusted certificate need not be a CA */
 static void case_setup_state(const char *bin, long port) {
@@ -1121,6 +1333,7 @@ int main(int argc, char **argv) {
         case_moved_reset();
         case_host_name_no_session(argv[1], port + 5);
         case_host_name(port);
+        case_held(argv[1], port + 5);
         case_setup_state(argv[1], port + 3);
         result("slot", __atomic_load_n(&F.nextCalls, __ATOMIC_RELAXED) > 0 &&
                            __atomic_load_n(&F.doneCalls, __ATOMIC_RELAXED) > 0,

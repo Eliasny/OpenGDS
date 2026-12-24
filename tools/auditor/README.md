@@ -60,8 +60,8 @@ headless verdicts.
 
 | Tab | What it does | Tree at the left | Properties |
 | --- | --- | --- | --- |
-| Target | What is tested (a device managed by a GDS, an application that uses a GDS, or a GDS), its address and sign-in. Find endpoints runs `gdsaudit discover` (below) and lists each endpoint's mode, policy, user tokens, security level and certificate thumbprint; Use this endpoint takes its address with its certificate pinned. Save target keeps it under a name (`~/.config/gdsaudit/targets.ini`, paths only) | Saved targets | The pinned or offered certificate |
-| Tests | The preset (quick read-only check, full run, preparation for certification: a full run that needs the hooks, so any Not tested makes the run Incomplete) and the checklist of tests with clause and what each does (reads, changes, operator). The checklist is `tests.only` (below) | The plan's groups (from `docs/auditor/catalogue.csv`), with counts | The plan, or the chosen test |
+| Target | What is tested (a device managed by a GDS, an application that uses a GDS, or a GDS), its address and sign-in. Find endpoints runs `gdsaudit discover` (below) and lists each endpoint's mode, policy, user tokens, security level and certificate thumbprint; Use this endpoint takes its address with its certificate pinned. Save target keeps it under a name (`~/.config/gdsaudit/targets.ini`, paths only). Another kind of target starts a new plan: the quick read-only check with every test, no name and no plan file | Saved targets | The pinned or offered certificate |
+| Tests | The preset (quick read-only check, full run, preparation for certification: a full run that needs the hooks, so any Not tested makes the run Incomplete) and the checklist of tests with clause and what each does (reads, changes, operator). The checklist is `tests.only` (below); with no test chosen, Start is off and nothing can be saved; Test again still runs its one test | The plan's groups (from `docs/auditor/catalogue.csv`), with counts | The plan, or the chosen test |
 | Run | A banner while the run may change the device, the group in progress with the progress bar, and every test with its verdict as it arrives | Each group's state | The run |
 | Results | The outcome, a filter by verdict and every test; a test's details show the engine's evidence line, its notes and the operator's answers, the clause and ConformanceUnit, with Test again (that test alone, same plan) and Copy as bug report | Each group's outcome | The selected test |
 | Compare runs | A run next to the run of the same target before it: both verdicts per test and Fixed, Still fails, New failure or Same | The kept runs by target | Both verdicts of the selected test |
@@ -93,7 +93,9 @@ and `tests.only` take a comma-separated list: each item is an id prefix
 (`SRV-TL`), or `=` and a whole id (`=gds.dir.unregister`, not
 `gds.dir.unregister_revokes`); the checklist writes such a list.
 `gdsaudit-gui --screenshot DIR [--plan P] [--run RUNDIR] [--compare OLDER NEWER] [--select ID]`
-writes a picture of each tab and dialog from real run folders.
+writes a picture of each tab and dialog from real run folders. CTest
+`gui_clicks` (`ui/clicks.c`) uses the window on a virtual display against
+`push_test_server`.
 
 `gdsaudit discover --url URL [--network] [--certs DIR]` runs FindServers,
 GetEndpoints on the URL and each opc.tcp DiscoveryUrl, and with `--network`

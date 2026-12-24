@@ -46,6 +46,7 @@ typedef struct Aud {
     char *engine;   /* the headless gdsaudit */
     AvmPlan plan;
     char *planFile; /* the plan file shown in the title, or NULL */
+    char *targetName; /* the saved target the form is, or NULL; not kept between sessions */
 
     /* the tests of plan.profile, as the engine lists them */
     GPtrArray *tests; /* AvmTest*, or NULL with testsError */
@@ -91,6 +92,13 @@ void aud_plan_changed(Aud *a);                       /* profile/target/preset ch
 void aud_refresh(Aud *a);                            /* title, actions, status bar */
 void aud_start(Aud *a, const char *only);            /* Start (only: one test again, or NULL) */
 const char *aud_target_name(const Aud *a);           /* for headings: "PLC 7" or the URL */
+/* TRUE when the plan has no test chosen, which no file can say: then a
+ * message over parent says so. */
+gboolean aud_refuse_no_tests(const Aud *a, GtkWindow *parent, const char *title);
+/* The saved target the form is, else the plan file's name, else NULL. */
+const char *aud_own_name(const Aud *a);
+/* The file name Save plan as offers: "PLC 7.toml"; g_free it. */
+char *aud_plan_file_name(const Aud *a);
 /* The properties panel: title and the widget in it (NULL: empty). */
 void aud_props_show(Aud *a, const char *title, GtkWidget *content);
 /* "22.12.2026 10:39" in local time from an ISO 8601 UTC time; g_free it. */
@@ -130,6 +138,7 @@ void page_target_save(Aud *a);     /* Save target... */
 GtkWidget *page_tests_new(Aud *a);
 void page_tests_reload(Aud *a);    /* the profile's tests changed */
 void page_tests_sync(Aud *a);      /* plan (preset, tests.only) -> view */
+void page_tests_update_props(Aud *a); /* when the plan's are shown */
 void page_tests_selected(Aud *a);
 void page_tests_free(Aud *a);
 /* The test plan tree: groups of the tests the plan chooses, with counts;
