@@ -261,6 +261,7 @@ static gdsc_session *open_at(const char *url, const gds_buf *trust, size_t trust
     c.crls = crls;
     c.crlN = 4;
     c.identity = GDSC_IDENTITY_APP_CERT;
+    c.hostCheck = GDSC_HOST_ENFORCE;
     gdsc_session *s = NULL;
     UA_StatusCode r = gdsc_session_open(&c, &s);
     if(r != UA_STATUSCODE_GOOD)

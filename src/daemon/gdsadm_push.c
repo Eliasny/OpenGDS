@@ -274,6 +274,7 @@ static gdsc_session_cfg gds_cfg(const adm_args *a, const adm_files *f) {
     c.identity = GDSC_IDENTITY_USERNAME;
     c.userName = a->user;
     c.password = &f->password;
+    c.hostCheck = GDSC_HOST_ENFORCE;
     return c;
 }
 
@@ -597,6 +598,8 @@ static gdsc_session_cfg device_cfg(const adm_args *a, adm_files *f, const char *
         memset(&f->serverCert, 0, sizeof(f->serverCert));
     }
     gdsc_session_cfg c = gds_cfg(a, f);
+    /* over Reverse Connect no URL is used to connect */
+    c.hostCheck = a->reversePort ? GDSC_HOST_NONE : GDSC_HOST_ENFORCE;
     c.endpointUrl = a->reversePort ? NULL : url;
     c.serverUri = a->uri;
     c.reversePort = (UA_UInt16)a->reversePort;
@@ -1118,6 +1121,7 @@ int gdsadm_push_setup(int argc, char **argv) {
     j.conn.reverseWaitMs = REVERSE_WAIT_MS;
     j.conn.cert = &f.cert;
     j.conn.key = &f.key;
+    j.conn.hostCheck = a.reversePort ? GDSC_HOST_NONE : GDSC_HOST_ENFORCE;
     j.serverUri = a.serverUri;
     j.deviceCert = &f.serverCert;
     j.trust = f.trust;

@@ -444,6 +444,7 @@ static void do_connect(OguiSession *s, cmd *c) {
     cfg.issuers = issuers;
     cfg.issuerN = p->issuers ? p->issuers->len : 0;
     cfg.timeoutMs = p->timeoutMs ? p->timeoutMs : DEFAULT_TIMEOUT_MS;
+    cfg.hostCheck = GDSC_HOST_ENFORCE;
     if(p->kind == OGUI_SIGNIN_USERNAME) {
         cfg.identity = GDSC_IDENTITY_USERNAME;
         cfg.userName = p->user;

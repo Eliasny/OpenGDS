@@ -297,7 +297,8 @@ static int approvals_respond(int argc, char **argv, UA_Int32 resp) {
         gds_buf_free(&ca);
         return 1;
     }
-    gdsc_admin_cfg cfg = {a.url, a.user, &pw, &ca, 1, a.crl ? &crl : NULL, a.crl ? 1u : 0u, 0};
+    gdsc_admin_cfg cfg = {a.url, a.user, &pw, &ca, 1, a.crl ? &crl : NULL, a.crl ? 1u : 0u, 0,
+                          NULL, GDSC_HOST_ENFORCE, NULL};
     UA_Client *c = NULL;
     UA_StatusCode r = gdsc_admin_connect(&cfg, &c);
     gds_buf_free_secret(&pw);

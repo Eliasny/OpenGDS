@@ -293,6 +293,7 @@ static push_setup_job setup_job(const char *url, const gds_buf *deviceCert, enro
     push_setup_job j;
     memset(&j, 0, sizeof(j));
     j.conn.endpointUrl = url;
+    j.conn.hostCheck = GDSC_HOST_ENFORCE;
     j.conn.applicationUri = GDS_URI;
     j.conn.cert = &F.gdsCert;
     j.conn.key = &F.gdsKey;
@@ -326,6 +327,7 @@ static UA_StatusCode probe(const char *url, const gds_buf *trust, gdsc_identity 
     c.key = &F.gdsKey;
     c.trust = trust;
     c.trustN = 1;
+    c.hostCheck = GDSC_HOST_ENFORCE;
     c.identity = id;
     c.userName = id == GDSC_IDENTITY_USERNAME ? "setup" : NULL;
     c.password = id == GDSC_IDENTITY_USERNAME ? &F.password : NULL;
@@ -448,6 +450,7 @@ static void case_g2_setup(void) {
     c.crls = &F.crlDer;
     c.crlN = 1;
     c.identity = GDSC_IDENTITY_APP_CERT;
+    c.hostCheck = GDSC_HOST_ENFORCE;
     gdsc_session *s = NULL;
     r = gdsc_session_open(&c, &s);
     UA_IdentityMappingRuleType *rules = NULL;
@@ -503,6 +506,7 @@ static void case_rc_wrong_uri(void) {
     c.identity = GDSC_IDENTITY_USERNAME;
     c.userName = "setup";
     c.password = &F.password;
+    c.hostCheck = GDSC_HOST_NONE; /* no URL was dialled */
     gdsc_session *s = NULL;
     UA_StatusCode r = gdsc_session_open(&c, &s);
     gdsc_session_close(s);
@@ -512,6 +516,7 @@ static void case_rc_wrong_uri(void) {
 static void case_rc_setup(void) {
     enroll_rec e = {0, ""};
     push_setup_job j = setup_job(NULL, &F.reverseDeviceCert, &e, sign_ok);
+    j.conn.hostCheck = GDSC_HOST_NONE;
     j.conn.reversePort = F.reversePort;
     j.conn.reverseHost = "127.0.0.1";
     j.conn.reverseWaitMs = 15000;
@@ -568,6 +573,7 @@ static gdsc_pull_cfg pull_cfg(const char *url, const UA_ApplicationRecordDataTyp
     c.password = &F.password;
     c.finishDelayMs = 100;
     c.timeoutMs = CLIENT_TIMEOUT_MS;
+    c.hostCheck = GDSC_HOST_ENFORCE;
     c.persist = persist_stub;
     c.persistCtx = p;
     return c;
@@ -741,6 +747,7 @@ static UA_StatusCode aside_new(const gdsc_pull_cfg *cfg, const gdsc_pull_state *
     c.crlN = cfg->crlN;
     c.timeoutMs = cfg->timeoutMs;
     c.identity = GDSC_IDENTITY_APP_CERT;
+    c.hostCheck = cfg->hostCheck;
     gdsc_session *s = NULL;
     UA_StatusCode r = gdsc_session_open(&c, &s);
     if(r == UA_STATUSCODE_GOOD)

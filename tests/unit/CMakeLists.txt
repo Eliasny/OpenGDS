@@ -8,6 +8,7 @@
 # from there up, and a server cannot listen on a port that a client holds.
 # (unit_approvals serves no client and lets the system choose its port.)
 # A new test takes 1000 ports that are not in this list:
+#    7000 unit_host_check
 #    8000 unit_library_patches
 #   10000 unit_directory_records
 #   11000 ui_trust_list (tests/ui)     12000 unit_pull_agent
@@ -176,6 +177,12 @@ add_executable(test_no_prompt test_no_prompt.c)
 target_link_libraries(test_no_prompt PRIVATE gds_common)
 add_test(NAME unit_no_prompt COMMAND test_no_prompt)
 set_tests_properties(unit_no_prompt PROPERTIES TIMEOUT 60)
+
+# the certificate must name the Server, before anything is sent to it
+add_executable(test_host_check test_host_check.c)
+target_link_libraries(test_host_check PRIVATE gds_client)
+add_test(NAME unit_host_check COMMAND test_host_check)
+set_tests_properties(unit_host_check PROPERTIES TIMEOUT 180)
 
 # libgdsclient without a GDS: hosts in URLs, names in a CSR, no trust list
 add_executable(test_client test_client.c)

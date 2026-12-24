@@ -267,6 +267,7 @@ static UA_StatusCode pull(const char *url, gdsc_pull_state *st, const gds_buf *p
     c.password = password;
     c.persist = count_persist;
     c.persistCtx = &persisted;
+    c.hostCheck = GDSC_HOST_ENFORCE;
     UA_StatusCode r = gdsc_pull_agent_run(&c, st, res);
     CHECK_EQ_INT(persisted, 0);
     return r;
@@ -303,6 +304,7 @@ static void test_no_trust(void) {
     c.identity = GDSC_IDENTITY_USERNAME;
     c.userName = "registrar";
     c.password = &password;
+    c.hostCheck = GDSC_HOST_ENFORCE;
     gdsc_session *s = NULL;
     CHECK_EQ_INT(gdsc_session_open(&c, &s), UA_STATUSCODE_BADCERTIFICATEUNTRUSTED);
     CHECK(!s);

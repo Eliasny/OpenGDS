@@ -5,6 +5,9 @@
  * list from a GDS and keeps them fresh.
  * SPDX-License-Identifier: MPL-2.0
  *
+ * The GDS's certificate has to name the host of gdsUrl (gdsc_session.h,
+ * hostCheck): the embedder chooses, and there is no default.
+ *
  * One run of gdsc_pull_agent_run:
  *   Connect      SignAndEncrypt, our ApplicationInstance Certificate, an
  *                Anonymous token (§7.6 "Connect"). The GDS is trusted only
@@ -82,6 +85,7 @@
 #include "common/buf.h"
 #include "common/compiler.h"
 #include "common/limits.h"
+#include "gdsc_session.h"
 
 /* What the application keeps between runs (the embedder stores it, e.g. in
  * its PKI directory). Start with the application's own self-signed
@@ -123,6 +127,8 @@ typedef struct {
     UA_UInt32 timeoutMs;       /* per request; 0 = 10 s */
     gdsc_pull_persist_fn persist;
     void *persistCtx;
+    gdsc_host_check hostCheck; /* required; not GDSC_HOST_NONE */
+    gds_buf *hostMismatch;     /* as in gdsc_session_cfg */
 } gdsc_pull_cfg;
 
 typedef enum {

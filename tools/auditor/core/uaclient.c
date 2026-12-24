@@ -68,6 +68,9 @@ UA_Client *uac_new_secure(const gds_buf *cert, const gds_buf *key, const gds_buf
                                POLICY_RSAPSS, UA_MESSAGESECURITYMODE_SIGNANDENCRYPT);
 }
 
+/* The Auditor's own sessions do not compare the URL's host name with the
+ * server certificate, on purpose: they have to reach and audit a server that
+ * presents the wrong one (OPC 10000-4 §6.1.3) */
 UA_Client *uac_new_secure_mode(const gds_buf *cert, const gds_buf *key, const gds_buf *trust,
                                size_t trustN, const gds_buf *crls, size_t crlN,
                                const char *applicationUri, const char *policyUri,

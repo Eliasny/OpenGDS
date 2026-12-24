@@ -309,7 +309,9 @@ static bool cfg_valid(const gdsc_pull_cfg *c, const gdsc_pull_state *st) {
     return c && st && c->gdsUrl && c->trust && c->trustN > 0 && (c->crlN == 0 || c->crls) &&
            c->record && c->record->applicationUri.length > 0 &&
            c->record->applicationUri.length < GDS_MAX_APPLICATION_URI && c->persist &&
-           (!c->userName || c->password) && st->cert.data && st->key.data;
+           (!c->userName || c->password) && st->cert.data && st->key.data &&
+           (c->hostCheck == GDSC_HOST_ENFORCE || c->hostCheck == GDSC_HOST_SUPPRESS ||
+            c->hostCheck == GDSC_HOST_ENFORCE_LOCAL);
 }
 
 /* §7.6 Connect. User credentials only until the GDS issued us a certificate
@@ -327,6 +329,8 @@ static UA_StatusCode connect(const gdsc_pull_cfg *cfg, const gdsc_pull_state *st
     c.crls = cfg->crls;
     c.crlN = cfg->crlN;
     c.timeoutMs = cfg->timeoutMs;
+    c.hostCheck = cfg->hostCheck;
+    c.hostMismatch = cfg->hostMismatch;
     char uri[GDS_MAX_APPLICATION_URI];
     memcpy(uri, cfg->record->applicationUri.data, cfg->record->applicationUri.length);
     uri[cfg->record->applicationUri.length] = '\0';

@@ -585,7 +585,8 @@ int gdsadm_watch(int argc, char **argv) {
         return 1;
     }
     gdsc_admin_cfg cfg = {a.url, a.user, &f.password, f.trust, f.trustN,
-                          f.crlN ? f.crl : NULL, f.crlN, 0};
+                          f.crlN ? f.crl : NULL, f.crlN, 0,
+                          NULL, GDSC_HOST_ENFORCE, NULL};
     UA_Client *c = NULL;
     UA_StatusCode r = gdsc_admin_connect(&cfg, &c);
     files_clear(&f);

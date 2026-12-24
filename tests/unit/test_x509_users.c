@@ -196,6 +196,7 @@ static UA_StatusCode push_client_as(const char *url, const pair *app, const UA_B
     c.identity = GDSC_IDENTITY_X509;
     c.identityCert = user && !keyOnly ? &uc : NULL;
     c.identityKey = user ? &uk : NULL;
+    c.hostCheck = GDSC_HOST_ENFORCE;
     gdsc_session *s = NULL;
     UA_StatusCode r = gdsc_session_open(&c, &s);
     if(r == UA_STATUSCODE_GOOD) {

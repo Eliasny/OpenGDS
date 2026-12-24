@@ -307,6 +307,7 @@ static gdsc_session *open_server(const push_engine *e, const job_in *in,
     c.crlN = a.crlN;
     c.identity = GDSC_IDENTITY_APP_CERT; /* Annex G.3 */
     c.timeoutMs = e->cfg.timeoutMs;
+    c.hostCheck = GDSC_HOST_ENFORCE;
     out->result = gdsc_session_open(&c, &dev);
     if(out->result != UA_STATUSCODE_GOOD)
         fprintf(stderr, "opengds: push: %s: connect to %s: %s\n", in->uri, in->endpoint,
