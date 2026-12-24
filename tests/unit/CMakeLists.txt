@@ -8,8 +8,8 @@
 # from there up, and a server cannot listen on a port that a client holds.
 # (unit_approvals serves no client and lets the system choose its port.)
 # A new test takes 1000 ports that are not in this list:
+#    3000 unit_approval_audit
 #    8000 unit_library_patches
-#    9000 unit_approval_audit
 #   10000 unit_directory_records
 #   11000 ui_trust_list (tests/ui)     12000 unit_pull_agent
 #   13000 unit_user_executable

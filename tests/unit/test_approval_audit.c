@@ -738,7 +738,7 @@ int main(int argc, char **argv) {
        !write_users(argv[1], &users))
         return CHECK_DONE();
 
-    UA_UInt16 port = (UA_UInt16)(9000 + getpid() % 1000);
+    UA_UInt16 port = (UA_UInt16)(3000 + getpid() % 1000);
     gds_server_config cfg = {0};
     cfg.port = port;
     cfg.loopbackOnly = true;
