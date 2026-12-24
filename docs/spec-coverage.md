@@ -103,8 +103,8 @@ the Roles; opengdsd lets a SecurityAdmin configure them over SignAndEncrypt.
 
 | Spec item | Rule | Clause | Tests |
 |---|---|---|---|
-| Lock out a client application after five failures, in ActivateSession, FinishRequestToken and ChangePassword. Partly: at ActivateSession open62541 refuses a password that does not decrypt, a wrong user token signature and an untrusted user certificate before opengdsd is asked, and these are not counted | M | §7.40.2.1 | `unit_lockout`, `unit_authz` |
-| Protection against repeated attempts with invalid user identity tokens: lock-out per client (the ApplicationUri of a registered application, else the certificate), and one check every ten seconds for all unknown certificates together; the same tokens are not counted | M | §5.7.3.1 | `unit_lockout` |
+| Lock out a client application after five failures, in ActivateSession, FinishRequestToken and ChangePassword, including a password that does not decrypt, a wrong user token signature and an untrusted user certificate, which open62541 refuses itself. Not counted: a token that fits no UserTokenPolicy of the endpoint | M | §7.40.2.1 | `unit_lockout`, `unit_authz` |
+| Protection against repeated attempts with invalid user identity tokens: lock-out per client (the ApplicationUri of a registered application, else the certificate), and one check every ten seconds for all unknown certificates together | M | §5.7.3.1 | `unit_lockout` |
 
 ## Push side (Auditor server profile, `docs/auditor/server-profile.md`)
 

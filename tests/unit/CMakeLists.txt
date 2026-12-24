@@ -333,8 +333,9 @@ set_tests_properties(unit_keycred_source PROPERTIES TIMEOUT 120)
 # failed identity checks and their limits (src/server/gds_lockout.c)
 add_executable(test_lockout test_lockout.c)
 target_link_libraries(test_lockout PRIVATE gds_server)
-# the test counts the passwords the server hashes
-target_link_options(test_lockout PRIVATE "LINKER:--wrap=PKCS5_PBKDF2_HMAC")
+# the test counts the passwords the server hashes, and spoils an encrypted one
+target_link_options(test_lockout PRIVATE "LINKER:--wrap=PKCS5_PBKDF2_HMAC"
+                    "LINKER:--wrap=EVP_PKEY_encrypt")
 add_test(NAME unit_lockout COMMAND test_lockout "${CMAKE_CURRENT_BINARY_DIR}/lockout-run")
 set_tests_properties(unit_lockout PROPERTIES TIMEOUT 240)
 

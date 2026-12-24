@@ -191,7 +191,12 @@ GDS_MUST_CHECK gds_status gds_server_set_peer_servers(gds_server *s,
 GDS_MUST_CHECK gds_status gds_server_add_privilege_provider(gds_server *s,
                                                             const gds_privilege_provider *p);
 
-/* The underlying open62541 server (tests). */
+/* The underlying open62541 server (tests). Two callbacks of its configuration
+ * are OpenGDS's own: serviceNotificationCallback and
+ * secureChannelNotificationCallback count the sign-ins that the library
+ * refuses itself (gds_access.c). A program that sets one of them must call
+ * the function it found there, or that counting stops; the library's
+ * globalNotificationCallback is free. */
 UA_Server *gds_server_ua(gds_server *s);
 
 #endif
