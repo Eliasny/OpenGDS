@@ -1481,6 +1481,35 @@ static void newest_crls(const paths *p, const char *archive, const char *realCa)
     clean(db, ca);
 }
 
+/* A certificate that was revoked before its record went: restore finds its
+ * serial on the CRL in the archive. A CRL that no CA certificate verifies is
+ * not used, and does not stop the restore. Serial 3 of from is journalled and
+ * not in the store. */
+static void revoked_restore(const paths *p, const char *fromDb, const char *fromCa) {
+    path archive, broken, db, ca, f;
+    join(archive, p->dest, "/v.ogdsbak");
+    join(broken, p->dest, "/v-broken.ogdsbak");
+    join(db, p->dest, "/v.db");
+    join(ca, p->dest, "/v-ca");
+    revoke_in(fromCa, 3, 1);
+    gds_restore_summary sum;
+    if(CHECK(gds_backup_create(fromDb, fromCa, archive, &pass, COST) == GDS_OK) &&
+       CHECK(gds_backup_restore(archive, &pass, db, ca, NULL, 0, NULL, NULL, &sum) == GDS_OK)) {
+        CHECK_EQ_INT(sum.va.findings, 0);
+        CHECK_EQ_INT(sum.revoked, 1);
+        clean(db, ca);
+    }
+    put_file(join(f, fromCa, "/ca.crl"), "not a CRL", 9);
+    if(CHECK(gds_backup_create(fromDb, fromCa, broken, &pass, COST) == GDS_OK) &&
+       CHECK(gds_backup_restore(broken, &pass, db, ca, NULL, 0, NULL, NULL, &sum) == GDS_OK)) {
+        CHECK_EQ_INT(sum.va.findings, 1);
+        CHECK_EQ_INT(sum.revoked, 0);
+        clean(db, ca);
+    }
+    (void)unlink(archive);
+    (void)unlink(broken);
+}
+
 /* The regression test: gdsctl backup failed on every directory the CA
  * makes, because that has sub-directories. */
 static void test_real_ca(const paths *p) {
@@ -1506,6 +1535,7 @@ static void test_real_ca(const paths *p) {
             same_tree(realCa, ca);
             CHECK_EQ_INT(mode_of(db), 0600);
             same_ca(ca, &orig);
+            revoked_restore(p, db, ca);
         }
         clean(db, ca);
         real_gdsctl(p, realDb, realCa);

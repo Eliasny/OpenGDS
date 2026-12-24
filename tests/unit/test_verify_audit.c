@@ -2,13 +2,22 @@
  * journals (UASM ask A8, issue #19). Two nodes each journal what their
  * signer issued; the shared store holds what was committed. One signature
  * never reached the store and must be reported as "signed, not committed".
+ *
+ * The second part uses the CA code: a certificate that UnregisterApplication
+ * revoked and removed is on a CRL of the CA directory and is no finding.
  * SPDX-License-Identifier: MPL-2.0 */
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+
+#include <fcntl.h>
 #include <spawn.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "ca.h"
 #include "check.h"
 #include "common/buf.h"
 #include "common/ids.h"
@@ -115,6 +124,403 @@ static void tamper(const char *path, int n) {
     gds_buf_free(&b);
 }
 
+/* ---- revoked certificates whose record is gone ---- */
+
+#define ISSUERS 3
+#define RSA_TYPE UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE
+
+static const char *const crlFiles[ISSUERS] = {"ca.crl", "nistP256/ca.crl", "nistP384/ca.crl"};
+static const char *const certFiles[ISSUERS] = {"ca.der", "nistP256/ca.der", "nistP384/ca.der"};
+static uint8_t caPassBytes[] = "the CA key passphrase";
+static const gds_buf caPass = {caPassBytes, sizeof(caPassBytes) - 1};
+
+typedef char path[1024];
+
+static const char *in(path out, const char *dir, const char *name) {
+    CHECK(gds_path(out, sizeof(path), "%s/%s", dir, name) == GDS_OK);
+    return out;
+}
+
+static gds_ca *open_ca(const char *dir) {
+    gds_ca_config cfg;
+    gds_ca_config_init(&cfg);
+    cfg.dir = dir;
+    cfg.caSubjectCN = "Audit Test CA";
+    cfg.caKeyBits = 2048; /* fast test; the default is 3072 */
+    cfg.keyPassphrase = &caPass;
+    gds_ca *ca = NULL;
+    return CHECK(gds_ca_openssl_open(&cfg, &ca) == GDS_OK) ? ca : NULL;
+}
+
+/* A CSR with a new key for the issuer. */
+static bool make_csr(unsigned issuer, gds_buf *out) {
+    EVP_PKEY *key = issuer == GDS_CA_ISSUER_RSA
+                        ? EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)2048)
+                        : EVP_PKEY_Q_keygen(NULL, NULL, "EC",
+                                            issuer == GDS_CA_ISSUER_P256 ? "P-256" : "P-384");
+    X509_REQ *req = X509_REQ_new();
+    unsigned char *der = NULL;
+    int len = key && req && X509_REQ_set_pubkey(req, key) == 1 &&
+                      X509_REQ_sign(req, key, EVP_sha256()) > 0
+                  ? i2d_X509_REQ(req, &der)
+                  : 0;
+    bool ok = len > 0 && gds_buf_dup(der, (size_t)len, out) == GDS_OK;
+    OPENSSL_free(der);
+    X509_REQ_free(req);
+    EVP_PKEY_free(key);
+    return ok;
+}
+
+/* What the signer does: issue from the record and journal it. The caller
+ * clears *out. */
+static bool sign(gds_ca *ca, gds_journal *j, unsigned issuer, gds_ca_issued *out) {
+    static const UA_UInt32 types[ISSUERS] = {RSA_TYPE,
+                                             UA_NS0ID_ECCNISTP256APPLICATIONCERTIFICATETYPE,
+                                             UA_NS0ID_ECCNISTP384APPLICATIONCERTIFICATETYPE};
+    UA_ApplicationRecordDataType rec;
+    UA_ApplicationRecordDataType_init(&rec);
+    UA_LocalizedText name = UA_LOCALIZEDTEXT("en", "Audited");
+    rec.applicationUri = UA_STRING("urn:opengds:test:audited");
+    rec.applicationType = UA_APPLICATIONTYPE_CLIENT;
+    rec.applicationNames = &name;
+    rec.applicationNamesSize = 1;
+    UA_Guid req;
+    gds_buf csr = {0};
+    memset(out, 0, sizeof(*out));
+    bool ok = CHECK(gds_guid_random(&req) == GDS_OK) && CHECK(make_csr(issuer, &csr));
+    gds_ca_subject subj = {&req, &rec, 615, types[issuer]};
+    ok = ok && CHECK(gds_ca_sign_csr(ca, &subj, &csr, out) == GDS_OK) &&
+         CHECK(gds_journal_issued(j, &req, out) == GDS_OK);
+    gds_buf_free(&csr);
+    return ok;
+}
+
+static void store_cert(gds_store *st, const UA_Guid *app, const gds_ca_issued *c) {
+    CHECK(gds_store_cert_add(st, app, 615, RSA_TYPE, &c->serial, &c->der, c->notBefore,
+                             c->notAfter) == GDS_OK);
+}
+
+static bool copy(const char *fromDir, const char *toDir, const char *name) {
+    path from, to;
+    gds_buf b = {0};
+    bool ok = CHECK(gds_file_read(in(from, fromDir, name), 1 << 20, &b) == GDS_OK) &&
+              CHECK(gds_file_write_atomic(in(to, toDir, name), b.data, b.len, 0600) == GDS_OK);
+    gds_buf_free(&b);
+    return ok;
+}
+
+/* A directory with the journal and these files of the CA directory. */
+static void copy_ca(const char *from, const char *to, bool certs, bool crls) {
+    path d;
+    CHECK(gds_mkdirs(in(d, to, "nistP256"), 0700) == GDS_OK);
+    CHECK(gds_mkdirs(in(d, to, "nistP384"), 0700) == GDS_OK);
+    (void)copy(from, to, GDS_JOURNAL_FILE);
+    for(unsigned i = 0; i < ISSUERS; i++) {
+        (void)unlink(in(d, to, certFiles[i]));
+        (void)unlink(in(d, to, crlFiles[i]));
+        if(certs)
+            (void)copy(from, to, certFiles[i]);
+        if(crls)
+            (void)copy(from, to, crlFiles[i]);
+    }
+}
+
+/* Signs the RSA issuer's CRL in file again, with its own key: past its
+ * nextUpdate, or under another issuer name. */
+static void resign_crl(const char *caDir, const char *file, bool expired, bool otherName) {
+    path keyFile;
+    gds_buf b = {0};
+    FILE *f = fopen(in(keyFile, caDir, "ca.key.pem"), "re");
+    EVP_PKEY *key = f ? PEM_read_PrivateKey(f, NULL, NULL, caPassBytes) : NULL;
+    if(f)
+        (void)fclose(f);
+    CHECK(gds_file_read(file, 1 << 20, &b) == GDS_OK);
+    const unsigned char *p = b.data;
+    X509_CRL *crl = d2i_X509_CRL(NULL, &p, (long)b.len);
+    ASN1_TIME *past = ASN1_TIME_set(NULL, time(NULL) - 3600);
+    X509_NAME *name = X509_NAME_new();
+    bool ok = key && crl && past && name;
+    if(ok && expired)
+        ok = X509_CRL_set1_nextUpdate(crl, past) == 1;
+    if(ok && otherName)
+        ok = X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                                        (const unsigned char *)"another name", -1, -1, 0) == 1 &&
+             X509_CRL_set_issuer_name(crl, name) == 1;
+    unsigned char *der = NULL;
+    int len = ok && X509_CRL_sign(crl, key, EVP_sha256()) > 0 ? i2d_X509_CRL(crl, &der) : 0;
+    CHECK(len > 0 && gds_file_write_atomic(file, der, (size_t)len, 0600) == GDS_OK);
+    OPENSSL_free(der);
+    X509_NAME_free(name);
+    ASN1_TIME_free(past);
+    X509_CRL_free(crl);
+    EVP_PKEY_free(key);
+    gds_buf_free(&b);
+}
+
+/* gdsctl verify-audit with these further arguments: the exit status, or -1.
+ * Its output, stdout and stderr, is left in out. */
+static int audit(const char *gdsctl, const char *db, const char *const *more, const char *out) {
+    char *argv[40] = {(char *)(uintptr_t)gdsctl, (char *)(uintptr_t)"verify-audit",
+                      (char *)(uintptr_t)"--store", (char *)(uintptr_t)db};
+    size_t n = 4;
+    for(size_t i = 0; more[i] && n < 39; i++)
+        argv[n++] = (char *)(uintptr_t)more[i];
+    posix_spawn_file_actions_t fa;
+    pid_t pid = 0;
+    int status = 0;
+    if(posix_spawn_file_actions_init(&fa) != 0)
+        return -1;
+    bool ok = posix_spawn_file_actions_addopen(&fa, 1, out, O_WRONLY | O_CREAT | O_TRUNC,
+                                               0600) == 0 &&
+              posix_spawn_file_actions_adddup2(&fa, 1, 2) == 0 &&
+              posix_spawn(&pid, gdsctl, &fa, NULL, argv, environ) == 0 &&
+              waitpid(pid, &status, 0) == pid && WIFEXITED(status);
+    (void)posix_spawn_file_actions_destroy(&fa);
+    return ok ? WEXITSTATUS(status) : -1;
+}
+
+static bool says(const char *file, const char *what) {
+    gds_buf b = {0};
+    bool yes = gds_file_read(file, 1 << 16, &b) == GDS_OK &&
+               gds_buf_append(&b, "", 1, 1 << 17) == GDS_OK &&
+               strstr((const char *)b.data, what) != NULL;
+    if(!yes)
+        fprintf(stderr, "not found: %s\nin: %.*s\n", what, (int)b.len, (const char *)b.data);
+    gds_buf_free(&b);
+    return yes;
+}
+
+/* The check with the CRLs beside the journal. */
+static gds_status with_crls(gds_store *st, const char *journal, seen *s, gds_va_summary *sum,
+                            gds_va_crl_result *res) {
+    const char *const js[] = {journal};
+    const gds_va_crl_files files = {.besideJournals = true};
+    memset(s, 0, sizeof(*s));
+    return gds_verify_audit_crl(st, js, 1, &files, collect, s, sum, res);
+}
+
+typedef struct {
+    path dir, caDir, otherDir, copyDir, db, journal, copied, out;
+    const char *gdsctl;
+    gds_store *st;
+    gds_journal *j;
+    gds_ca *ca, *other;
+} fixture;
+
+/* New CAs, store and journal on every run. */
+static bool setup(fixture *x, const char *top, const char *gdsctl) {
+    memset(x, 0, sizeof(*x));
+    x->gdsctl = gdsctl;
+    CHECK(gds_path(x->dir, sizeof(x->dir), "%s/crl", top) == GDS_OK);
+    in(x->caDir, x->dir, "ca");
+    in(x->otherDir, x->dir, "other");
+    in(x->copyDir, x->dir, "copy");
+    in(x->db, x->dir, "store.db");
+    in(x->out, x->dir, "out");
+    in(x->journal, x->caDir, GDS_JOURNAL_FILE);
+    in(x->copied, x->copyDir, GDS_JOURNAL_FILE);
+    CHECK(gds_mkdirs(x->caDir, 0700) == GDS_OK);
+    CHECK(gds_mkdirs(x->otherDir, 0700) == GDS_OK);
+    (void)unlink(x->db);
+    (void)unlink(x->journal);
+    static const char *const made[] = {"ca.der", "ca.crl", "ca.key.pem"};
+    static const char *const sub[] = {"", "nistP256/", "nistP384/"};
+    const char *const dirs[] = {x->caDir, x->otherDir};
+    for(unsigned i = 0; i < (size_t)2 * ISSUERS * GDS_ARRAY_SIZE(made); i++) {
+        path name, file;
+        CHECK(gds_path(name, sizeof(name), "%s%s", sub[i / 2 % ISSUERS],
+                       made[i / 2 / ISSUERS]) == GDS_OK);
+        (void)unlink(in(file, dirs[i % 2], name));
+    }
+    x->ca = open_ca(x->caDir);
+    x->other = open_ca(x->otherDir);
+    return x->ca && x->other && CHECK(gds_store_open(x->db, &x->st) == GDS_OK) &&
+           CHECK(gds_journal_open(x->journal, &x->j) == GDS_OK);
+}
+
+static void teardown(fixture *x) {
+    gds_journal_close(x->j);
+    gds_ca_close(x->ca);
+    gds_ca_close(x->other);
+    gds_store_close(x->st);
+}
+
+/* One certificate of each issuer, unregistered; one that RevokeCertificate
+ * revoked, whose record stays. */
+static void unregistered(fixture *x) {
+    UA_Guid gone, stays;
+    seed_app(x->st, &gone);
+    CHECK(gds_guid_random(&stays) == GDS_OK);
+    UA_ApplicationRecordDataType rec;
+    UA_ApplicationRecordDataType_init(&rec);
+    UA_LocalizedText name = UA_LOCALIZEDTEXT("en", "Stays");
+    rec.applicationUri = UA_STRING("urn:opengds:test:stays");
+    rec.applicationType = UA_APPLICATIONTYPE_CLIENT;
+    rec.applicationNames = &name;
+    rec.applicationNamesSize = 1;
+    CHECK(gds_store_app_insert(x->st, &stays, &rec) == GDS_OK);
+
+    gds_ca_issued c[ISSUERS], kept;
+    for(unsigned i = 0; i < ISSUERS; i++)
+        if(sign(x->ca, x->j, i, &c[i]))
+            store_cert(x->st, &gone, &c[i]);
+    if(sign(x->ca, x->j, GDS_CA_ISSUER_RSA, &kept))
+        store_cert(x->st, &stays, &kept);
+    /* RevokeCertificate (OPC 10000-12 §7.9.6): the row stays, and matches */
+    gds_buf serial = {0};
+    CHECK(gds_store_cert_revoke(x->st, &stays, &kept.der, &serial) == GDS_OK);
+    CHECK(gds_ca_revoke_issuer(x->ca, GDS_CA_ISSUER_RSA, &serial) == GDS_OK);
+    gds_buf_free(&serial);
+    seen s;
+    gds_va_summary sum;
+    gds_va_crl_result res;
+    CHECK(with_crls(x->st, x->journal, &s, &sum, &res) == GDS_OK);
+    CHECK_EQ_INT(sum.certificates, 4);
+    CHECK_EQ_INT(sum.findings, 0);
+    CHECK_EQ_INT(res.crls, ISSUERS);
+    CHECK_EQ_INT(res.revoked, 0);
+
+    /* UnregisterApplication (§6.5.8): revoked, then removed with the rows */
+    for(unsigned i = 0; i < ISSUERS; i++)
+        CHECK(gds_ca_revoke_issuer(x->ca, (gds_ca_issuer)i, &c[i].serial) == GDS_OK);
+    CHECK(gds_store_app_delete(x->st, &gone) == GDS_OK);
+    for(unsigned i = 0; i < ISSUERS; i++)
+        gds_ca_issued_clear(&c[i]);
+    gds_ca_issued_clear(&kept);
+}
+
+static void removed_is_no_finding(fixture *x) {
+    seen s;
+    gds_va_summary sum;
+    gds_va_crl_result res;
+    CHECK(with_crls(x->st, x->journal, &s, &sum, &res) == GDS_OK);
+    CHECK_EQ_INT(sum.certificates, 1);
+    CHECK_EQ_INT(sum.issued, 4);
+    CHECK_EQ_INT(sum.findings, 0);
+    CHECK_EQ_INT(res.revoked, 3);
+    const char *const js[] = {x->journal};
+    memset(&s, 0, sizeof(s));
+    CHECK(gds_verify_audit(x->st, js, 1, collect, &s, &sum) == GDS_OK); /* as before */
+    CHECK_EQ_INT(sum.findings, 3);
+    CHECK_EQ_INT(s.count[GDS_VA_SIGNED_NOT_COMMITTED], 3);
+    const char *const plain[] = {"--journal", x->journal, NULL};
+    CHECK_EQ_INT(audit(x->gdsctl, x->db, plain, x->out), 0);
+    CHECK(says(x->out, "4 issued entries, 3 revoked, record removed\n"));
+    CHECK(says(x->out, "findings: 0\n"));
+}
+
+/* The journal alone, as copied from another node. */
+static void copied_journal(fixture *x) {
+    path crl[ISSUERS], cert[ISSUERS], f;
+    for(unsigned i = 0; i < ISSUERS; i++) {
+        in(crl[i], x->caDir, crlFiles[i]);
+        in(cert[i], x->caDir, certFiles[i]);
+    }
+    copy_ca(x->caDir, x->copyDir, false, false);
+    const char *const bare[] = {"--journal", x->copied, NULL};
+    CHECK_EQ_INT(audit(x->gdsctl, x->db, bare, x->out), 1);
+    CHECK(says(x->out, "\nno CRL: "));
+    CHECK(says(x->out, "findings: 3\n"));
+    const char *const unverified[] = {"--journal", x->copied, "--crl", crl[0], NULL};
+    CHECK_EQ_INT(audit(x->gdsctl, x->db, unverified, x->out), 2);
+    CHECK(says(x->out, "/ca/ca.crl: no CA certificate verifies this CRL\n"));
+    const char *const named[] = {"--journal", x->copied, "--crl",     crl[0],   "--crl",
+                                 crl[1],      "--crl",   crl[2],      "--ca-cert", cert[0],
+                                 "--ca-cert", cert[1],   "--ca-cert", cert[2],  NULL};
+    CHECK_EQ_INT(audit(x->gdsctl, x->db, named, x->out), 0);
+    CHECK(says(x->out, "3 revoked, record removed\n"));
+    /* the CA certificates beside a journal verify a CRL that is named */
+    copy_ca(x->caDir, x->copyDir, true, false);
+    const char *const beside[] = {"--journal", x->copied, "--crl", crl[0], NULL};
+    CHECK_EQ_INT(audit(x->gdsctl, x->db, beside, x->out), 1);
+    CHECK(says(x->out, "1 revoked, record removed\n")); /* the RSA CRL only */
+
+    /* an expired CRL still proves the revocation */
+    copy_ca(x->caDir, x->copyDir, true, true);
+    resign_crl(x->caDir, in(f, x->copyDir, "ca.crl"), true, false);
+    CHECK_EQ_INT(audit(x->gdsctl, x->db, bare, x->out), 0);
+    CHECK(says(x->out, "3 revoked, record removed\n"));
+}
+
+/* Signed and never stored, and not revoked: still a finding, whatever
+ * another CA says about that serial. */
+static void never_stored(fixture *x) {
+    gds_ca_issued lost;
+    CHECK(sign(x->ca, x->j, GDS_CA_ISSUER_RSA, &lost));
+    seen s;
+    gds_va_summary sum;
+    gds_va_crl_result res;
+    CHECK(with_crls(x->st, x->journal, &s, &sum, &res) == GDS_OK);
+    CHECK_EQ_INT(sum.findings, 1);
+    CHECK_EQ_INT(res.revoked, 3);
+    CHECK_EQ_INT(s.count[GDS_VA_SIGNED_NOT_COMMITTED], 1);
+    const char *const plain[] = {"--journal", x->journal, NULL};
+    CHECK_EQ_INT(audit(x->gdsctl, x->db, plain, x->out), 1);
+    CHECK(says(x->out, "signed, not committed:"));
+
+    /* another CA, of the same name, with that serial on its CRL */
+    CHECK(gds_ca_revoke_issuer(x->other, GDS_CA_ISSUER_RSA, &lost.serial) == GDS_OK);
+    gds_ca_issued_clear(&lost);
+    path f;
+    const char *const foreign[] = {"--journal", x->journal, "--crl",
+                                   in(f, x->otherDir, "ca.crl"), NULL};
+    CHECK_EQ_INT(audit(x->gdsctl, x->db, foreign, x->out), 2);
+    CHECK(says(x->out, "/other/ca.crl: no CA certificate verifies this CRL\n"));
+    /* and in place of the CA's own */
+    copy_ca(x->caDir, x->copyDir, true, true);
+    (void)copy(x->otherDir, x->copyDir, "ca.crl");
+    CHECK(with_crls(x->st, x->copied, &s, &sum, &res) == GDS_ECRYPTO);
+    CHECK_EQ_INT(sum.findings, 0); /* nothing was checked */
+}
+
+/* verify-audit on the copied journal cannot check, and says why. */
+static void refused(fixture *x, const char *why) {
+    const char *const bare[] = {"--journal", x->copied, NULL};
+    CHECK_EQ_INT(audit(x->gdsctl, x->db, bare, x->out), 2);
+    CHECK(says(x->out, why));
+}
+
+static void damaged_files(fixture *x) {
+    path f;
+    /* a changed signature */
+    copy_ca(x->caDir, x->copyDir, true, true);
+    gds_buf b = {0};
+    if(CHECK(gds_file_read(in(f, x->copyDir, "nistP384/ca.crl"), 1 << 20, &b) == GDS_OK)) {
+        b.data[b.len - 4] ^= 1;
+        CHECK(gds_file_write_atomic(f, b.data, b.len, 0600) == GDS_OK);
+    }
+    gds_buf_free(&b);
+    refused(x, "/nistP384/ca.crl: no CA certificate verifies this CRL\n");
+
+    /* the CA's signature, but not its name */
+    copy_ca(x->caDir, x->copyDir, true, true);
+    resign_crl(x->caDir, in(f, x->copyDir, "ca.crl"), false, true);
+    refused(x, "/copy/ca.crl: no CA certificate verifies this CRL\n");
+
+    /* files that are not what they are named */
+    CHECK(gds_file_write_atomic(f, "not a CRL", 9, 0600) == GDS_OK);
+    refused(x, "/copy/ca.crl: not a CRL in DER\n");
+    copy_ca(x->caDir, x->copyDir, true, true);
+    CHECK(gds_file_write_atomic(in(f, x->copyDir, "ca.der"), "junk", 4, 0600) == GDS_OK);
+    refused(x, "/copy/ca.der: not a certificate in DER\n");
+    const char *const missing[] = {"--journal", x->journal, "--crl", in(f, x->dir, "none.crl"),
+                                   NULL};
+    CHECK_EQ_INT(audit(x->gdsctl, x->db, missing, x->out), 2);
+    CHECK(says(x->out, "/none.crl: no such file\n"));
+}
+
+static void test_revoked(const char *top, const char *gdsctl) {
+    fixture x;
+    if(setup(&x, top, gdsctl)) {
+        unregistered(&x);
+        removed_is_no_finding(&x);
+        copied_journal(&x);
+        never_stored(&x);
+        damaged_files(&x);
+    }
+    teardown(&x);
+}
+
 int main(int argc, char **argv) {
     if(argc < 3) {
         fprintf(stderr, "usage: %s <dir> <gdsctl>\n", argv[0]);
@@ -194,5 +600,6 @@ int main(int argc, char **argv) {
     gds_journal_close(n1);
     gds_journal_close(n2);
     gds_store_close(st);
+    test_revoked(argv[1], argv[2]);
     return CHECK_DONE();
 }
