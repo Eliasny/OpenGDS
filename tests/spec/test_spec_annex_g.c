@@ -82,6 +82,7 @@
 #include "common/limits.h"
 #include "push/push_setup.h"
 #include "test_ca.h"
+#include "../unit/client_timeout.h"
 #include "common/banned.h"
 
 extern char **environ;
@@ -566,7 +567,7 @@ static gdsc_pull_cfg pull_cfg(const char *url, const UA_ApplicationRecordDataTyp
     c.userName = F.pullUser;
     c.password = &F.password;
     c.finishDelayMs = 100;
-    c.timeoutMs = 30000; /* more than a busy machine's disk may stall */
+    c.timeoutMs = CLIENT_TIMEOUT_MS;
     c.persist = persist_stub;
     c.persistCtx = p;
     return c;

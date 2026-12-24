@@ -28,6 +28,7 @@
 
 #include "ca.h"
 #include "check.h"
+#include "client_timeout.h"
 #include "common/buf.h"
 #include "gds_internal.h"
 #include "gds_server.h"
@@ -38,7 +39,6 @@
 #define CLIENT_URI "urn:opengds:test:userexec:client"
 #define PASSWORD "user-exec-pw-for-the-test"
 #define POLICY "http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256"
-#define TIMEOUT_MS 30000 /* the library's 5 s are short on a busy machine */
 
 #define TL(m) UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_##m
 
@@ -156,7 +156,7 @@ static UA_Client *sign_in(const char *url, const char *user, UA_MessageSecurityM
         UA_ClientConfig_clear(&cfg);
         return NULL;
     }
-    cfg.timeout = TIMEOUT_MS;
+    cfg.timeout = CLIENT_TIMEOUT_MS;
     cfg.securityMode = mode;
     UA_String_clear(&cfg.securityPolicyUri);
     cfg.securityPolicyUri = UA_STRING_ALLOC(POLICY);

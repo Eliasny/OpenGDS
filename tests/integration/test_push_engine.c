@@ -78,6 +78,7 @@
 #include "push_rejected.h"
 #include "store.h"
 #include "test_ca.h"
+#include "../unit/client_timeout.h"
 #include "common/banned.h"
 
 extern char **environ;
@@ -337,6 +338,7 @@ static void knock(const char *uri, const UA_ByteString *cert, const UA_ByteStrin
     if(UA_ClientConfig_setDefault(&cfg) == UA_STATUSCODE_GOOD &&
        UA_ClientConfig_setDefaultEncryption(&cfg, *cert, *key, NULL, 0, NULL, 0) ==
            UA_STATUSCODE_GOOD) {
+        cfg.timeout = CLIENT_TIMEOUT_MS;
         cfg.securityMode = UA_MESSAGESECURITYMODE_SIGNANDENCRYPT;
         UA_String_clear(&cfg.securityPolicyUri);
         cfg.securityPolicyUri =
@@ -367,6 +369,7 @@ static UA_Client *connect_disco(void) {
        UA_ClientConfig_setDefault(&cfg) == UA_STATUSCODE_GOOD &&
        UA_ClientConfig_setDefaultEncryption(&cfg, cert, key, &ca, 1, &crl, 1) ==
            UA_STATUSCODE_GOOD) {
+        cfg.timeout = CLIENT_TIMEOUT_MS;
         cfg.securityMode = UA_MESSAGESECURITYMODE_SIGNANDENCRYPT;
         UA_String_clear(&cfg.securityPolicyUri);
         cfg.securityPolicyUri =
@@ -877,7 +880,7 @@ static bool setup(const char *bin, long devPort) {
     pc.backoffMinS = 1;
     pc.backoffMaxS = 2;
     pc.rejectedS = 1;
-    pc.timeoutMs = 5000;
+    pc.timeoutMs = CLIENT_TIMEOUT_MS;
     pc.presentTimeoutMs = 20000;
     return result("setup-engine", push_engine_start(&pc, &F.engine) == GDS_OK, NULL);
 }

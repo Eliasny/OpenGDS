@@ -47,6 +47,7 @@
 /* Single-threaded server: the state below is touched only from method
  * callbacks on the server thread. */
 static testca_t ca;
+static gds_buf crlDer; /* one for the whole run: a CRL holds the second it was made */
 static UA_UInt16 ns;
 static long approveAfter = 2;
 
@@ -302,13 +303,12 @@ METHOD(tlOpen) {
         return UA_STATUSCODE_BADNOTWRITABLE; /* read only here */
     if(tlHandle)
         return UA_STATUSCODE_BADINVALIDSTATE;
-    gds_buf caDer = {0}, crl = {0};
-    if(testca_cert_der(&ca, &caDer) != GDS_OK || testca_crl_der(&ca, &crl) != GDS_OK) {
+    gds_buf caDer = {0};
+    if(testca_cert_der(&ca, &caDer) != GDS_OK) {
         gds_buf_free(&caDer);
-        gds_buf_free(&crl);
         return UA_STATUSCODE_BADINTERNALERROR;
     }
-    UA_ByteString c = {caDer.len, caDer.data}, l = {crl.len, crl.data};
+    UA_ByteString c = {caDer.len, caDer.data}, l = {crlDer.len, crlDer.data};
     UA_TrustListDataType tl;
     UA_TrustListDataType_init(&tl);
     tl.specifiedLists = UA_TRUSTLISTMASKS_ALL;
@@ -319,7 +319,6 @@ METHOD(tlOpen) {
     UA_ByteString_clear(&tlFile);
     UA_StatusCode res = UA_encodeBinary(&tl, &UA_TYPES[UA_TYPES_TRUSTLISTDATATYPE], &tlFile, NULL);
     gds_buf_free(&caDer);
-    gds_buf_free(&crl);
     if(res != UA_STATUSCODE_GOOD)
         return res;
     UA_UInt32 h = 0;
@@ -414,15 +413,13 @@ int main(int argc, char **argv) {
     }
     /* Export the CRL next to the CA so clients can pin both */
     {
-        gds_buf crl = {0};
         char path[GDS_MAX_PATH];
-        if(testca_crl_der(&ca, &crl) != GDS_OK ||
+        if(testca_crl_der(&ca, &crlDer) != GDS_OK ||
            gds_path(path, sizeof(path), "%s/ca.crl", caDir) != GDS_OK ||
-           gds_file_write_atomic(path, crl.data, crl.len, 0644) != GDS_OK) {
+           gds_file_write_atomic(path, crlDer.data, crlDer.len, 0644) != GDS_OK) {
             fprintf(stderr, "cannot write CRL\n");
             return 1;
         }
-        gds_buf_free(&crl);
     }
 
     /* Own application certificate, issued by the test CA */
@@ -518,6 +515,7 @@ int main(int argc, char **argv) {
     }
     gds_buf_free(&cert);
     gds_buf_free_secret(&key);
+    gds_buf_free(&crlDer);
     testca_free(&ca);
     return res == UA_STATUSCODE_GOOD ? 0 : 1;
 }

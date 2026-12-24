@@ -18,6 +18,7 @@
 
 #include "ca.h"
 #include "check.h"
+#include "client_timeout.h"
 #include "common/buf.h"
 #include "gds_internal.h"
 #include "gds_server.h"
@@ -55,6 +56,7 @@ static UA_StatusCode find(const char *url, const char *filter, UA_ApplicationDes
                           size_t *n) {
     UA_Client *c = UA_Client_new();
     UA_ClientConfig_setDefault(UA_Client_getConfig(c));
+    UA_Client_getConfig(c)->timeout = CLIENT_TIMEOUT_MS;
     UA_String f = filter ? UA_STRING((char *)(uintptr_t)filter) : UA_STRING_NULL;
     UA_StatusCode r = UA_Client_findServers(c, url, filter ? 1 : 0, filter ? &f : NULL, 0, NULL, n,
                                             out);

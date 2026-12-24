@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "check.h"
+#include "client_timeout.h"
 #include "fault_gds.h"
 #include "ogui_session.h"
 
@@ -105,7 +106,7 @@ static OguiSession *connect_session(void) {
     p->user = g_strdup(FAULT_GDS_USER);
     p->password = g_bytes_new(FAULT_GDS_PASSWORD, strlen(FAULT_GDS_PASSWORD));
     p->events = FALSE;
-    p->timeoutMs = 30000; /* more than a busy machine's disk may stall */
+    p->timeoutMs = CLIENT_TIMEOUT_MS;
     g_ptr_array_add(p->trust, g_bytes_new(fault_gds_cert()->data, fault_gds_cert()->len));
     ogui_session_connect(s, p, on_done, NULL);
     ogui_connect_params_free(p);

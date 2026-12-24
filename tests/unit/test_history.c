@@ -20,6 +20,7 @@
 
 #include "ca.h"
 #include "check.h"
+#include "client_timeout.h"
 #include "common/buf.h"
 #include "gds_access.h"
 #include "gds_plugin.h"
@@ -70,6 +71,7 @@ static UA_Client *new_client(const UA_ByteString *cert, const UA_ByteString *key
         UA_ClientConfig_clear(&cfg);
         return NULL;
     }
+    cfg.timeout = CLIENT_TIMEOUT_MS;
     cfg.securityMode = UA_MESSAGESECURITYMODE_SIGNANDENCRYPT;
     UA_String_clear(&cfg.securityPolicyUri);
     cfg.securityPolicyUri =

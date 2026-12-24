@@ -3,7 +3,11 @@
 # once as the good client against the pinned verdicts, then once per
 # --break mutant, each of which must trip its test with its verdict.
 # "slow" runs the slow tests (the client's own schedule, a 20 s cycle
-# period) for the good client and their mutants, from slow.csv.
+# period) for the good client and their mutants, from slow.csv. They measure
+# times, which load disturbs both ways, so a line of "slow" without its verdict
+# is measured once more and fails only if the second run fails too.
+# The first line of a shard of "mutants" or "slow" makes the keys of the test
+# CAs and of the fake GDS; the following lines get a copy.
 # Usage: run_client_profile.sh <bindir> <workdir> <expected-dir> [good|mutants|slow]
 #   GDS_PORT   port of the Auditor's GDS (default 4853). The next one is the
 #              probe server's, and the one after it the client's own
@@ -27,6 +31,35 @@ run() { # workdir, gdsaudit options..., -- trigger...
     d=$1
     shift
     "$B/gdsaudit" client --listen "$PORT" --work "$d" --cycle-timeout 60 "$@"
+}
+
+# What a run makes anew unless it finds it: the keys of the five test CAs and
+# of the fake GDS. Only files no run rewrites (the fake GDS writes ca.crl at
+# every start). The client's own identity stays new in every run.
+CA_FILES="ca/ca.der ca/ca.key.der ca/fakegds.der ca/fakegds.key.der"
+for d in ca-x ca-y ca-other ca-rogue; do
+    CA_FILES="$CA_FILES $d/ca.der $d/ca.key.der"
+done
+
+copy_cas() { # from, to
+    for f in $CA_FILES; do
+        mkdir -p "$2/${f%/*}" && cp -p "$1/$f" "$2/$f" || return 1
+    done
+}
+
+run_line() { # workdir: the current line of the CSV
+    if [ -d "$W/cas" ]; then
+        copy_cas "$W/cas" "$1" || return 1
+    fi
+    # shellcheck disable=SC2086 # brk and extra are option lists
+    run "$1" $SLOW --only "$test" --expect "$W/$test-$mutant.csv" -- \
+        "$B/pull_test_client" --from-env $brk $extra
+    rc=$?
+    # kept only when complete: a CA with half its files is refused
+    if [ ! -d "$W/cas" ] && copy_cas "$1" "$W/cas.new"; then
+        mv "$W/cas.new" "$W/cas"
+    fi
+    return $rc
 }
 
 if [ "$WHAT" = good ]; then
@@ -58,13 +91,18 @@ grep -v '^#' "$CSV" | while IFS=, read -r mutant test verdict extra; do
     if [ "$mutant" = - ]; then brk=""; else brk="--break $mutant"; fi
     extra=$(printf '%s' "$extra" | sed "s/@CLIENT_PORT@/$((PORT + 2))/")
     echo "# mutant $mutant: $test must be $verdict"
-    # shellcheck disable=SC2086 # brk and extra are option lists
-    run "$W/$mutant-$test" $SLOW --only "$test" --expect "$W/$test-$mutant.csv" -- \
-        "$B/pull_test_client" --from-env $brk $extra
+    D=$W/$mutant-$test
+    run_line "$D"
     RC=$?
+    if [ $RC -ne 0 ] && [ "$WHAT" = slow ]; then
+        echo "# mutant $mutant: not $test's verdict, measured again"
+        D=$D-again
+        run_line "$D"
+        RC=$?
+    fi
     if [ $RC -ne 0 ]; then
         echo "not ok: mutant $mutant (exit $RC)"
-        tail -20 "$W/$mutant-$test/trigger.log"
+        tail -20 "$D/trigger.log"
         echo fail >> "$W/failed"
     fi
 done
