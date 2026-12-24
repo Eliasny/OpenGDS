@@ -79,6 +79,10 @@ add_executable(test_report report/test_report.c)
 target_include_directories(test_report PRIVATE "${CMAKE_SOURCE_DIR}/src")
 target_link_libraries(test_report PRIVATE gdsaudit_report gds_hardening)
 add_test(NAME auditor_report_events COMMAND test_report)
+add_executable(test_uaclient core/test_uaclient.c)
+target_include_directories(test_uaclient PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_link_libraries(test_uaclient PRIVATE gdsaudit_core gds_hardening)
+add_test(NAME auditor_first_certificate COMMAND test_uaclient)
 # Operator prompts: ga_prompt through the --prompts reader, and its parser
 add_executable(test_prompts cli/test_prompts.c cli/prompts.c)
 target_include_directories(test_prompts PRIVATE "${CMAKE_SOURCE_DIR}/src"

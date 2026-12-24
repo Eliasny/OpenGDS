@@ -154,6 +154,22 @@ bool uac_answers(const char *url, UA_StatusCode *status) {
     }
 }
 
+size_t uac_first_cert_len(const UA_ByteString *b) {
+    if(b->length < 4 || b->data[0] != 0x30)
+        return b->length;
+    size_t head = 2, len = b->data[1];
+    if(len & 0x80u) {
+        size_t n = len & 0x7fu;
+        if(n == 0 || n > 3 || b->length < 2 + n)
+            return b->length;
+        len = 0;
+        for(size_t i = 0; i < n; i++)
+            len = (len << 8) | b->data[2 + i];
+        head += n;
+    }
+    return len <= b->length - head ? head + len : b->length;
+}
+
 UA_StatusCode uac_fetch_server_cert(const char *url, UA_ByteString *out) {
     UA_ByteString_init(out);
     size_t n = 0;
@@ -165,7 +181,9 @@ UA_StatusCode uac_fetch_server_cert(const char *url, UA_ByteString *out) {
             if(eps[i].securityMode == UA_MESSAGESECURITYMODE_SIGNANDENCRYPT &&
                eps[i].serverCertificate.length > 0 &&
                eps[i].serverCertificate.length <= GDS_MAX_CERT_SIZE) {
-                r = UA_ByteString_copy(&eps[i].serverCertificate, out);
+                UA_ByteString leaf = eps[i].serverCertificate;
+                leaf.length = uac_first_cert_len(&leaf);
+                r = UA_ByteString_copy(&leaf, out);
                 break;
             }
         }

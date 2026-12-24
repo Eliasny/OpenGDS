@@ -42,6 +42,10 @@ GDS_MUST_CHECK bool uac_answers(const char *url, UA_StatusCode *status);
 /* GetEndpoints over the discovery-only None channel and return the server
  * certificate of the first SignAndEncrypt endpoint (trust on first use in
  * test setups only, Annex G.2). *out is owned by the caller. */
+/* The length of the first DER certificate in b: an endpoint's
+ * serverCertificate may carry the chain after the leaf (OPC 10000-4 §7.10).
+ * b->length if it does not start with a DER SEQUENCE that fits. */
+size_t uac_first_cert_len(const UA_ByteString *b);
 GDS_MUST_CHECK UA_StatusCode uac_fetch_server_cert(const char *url, UA_ByteString *out);
 
 /* Resolve parent/0:<name> via TranslateBrowsePathsToNodeIds. */
