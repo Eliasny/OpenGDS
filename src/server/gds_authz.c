@@ -1283,6 +1283,18 @@ UA_StatusCode gds_authz_install(gds_server *s, const gds_authz_config *cfg,
     return r;
 }
 
+void gds_authz_set_own_cert(gds_server *s, gds_buf *cert) {
+    struct gds_authz *a = s->authz;
+    if(!a)
+        return;
+    pthread_mutex_lock(&a->lock);
+    gds_buf old = a->ownCert;
+    a->ownCert = *cert;
+    pthread_mutex_unlock(&a->lock);
+    *cert = (gds_buf){0};
+    gds_buf_free(&old);
+}
+
 void gds_authz_free(gds_server *s) {
     struct gds_authz *a = s->authz;
     if(!a)

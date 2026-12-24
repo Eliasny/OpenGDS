@@ -53,7 +53,9 @@ uint32_t push_due(const push_state *st, const push_timing *t, const uint8_t cur[
         earliest(&event, &have, 1); /* at once: notBefore holds the start-up jitter */
     } else {
         UA_DateTime renew = st->certOurs ? push_renew_at(st->certNotBefore, st->certNotAfter) : 0;
-        if(!st->certOurs || now >= renew)
+        if(st->certHeldUntil > renew)
+            renew = st->certHeldUntil;
+        if((!st->certOurs && !st->certHeldUntil) || now >= renew)
             pending |= GDS_PUSH_RENEW;
         if(pending & GDS_PUSH_RENEW)
             earliest(&event, &have, renew + st->jitter);

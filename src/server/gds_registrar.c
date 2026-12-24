@@ -225,16 +225,17 @@ static void remove_waiter(gds_server *s, const gds_sign_waiter *w) {
 
 /* Waits until the worker has left the request Received. w leaves the list
  * under the lock of the last look at the request, so the worker and this
- * caller agree on who records a refusal. */
+ * caller agree on who records a refusal. With failLate, a wait that did not
+ * see the request leave Received keeps w for give_up, which looks once more. */
 static gds_status wait_signed(gds_server *s, const gds_sign_waiter *w, uint32_t timeoutMs,
-                              gds_request *q) {
+                              bool failLate, gds_request *q) {
     for(uint32_t waited = 0;; waited += POLL_MS) {
         gds_request_clear(q);
         memset(q, 0, sizeof(*q));
         gds_lock(s);
         gds_status st = gds_store_req_get(s->store, &w->id, q);
         bool waiting = st == GDS_OK && q->state == GDS_REQ_RECEIVED && waited < timeoutMs;
-        if(!waiting)
+        if(!waiting && (!failLate || (st == GDS_OK && q->state != GDS_REQ_RECEIVED)))
             remove_waiter(s, w);
         gds_unlock(s);
         if(st != GDS_OK)
@@ -333,11 +334,38 @@ static void audit_requested(gds_server *s, const char *actor, UA_UInt32 certType
         fprintf(stderr, "opengds: audit of a signing request: %s\n", gds_status_name(a));
 }
 
-gds_status gds_server_sign_request(gds_server *s, const char *actor, const UA_NodeId *appId,
-                                   const UA_NodeId *groupId, const UA_NodeId *typeId,
-                                   const UA_ByteString *csr, uint32_t timeoutMs,
-                                   UA_ByteString *cert, UA_ByteString **issuers,
-                                   size_t *nIssuers) {
+/* A request that was not signed in time, for a caller that drops its key.
+ * Safe beside the signing worker: it records a certificate under the same
+ * lock, and the store refuses one for a request that is no longer Received
+ * (gds_store_cert_issue: GDS_ESTATE, nothing written). GDS_OK: the worker has
+ * done with it after all, and *q says how; GDS_EREMOTE: now Failed.
+ * One FALSE event in each order: the worker records no refusal while w is listed, and w leaves
+ * under the lock of the caller's last look, so a refusal stored before that look is the caller's.
+ * The worker acts only on a request still Received, so it says nothing after this set Failed. */
+static gds_status give_up(gds_server *s, const gds_sign_waiter *w, gds_request *q) {
+    gds_request_clear(q);
+    memset(q, 0, sizeof(*q));
+    gds_lock(s);
+    gds_status st = gds_store_req_get(s->store, &w->id, q);
+    const bool late = st == GDS_OK && q->state == GDS_REQ_RECEIVED;
+    if(late)
+        st = gds_store_req_set_state(s->store, &w->id, GDS_REQ_FAILED, NULL,
+                                     UA_STATUSCODE_BADTIMEOUT);
+    remove_waiter(s, w);
+    gds_unlock(s);
+    if(st != GDS_OK) {
+        fprintf(stderr, "opengds: a request that was not signed in time could not be set to "
+                        "Failed: %s\n", gds_status_name(st));
+        return st;
+    }
+    return late ? GDS_EREMOTE : GDS_OK;
+}
+
+/* gds_server_sign_request; failLate: gds_server_sign_own_cert */
+static gds_status sign_request(gds_server *s, const char *actor, const UA_NodeId *appId,
+                               const UA_NodeId *groupId, const UA_NodeId *typeId,
+                               const UA_ByteString *csr, uint32_t timeoutMs, bool failLate,
+                               UA_ByteString *cert, UA_ByteString **issuers, size_t *nIssuers) {
     if(!s || !cert || !issuers || !nIssuers)
         return GDS_EINVAL;
     *cert = UA_BYTESTRING_NULL;
@@ -389,7 +417,16 @@ gds_status gds_server_sign_request(gds_server *s, const char *actor, const UA_No
     gds_worker_kick(s);
     gds_request done;
     memset(&done, 0, sizeof(done));
-    st = wait_signed(s, &w, timeoutMs, &done);
+    st = wait_signed(s, &w, timeoutMs, failLate, &done);
+    if(st != GDS_OK && failLate) {
+        /* also when the wait ended for another reason than the time */
+        const gds_status waited = st;
+        st = give_up(s, &w, &done);
+        if(st == GDS_EREMOTE)
+            audit_requested(s, actor, q.certType, args, false);
+        if(st != GDS_OK)
+            st = waited;
+    }
     /* Failed: the signer or a hold refused it */
     bool rejected = st == GDS_OK && done.state != GDS_REQ_ISSUED;
     if(rejected) {
@@ -410,6 +447,88 @@ gds_status gds_server_sign_request(gds_server *s, const char *actor, const UA_No
             fprintf(stderr, "opengds: audit of a delivery: %s\n", gds_status_name(a));
     }
     gds_request_clear(&done);
+    return st;
+}
+
+gds_status gds_server_sign_request(gds_server *s, const char *actor, const UA_NodeId *appId,
+                                   const UA_NodeId *groupId, const UA_NodeId *typeId,
+                                   const UA_ByteString *csr, uint32_t timeoutMs,
+                                   UA_ByteString *cert, UA_ByteString **issuers,
+                                   size_t *nIssuers) {
+    return sign_request(s, actor, appId, groupId, typeId, csr, timeoutMs, false, cert, issuers,
+                        nIssuers);
+}
+
+/* ---- the server's own certificate ---- */
+
+static bool same_urls(const UA_ApplicationRecordDataType *a,
+                      const UA_ApplicationRecordDataType *b) {
+    if(a->discoveryUrlsSize != b->discoveryUrlsSize)
+        return false;
+    for(size_t i = 0; i < a->discoveryUrlsSize; i++)
+        if(!UA_String_equal(&a->discoveryUrls[i], &b->discoveryUrls[i]))
+            return false;
+    return true;
+}
+
+/* The record with rec's ApplicationUri, registered when there is none, its
+ * DiscoveryUrls those of rec */
+static gds_status own_record(gds_server *s, const char *actor,
+                             const UA_ApplicationRecordDataType *rec, UA_NodeId *appId) {
+    UA_ApplicationRecordDataType *found = NULL;
+    size_t n = 0;
+    UA_ApplicationRecordDataType upd;
+    bool changed = false;
+    gds_lock(s);
+    gds_status st = gds_store_app_find_uri(s->store, &rec->applicationUri, 1, &found, &n);
+    if(st == GDS_OK && n > 0) {
+        *appId = UA_NODEID_GUID(s->ns, found[0].applicationId.identifier.guid);
+        if(!same_urls(&found[0], rec)) {
+            upd = found[0]; /* borrowed */
+            upd.applicationId = *appId; /* the store leaves the namespace to its caller */
+            upd.discoveryUrls = rec->discoveryUrls;
+            upd.discoveryUrlsSize = rec->discoveryUrlsSize;
+            st = gds_store_app_update(s->store, &appId->identifier.guid, &upd);
+            changed = st == GDS_OK;
+        }
+    }
+    gds_unlock(s);
+    if(changed) {
+        UA_Variant arg;
+        UA_Variant_setScalar(&arg, &upd, &UA_TYPES_GDS[UA_TYPES_GDS_APPLICATIONRECORDDATATYPE]);
+        gds_status a = gds_method_audit(
+            s, actor, UA_GDSID_APPLICATIONREGISTRATIONCHANGEDAUDITEVENTTYPE,
+            UA_GDSID_DIRECTORY_UPDATEAPPLICATION, UA_GDSID_WELLKNOWNROLE_DISCOVERYADMIN, NULL, 0,
+            &arg, 1, true, "application updated");
+        if(a != GDS_OK)
+            fprintf(stderr, "opengds: audit of a registration change: %s\n", gds_status_name(a));
+    }
+    if(found)
+        UA_Array_delete(found, n, &UA_TYPES_GDS[UA_TYPES_GDS_APPLICATIONRECORDDATATYPE]);
+    if(st != GDS_OK || n > 0)
+        return st;
+    bool created = false;
+    return gds_server_register_application(s, actor, rec, appId, &created);
+}
+
+gds_status gds_server_sign_own_cert(gds_server *s, const char *actor,
+                                    const UA_ApplicationRecordDataType *rec,
+                                    const UA_ByteString *csr, uint32_t timeoutMs,
+                                    UA_ByteString *cert) {
+    if(!s || !rec || !cert || !actor_ok(actor) || !csr_ok(csr))
+        return GDS_EINVAL;
+    *cert = UA_BYTESTRING_NULL;
+    UA_NodeId app = UA_NODEID_NULL;
+    gds_status st = standby(s);
+    if(st == GDS_OK)
+        st = own_record(s, actor, rec, &app);
+    if(st != GDS_OK)
+        return st;
+    const UA_NodeId type = UA_NODEID_NUMERIC(0, UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE);
+    UA_ByteString *issuers = NULL;
+    size_t n = 0;
+    st = sign_request(s, actor, &app, NULL, &type, csr, timeoutMs, true, cert, &issuers, &n);
+    UA_Array_delete(issuers, n, &UA_TYPES[UA_TYPES_BYTESTRING]);
     return st;
 }
 

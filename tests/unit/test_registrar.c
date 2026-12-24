@@ -6,6 +6,8 @@
  * the issuer chain; the trust list starts with the certificate and CRL of
  * every issuing CA (RSA, P-256, P-384), which are also the group's
  * CertificateTypes;
+ * the server's own certificate (gds_server_sign_own_cert), also with a
+ * signer that answers too late;
  * every change is in the audit log with the actor as ClientUserId; a
  * STANDBY node refuses with GDS_ENOTLEADER.
  * SPDX-License-Identifier: MPL-2.0 */
@@ -22,6 +24,7 @@
 #include "check.h"
 #include "common/buf.h"
 #include "common/ids.h"
+#include "common/url_host.h"
 #include "csr.h"
 #include "gds_internal.h"
 #include "gds_plugin.h"
@@ -35,6 +38,73 @@
 #define TIMEOUT_MS 20000u
 
 static gds_session admin;
+
+/* The CA behind one that can keep a signature back, as a signer that does not
+ * answer */
+static struct {
+    gds_ca *real;
+    bool hold;
+    bool refuse; /* the next signature, once */
+} front;
+
+static gds_status front_sign(void *ctx, const gds_ca_subject *subj, const gds_buf *csr,
+                             gds_ca_issued *out) {
+    (void)ctx;
+    while(__atomic_load_n(&front.hold, __ATOMIC_ACQUIRE))
+        (void)usleep(10000);
+    if(__atomic_exchange_n(&front.refuse, false, __ATOMIC_ACQ_REL))
+        return GDS_EINVAL;
+    return gds_ca_sign_csr(front.real, subj, csr, out);
+}
+
+static gds_status front_cert(void *ctx, gds_buf *out) {
+    (void)ctx;
+    return gds_ca_get_ca_cert(front.real, out);
+}
+
+static gds_status front_crl(void *ctx, gds_buf *out) {
+    (void)ctx;
+    return gds_ca_get_crl(front.real, out);
+}
+
+static gds_status front_issuer_cert(void *ctx, gds_ca_issuer issuer, gds_buf *out) {
+    (void)ctx;
+    return gds_ca_get_issuer_cert(front.real, issuer, out);
+}
+
+static gds_status front_issuer_crl(void *ctx, gds_ca_issuer issuer, gds_buf *out) {
+    (void)ctx;
+    return gds_ca_get_issuer_crl(front.real, issuer, out);
+}
+
+static gds_status front_revoke_issuer(void *ctx, gds_ca_issuer issuer, const gds_buf *serial) {
+    (void)ctx;
+    return gds_ca_revoke_issuer(front.real, issuer, serial);
+}
+
+static gds_status front_revoke(void *ctx, const gds_buf *serial) {
+    (void)ctx;
+    return gds_ca_revoke(front.real, serial);
+}
+
+static void front_destroy(void *ctx) {
+    (void)ctx;
+    gds_ca_close(front.real);
+}
+
+static const gds_ca_backend front_backend = {.abiVersion = GDS_CA_ABI_VERSION,
+                                             .sign_csr = front_sign,
+                                             .get_ca_cert = front_cert,
+                                             .get_crl = front_crl,
+                                             .destroy = front_destroy,
+                                             .revoke = front_revoke,
+                                             .get_issuer_cert = front_issuer_cert,
+                                             .get_issuer_crl = front_issuer_crl,
+                                             .revoke_issuer = front_revoke_issuer};
+
+static void hold_signer(bool hold) {
+    __atomic_store_n(&front.hold, hold, __ATOMIC_RELEASE);
+}
 
 /* A request that names no ApplicationUri: gds_server_sign_request does not
  * look at its names, StartSigningRequest does. */
@@ -279,6 +349,297 @@ static void test_standby(gds_server *s, const UA_NodeId *appId) {
     CHECK(gds_server_set_role(s, GDS_NODE_STANDALONE, 255, 0) == GDS_OK);
 }
 
+/* ---- the server's own certificate ---- */
+
+#define OWN_URI "urn:opengds:test:registrar:own"
+#define OWN_HOST "own.example"
+#define OWN_ADDRESS "192.0.2.7"
+
+static bool holds(const gds_buf *body, const void *what, size_t n) {
+    for(size_t i = 0; n > 0 && i + n <= body->len; i++)
+        if(memcmp(body->data + i, what, n) == 0)
+            return true;
+    return false;
+}
+
+/* The records of an update, and those of them that name the application as
+ * a Method call would: its ApplicationId in the namespace of the GDS */
+typedef struct {
+    UA_ByteString appId; /* a NodeId as the record's body encodes it */
+    int updates, named;
+} update_count;
+
+static bool updated_cb(void *ctx, const gds_audit_row *row) {
+    static const char words[] = "application updated";
+    update_count *c = ctx;
+    if(holds(&row->body, words, sizeof(words) - 1)) {
+        c->updates++;
+        if(holds(&row->body, c->appId.data, c->appId.length))
+            c->named++;
+    }
+    return true;
+}
+
+static update_count updates_of(gds_server *s, const UA_Guid *app) {
+    update_count c = {UA_BYTESTRING_NULL, 0, 0};
+    UA_NodeId id = UA_NODEID_GUID(s->ns, *app);
+    if(!CHECK(UA_encodeBinary(&id, &UA_TYPES[UA_TYPES_NODEID], &c.appId, NULL) ==
+              UA_STATUSCODE_GOOD))
+        return c;
+    gds_lock(s);
+    CHECK(gds_store_audit_scan(s->store, 0, updated_cb, &c) == GDS_OK);
+    gds_unlock(s);
+    UA_ByteString_clear(&c.appId);
+    return c;
+}
+
+static int updates(gds_server *s) {
+    UA_Guid none = UA_GUID_NULL;
+    return updates_of(s, &none).updates;
+}
+
+typedef struct {
+    UA_Guid app;
+    int n;
+} of_app;
+
+static bool cert_of(void *ctx, const gds_cert_row *row) {
+    of_app *c = ctx;
+    if(UA_Guid_equal(&row->appId, &c->app))
+        c->n++;
+    return true;
+}
+
+static int certificates(gds_server *s, const UA_Guid *app) {
+    of_app c = {*app, 0};
+    gds_lock(s);
+    CHECK(gds_store_cert_scan(s->store, cert_of, &c) == GDS_OK);
+    gds_unlock(s);
+    return c.n;
+}
+
+static bool request_of(void *ctx, const gds_request *q) {
+    of_app *c = ctx;
+    if(UA_Guid_equal(&q->appId, &c->app))
+        c->n++;
+    return true;
+}
+
+static int requests(gds_server *s, const UA_Guid *app, gds_req_state state) {
+    of_app c = {*app, 0};
+    gds_lock(s);
+    CHECK(gds_store_req_scan(s->store, state, request_of, &c) == GDS_OK);
+    gds_unlock(s);
+    return c.n;
+}
+
+/* The record with uri: its id and, if out, the record */
+static bool record_of(gds_server *s, const char *uri, UA_Guid *id,
+                      UA_ApplicationRecordDataType *out) {
+    UA_String u = UA_STRING((char *)(uintptr_t)uri);
+    UA_ApplicationRecordDataType *found = NULL;
+    size_t n = 0;
+    gds_lock(s);
+    bool ok = gds_store_app_find_uri(s->store, &u, 1, &found, &n) == GDS_OK && n == 1;
+    gds_unlock(s);
+    if(ok) {
+        *id = found[0].applicationId.identifier.guid;
+        if(out)
+            ok = UA_copy(found, out, &UA_TYPES_GDS[UA_TYPES_GDS_APPLICATIONRECORDDATATYPE]) ==
+                 UA_STATUSCODE_GOOD;
+    }
+    UA_Array_delete(found, n, &UA_TYPES_GDS[UA_TYPES_GDS_APPLICATIONRECORDDATATYPE]);
+    return ok;
+}
+
+static gds_status sign_own(gds_server *s, const UA_ApplicationRecordDataType *rec,
+                           uint32_t timeoutMs, UA_ByteString *cert) {
+    UA_ByteString csr;
+    if(make_csr(&csr) != GDS_OK)
+        return GDS_ECRYPTO;
+    gds_status st = gds_server_sign_own_cert(s, ACTOR, rec, &csr, timeoutMs, cert);
+    CHECK((st == GDS_OK) == (cert->length > 0));
+    UA_ByteString_clear(&csr);
+    return st;
+}
+
+static bool names_both(const UA_ByteString *cert) {
+    return gds_cert_names_host(cert->data, cert->length, OWN_HOST, false) &&
+           gds_cert_names_host(cert->data, cert->length, OWN_ADDRESS, false);
+}
+
+static bool has_urls(const UA_ApplicationRecordDataType *a,
+                     const UA_ApplicationRecordDataType *b) {
+    return a->discoveryUrlsSize == b->discoveryUrlsSize && a->discoveryUrlsSize == 2 &&
+           UA_String_equal(&a->discoveryUrls[0], &b->discoveryUrls[0]) &&
+           UA_String_equal(&a->discoveryUrls[1], &b->discoveryUrls[1]);
+}
+
+static bool refusal_cb(void *ctx, const gds_audit_row *row) {
+    UA_ByteString b = {row->body.len, row->body.data};
+    UA_Variant v;
+    if(!CHECK(UA_decodeBinary(&b, &v, &UA_TYPES[UA_TYPES_VARIANT], NULL) == UA_STATUSCODE_GOOD))
+        return true;
+    const UA_Variant *it = v.data; /* gds_audit.c: [0] EventType, [4] Status */
+    if(((const UA_ExpandedNodeId *)it[0].data)->nodeId.identifier.numeric ==
+           UA_GDSID_CERTIFICATEREQUESTEDAUDITEVENTTYPE &&
+       !*(const UA_Boolean *)it[4].data)
+        (*(int *)ctx)++;
+    UA_Variant_clear(&v);
+    return true;
+}
+
+/* CertificateRequested events with Status FALSE */
+static int refusals(gds_server *s) {
+    int n = 0;
+    gds_lock(s);
+    CHECK(gds_store_audit_scan(s->store, 0, refusal_cb, &n) == GDS_OK);
+    gds_unlock(s);
+    return n;
+}
+
+/* The signature held back comes: a certificate, or a refusal */
+static void answer_late(gds_server *s, const UA_NodeId *device, bool refuse) {
+    __atomic_store_n(&front.refuse, refuse, __ATOMIC_RELEASE);
+    hold_signer(false);
+    /* the worker signs in turn: after this one it is done with the late one */
+    UA_ByteString cert = UA_BYTESTRING_NULL;
+    CHECK(sign(s, device, &cert) == GDS_OK);
+    UA_ByteString_clear(&cert);
+}
+
+/* gds_server_sign_own_cert: Failed, one event, and never signed */
+static void late_for_own_cert(gds_server *s, const UA_NodeId *device, const UA_Guid *id,
+                              const UA_ApplicationRecordDataType *rec, bool refuse) {
+    int certs = certificates(s, id), failed = requests(s, id, GDS_REQ_FAILED);
+    int events = refusals(s);
+    int64_t rows = audit_rows(s).rows;
+    UA_ByteString cert = UA_BYTESTRING_NULL;
+    hold_signer(true);
+    CHECK_EQ_INT(sign_own(s, rec, 500, &cert), GDS_EREMOTE);
+    CHECK_EQ_INT(requests(s, id, GDS_REQ_RECEIVED), 0);
+    CHECK_EQ_INT(requests(s, id, GDS_REQ_FAILED), failed + 1);
+    CHECK_EQ_INT(audit_rows(s).rows, rows + 2); /* requested, refused */
+    CHECK_EQ_INT(refusals(s), events + 1);
+    answer_late(s, device, refuse);
+    CHECK_EQ_INT(certificates(s, id), certs);
+    CHECK_EQ_INT(requests(s, id, GDS_REQ_FAILED), failed + 1);
+    CHECK_EQ_INT(refusals(s), events + 1);
+    CHECK_EQ_INT(audit_rows(s).rows, rows + 4); /* and the device's two */
+}
+
+/* gds_server_sign_request leaves such a request (gds_plugin.h): the worker
+ * signs it, or refuses it and records that */
+static void late_for_sign_request(gds_server *s, const UA_NodeId *device, const UA_Guid *id,
+                                  bool refuse) {
+    int certs = certificates(s, id), failed = requests(s, id, GDS_REQ_FAILED);
+    int issued = requests(s, id, GDS_REQ_ISSUED), events = refusals(s);
+    UA_NodeId app = UA_NODEID_GUID(s->ns, *id);
+    UA_ByteString csr, cert = UA_BYTESTRING_NULL, *issuers = NULL;
+    size_t n = 0;
+    if(CHECK(make_csr(&csr) == GDS_OK)) {
+        hold_signer(true);
+        CHECK_EQ_INT(gds_server_sign_request(s, ACTOR, &app, NULL, NULL, &csr, 500, &cert,
+                                             &issuers, &n),
+                     GDS_EREMOTE);
+        CHECK_EQ_INT(requests(s, id, GDS_REQ_RECEIVED), 1);
+        CHECK_EQ_INT(refusals(s), events);
+        answer_late(s, device, refuse);
+        CHECK_EQ_INT(requests(s, id, GDS_REQ_RECEIVED), 0);
+        CHECK_EQ_INT(requests(s, id, GDS_REQ_ISSUED), issued + !refuse);
+        CHECK_EQ_INT(requests(s, id, GDS_REQ_FAILED), failed + refuse);
+        CHECK_EQ_INT(certificates(s, id), certs + !refuse);
+        CHECK_EQ_INT(refusals(s), events + refuse);
+    }
+    UA_ByteString_clear(&csr);
+}
+
+static void test_late_signer(gds_server *s, const UA_NodeId *device, const UA_Guid *id,
+                             const UA_ApplicationRecordDataType *rec) {
+    for(int refuse = 0; refuse <= 1; refuse++) {
+        late_for_own_cert(s, device, id, rec, refuse);
+        late_for_sign_request(s, device, id, refuse);
+    }
+}
+
+static void test_own_cert(gds_server *s, const UA_NodeId *device) {
+    UA_LocalizedText name = UA_LOCALIZEDTEXT("en", "The GDS");
+    UA_String urls[2] = {UA_STRING_STATIC("opc.tcp://" OWN_HOST ":4840"),
+                         UA_STRING_STATIC("opc.tcp://" OWN_ADDRESS ":4840")};
+    UA_ApplicationRecordDataType rec, stored;
+    record(&rec, OWN_URI, &name, urls);
+    rec.discoveryUrlsSize = 2;
+    UA_ByteString cert = UA_BYTESTRING_NULL;
+    UA_Guid id;
+
+    /* no record: it is registered */
+    int64_t rows = audit_rows(s).rows;
+    if(!CHECK(sign_own(s, &rec, TIMEOUT_MS, &cert) == GDS_OK) ||
+       !CHECK(record_of(s, OWN_URI, &id, NULL)))
+        return;
+    CHECK(names_both(&cert));
+    CHECK_EQ_INT(audit_rows(s).rows, rows + 3); /* registered, requested, delivered */
+    UA_ByteString_clear(&cert);
+
+    /* the same DiscoveryUrls: the record is left alone */
+    rows = audit_rows(s).rows;
+    CHECK(sign_own(s, &rec, TIMEOUT_MS, &cert) == GDS_OK);
+    CHECK_EQ_INT(audit_rows(s).rows, rows + 2);
+    CHECK_EQ_INT(updates(s), 0);
+    UA_ByteString_clear(&cert);
+
+    /* someone changed them: rec's again, and the certificate names rec's hosts */
+    UA_ApplicationRecordDataType_init(&stored);
+    UA_String other = UA_STRING("opc.tcp://elsewhere.example:4840");
+    if(CHECK(record_of(s, OWN_URI, &id, &stored))) {
+        UA_ApplicationRecordDataType changed = stored; /* borrowed */
+        changed.discoveryUrls = &other;
+        changed.discoveryUrlsSize = 1;
+        gds_lock(s);
+        CHECK(gds_store_app_update(s->store, &id, &changed) == GDS_OK);
+        gds_unlock(s);
+    }
+    UA_ApplicationRecordDataType_clear(&stored);
+    rows = audit_rows(s).rows;
+    CHECK(sign_own(s, &rec, TIMEOUT_MS, &cert) == GDS_OK);
+    CHECK_EQ_INT(audit_rows(s).rows, rows + 3);
+    CHECK_EQ_INT(updates(s), 1);
+    CHECK_EQ_INT(updates_of(s, &id).named, 1); /* with the GDS's namespace */
+    CHECK(cert.length > 0 && names_both(&cert));
+    if(CHECK(record_of(s, OWN_URI, &id, &stored)))
+        CHECK(has_urls(&stored, &rec));
+    UA_ApplicationRecordDataType_clear(&stored);
+    UA_ByteString_clear(&cert);
+
+    /* a record that RegisterApplication would not take, as a first start of
+     * opengdsd can leave it */
+    UA_ApplicationRecordDataType bare = rec;
+    bare.applicationUri = UA_STRING("nocolon");
+    UA_Guid bareId;
+    gds_lock(s);
+    CHECK(gds_guid_random(&bareId) == GDS_OK &&
+          gds_store_app_insert(s->store, &bareId, &bare) == GDS_OK);
+    gds_unlock(s);
+    CHECK_EQ_INT(sign_own(s, &bare, TIMEOUT_MS, &cert), GDS_OK);
+    UA_ByteString_clear(&cert);
+
+    test_late_signer(s, device, &id, &rec);
+
+    /* refused as the other calls are, before the record is touched */
+    UA_ApplicationRecordDataType moved = rec; /* borrowed */
+    moved.discoveryUrls = &other;
+    moved.discoveryUrlsSize = 1;
+    CHECK(gds_server_set_role(s, GDS_NODE_STANDBY, 150, 0) == GDS_OK);
+    rows = audit_rows(s).rows;
+    CHECK_EQ_INT(sign_own(s, &moved, TIMEOUT_MS, &cert), GDS_ENOTLEADER);
+    CHECK_EQ_INT(audit_rows(s).rows, rows);
+    UA_ApplicationRecordDataType_init(&stored);
+    if(CHECK(record_of(s, OWN_URI, &id, &stored)))
+        CHECK(has_urls(&stored, &rec));
+    UA_ApplicationRecordDataType_clear(&stored);
+    CHECK(gds_server_set_role(s, GDS_NODE_STANDALONE, 255, 0) == GDS_OK);
+}
+
 int main(int argc, char **argv) {
     if(argc != 2) {
         fprintf(stderr, "usage: %s <dir>\n", argv[0]);
@@ -302,7 +663,9 @@ int main(int argc, char **argv) {
     UA_ByteString cert = UA_BYTESTRING_NULL, key = UA_BYTESTRING_NULL;
     UA_String subject[] = {UA_STRING_STATIC("CN=OpenGDS test")};
     UA_String san[] = {UA_STRING_STATIC("URI:" TEST_URI), UA_STRING_STATIC("DNS:localhost")};
-    if(!CHECK(gds_ca_openssl_open(&cc, &ca) == GDS_OK) || !CHECK(gds_store_open(db, &st) == GDS_OK) ||
+    if(!CHECK(gds_ca_openssl_open(&cc, &front.real) == GDS_OK) ||
+       !CHECK(gds_ca_wrap(&front_backend, &front, &ca) == GDS_OK) ||
+       !CHECK(gds_store_open(db, &st) == GDS_OK) ||
        !CHECK(UA_CreateCertificate(UA_Log_Stdout, subject, 1, san, 2, UA_CERTIFICATEFORMAT_DER,
                                    NULL, &key, &cert) == UA_STATUSCODE_GOOD))
         return CHECK_DONE();
@@ -333,6 +696,7 @@ int main(int argc, char **argv) {
         if(!UA_NodeId_isNull(&appId)) {
             test_sign(s, &appId);
             test_standby(s, &appId);
+            test_own_cert(s, &appId);
         }
         UA_NodeId_clear(&appId);
         UA_Server_setAdminSessionContext(gds_server_ua(s), NULL);

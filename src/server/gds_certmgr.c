@@ -949,11 +949,24 @@ static gds_status store_issued(gds_server *s, const gds_request *q, const gds_ca
 
 /* Record a refusal; FinishRequest then answers Bad_RequestNotAllowed, also
  * for a key pair request whose secrets are gone (a restart, a switchover),
- * and the client starts again (§7.9.5). Under storeLock. */
-static gds_status store_failed(gds_server *s, const gds_request *q, UA_StatusCode code) {
+ * and the client starts again (§7.9.5). A request that is no longer Received
+ * was set to Failed while the signer had it (give_up, gds_registrar.c) and
+ * has its event: it is left as it is. Under storeLock. */
+static gds_status store_failed(gds_server *s, const gds_request *q, UA_StatusCode code,
+                               bool *stored) {
+    *stored = false;
+    gds_request now;
+    memset(&now, 0, sizeof(now));
+    gds_status st = gds_store_req_get(s->store, &q->id, &now);
+    bool left = st == GDS_OK && now.state != GDS_REQ_RECEIVED;
+    gds_request_clear(&now);
+    if(left || (st != GDS_OK && st != GDS_ENOTFOUND))
+        return st;
     if(q->csr.len == 0)
-        gds_kp_drop(s, &q->id);
-    return gds_store_req_set_state(s->store, &q->id, GDS_REQ_FAILED, NULL, code);
+        gds_kp_drop(s, &q->id); /* also of a request that is gone */
+    st = gds_store_req_set_state(s->store, &q->id, GDS_REQ_FAILED, NULL, code);
+    *stored = st == GDS_OK;
+    return st;
 }
 
 /* Does a gds_server_sign_request wait for this request? Under storeLock. */
@@ -1019,7 +1032,7 @@ static bool process_one(gds_server *s) {
     UA_StatusCode code = gds_status_to_ua(r);
     if(held || (r == GDS_ENOTFOUND && q.csr.len == 0))
         code = UA_STATUSCODE_BADREQUESTNOTALLOWED;
-    bool more = true, rejected = false;
+    bool more = true, rejected = false, stored = false;
     gds_lock(s);
     if(r == GDS_OK) {
         more = store_issued(s, &q, &issued, &key) == GDS_OK;
@@ -1027,8 +1040,8 @@ static bool process_one(gds_server *s) {
         fprintf(stderr, "opengds: CA unavailable (%s), retrying later\n", gds_status_name(r));
         more = false; /* keep the request Received */
     } else {
-        more = store_failed(s, &q, code) == GDS_OK;
-        rejected = more && !awaited(s, &q.id);
+        more = store_failed(s, &q, code, &stored) == GDS_OK;
+        rejected = stored && !awaited(s, &q.id);
     }
     gds_unlock(s);
     if(rejected)
