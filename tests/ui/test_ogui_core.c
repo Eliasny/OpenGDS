@@ -436,7 +436,7 @@ static void test_text(void) {
         0x803D0000u, 0x80750000u, 0x81150000u, 0x80CD0000u, 0x80CF0000u, 0x80990000u, 0x809A0000u,
         0x80E80000u, 0x80B80000u, 0x80B90000u, 0x80080000u, 0x80100000u, 0x80EE0000u, 0x80040000u,
         0x800E0000u, 0x800C0000u, 0x80030000u, 0x80020000u, 0x809F0000u, 0x803C0000u,
-        0x803B0000u, 0x803A0000u, 0x80150000u,
+        0x803B0000u, 0x803A0000u, 0x80150000u, 0x806D0000u,
     };
     for(size_t i = 0; i < sizeof(codes) / sizeof(codes[0]); i++) {
         ogui_status_text t = ogui_status_describe(codes[i]);

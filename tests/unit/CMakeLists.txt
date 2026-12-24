@@ -9,6 +9,7 @@
 # (unit_approvals, unit_owned_nodes and unit_store_slot serve no client and
 # let the system choose their port.)
 # A new test takes 1000 ports that are not in this list:
+#    2000 unit_register_new
 #    3000 unit_approval_audit
 #    7000 unit_host_check
 #    8000 unit_library_patches
@@ -111,6 +112,19 @@ add_test(NAME gdsadm_refuses_device_option_reverse
          COMMAND gdsadm push now urn:x --reverse-port 4843 --suppress-device-hostname-invalid)
 set_tests_properties(gdsadm_refuses_device_option_reverse PROPERTIES
                      PASS_REGULAR_EXPRESSION "does nothing with --reverse-port")
+# a device's ApplicationUri of 1024 bytes (GDS_MAX_APPLICATION_URI) gets as far
+# as the files, one byte more is refused
+string(REPEAT "x" 1020 uri_rest)
+set(push_setup gdsadm push setup --server-cert /x --server-url opc.tcp://localhost:1
+    --gds opc.tcp://localhost:1 --cert /x --key /x --trust /x --user u --password-file /x)
+add_test(NAME gdsadm_takes_longest_device_uri
+         COMMAND ${push_setup} --server-uri "urn:${uri_rest}")
+set_tests_properties(gdsadm_takes_longest_device_uri PROPERTIES
+                     PASS_REGULAR_EXPRESSION "reading the certificate")
+add_test(NAME gdsadm_refuses_longer_device_uri
+         COMMAND ${push_setup} --server-uri "urn:x${uri_rest}")
+set_tests_properties(gdsadm_refuses_longer_device_uri PROPERTIES
+                     PASS_REGULAR_EXPRESSION "usage: gdsadm push setup")
 add_test(NAME opengdsd_refuses_bad_args COMMAND opengdsd)
 set_tests_properties(opengdsd_refuses_bad_args PROPERTIES WILL_FAIL TRUE)
 # --help, --version and a wrong option of each command-line program
@@ -225,6 +239,13 @@ add_executable(test_pull_agent test_pull_agent.c)
 target_link_libraries(test_pull_agent PRIVATE fault_gds gds_client)
 add_test(NAME unit_pull_agent COMMAND test_pull_agent "${CMAKE_CURRENT_BINARY_DIR}/pull-agent-run")
 set_tests_properties(unit_pull_agent PROPERTIES TIMEOUT 240)
+# FindApplications before RegisterApplication (gdsc_register_new), against that
+# GDS
+add_executable(test_register_new test_register_new.c)
+target_link_libraries(test_register_new PRIVATE fault_gds gds_client)
+add_test(NAME unit_register_new
+         COMMAND test_register_new "${CMAKE_CURRENT_BINARY_DIR}/register-new-run")
+set_tests_properties(unit_register_new PROPERTIES TIMEOUT 120)
 
 add_executable(test_backup test_backup.c)
 target_link_libraries(test_backup PRIVATE gds_backup)
