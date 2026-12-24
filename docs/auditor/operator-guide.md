@@ -143,7 +143,8 @@ authenticated user without SecurityAdmin; tests that need it are Not tested
 otherwise), and `--slow` for tests that take more than a minute.
 `--settle-timeout S` (default 300) is how long the Auditor waits for the
 target to put a change in use (after ApplyChanges a target may close
-channels or restart), to re-key channels and to close sessions; past 30 s it
+channels or restart), to re-key channels, to close sessions and to raise a
+change's audit event; past 30 s it
 warns, past S it fails. The time counts from the response of the change.
 `--request-timeout S` (default 30, 1 to 600) is how long the Auditor waits
 for the answer to one request. The target learns the limit: it is the
