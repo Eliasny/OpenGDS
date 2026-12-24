@@ -67,6 +67,10 @@ gds_status gds_ca_wrap(const gds_ca_backend *backend, void *ctx, gds_ca **out) {
     return GDS_OK;
 }
 
+void *gds_ca_ctx(const gds_ca *ca, void (*destroy)(void *ctx)) {
+    return ca && ca->b.destroy == destroy ? ca->ctx : NULL;
+}
+
 void gds_ca_close(gds_ca *ca) {
     if(!ca)
         return;

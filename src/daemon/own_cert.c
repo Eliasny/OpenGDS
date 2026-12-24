@@ -19,6 +19,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "ca_ipc.h"
 #include "common/ids.h"
 #include "common/limits.h"
 #include "common/renew.h"
@@ -180,5 +181,19 @@ gds_status gdsd_own_cert(const gdsd_own_params *p, gds_store *st, gds_ca *ca, gd
         gds_buf_free(cert);
         gds_buf_free_secret(key);
     }
+    return r;
+}
+
+gds_status gdsd_start_own_cert(const gdsd_own_params *p, gds_store *st, gds_ca *ca,
+                               int signerTimeoutMs, gds_buf *cert, gds_buf *key) {
+    gds_status r = gdsd_own_cert(p, st, ca, cert, key);
+    if(r != GDS_OK && gds_ca_ipc_timed_out(ca))
+        fprintf(stderr,
+                "opengdsd: the signer did not answer within %d s. At the first start it makes "
+                "the keys of the CA, which can take longer on a slow computer: start opengdsd "
+                "again\n",
+                signerTimeoutMs / 1000);
+    else if(r != GDS_OK)
+        fprintf(stderr, "opengdsd: own certificate: %s\n", gds_status_name(r));
     return r;
 }

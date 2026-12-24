@@ -242,11 +242,9 @@ static gds_status start(daemon_state *d) {
     gdsd_own_params op = {d->cfg.dataDir, d->cfg.applicationUri, d->cfg.applicationName,
                           d->cfg.productUri, endpoint_host(&d->cfg, hostBuf, sizeof(hostBuf)),
                           d->cfg.port, d->cfg.renewBeforeDays};
-    r = gdsd_own_cert(&op, d->store, d->ca, &d->cert, &d->key);
-    if(r != GDS_OK) {
-        fprintf(stderr, "opengdsd: own certificate: %s\n", gds_status_name(r));
+    r = gdsd_start_own_cert(&op, d->store, d->ca, SIGNER_TIMEOUT_MS, &d->cert, &d->key);
+    if(r != GDS_OK)
         return r;
-    }
     gds_server_config sc = {0};
     sc.port = d->cfg.port;
     sc.hostname = d->cfg.hostname[0] ? d->cfg.hostname : NULL;
