@@ -487,6 +487,10 @@ static int server_main(int argc, char **argv) {
         fprintf(stderr, "target certificate: %s\n", gds_status_name(s));
         goto cleanup;
     }
+    char uri[GDS_MAX_APPLICATION_URI + 1];
+    if(adminCert && !t.adminUser && x509_san_uri(&t.adminCert, uri, sizeof(uri)) == GDS_ENOTFOUND)
+        printf("# the certificate given with --admin-cert names no ApplicationUri; "
+               "a server may refuse it\n");
     printf("# target %s%s%s\n", t.url, tofu ? " (trusted on first use: test setups only)" : "",
            opt.allowChanges ? "" : " (read-only: tests that change the target are Not tested)");
     rc = ga_run(all, nTests, &t, &opt);
