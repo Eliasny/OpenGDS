@@ -408,7 +408,8 @@ static void test_profile(void) {
         avm_plan_extra_set(&p, kept[i][0], v);
     }
     avm_plan_set_profile(&p, AVM_PROFILE_SERVER); /* the same: nothing changes */
-    g_assert_true(p.preset == AVM_PRESET_FULL && p.allowChanges && p.extra->len == G_N_ELEMENTS(kept));
+    g_assert_true(p.preset == AVM_PRESET_FULL && p.allowChanges);
+    g_assert_true(p.extra->len == G_N_ELEMENTS(kept));
     eq_str(p.name, "PLC 7");
 
     avm_plan_set_profile(&p, AVM_PROFILE_GDS);
