@@ -1159,6 +1159,35 @@ static void check_dialog(const char *clipboard, const char *search) {
     CHECK(strcmp(clipboard, "abcd") == 0);
 }
 
+/* Steps 7 to 12: Escape closed the window. */
+static void check_escape(void) {
+    if(!CHECK(K.modal == NULL)) {
+        printf("Escape did not close \"%s\"\n", modalTitles[K.step - 7]);
+        gtk_window_destroy(K.modal);
+    }
+    /* a confirmation, the question about a server and the sign-in say no */
+    if(K.step == 8 || K.step == 10 || K.step == 12) {
+        CHECK_EQ_INT(K.answers, 1);
+        CHECK_EQ_INT(K.noes, 1);
+    }
+}
+
+/* Step 13: Tab typed nothing and moved on. */
+static void check_urls(void) {
+    if(!CHECK(K.modal && K.urls))
+        return;
+    GtkTextBuffer *b = gtk_text_view_get_buffer(GTK_TEXT_VIEW(K.urls));
+    CHECK_EQ_INT(gtk_text_buffer_get_char_count(b), 0);
+    CHECK(gtk_window_get_focus(K.modal) && !focus_in(K.modal, K.urls));
+}
+
+/* Step 14: the first tab went, the third is still shown. */
+static void check_tabs(void) {
+    CHECK(!is_open(K.pages[0]) && is_open(K.pages[1]) && is_open(K.pages[2]));
+    if(!CHECK(current_page() == K.pages[2]))
+        printf("closing a background tab changed the page\n");
+}
+
 /* What the keys of K.step did. */
 static void check_step(const char *clipboard) {
     const char *entry = gtk_editable_get_text(GTK_EDITABLE(K.entry));
@@ -1181,30 +1210,9 @@ static void check_step(const char *clipboard) {
     case 9:
     case 10:
     case 11:
-    case 12:
-        if(!CHECK(K.modal == NULL))
-            printf("Escape did not close \"%s\"\n", modalTitles[K.step - 7]);
-        if(K.modal)
-            gtk_window_destroy(K.modal);
-        /* a confirmation, the question about a server and the sign-in say no */
-        if(K.step == 8 || K.step == 10 || K.step == 12) {
-            CHECK_EQ_INT(K.answers, 1);
-            CHECK_EQ_INT(K.noes, 1);
-        }
-        break;
-    case 13: {
-        if(!CHECK(K.modal && K.urls))
-            break;
-        GtkTextBuffer *b = gtk_text_view_get_buffer(GTK_TEXT_VIEW(K.urls));
-        CHECK_EQ_INT(gtk_text_buffer_get_char_count(b), 0);
-        CHECK(gtk_window_get_focus(K.modal) && !focus_in(K.modal, K.urls));
-        break;
-    }
-    case 14:
-        CHECK(!is_open(K.pages[0]) && is_open(K.pages[1]) && is_open(K.pages[2]));
-        if(!CHECK(current_page() == K.pages[2]))
-            printf("closing a background tab changed the page\n");
-        break;
+    case 12: check_escape(); break;
+    case 13: check_urls(); break;
+    case 14: check_tabs(); break;
     default: break;
     }
 }
