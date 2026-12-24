@@ -185,11 +185,13 @@ static UA_StatusCode raise_dialog(gds_server *s, const UA_Guid *reqId, const UA_
     (void)gds_alarms_bind_ack(s); /* createCondition rebound open62541's */
     if(r != UA_STATUSCODE_GOOD)
         return r;
+    r = UA_Server_setNodeContext(ua, c, s); /* the mark of gds_node_owned */
     /* Respond2 is Optional on DialogConditionType and not instantiated
      * (spike workaround 1): reference the type's method from the dialog. */
-    r = UA_Server_addReference(ua, c, UA_NS0ID(HASCOMPONENT),
-                               UA_EXPANDEDNODEID_NUMERIC(0, UA_NS0ID_DIALOGCONDITIONTYPE_RESPOND2),
-                               true);
+    if(r == UA_STATUSCODE_GOOD)
+        r = UA_Server_addReference(
+            ua, c, UA_NS0ID(HASCOMPONENT),
+            UA_EXPANDEDNODEID_NUMERIC(0, UA_NS0ID_DIALOGCONDITIONTYPE_RESPOND2), true);
     if(r == UA_STATUSCODE_GOOD)
         r = dialog_fields(ua, c, reqId, appUri, service);
     if(r == UA_STATUSCODE_GOOD)
@@ -585,7 +587,8 @@ static size_t prune(gds_server *s, bool all) {
     size_t left = 0;
     for(size_t i = 0; br.statusCode == UA_STATUSCODE_GOOD && i < br.referencesSize; i++) {
         const UA_NodeId *id = &br.references[i].nodeId.nodeId;
-        if(id->namespaceIndex != APP_NS || id->identifierType != UA_NODEIDTYPE_GUID)
+        if(id->namespaceIndex != APP_NS || id->identifierType != UA_NODEIDTYPE_GUID ||
+           !gds_node_owned(s, id)) /* an embedder's own dialog stays */
             continue;
         bool keep = !all;
         if(keep) {
@@ -754,10 +757,12 @@ UA_StatusCode gds_approvals_install(gds_server *s) {
     oa.displayName = UA_LOCALIZEDTEXT("en", "Approvals");
     oa.description = UA_LOCALIZEDTEXT("en", "Certificate requests waiting for an administrator");
     oa.eventNotifier = UA_EVENTNOTIFIER_SUBSCRIBE_TO_EVENT;
+    /* the context, as on the method and the dialogs, is the mark of
+     * gds_node_owned */
     UA_StatusCode r = UA_Server_addObjectNode(ua, source_id(), UA_NS0ID(OBJECTSFOLDER),
                                               UA_NS0ID(ORGANIZES),
                                               UA_QUALIFIEDNAME(APP_NS, "Approvals"),
-                                              UA_NS0ID(BASEOBJECTTYPE), oa, NULL, NULL);
+                                              UA_NS0ID(BASEOBJECTTYPE), oa, s, NULL);
     if(r == UA_STATUSCODE_GOOD)
         r = UA_Server_addReference(ua, UA_NS0ID(SERVER), UA_NS0ID(HASNOTIFIER),
                                    UA_EXPANDEDNODEID_STRING(APP_NS, "Approvals"), true);

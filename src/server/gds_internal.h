@@ -128,6 +128,10 @@ struct gds_server {
     size_t nPerms, capPerms;
     gds_role_bool *roleBools; /* A17, also under bindLock */
     size_t nRoleBools, capRoleBools;
+    /* the namespace 0 objects gds_server_add_object added (gds_nodes.c),
+     * also under bindLock */
+    UA_UInt32 ns0Objects[GDS_MAX_NS0_OBJECTS];
+    size_t nNs0Objects;
     /* plugin trust lists (gds_plugin_tl.c, A18): ptlLock, a leaf lock,
      * guards the list and each file store; handles are server thread only */
     pthread_mutex_t ptlLock;
@@ -314,6 +318,16 @@ gds_status gds_ua_status(UA_StatusCode r);
 /* RolePermissions of embedder nodes (gds_nodes.c, issue #49). */
 void gds_nodes_prune(gds_server *s);
 void gds_nodes_free(gds_server *s);
+/* Is this a node that OpenGDS created or bound for itself (gds_nodes.c)?
+ * The embedder's calls refuse it. False for a node that does not exist,
+ * except in the GDS namespace. Any thread, with no lock held. */
+bool gds_node_owned(gds_server *s, const UA_NodeId *nodeId);
+/* The namespace 0 objects the embedder added: remember one, and is this
+ * one of them? Any thread. */
+GDS_MUST_CHECK gds_status gds_ns0_object_add(gds_server *s, const UA_NodeId *nodeId);
+bool gds_ns0_object_added(gds_server *s, const UA_NodeId *nodeId);
+/* Does the server have this namespace? */
+bool gds_namespace_exists(gds_server *s, UA_UInt16 nsIndex);
 
 /* Role NodeIds to gds_role bits, plus the implicit Anonymous and
  * AuthenticatedUser; GDS_EINVAL for a Role no session can hold. */
@@ -561,7 +575,11 @@ void gds_own_accept_all(UA_CertificateGroup *g);
 GDS_MUST_CHECK UA_StatusCode gds_own_config_install(gds_server *s);
 
 /* Plugin trust lists (gds_plugin_tl.c). Is this one of the FileType /
- * TrustListType methods they bind? */
+ * TrustListType methods they bind, once there is such a list? */
+bool gds_ptl_bound(gds_server *s, const UA_NodeId *methodId);
+/* Is name a FileType or TrustListType method of the plugin trust list with
+ * this TrustList object? */
+bool gds_ptl_list_method(gds_server *s, const UA_NodeId *objectId, const UA_QualifiedName *name);
 /* The group's file store, a deep copy; *found false when no plugin list
  * has this group. Thread safe. */
 GDS_MUST_CHECK gds_status gds_ptl_get(gds_server *s, const UA_NodeId *groupId,
@@ -593,6 +611,8 @@ void gds_users_set_file(const gds_users *u);
  * Role, standby), store errors as result codes, and the audit event. */
 void gds_roles_mark_method(const UA_NodeId *id);
 void gds_roles_mark_secret(const UA_NodeId *id);
+/* The NodeId of a Role OpenGDS serves, built-in or an embedder's? */
+bool gds_roles_is_role(gds_server *s, const UA_NodeId *nodeId);
 GDS_MUST_CHECK UA_StatusCode gds_roles_check_admin(gds_server *s, const void *sessionContext);
 UA_StatusCode gds_roles_store_status(gds_status st);
 void gds_roles_audit(gds_server *s, const void *sessionContext, UA_UInt32 type,
