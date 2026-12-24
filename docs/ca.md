@@ -14,7 +14,7 @@ The built-in CA backend (`src/ca/ca_openssl.c`) issues application instance cert
 | basicConstraints | cA FALSE, critical | OPC 10000-6 §6.2.2 |
 | keyUsage | digitalSignature, nonRepudiation, keyEncipherment, dataEncipherment, critical | OPC 10000-6 §6.2.2 (RSA) |
 | extendedKeyUsage | servers: serverAuth and clientAuth; clients: clientAuth | OPC 10000-6 §6.2.2 |
-| subjectAltName | URI = ApplicationUri; one DNS or IP entry per distinct DiscoveryUrl host | record |
+| subjectAltName | URI = ApplicationUri; one DNS or IP entry per distinct DiscoveryUrl host, without the `rcp+` of a reverse connect URL. A Client gets no DNS or IP entry (OPC 10000-12 §7.9.4) | record |
 | subjectKeyIdentifier, authorityKeyIdentifier | key ids (RFC 5280 method 1) | RFC 5280 §4.2.1.1–2 |
 
 The CSR's subject, its SAN (including any ApplicationUri it names) and its requested extensions are ignored. Every extension is built from ASN.1 objects. OpenSSL configuration strings are never used, so no record value is parsed as configuration.

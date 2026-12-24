@@ -1,7 +1,6 @@
 #!/bin/sh
 # gdsadm with a GDS that is not opengdsd: the Auditor's fake GDS answers a
-# second registration with Bad_EntryExists, as OPC 10000-12 §6.5.6 says
-# (opengdsd: Bad_AlreadyExists).
+# second registration with Bad_EntryExists, as OPC 10000-12 §6.5.6 says.
 #   1. gdsadm gets its certificate from that GDS (pull_test_client)
 #   2. gdsadm apps import twice: the second run finds every record registered
 #      already and succeeds

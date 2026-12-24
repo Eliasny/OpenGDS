@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "check.h"
+#include "gds_internal.h" /* gds_validate_record */
 #include "gdsadm_import.h"
 #include "common/banned.h"
 
@@ -25,7 +26,7 @@ static void test_csv(void) {
     const char *f = "\xEF\xBB\xBF"
                     "ApplicationType,ApplicationUri,ApplicationName,DiscoveryUrls,"
                     "ServerCapabilities,ProductUri\r\n"
-                    "Server,urn:a,\"Press, line 1\",opc.tcp://a:4840  opc.tcp://a2:4840,LDS DA,"
+                    "Server,urn:a,\"Press, line 1\",opc.tcp://a:4840  opc.tcp://a2:4840,DA AC,"
                     "urn:p\r\n"
                     "\r\n"
                     "Client,urn:b,\"He said \"\"hi\"\"\nand left\",,,\n"
@@ -40,7 +41,7 @@ static void test_csv(void) {
         CHECK(a->applicationNamesSize == 1 && str_is(&a->applicationNames[0].text, "Press, line 1") &&
               str_is(&a->applicationNames[0].locale, "en"));
         CHECK(a->discoveryUrlsSize == 2 && str_is(&a->discoveryUrls[1], "opc.tcp://a2:4840"));
-        CHECK(a->serverCapabilitiesSize == 2 && str_is(&a->serverCapabilities[0], "LDS"));
+        CHECK(a->serverCapabilitiesSize == 2 && str_is(&a->serverCapabilities[0], "DA"));
         CHECK(str_is(&a->productUri, "urn:p"));
         CHECK(str_is(&b->applicationNames[0].text, "He said \"hi\"\nand left"));
         CHECK(b->discoveryUrlsSize == 0 && b->productUri.length == 0);
@@ -141,7 +142,29 @@ static void test_json(void) {
     bad("{\"Apps\": []}", "not a JSON object");
 }
 
+/* What the file holds is checked with the rules of RegisterApplication:
+ * records of applications with reverse connect (OPC 10000-12 §6.5.5). */
+static void test_reverse(void) {
+    gdsadm_import im;
+    char err[256];
+    const char *f = "ApplicationType,ApplicationUri,ApplicationName,DiscoveryUrls,"
+                    "ServerCapabilities\n"
+                    "Client,urn:r1,R1,rcp+opc.tcp://r1:4840,RCP\n"
+                    "ClientAndServer,urn:r2,R2,opc.tcp://r2:4840 rcp+opc.tcp://r2:4840,DA RCP\n"
+                    "Client,urn:r3,R3,rcp+opc.tcp://r3:4840,\n";
+    if(!CHECK(parse(f, &im, err, sizeof(err)) == GDS_OK) || !CHECK_EQ_INT(im.n, 3)) {
+        printf("# %s\n", err);
+        return;
+    }
+    CHECK_EQ_INT(gds_validate_record(&im.recs[0]), UA_STATUSCODE_GOOD);
+    CHECK_EQ_INT(gds_validate_record(&im.recs[1]), UA_STATUSCODE_GOOD);
+    CHECK_EQ_INT(gds_validate_record(&im.recs[2]), UA_STATUSCODE_BADINVALIDARGUMENT);
+    CHECK(str_is(&im.recs[0].discoveryUrls[0], "rcp+opc.tcp://r1:4840"));
+    gdsadm_import_clear(&im);
+}
+
 int main(void) {
+    test_reverse();
     test_csv();
     test_csv_small();
     test_csv_errors();

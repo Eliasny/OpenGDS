@@ -67,7 +67,7 @@ The last merges are #170 (GetCertificateRequest, dialog Time), #171 (HistoryRead
   - G1: the signer runs as its own process.
   - G2: OpenSSL 3.5 at minimum.
   - G3: data lives only in the store, and audit history is served from the store's audit table through HistoryRead (open62541 historizing on, 22 Dec).
-  - G4: a duplicate ApplicationUri gets Bad_AlreadyExists.
+  - G4: a duplicate ApplicationUri is refused; the code is Bad_EntryExists, as OPC 10000-12 §6.5.6 says.
   - G5: certificate contents come from the registration; only the public key comes from the CSR.
   - G6: CA RSA 3072 / SHA-256 / 10 years; applications RSA 2048 / 1 year; ECC P-256 and P-384 with one CA per curve; no Brainpool or Curve25519/448.
   - G8: at most 10,000 pending approvals.

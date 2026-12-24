@@ -339,7 +339,9 @@ int gds_embed_decide(const struct gds_server *s, const void *sessionContext,
  *  - an OPC 10000-18 method: an administrator over SignAndEncrypt, and for
  *    ChangePassword every session over SignAndEncrypt (gds_roles.c);
  *  - a GDS method bound for Roles only, such as RegisterApplication: a
- *    session with one of them (gds_own_user_executable);
+ *    session with one of them; one bound for Roles or applications, such as
+ *    UpdateApplication: also a session with an application's certificate of
+ *    the GDS CA (gds_own_user_executable);
  *  - any other method: as gds_method_executable. That answer knows no
  *    object, so a method of a plugin dialog, alarm or trust list, which
  *    the Call gate decides per object, can still read FALSE for a session
@@ -348,7 +350,7 @@ int gds_embed_decide(const struct gds_server *s, const void *sessionContext,
 bool gds_method_user_executable(struct gds_server *s, const void *sessionContext,
                                 const UA_NodeId *methodId);
 /* The part for the GDS's own methods (gds_validate.c): 1 yes, 0 no, -1 a
- * method that was not bound for Roles only. */
+ * method that was bound for every session. */
 int gds_own_user_executable(const struct gds_server *s, const void *sessionContext,
                             const UA_NodeId *methodId);
 

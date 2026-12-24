@@ -152,10 +152,11 @@ static char *group_name(OgmManager *m, const UA_NodeId *g) {
 }
 
 /* Hosts in the registration's DiscoveryUrls: the names the GDS puts in the
- * certificate (docs/ca.md). */
+ * certificate, none for a Client (docs/ca.md). */
 static char *reg_hosts(const UA_ApplicationRecordDataType *rec) {
     GString *s = g_string_new(NULL);
-    for(size_t i = 0; i < rec->discoveryUrlsSize; i++) {
+    size_t n = rec->applicationType == UA_APPLICATIONTYPE_CLIENT ? 0 : rec->discoveryUrlsSize;
+    for(size_t i = 0; i < n; i++) {
         char *url = g_strndup((char *)rec->discoveryUrls[i].data, rec->discoveryUrls[i].length);
         GUri *u = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
         const char *h = u ? g_uri_get_host(u) : NULL;

@@ -1,14 +1,16 @@
 /* OpenGDS - Directory methods (OPC 10000-12 §6.5): FindApplications,
  * RegisterApplication, UpdateApplication, UnregisterApplication,
  * GetApplication, QueryApplications, QueryServers.
- * Access: changes need DiscoveryAdmin; GetApplication needs DiscoveryAdmin
- * or the application itself; Find and Query are open to every session on
- * an encrypted channel (§6.2).
+ * Access: RegisterApplication needs DiscoveryAdmin; Update, Unregister and
+ * GetApplication need DiscoveryAdmin or the application itself; Find and
+ * Query are open to every session on an encrypted channel (§6.2).
  * SPDX-License-Identifier: MPL-2.0 */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
+#include "ca_x509.h"
 #include "common/ids.h"
 #include "common/limits.h"
 #include "gds_internal.h"
@@ -28,7 +30,8 @@ static GDS_METHOD(find_applications) {
         return UA_STATUSCODE_BADARGUMENTSMISSING;
     const UA_String *uri = NULL;
     UA_StatusCode r = gds_arg_string(&input[0], GDS_MAX_APPLICATION_URI, &uri);
-    if(r != UA_STATUSCODE_GOOD)
+    /* "too long or not a valid URI" (§6.5.4) */
+    if(r != UA_STATUSCODE_GOOD || !gds_uri_ok(uri))
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     UA_ApplicationRecordDataType *found = NULL;
     size_t n = 0;
@@ -50,8 +53,8 @@ static GDS_METHOD(find_applications) {
 /* ---- RegisterApplication / UpdateApplication / UnregisterApplication ---- */
 
 /* ApplicationRegistrationChangedAuditEventType (§6.5.12) for a Register,
- * Update or Unregister an administrator was allowed to make, with its
- * outcome in Status. */
+ * Update or Unregister the caller was allowed to make, with its outcome in
+ * Status. */
 static void audit_registration(gds_server *s, void *sessionContext, UA_UInt32 method,
                                size_t inputSize, const UA_Variant *input, UA_StatusCode r) {
     if(!gds_audit_result(r))
@@ -68,6 +71,12 @@ static void audit_registration(gds_server *s, void *sessionContext, UA_UInt32 me
                                     r == UA_STATUSCODE_GOOD ? msg[i] : UA_StatusCode_name(r));
     if(a != GDS_OK && a != GDS_EUNSUPPORTED)
         fprintf(stderr, "opengds: audit of a registration change: %s\n", gds_status_name(a));
+}
+
+/* "If the ApplicationUri already exists the Method returns Bad_EntryExists"
+ * (§6.5.6) */
+static UA_StatusCode app_status(gds_status st) {
+    return st == GDS_EEXISTS ? UA_STATUSCODE_BADENTRYEXISTS : gds_status_to_ua(st);
 }
 
 static UA_StatusCode register_impl(gds_server *s, void *sessionContext, size_t inputSize,
@@ -89,40 +98,140 @@ static UA_StatusCode register_impl(gds_server *s, void *sessionContext, size_t i
     gds_status st = gds_store_app_insert(s->store, &id, rec);
     gds_unlock(s);
     if(st != GDS_OK)
-        return gds_status_to_ua(st); /* duplicate ApplicationUri: Bad_AlreadyExists (G4) */
+        return app_status(st);
     UA_NodeId nid = UA_NODEID_GUID(s->ns, id);
     return UA_Variant_setScalarCopy(&output[0], &nid, &UA_TYPES[UA_TYPES_NODEID]);
+}
+
+/* Does a certificate built from rec name something that one built from stored
+ * does not? A record that names cannot be made from counts as one that does. */
+static bool adds_names(const UA_ApplicationRecordDataType *rec,
+                       const UA_ApplicationRecordDataType *stored) {
+    bool covered = false;
+    return cax_names_in_record(rec, stored, &covered) != GDS_OK || !covered;
+}
+
+typedef struct {
+    const UA_Guid *app;
+    bool found;
+} app_search;
+
+static bool find_request(void *ctx, const gds_request *q) {
+    app_search *a = ctx;
+    a->found = UA_Guid_equal(&q->appId, a->app);
+    return !a->found;
+}
+
+static bool find_target(void *ctx, const gds_push_target_row *row) {
+    app_search *a = ctx;
+    a->found = UA_Guid_equal(&row->appId, a->app);
+    return !a->found;
+}
+
+/* Stores the record. A certificate is built from the record when it is signed
+ * (gds_certmgr.c), which may be after this call. selfAdds: the application
+ * itself adds names. That is refused
+ * - with Bad_UserAccessDenied (§6.5.7) when the application is a push target
+ *   or the embedder has set an approval hook: then a certificate is signed
+ *   from the record without anybody looking at its names, since the push
+ *   engine asks nobody (push_engine.c) and the hook is told no names. Only a
+ *   DiscoveryAdmin may give the application a new name;
+ * - with Bad_InvalidState while a request of the application waits to be
+ *   signed or for an administrator: the names would get into a certificate
+ *   that was approved for the old ones.
+ * storeLock keeps the signing worker from reading the record between the
+ * check and the change. */
+static UA_StatusCode write_record(gds_server *s, const UA_ApplicationRecordDataType *rec,
+                                  bool selfAdds) {
+    const UA_Guid *id = &rec->applicationId.identifier.guid;
+    if(selfAdds && s->approve)
+        return UA_STATUSCODE_BADUSERACCESSDENIED;
+    app_search open = {id, false}, pushed = {id, false};
+    gds_status st = GDS_OK;
+    gds_lock(s);
+    if(selfAdds) {
+        st = gds_store_req_scan(s->store, GDS_REQ_PENDING, find_request, &open);
+        if(st == GDS_OK && !open.found)
+            st = gds_store_req_scan(s->store, GDS_REQ_RECEIVED, find_request, &open);
+        if(st == GDS_OK && !open.found) {
+            st = gds_store_push_target_scan(s->store, find_target, &pushed);
+            if(st == GDS_EUNSUPPORTED) /* a store without push targets */
+                st = GDS_OK;
+        }
+    }
+    if(st == GDS_OK && !open.found && !pushed.found)
+        st = gds_store_app_update(s->store, id, rec);
+    gds_unlock(s);
+    if(open.found)
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    return pushed.found ? UA_STATUSCODE_BADUSERACCESSDENIED : app_status(st);
+}
+
+/* The record the input names, and its stored state */
+static UA_StatusCode named_record(gds_server *s, size_t inputSize, const UA_Variant *input,
+                                  const UA_ApplicationRecordDataType **rec,
+                                  UA_ApplicationRecordDataType *stored) {
+    UA_StatusCode r = gds_in_record(inputSize, input, 0, rec);
+    if(r != UA_STATUSCODE_GOOD)
+        return r;
+    if((*rec)->applicationId.identifierType != UA_NODEIDTYPE_GUID ||
+       (*rec)->applicationId.namespaceIndex != s->ns)
+        return UA_STATUSCODE_BADNOTFOUND;
+    return gds_load_app(s, &(*rec)->applicationId.identifier.guid, stored);
 }
 
 static UA_StatusCode update_impl(gds_server *s, void *sessionContext, size_t inputSize,
                                  const UA_Variant *input) {
     if(gds_refuse_on_standby(s) != UA_STATUSCODE_GOOD)
         return UA_STATUSCODE_BADINVALIDSTATE;
-    if(!gds_session_has(sessionContext, GDS_ROLE_DISCOVERY_ADMIN))
+    bool admin = gds_session_has(sessionContext, GDS_ROLE_DISCOVERY_ADMIN);
+    if(!admin && !gds_session_app_uri(sessionContext))
         return UA_STATUSCODE_BADUSERACCESSDENIED;
     const UA_ApplicationRecordDataType *rec = NULL;
-    UA_StatusCode r = gds_in_record(inputSize, input, 0, &rec);
+    UA_ApplicationRecordDataType stored;
+    UA_ApplicationRecordDataType_init(&stored);
+    UA_StatusCode r = named_record(s, inputSize, input, &rec, &stored);
+    /* the application itself: the stored record's ApplicationUri counts, and
+     * whatever does not name its own record is refused alike */
+    if(!admin && !(r == UA_STATUSCODE_GOOD &&
+                   gds_session_is_app(sessionContext, &stored.applicationUri)))
+        r = UA_STATUSCODE_BADUSERACCESSDENIED;
+    /* "the ApplicationUri cannot be changed" (§6.5.7), whatever the new one
+     * is */
+    if(r == UA_STATUSCODE_GOOD &&
+       !UA_String_equal(&stored.applicationUri, &rec->applicationUri))
+        r = UA_STATUSCODE_BADWRITENOTSUPPORTED;
     if(r == UA_STATUSCODE_GOOD)
         r = gds_validate_record(rec);
-    if(r != UA_STATUSCODE_GOOD)
-        return r;
-    if(rec->applicationId.identifierType != UA_NODEIDTYPE_GUID ||
-       rec->applicationId.namespaceIndex != s->ns)
-        return UA_STATUSCODE_BADNOTFOUND;
-    gds_lock(s);
-    gds_status st = gds_store_app_update(s->store, &rec->applicationId.identifier.guid, rec);
-    gds_unlock(s);
-    return gds_status_to_ua(st);
+    /* with policy "auto" nothing waits for an administrator anyway */
+    if(r == UA_STATUSCODE_GOOD)
+        r = write_record(s, rec,
+                         !admin && s->approval != GDS_APPROVE_ALL && adds_names(rec, &stored));
+    UA_ApplicationRecordDataType_clear(&stored);
+    return r;
+}
+
+/* The application of the session's certificate is the record's */
+static bool own_record(gds_server *s, const void *sessionContext, const UA_Guid *id) {
+    UA_ApplicationRecordDataType stored;
+    UA_ApplicationRecordDataType_init(&stored);
+    bool own = gds_load_app(s, id, &stored) == UA_STATUSCODE_GOOD &&
+               gds_session_is_app(sessionContext, &stored.applicationUri);
+    UA_ApplicationRecordDataType_clear(&stored);
+    return own;
 }
 
 static UA_StatusCode unregister_impl(gds_server *s, void *sessionContext, size_t inputSize,
                                      const UA_Variant *input) {
     if(gds_refuse_on_standby(s) != UA_STATUSCODE_GOOD)
         return UA_STATUSCODE_BADINVALIDSTATE;
-    if(!gds_session_has(sessionContext, GDS_ROLE_DISCOVERY_ADMIN))
+    bool admin = gds_session_has(sessionContext, GDS_ROLE_DISCOVERY_ADMIN);
+    if(!admin && !gds_session_app_uri(sessionContext))
         return UA_STATUSCODE_BADUSERACCESSDENIED;
     UA_Guid id;
     UA_StatusCode r = gds_in_guid(s, inputSize, input, 0, &id);
+    if(!admin && !(r == UA_STATUSCODE_GOOD && own_record(s, sessionContext, &id)))
+        return UA_STATUSCODE_BADUSERACCESSDENIED;
     if(r != UA_STATUSCODE_GOOD)
         return r;
     /* §6.5.8: its certificates are revoked first; deleting the record
@@ -189,49 +298,23 @@ static GDS_METHOD(get_application) {
 
 /* ---- QueryApplications ---- */
 
-/* LIKE pattern (OPC 10000-4 FilterOperator Like): '%' any run, '_' any one
- * character, '\' escapes the next one. Greedy with one backtrack point:
- * O(pattern * text), no recursion. */
-static size_t token_len(const UA_Byte *p, size_t pn, size_t pi) {
-    return (p[pi] == '\\' && pi + 1 < pn) ? 2 : 1;
-}
-
-static bool token_matches(const UA_Byte *p, size_t pn, size_t pi, UA_Byte c) {
-    if(p[pi] == '\\' && pi + 1 < pn)
-        return p[pi + 1] == c;
-    return p[pi] == '_' || p[pi] == c;
-}
-
-static bool like(const UA_Byte *p, size_t pn, const UA_Byte *t, size_t tn) {
-    size_t pi = 0, ti = 0, star = SIZE_MAX, mark = 0;
-    while(ti < tn) {
-        if(pi < pn && p[pi] == '%') {
-            star = pi++;
-            mark = ti;
-        } else if(pi < pn && token_matches(p, pn, pi, t[ti])) {
-            pi += token_len(p, pn, pi);
-            ti++;
-        } else if(star != SIZE_MAX) {
-            pi = star + 1;
-            ti = ++mark;
-        } else {
-            return false;
-        }
-    }
-    while(pi < pn && p[pi] == '%')
-        pi++;
-    return pi == pn;
-}
-
 static bool match(const UA_String *pattern, const UA_String *text) {
-    return pattern->length == 0 || like(pattern->data, pattern->length, text->data, text->length);
+    return pattern->length == 0 || gds_like(pattern, text);
 }
 
 /* QueryApplications (§6.5.10) and QueryServers (§6.5.11) share the scan:
  * records with an identifier greater than StartingRecordId, in identifier
  * order, filters ANDed, never a record whose ServerCapabilities include NA.
  * NextRecordId (QueryApplications) is the identifier of the last record
- * returned when more match, else 0. */
+ * returned when more match, else 0.
+ *
+ * QueryServers has no NextRecordId: "Clients request records in batches by
+ * specifying the identifier for the last record received" (§6.5.11). So a
+ * record's URLs, which share its identifier, are never split over two
+ * answers: a record that does not fit comes with the next call, and the
+ * first one comes whole even if it has more URLs than MaxRecordsToReturn.
+ * And an answer is never cut silently: more than GDS_MAX_QUERY_RECORDS
+ * entries, when the caller asked for them, is Bad_ResponseTooLarge. */
 typedef enum { Q_APPS, Q_SERVERS } query_kind;
 
 typedef struct {
@@ -242,8 +325,9 @@ typedef struct {
     size_t capsN;
     const UA_String *locales; /* the Session's preferred locales */
     size_t localesN;
-    size_t max;   /* entries */
-    void *out;    /* UA_ApplicationDescription or UA_ServerOnNetwork [max] */
+    size_t max;   /* entries the caller takes */
+    void *out;    /* UA_ApplicationDescription or UA_ServerOnNetwork
+                   * [GDS_MAX_QUERY_RECORDS] */
     size_t n;
     int64_t last; /* identifier of the last record returned */
     bool more;
@@ -282,16 +366,41 @@ static bool record_matches(const query_ctx *c, const UA_ApplicationRecordDataTyp
     return true;
 }
 
-/* The name in the Session's first preferred locale that the record has, else
- * the first (the default) one (§6.5.10). */
+/* LocaleIds are compared without regard to case (RFC 5646 §2.1.1) */
+static bool same_locale(const UA_String *a, const UA_String *b) {
+    return a->length == b->length &&
+           (a->length == 0 ||
+            strncasecmp((const char *)a->data, (const char *)b->data, a->length) == 0);
+}
+
+/* "de" of "de-AT" */
+static UA_String language(const UA_String *locale) {
+    UA_String l = {0, locale->data};
+    while(l.length < locale->length && locale->data[l.length] != '-')
+        l.length++;
+    return l;
+}
+
+/* "The name that best matches the preferredLocales for the current Session"
+ * (§6.5.10, §6.5.11): the first of them that the record has a name for, else
+ * the first whose language it has a name for, else the first (the default)
+ * name. open62541 picks DisplayNames so. */
 static const UA_LocalizedText *pick_name(const query_ctx *c,
                                          const UA_ApplicationRecordDataType *rec) {
     if(rec->applicationNamesSize == 0)
         return NULL;
     for(size_t i = 0; i < c->localesN; i++)
         for(size_t j = 0; j < rec->applicationNamesSize; j++)
-            if(UA_String_equal(&c->locales[i], &rec->applicationNames[j].locale))
+            if(same_locale(&c->locales[i], &rec->applicationNames[j].locale))
                 return &rec->applicationNames[j];
+    for(size_t i = 0; i < c->localesN; i++) {
+        UA_String want = language(&c->locales[i]);
+        for(size_t j = 0; want.length > 0 && j < rec->applicationNamesSize; j++) {
+            UA_String have = language(&rec->applicationNames[j].locale);
+            if(same_locale(&want, &have))
+                return &rec->applicationNames[j];
+        }
+    }
     return &rec->applicationNames[0];
 }
 
@@ -347,13 +456,13 @@ static bool query_cb(void *p, int64_t recordId, const UA_ApplicationRecordDataTy
     size_t need = c->kind == Q_APPS ? 1 : rec->discoveryUrlsSize;
     if(need == 0)
         return true;
-    if(c->n + need > c->max) {
-        if(c->n == 0) { /* one record with more URLs than a page: what fits */
-            need = c->max;
-        } else {
-            c->more = true;
-            return false;
-        }
+    if(c->n > 0 && c->n + need > c->max) {
+        c->more = true;
+        return false;
+    }
+    if(c->n + need > GDS_MAX_QUERY_RECORDS) { /* QueryServers only */
+        c->r = UA_STATUSCODE_BADRESPONSETOOLARGE;
+        return false;
     }
     for(size_t i = 0; i < need && c->r == UA_STATUSCODE_GOOD; i++) {
         if(c->kind == Q_APPS)
@@ -387,9 +496,11 @@ static UA_StatusCode query_inputs(size_t inputSize, const UA_Variant *input, que
     UA_StatusCode r = arg_u32(&input[0], start);
     if(r == UA_STATUSCODE_GOOD)
         r = arg_u32(&input[1], &max);
-    /* 0 is "no limit"; a page is still bounded, and NextRecordId (or the
-     * last recordId of QueryServers) continues */
-    c->max = (max == 0 || max > GDS_MAX_QUERY_RECORDS) ? GDS_MAX_QUERY_RECORDS : max;
+    /* 0 is "no limit". A page of QueryApplications is still bounded, and
+     * NextRecordId continues; QueryServers cannot say that there is more. */
+    c->max = max == 0 ? SIZE_MAX : max;
+    if(c->kind == Q_APPS && c->max > GDS_MAX_QUERY_RECORDS)
+        c->max = GDS_MAX_QUERY_RECORDS;
     if(r == UA_STATUSCODE_GOOD)
         r = gds_arg_string(&input[2], GDS_MAX_STRING, &c->name);
     if(r == UA_STATUSCODE_GOOD)
@@ -432,7 +543,7 @@ static UA_StatusCode query(UA_Server *server, const UA_NodeId *sessionId, gds_se
         c.localesN = locales.arrayLength;
     }
     const UA_DataType *t = out_type(kind);
-    c.out = UA_Array_new(c.max, t);
+    c.out = UA_Array_new(GDS_MAX_QUERY_RECORDS, t);
     if(!c.out) {
         UA_Variant_clear(&locales);
         return UA_STATUSCODE_BADOUTOFMEMORY;
@@ -451,7 +562,7 @@ static UA_StatusCode query(UA_Server *server, const UA_NodeId *sessionId, gds_se
         res = 2;
     }
     if(r != UA_STATUSCODE_GOOD || c.n == 0) {
-        UA_Array_delete(c.out, c.max, t);
+        UA_Array_delete(c.out, GDS_MAX_QUERY_RECORDS, t);
         if(r == UA_STATUSCODE_GOOD)
             UA_Variant_setArray(&output[res], UA_EMPTY_ARRAY_SENTINEL, 0, t);
         return r;
@@ -475,21 +586,20 @@ static GDS_METHOD(query_servers) {
 }
 
 /* The callers are what the UserExecutable attribute answers
- * (gds_bind_method); each method checks them itself as well. Register,
- * Update and Unregister are for DiscoveryAdmin only today. When a
- * Privilege of §6.2 Table 2 is honoured for them (§6.5.6 - §6.5.8), they
- * become GDS_CALLERS_ANY; the OpenGDS Manager, which names DiscoveryAdmin
- * from RegisterApplication's answer (src/ui/gds/ogm_data.c), changes then.
- * GetApplication is for the application itself too. */
+ * (gds_bind_method); each method checks them itself as well. Update and
+ * Unregister are for DiscoveryAdmin and the application itself (§6.5.7,
+ * §6.5.8), Register for DiscoveryAdmin (§6.5.6). The ApplicationAdmin
+ * Privilege (§6.2 Table 2) is not honoured. GetApplication is for the
+ * application itself too. */
 UA_StatusCode gds_directory_install(gds_server *s) {
     static const gds_method_entry m[] = {
         {UA_GDSID_DIRECTORY_FINDAPPLICATIONS, find_applications, GDS_CALLERS_ANY, 0},
         {UA_GDSID_DIRECTORY_REGISTERAPPLICATION, register_application, GDS_CALLERS_ROLES,
          GDS_ROLE_DISCOVERY_ADMIN},
-        {UA_GDSID_DIRECTORY_UPDATEAPPLICATION, update_application, GDS_CALLERS_ROLES,
+        {UA_GDSID_DIRECTORY_UPDATEAPPLICATION, update_application, GDS_CALLERS_ROLES_OR_APP,
          GDS_ROLE_DISCOVERY_ADMIN},
-        {UA_GDSID_DIRECTORY_UNREGISTERAPPLICATION, unregister_application, GDS_CALLERS_ROLES,
-         GDS_ROLE_DISCOVERY_ADMIN},
+        {UA_GDSID_DIRECTORY_UNREGISTERAPPLICATION, unregister_application,
+         GDS_CALLERS_ROLES_OR_APP, GDS_ROLE_DISCOVERY_ADMIN},
         {UA_GDSID_DIRECTORY_GETAPPLICATION, get_application, GDS_CALLERS_ANY, 0},
         {UA_GDSID_DIRECTORY_QUERYAPPLICATIONS, query_applications, GDS_CALLERS_ANY, 0},
         {UA_GDSID_DIRECTORY_QUERYSERVERS, query_servers, GDS_CALLERS_ANY, 0},

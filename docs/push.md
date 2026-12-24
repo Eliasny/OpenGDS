@@ -2,7 +2,7 @@
 
 OpenGDS manages devices that cannot pull their own certificates with the push model of OPC 10000-12 v1.05.07 §7.7. An administrator can start a push with `gdsadm push now`, and `opengdsd` can push on its own schedule (see Scheduled pushes below).
 
-`gdsadm` is an Administration Component, as Part 12 calls it. It uses only standard OPC UA methods on the GDS and on the device, so any vendor's admin tool could do the same, and `gdsadm` works with any GDS and any push-capable Server. For example, it takes both Bad_EntryExists (§6.5.6) and the Bad_AlreadyExists of `opengdsd` as "this ApplicationUri is registered already".
+`gdsadm` is an Administration Component, as Part 12 calls it. It uses only standard OPC UA methods on the GDS and on the device, so any vendor's admin tool could do the same, and `gdsadm` works with any GDS and any push-capable Server. For example, it takes both Bad_EntryExists (§6.5.6) and the Bad_AlreadyExists that earlier versions of `opengdsd` answered as "this ApplicationUri is registered already".
 
 ## What `gdsadm push now` does
 
@@ -46,7 +46,7 @@ gdsctl push-targets list   --store /var/lib/opengds/opengds.db
 gdsctl push-targets remove --store /var/lib/opengds/opengds.db --uri urn:example:press8
 ```
 
-Without `--endpoint`, the first `opc.tcp://` DiscoveryUrl of the record is used. A target goes away with its record (UnregisterApplication). `opengdsd` picks up changes at its next look, so it can keep running. These offline writes raise no OPC UA audit event.
+Without `--endpoint`, the first `opc.tcp://` DiscoveryUrl of the record is used. A device that the GDS keeps up to date by push cannot add host names, or change its first ApplicationName, itself (UpdateApplication answers Bad_UserAccessDenied, unless `approval` is `auto`); an administrator changes the record, and the next renewal takes the names over. A target goes away with its record (UnregisterApplication). `opengdsd` picks up changes at its next look, so it can keep running. These offline writes raise no OPC UA audit event.
 
 ### What the engine does
 

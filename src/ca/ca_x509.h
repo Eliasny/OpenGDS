@@ -40,6 +40,20 @@ GDS_MUST_CHECK gds_status cax_add_key_ids(X509 *x, X509 *issuer);
 /* subjectAltName: URI = applicationUri, then one DNS or IP entry per
  * distinct DiscoveryUrl host. */
 GDS_MUST_CHECK gds_status cax_add_san(X509 *x, const UA_ApplicationRecordDataType *rec);
+/* Is every name that a certificate built from rec would get (the commonName,
+ * the URI, each DNS and IP entry) already in the certificate der, or in one
+ * built from had? The organization of the subject is the CA's configuration,
+ * not the record's, and is not compared. cax_names_in_cert is false, too,
+ * when rec is not a Client's and der may not be used as a server (it has an
+ * extendedKeyUsage without id-kp-serverAuth). */
+GDS_MUST_CHECK gds_status cax_names_in_cert(const UA_ApplicationRecordDataType *rec,
+                                            const gds_buf *der, bool *covered);
+GDS_MUST_CHECK gds_status cax_names_in_record(const UA_ApplicationRecordDataType *rec,
+                                              const UA_ApplicationRecordDataType *had,
+                                              bool *covered);
+/* url without the "rcp+" of a reverse connect DiscoveryUrl (OPC 10000-12
+ * §6.5.5); borrows url's memory. */
+UA_String cax_forward_url(const UA_String *url);
 /* Host of an opc.tcp / opc.https / https URL: gds_url_host
  * (common/url_host.h), which libgdsclient uses as well. */
 GDS_MUST_CHECK gds_status cax_url_host(const UA_String *url, char *host, size_t hostLen,

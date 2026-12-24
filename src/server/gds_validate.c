@@ -10,7 +10,8 @@
 #include "common/banned.h"
 
 #define MAX_LOCALE 64
-#define MAX_CAPABILITY 64
+/* the identifiers of Annex D are short words */
+#define MAX_CAPABILITY 32
 
 UA_StatusCode gds_in_nodeid(size_t inputSize, const UA_Variant *input, size_t i,
                             const UA_NodeId **out) {
@@ -51,7 +52,7 @@ static bool string_ok(const UA_String *s, size_t min, size_t max) {
 }
 
 /* The URI goes into an IA5String SAN: printable ASCII without spaces. */
-static bool uri_ok(const UA_String *u) {
+bool gds_uri_ok(const UA_String *u) {
     if(u->length == 0 || u->length > GDS_MAX_APPLICATION_URI)
         return false;
     for(size_t i = 0; i < u->length; i++)
@@ -76,6 +77,8 @@ static bool is_server_type(UA_ApplicationType t) {
            t == UA_APPLICATIONTYPE_DISCOVERYSERVER;
 }
 
+/* A URL with "rcp+" in front is one the application takes reverse connections
+ * on (OPC 10000-12 §4.4.3); the rest of it is a URL like any other. */
 static bool urls_ok(const UA_ApplicationRecordDataType *rec) {
     if(rec->discoveryUrlsSize > GDS_MAX_ARRAY_FIELD)
         return false;
@@ -85,28 +88,80 @@ static bool urls_ok(const UA_ApplicationRecordDataType *rec) {
     for(size_t i = 0; i < rec->discoveryUrlsSize; i++) {
         char host[256];
         bool isIp = false;
-        if(!string_ok(&rec->discoveryUrls[i], 1, GDS_MAX_STRING) ||
-           cax_url_host(&rec->discoveryUrls[i], host, sizeof(host), &isIp) != GDS_OK)
+        if(!string_ok(&rec->discoveryUrls[i], 1, GDS_MAX_STRING))
+            return false;
+        UA_String url = cax_forward_url(&rec->discoveryUrls[i]);
+        if(cax_url_host(&url, host, sizeof(host), &isIp) != GDS_OK)
             return false;
     }
     return true;
 }
 
+static bool has_capability(const UA_ApplicationRecordDataType *rec, const char *cap) {
+    UA_String want = UA_STRING((char *)(uintptr_t)cap);
+    for(size_t i = 0; i < rec->serverCapabilitiesSize; i++)
+        if(UA_String_equal(&rec->serverCapabilities[i], &want))
+            return true;
+    return false;
+}
+
+/* §6.5.5: a Client that supports reverse connect has the capability RCP, and
+ * all of its DiscoveryUrls begin with "rcp+". For a ClientAndServer the text
+ * requires neither. */
+static bool reverse_ok(const UA_ApplicationRecordDataType *rec) {
+    if(rec->applicationType != UA_APPLICATIONTYPE_CLIENT)
+        return true;
+    size_t reverse = 0;
+    for(size_t i = 0; i < rec->discoveryUrlsSize; i++)
+        if(cax_forward_url(&rec->discoveryUrls[i]).length != rec->discoveryUrls[i].length)
+            reverse++;
+    bool rcp = has_capability(rec, "RCP");
+    return (reverse == 0 && !rcp) || (rcp && reverse == rec->discoveryUrlsSize);
+}
+
+/* No empty identifier, no space, comma or control character: the mDNS TXT
+ * record joins the identifiers with commas (Annex C). Identifiers that Annex D
+ * does not list are accepted, as its CSV changes without the specification. */
+static bool capability_ok(const UA_String *c) {
+    if(c->length == 0 || c->length > MAX_CAPABILITY)
+        return false;
+    for(size_t i = 0; i < c->length; i++) {
+        UA_Byte b = c->data[i];
+        bool c1 = b == 0xc2 && i + 1 < c->length && c->data[i + 1] >= 0x80 &&
+                  c->data[i + 1] <= 0x9f; /* U+0080 to U+009F */
+        if(b <= 0x20 || b == 0x7f || b == ',' || c1)
+            return false;
+    }
+    return true;
+}
+
+/* Annex D: NA "cannot be used in combination with any other capability"; the
+ * CSV says the same of LDS. */
 static bool capabilities_ok(const UA_ApplicationRecordDataType *rec) {
     if(rec->serverCapabilitiesSize > GDS_MAX_ARRAY_FIELD)
         return false;
-    for(size_t i = 0; i < rec->serverCapabilitiesSize; i++)
-        if(!string_ok(&rec->serverCapabilities[i], 1, MAX_CAPABILITY))
+    static const UA_String alone[] = {{2, (UA_Byte *)(uintptr_t)"NA"},
+                                      {3, (UA_Byte *)(uintptr_t)"LDS"}};
+    bool other[2] = {false, false}, has[2] = {false, false};
+    for(size_t i = 0; i < rec->serverCapabilitiesSize; i++) {
+        if(!capability_ok(&rec->serverCapabilities[i]))
             return false;
-    return true;
+        for(size_t k = 0; k < 2; k++) {
+            bool is = UA_String_equal(&rec->serverCapabilities[i], &alone[k]);
+            has[k] = has[k] || is;
+            other[k] = other[k] || !is;
+        }
+    }
+    return !(has[0] && other[0]) && !(has[1] && other[1]);
 }
 
 UA_StatusCode gds_validate_record(const UA_ApplicationRecordDataType *rec) {
     if((int)rec->applicationType < (int)UA_APPLICATIONTYPE_SERVER ||
        (int)rec->applicationType > (int)UA_APPLICATIONTYPE_DISCOVERYSERVER)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
-    if(!uri_ok(&rec->applicationUri) || !string_ok(&rec->productUri, 0, GDS_MAX_APPLICATION_URI) ||
-       !names_ok(rec) || !urls_ok(rec) || !capabilities_ok(rec))
+    if(!gds_uri_ok(&rec->applicationUri) ||
+       !string_ok(&rec->productUri, 0, GDS_MAX_APPLICATION_URI) || !names_ok(rec) ||
+       !urls_ok(rec) || !capabilities_ok(rec) || !reverse_ok(rec))
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     return UA_STATUSCODE_GOOD;
 }
@@ -123,7 +178,8 @@ UA_StatusCode gds_load_app(gds_server *s, const UA_Guid *id, UA_ApplicationRecor
 
 /* ---- method wiring ---- */
 
-/* The place of a method only Roles may call; s->nRoleMethods if it is none. */
+/* The place of a method not every session may call; s->nRoleMethods if it is
+ * none. */
 static size_t role_method(const gds_server *s, const UA_NodeId *method) {
     for(size_t i = 0; i < s->nRoleMethods; i++)
         if(UA_NodeId_equal(&s->roleMethods[i].id, method))
@@ -133,7 +189,7 @@ static size_t role_method(const gds_server *s, const UA_NodeId *method) {
 
 UA_StatusCode gds_bind_method(gds_server *s, const UA_NodeId *method, UA_MethodCallback cb,
                               gds_callers callers, unsigned roles) {
-    bool forRoles = callers == GDS_CALLERS_ROLES;
+    bool forRoles = callers == GDS_CALLERS_ROLES || callers == GDS_CALLERS_ROLES_OR_APP;
     /* the callers are not stated, or the Roles do not fit them */
     if((!forRoles && callers != GDS_CALLERS_ANY) || forRoles != (roles != 0) ||
        method->namespaceIndex != s->ns)
@@ -164,6 +220,7 @@ UA_StatusCode gds_bind_method(gds_server *s, const UA_NodeId *method, UA_MethodC
         s->nRoleMethods++;
     }
     s->roleMethods[i].roles = roles;
+    s->roleMethods[i].apps = callers == GDS_CALLERS_ROLES_OR_APP;
     return UA_STATUSCODE_GOOD;
 }
 
@@ -174,7 +231,11 @@ int gds_own_user_executable(const gds_server *s, const void *sessionContext,
     size_t i = role_method(s, methodId);
     if(i == s->nRoleMethods)
         return -1;
-    return gds_session_has(sessionContext, s->roleMethods[i].roles) ? 1 : 0;
+    const gds_role_method *m = &s->roleMethods[i];
+    return gds_session_has(sessionContext, m->roles) ||
+                   (m->apps && gds_session_app_uri(sessionContext))
+               ? 1
+               : 0;
 }
 
 void gds_methods_free(gds_server *s) {

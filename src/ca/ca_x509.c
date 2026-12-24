@@ -201,6 +201,33 @@ static gds_status push_hosts(GENERAL_NAMES *gens, const UA_ApplicationRecordData
     return GDS_OK;
 }
 
+UA_String cax_forward_url(const UA_String *url) {
+    UA_String u = *url;
+    if(u.length > 4 && strncasecmp((const char *)u.data, "rcp+", 4) == 0) {
+        u.data += 4;
+        u.length -= 4;
+    }
+    return u;
+}
+
+/* The hosts of the record's DiscoveryUrls, behind "rcp+" where it is one for
+ * reverse connections. None for a Client: "For Clients the DomainNames are
+ * omitted from the Certificate if they are not explicitly provided" (OPC
+ * 10000-12 §7.9.4), and OpenGDS ignores the DomainNames argument. */
+static gds_status push_record_hosts(GENERAL_NAMES *gens,
+                                    const UA_ApplicationRecordDataType *rec) {
+    UA_String urls[GDS_MAX_ARRAY_FIELD];
+    size_t n = rec->applicationType == UA_APPLICATIONTYPE_CLIENT ? 0 : rec->discoveryUrlsSize;
+    if(n > GDS_MAX_ARRAY_FIELD)
+        return GDS_ETOOBIG;
+    for(size_t i = 0; i < n; i++)
+        urls[i] = cax_forward_url(&rec->discoveryUrls[i]);
+    UA_ApplicationRecordDataType hosts = *rec; /* borrows everything */
+    hosts.discoveryUrls = urls;
+    hosts.discoveryUrlsSize = n;
+    return push_hosts(gens, &hosts);
+}
+
 gds_status cax_add_san(X509 *x, const UA_ApplicationRecordDataType *rec) {
     if(rec->applicationUri.length == 0 || rec->applicationUri.length > GDS_MAX_APPLICATION_URI)
         return GDS_EINVAL;
@@ -209,10 +236,112 @@ gds_status cax_add_san(X509 *x, const UA_ApplicationRecordDataType *rec) {
         return GDS_ENOMEM;
     gds_status r = push_ia5(gens, GEN_URI, rec->applicationUri.data, rec->applicationUri.length);
     if(r == GDS_OK)
-        r = push_hosts(gens, rec);
+        r = push_record_hosts(gens, rec);
     if(r == GDS_OK && X509_add1_ext_i2d(x, NID_subject_alt_name, gens, 0, X509V3_ADD_REPLACE) != 1)
         r = GDS_ECRYPTO;
     GENERAL_NAMES_free(gens);
+    return r;
+}
+
+/* A certificate that holds only the names the record gives one */
+static gds_status record_names(const UA_ApplicationRecordDataType *rec, X509 **out) {
+    *out = NULL;
+    if(rec->applicationNamesSize == 0)
+        return GDS_EINVAL;
+    X509 *x = X509_new();
+    X509_NAME *name = NULL;
+    gds_status r = x ? cax_make_name(&rec->applicationNames[0].text, NULL, &name) : GDS_ENOMEM;
+    if(r == GDS_OK && X509_set_subject_name(x, name) != 1)
+        r = GDS_ECRYPTO;
+    if(r == GDS_OK)
+        r = cax_add_san(x, rec);
+    X509_NAME_free(name);
+    if(r != GDS_OK) {
+        X509_free(x);
+        return r;
+    }
+    *out = x;
+    return GDS_OK;
+}
+
+/* The subject's one commonName; NULL if it has none or several */
+static const ASN1_STRING *common_name(const X509 *x) {
+    const X509_NAME *n = X509_get_subject_name(x);
+    int i = X509_NAME_get_index_by_NID(n, NID_commonName, -1);
+    if(i < 0 || X509_NAME_get_index_by_NID(n, NID_commonName, i) >= 0)
+        return NULL;
+    return X509_NAME_ENTRY_get_data(X509_NAME_get_entry(n, i));
+}
+
+/* The same characters, however the two are encoded */
+static bool same_text(const ASN1_STRING *a, const ASN1_STRING *b) {
+    unsigned char *u = NULL, *v = NULL;
+    int n = a ? ASN1_STRING_to_UTF8(&u, a) : -1, m = b ? ASN1_STRING_to_UTF8(&v, b) : -1;
+    bool same = n >= 0 && n == m && memcmp(u, v, (size_t)n) == 0;
+    OPENSSL_free(u);
+    OPENSSL_free(v);
+    return same;
+}
+
+static bool has_name(const GENERAL_NAMES *names, const GENERAL_NAME *want) {
+    for(int i = 0; i < sk_GENERAL_NAME_num(names); i++) {
+        const GENERAL_NAME *g = sk_GENERAL_NAME_value(names, i);
+        if(g->type != want->type)
+            continue;
+        if(g->type == GEN_URI && ASN1_STRING_cmp(g->d.ia5, want->d.ia5) == 0)
+            return true;
+        /* DNS names are case-insensitive (RFC 4343) */
+        if(g->type == GEN_DNS && g->d.ia5->length == want->d.ia5->length &&
+           strncasecmp((const char *)g->d.ia5->data, (const char *)want->d.ia5->data,
+                       (size_t)g->d.ia5->length) == 0)
+            return true;
+        if(g->type == GEN_IPADD && ASN1_OCTET_STRING_cmp(g->d.ip, want->d.ip) == 0)
+            return true;
+    }
+    return false;
+}
+
+static bool names_within(const X509 *want, const X509 *have) {
+    GENERAL_NAMES *w = X509_get_ext_d2i(want, NID_subject_alt_name, NULL, NULL);
+    GENERAL_NAMES *h = X509_get_ext_d2i(have, NID_subject_alt_name, NULL, NULL);
+    bool in = w && h && same_text(common_name(want), common_name(have));
+    for(int i = 0; in && i < sk_GENERAL_NAME_num(w); i++)
+        in = has_name(h, sk_GENERAL_NAME_value(w, i));
+    GENERAL_NAMES_free(w);
+    GENERAL_NAMES_free(h);
+    return in;
+}
+
+gds_status cax_names_in_cert(const UA_ApplicationRecordDataType *rec, const gds_buf *der,
+                             bool *covered) {
+    *covered = false;
+    if(der->len == 0 || der->len > GDS_MAX_CERT_SIZE)
+        return GDS_EINVAL;
+    const unsigned char *p = der->data;
+    X509 *have = d2i_X509(NULL, &p, (long)der->len);
+    X509 *want = NULL;
+    gds_status r = have ? record_names(rec, &want) : GDS_ECRYPTO;
+    /* without the extension the key may be used for anything */
+    if(r == GDS_OK)
+        *covered = names_within(want, have) &&
+                   (rec->applicationType == UA_APPLICATIONTYPE_CLIENT ||
+                    (X509_get_extended_key_usage(have) & XKU_SSL_SERVER) != 0);
+    X509_free(want);
+    X509_free(have);
+    return r;
+}
+
+gds_status cax_names_in_record(const UA_ApplicationRecordDataType *rec,
+                               const UA_ApplicationRecordDataType *had, bool *covered) {
+    *covered = false;
+    X509 *want = NULL, *have = NULL;
+    gds_status r = record_names(had, &have);
+    if(r == GDS_OK)
+        r = record_names(rec, &want);
+    if(r == GDS_OK)
+        *covered = names_within(want, have);
+    X509_free(want);
+    X509_free(have);
     return r;
 }
 
