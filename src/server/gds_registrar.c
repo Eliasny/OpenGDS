@@ -327,13 +327,12 @@ static gds_status give_up(gds_server *s, const UA_Guid *id, gds_request *q) {
     if(late)
         st = gds_store_req_set_state(s->store, id, GDS_REQ_FAILED, NULL, UA_STATUSCODE_BADTIMEOUT);
     gds_unlock(s);
-    if(!late)
+    if(st != GDS_OK) {
+        fprintf(stderr, "opengds: a request that was not signed in time could not be set to "
+                        "Failed: %s\n", gds_status_name(st));
         return st;
-    if(st == GDS_OK)
-        return GDS_EREMOTE;
-    fprintf(stderr, "opengds: a request that was not signed in time stays in the store: %s\n",
-            gds_status_name(st));
-    return st;
+    }
+    return late ? GDS_EREMOTE : GDS_OK;
 }
 
 /* gds_server_sign_request; failLate: gds_server_sign_own_cert */
@@ -385,10 +384,14 @@ static gds_status sign_request(gds_server *s, const char *actor, const UA_NodeId
     gds_request done;
     memset(&done, 0, sizeof(done));
     st = wait_signed(s, &q.id, timeoutMs, &done);
-    if(st == GDS_EREMOTE && failLate) {
+    if(st != GDS_OK && failLate) {
+        /* also when the wait ended for another reason than the time */
+        const gds_status waited = st;
         st = give_up(s, &q.id, &done);
         if(st == GDS_EREMOTE)
             audit_requested(s, actor, q.certType, args, false);
+        if(st != GDS_OK)
+            st = waited;
     }
     /* Failed: the signer or a hold refused it */
     bool rejected = st == GDS_OK && done.state != GDS_REQ_ISSUED;
@@ -448,6 +451,7 @@ static gds_status own_record(gds_server *s, const char *actor,
         *appId = UA_NODEID_GUID(s->ns, found[0].applicationId.identifier.guid);
         if(!same_urls(&found[0], rec)) {
             upd = found[0]; /* borrowed */
+            upd.applicationId = *appId; /* the store leaves the namespace to its caller */
             upd.discoveryUrls = rec->discoveryUrls;
             upd.discoveryUrlsSize = rec->discoveryUrlsSize;
             st = gds_store_app_update(s->store, &appId->identifier.guid, &upd);

@@ -87,7 +87,7 @@ opengdsd: the GDS's own certificate was renewed; valid until 2027-11-24T10:00:00
 opengdsd: renewing the GDS's own certificate: signing: access denied; the old certificate stays in use, next try in an hour
 ```
 
-See to the step that is named before the certificate expires. For `signing`: the signer runs, and the log says why it refused; a request that is not signed in time is marked Failed and is not signed later. For `writing data_dir/own/`: the disk is not full and the directory is writable by `opengdsd`. A restart tries at once.
+See to the step that is named before the certificate expires. For `signing`: the signer runs, and the log says why it refused; a request that is not signed in time is marked Failed and is not signed later. This step also reads the GDS's own record in the store, and writes it when its DiscoveryUrls are not those of the configuration: a failure of the store shows here too. For `writing data_dir/own/`: the disk is not full and the directory is writable by `opengdsd`. A restart tries at once.
 
 *After it is written* the same pair is handed to the server, then to the push engine, again every minute until it is taken. The server may serve the new certificate already, and a restart serves the pair that is on disk:
 

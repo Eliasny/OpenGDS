@@ -181,6 +181,15 @@ static void test_interrupted(const gdsd_own_params *p, gds_store *st, gds_ca *ca
         start_after(p, st, ca, f, 1, "cert.der.new beside the new key");
     if(put(f->cert, &f->c[0]) && put(f->key, &f->k[0]) && put(f->newKey, &f->k[1]))
         start_after(p, st, ca, f, 0, "key.der.new alone");
+    /* a stop inside one of the two writes: its part goes, and one held a key */
+    char part[2][1200];
+    if(CHECK(gds_path(part[0], sizeof(part[0]), "%s.tmp", f->newKey) == GDS_OK) &&
+       CHECK(gds_path(part[1], sizeof(part[1]), "%s.tmp", f->newCert) == GDS_OK) &&
+       put(f->cert, &f->c[0]) && put(f->key, &f->k[0]) && put(part[0], &f->k[1]) &&
+       put(part[1], &f->c[1])) {
+        start_after(p, st, ca, f, 0, "parts of a write");
+        CHECK(access(part[0], F_OK) != 0 && access(part[1], F_OK) != 0);
+    }
 }
 
 static void test_write(const gdsd_own_params *p, gds_store *st, gds_ca *ca) {

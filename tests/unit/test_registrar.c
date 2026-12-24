@@ -347,22 +347,47 @@ static void test_standby(gds_server *s, const UA_NodeId *appId) {
 #define OWN_HOST "own.example"
 #define OWN_ADDRESS "192.0.2.7"
 
+static bool holds(const gds_buf *body, const void *what, size_t n) {
+    for(size_t i = 0; n > 0 && i + n <= body->len; i++)
+        if(memcmp(body->data + i, what, n) == 0)
+            return true;
+    return false;
+}
+
+/* The records of an update, and those of them that name the application as
+ * a Method call would: its ApplicationId in the namespace of the GDS */
+typedef struct {
+    UA_ByteString appId; /* a NodeId as the record's body encodes it */
+    int updates, named;
+} update_count;
+
 static bool updated_cb(void *ctx, const gds_audit_row *row) {
     static const char words[] = "application updated";
-    for(size_t i = 0; i + sizeof(words) - 1 <= row->body.len; i++)
-        if(memcmp(row->body.data + i, words, sizeof(words) - 1) == 0) {
-            (*(int *)ctx)++;
-            break;
-        }
+    update_count *c = ctx;
+    if(holds(&row->body, words, sizeof(words) - 1)) {
+        c->updates++;
+        if(holds(&row->body, c->appId.data, c->appId.length))
+            c->named++;
+    }
     return true;
 }
 
-static int updates(gds_server *s) {
-    int n = 0;
+static update_count updates_of(gds_server *s, const UA_Guid *app) {
+    update_count c = {UA_BYTESTRING_NULL, 0, 0};
+    UA_NodeId id = UA_NODEID_GUID(s->ns, *app);
+    if(!CHECK(UA_encodeBinary(&id, &UA_TYPES[UA_TYPES_NODEID], &c.appId, NULL) ==
+              UA_STATUSCODE_GOOD))
+        return c;
     gds_lock(s);
-    CHECK(gds_store_audit_scan(s->store, 0, updated_cb, &n) == GDS_OK);
+    CHECK(gds_store_audit_scan(s->store, 0, updated_cb, &c) == GDS_OK);
     gds_unlock(s);
-    return n;
+    UA_ByteString_clear(&c.appId);
+    return c;
+}
+
+static int updates(gds_server *s) {
+    UA_Guid none = UA_GUID_NULL;
+    return updates_of(s, &none).updates;
 }
 
 typedef struct {
@@ -519,6 +544,7 @@ static void test_own_cert(gds_server *s, const UA_NodeId *device) {
     CHECK(sign_own(s, &rec, TIMEOUT_MS, &cert) == GDS_OK);
     CHECK_EQ_INT(audit_rows(s).rows, rows + 3);
     CHECK_EQ_INT(updates(s), 1);
+    CHECK_EQ_INT(updates_of(s, &id).named, 1); /* with the GDS's namespace */
     CHECK(cert.length > 0 && names_both(&cert));
     if(CHECK(record_of(s, OWN_URI, &id, &stored)))
         CHECK(has_urls(&stored, &rec));
@@ -539,9 +565,18 @@ static void test_own_cert(gds_server *s, const UA_NodeId *device) {
 
     test_late_signer(s, device, &id, &rec);
 
-    /* refused as the other calls are */
+    /* refused as the other calls are, before the record is touched */
+    UA_ApplicationRecordDataType moved = rec; /* borrowed */
+    moved.discoveryUrls = &other;
+    moved.discoveryUrlsSize = 1;
     CHECK(gds_server_set_role(s, GDS_NODE_STANDBY, 150, 0) == GDS_OK);
-    CHECK_EQ_INT(sign_own(s, &rec, TIMEOUT_MS, &cert), GDS_ENOTLEADER);
+    rows = audit_rows(s).rows;
+    CHECK_EQ_INT(sign_own(s, &moved, TIMEOUT_MS, &cert), GDS_ENOTLEADER);
+    CHECK_EQ_INT(audit_rows(s).rows, rows);
+    UA_ApplicationRecordDataType_init(&stored);
+    if(CHECK(record_of(s, OWN_URI, &id, &stored)))
+        CHECK(has_urls(&stored, &rec));
+    UA_ApplicationRecordDataType_clear(&stored);
     CHECK(gds_server_set_role(s, GDS_NODE_STANDALONE, 255, 0) == GDS_OK);
 }
 

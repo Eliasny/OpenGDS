@@ -353,6 +353,13 @@ static gds_status there(const char *path, bool *out) {
  * and takes the place of the old one; a key.der.new alone has no certificate.
  * *file: the one a failure is about. */
 static gds_status finish_write(const own_files *f, const char **file) {
+    /* what a stop inside one of the two writes left (gds_file_write_atomic):
+     * never complete, and one of them holds a key */
+    char part[GDS_MAX_PATH];
+    if(gds_path(part, sizeof(part), "%s.tmp", f->newKey) == GDS_OK)
+        (void)unlink(part);
+    if(gds_path(part, sizeof(part), "%s.tmp", f->newCert) == GDS_OK)
+        (void)unlink(part);
     bool cert = false, key = false;
     *file = f->newCert;
     gds_status r = there(f->newCert, &cert);

@@ -29,16 +29,16 @@ struct gdsd_renew {
     gds_buf newCert, newKey; /* made and not yet taken over */
     bool serverHasIt;        /* the server took newCert; the push engine not yet */
     bool wanted;             /* a new one before the old one is due */
-    int64_t notEarlier;      /* Unix seconds: no attempt before */
+    int64_t notEarlier;      /* seconds of the monotonic clock: no attempt before */
     pthread_t thread;
     pthread_mutex_t lock;
     pthread_cond_t cond;
     bool stop; /* lock */
 };
 
-static int64_t unix_now(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_REALTIME, &t);
+static int64_t seconds(clockid_t clock) {
+    struct timespec t = {0, 0};
+    (void)clock_gettime(clock, &t);
     return (int64_t)t.tv_sec;
 }
 
@@ -126,31 +126,36 @@ static int attempt(gdsd_renew *r) {
     return HOUR; /* also the least between two renewals */
 }
 
-/* When to act next, Unix seconds */
-static int64_t next_attempt(gdsd_renew *r, int64_t now) {
-    if(r->notEarlier > now + HOUR)
-        r->notEarlier = now + HOUR; /* the clock was set back */
-    int64_t due = 0;
-    if(r->newCert.len == 0 && !r->wanted)
-        due = gdsd_own_renew_at(&r->cert, r->cfg.params->renewBeforeDays);
-    return due > r->notEarlier ? due : r->notEarlier;
+/* Seconds until the next attempt; none: now. The pause after an attempt runs
+ * on the monotonic clock, so that setting the computer's clock neither cuts
+ * it short nor stretches it; only whether the certificate is due is a matter
+ * of the wall clock. */
+static int64_t still_to_wait(const gdsd_renew *r) {
+    int64_t wait = r->notEarlier - seconds(CLOCK_MONOTONIC);
+    if(r->newCert.len == 0 && !r->wanted) {
+        const int64_t due = gdsd_own_renew_at(&r->cert, r->cfg.params->renewBeforeDays) -
+                            seconds(CLOCK_REALTIME);
+        if(due > wait)
+            wait = due;
+    }
+    return wait;
 }
 
 static void *renew_main(void *p) {
     gdsd_renew *r = p;
     pthread_mutex_lock(&r->lock);
     while(!r->stop) {
-        const int64_t now = unix_now(), at = next_attempt(r, now);
-        if(now < at) {
-            /* at is on the wall clock; the wait does not follow it */
+        const int64_t wait = still_to_wait(r);
+        if(wait > 0) {
+            /* at most an hour at a time: the clock may have been set */
             struct timespec until;
-            gds_deadline_in_ms((uint64_t)(at - now > HOUR ? HOUR : at - now) * 1000u, &until);
+            gds_deadline_in_ms((uint64_t)(wait > HOUR ? HOUR : wait) * 1000u, &until);
             (void)pthread_cond_timedwait(&r->cond, &r->lock, &until);
             continue;
         }
         pthread_mutex_unlock(&r->lock);
-        const int wait = attempt(r);
-        r->notEarlier = unix_now() + wait;
+        const int pause = attempt(r);
+        r->notEarlier = seconds(CLOCK_MONOTONIC) + pause;
         pthread_mutex_lock(&r->lock);
     }
     pthread_mutex_unlock(&r->lock);
@@ -173,7 +178,7 @@ gds_status gdsd_renew_start(const gdsd_renew_cfg *cfg, gdsd_renew **out) {
     r->cfg = *cfg;
     r->wanted = cfg->later;
     if(cfg->later)
-        r->notEarlier = unix_now() + HOUR; /* the start has just tried */
+        r->notEarlier = seconds(CLOCK_MONOTONIC) + HOUR; /* the start has just tried */
     pthread_mutex_init(&r->lock, NULL);
     gds_status st = gds_cond_init_monotonic(&r->cond);
     if(st != GDS_OK) {
