@@ -354,7 +354,7 @@ gdsadm watch --url opc.tcp://gds.example.com:58810 --user admin \
 
 Each text line holds the UTC time, the severity, the EventType, the source and the message, then the Condition state (`[condition NAME enabled active acked retained]`) and, for audit events, `user=` and `status=`. Control characters are printed as `\xNN`. With `--json` each event is one JSON object on its own line (JSON Lines) with the fields `time`, `eventType`, `eventTypeId`, `severity`, `sourceName`, `sourceNode`, `message`, `eventId` (hex), `conditionId`, `conditionName`, `retain`, `enabled`, `active`, `acked`, `clientUserId`, `status` and `refresh`; a field the event does not have is left out.
 
-`gdsadm watch` runs until SIGINT or SIGTERM, `--count` events or `--seconds` seconds, then exits 0; it exits 1 if it cannot connect or loses the connection.
+`gdsadm watch` runs until SIGINT or SIGTERM, `--count` events or `--seconds` seconds, then exits 0; it exits 1 if it cannot connect or loses the connection. Its results go to standard output; messages, the OPC UA library's among them, go to standard error.
 
 If ConditionRefresh fails, `gdsadm watch` says so on stderr and shows new events only.
 

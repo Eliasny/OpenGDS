@@ -11,13 +11,13 @@
 #include <open62541/client_config_default.h>
 #include <open62541/client_highlevel.h>
 #include <open62541/client_subscriptions.h>
-#include <open62541/plugin/log_stdout.h>
 
 #include <openssl/crypto.h>
 
 #include <stdint.h>
 #include <string.h>
 
+#include "client/gdsc_log.h"
 #include "client/gdsc_session.h"
 #include "ogui_cert.h"
 
@@ -822,7 +822,7 @@ static void fetch_thread(GTask *t, gpointer src, gpointer data, GCancellable *ca
     fetch_job *j = data;
     UA_ClientConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
-    cfg.logging = UA_Log_Stdout_new(UA_LOGLEVEL_ERROR);
+    cfg.logging = gdsc_log_stderr();
     UA_StatusCode r = UA_ClientConfig_setDefault(&cfg);
     UA_Client *c = NULL;
     if(r == UA_STATUSCODE_GOOD) {

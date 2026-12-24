@@ -4,7 +4,6 @@
 
 #include <open62541/client_config_default.h>
 #include <open62541/plugin/certificategroup.h>
-#include <open62541/plugin/log_stdout.h>
 #include <openssl/crypto.h>
 #include <openssl/x509v3.h>
 
@@ -14,6 +13,7 @@
 #include <time.h>
 
 #include "common/limits.h"
+#include "gdsc_log.h"
 #include "common/banned.h"
 
 #define DEFAULT_TIMEOUT_MS 10000u
@@ -308,8 +308,8 @@ static UA_Client *client_new(const gdsc_session_cfg *pc, cert_tap **tap) {
     memset(&cfg, 0, sizeof(cfg));
     /* Errors only: every failure is returned as a status code, and the
      * warnings for ECC policies an RSA certificate cannot use are noise */
-    cfg.logging = UA_Log_Stdout_new(UA_LOGLEVEL_ERROR);
-    if(!cfg.logging || UA_ClientConfig_setDefault(&cfg) != UA_STATUSCODE_GOOD) {
+    cfg.logging = gdsc_log_stderr();
+    if(UA_ClientConfig_setDefault(&cfg) != UA_STATUSCODE_GOOD) {
         UA_ClientConfig_clear(&cfg);
         return NULL;
     }
@@ -610,8 +610,8 @@ static UA_StatusCode endpoints_present(const char *url, const UA_NodeId *certTyp
                                        const gds_buf *cert) {
     UA_ClientConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
-    cfg.logging = UA_Log_Stdout_new(UA_LOGLEVEL_ERROR);
-    if(!cfg.logging || UA_ClientConfig_setDefault(&cfg) != UA_STATUSCODE_GOOD) {
+    cfg.logging = gdsc_log_stderr();
+    if(UA_ClientConfig_setDefault(&cfg) != UA_STATUSCODE_GOOD) {
         UA_ClientConfig_clear(&cfg);
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }

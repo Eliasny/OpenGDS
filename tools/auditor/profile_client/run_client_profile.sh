@@ -47,14 +47,20 @@ copy_cas() { # from, to
     done
 }
 
-run_line() { # workdir: the current line of the CSV
+run_line() { # workdir: the current line of the CSV; the report stays in workdir.tap
     if [ -d "$W/cas" ]; then
         copy_cas "$W/cas" "$1" || return 1
     fi
     # shellcheck disable=SC2086 # brk and extra are option lists
     run "$1" $SLOW --only "$test" --expect "$W/$test-$mutant.csv" -- \
-        "$B/pull_test_client" --from-env $brk $extra
+        "$B/pull_test_client" --from-env $brk $extra > "$1.tap"
     rc=$?
+    cat "$1.tap"
+    # standard output is the report: no message of the OPC UA library in it
+    if grep -q '^\[[0-9][0-9][0-9][0-9]-' "$1.tap"; then
+        echo "not ok: mutant $mutant: a library message on standard output"
+        echo fail >> "$W/failed"
+    fi
     # kept only when complete: a CA with half its files is refused
     if [ ! -d "$W/cas" ] && copy_cas "$1" "$W/cas.new"; then
         mv "$W/cas.new" "$W/cas"
