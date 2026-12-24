@@ -22,6 +22,12 @@
  *     GDS CA through gds_server_sign_request, UpdateCertificate,
  *     ApplyChanges, §7.7.2, §7.7.4) when a third of its lifetime is left,
  *     or at once when it is not one the GDS CA issued;
+ *   - with enforceHostName holds that renewal back while the record's
+ *     certificate would not name the host of the endpoint: it could not
+ *     connect to the device again. The trust list is still pushed; the hold
+ *     is logged and audited when it begins, logged when it ends, and the
+ *     record is looked at again at every job, at the latest backoffMaxS
+ *     after the last;
  *   - writes the DefaultApplicationGroup trust list again (§7.7.3) when
  *     it or one of its CRLs changes, always before a new certificate;
  *   - reads the Server's rejected list (§7.10.12) every rejectedS seconds
@@ -82,6 +88,8 @@ void push_engine_stop(push_engine *e);
 /* Tick now (tests, SIGHUP). */
 void push_engine_kick(push_engine *e);
 
+#define PUSH_HELD_LEN 1024u
+
 /* What the engine knows about one target (tests, logs). A new endpoint
  * starts it again, except the counts: those are of the target, over every
  * endpoint it had since the engine started. */
@@ -93,6 +101,7 @@ typedef struct {
     uint32_t failures;
     UA_StatusCode lastResult;
     uint64_t jobs, trustListPushes, certificatePushes, rejectedHarvests;
+    char certHeld[PUSH_HELD_LEN]; /* why the renewal is held back; "": it is not */
 } push_target_status;
 /* GDS_ENOTFOUND: not a target (yet). */
 GDS_MUST_CHECK gds_status push_engine_status(push_engine *e, const char *applicationUri,

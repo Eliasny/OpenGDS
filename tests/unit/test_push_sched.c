@@ -44,6 +44,20 @@ static void test_renew_at(void) {
     CHECK_EQ_INT(push_renew_at(T0, T0 - 1), T0);
 }
 
+/* A renewal that is held back is no reason before the engine looks again;
+ * the other reasons stay */
+static void test_held_renewal(void) {
+    push_state st = known_state();
+    st.certOurs = false;
+    st.certHeldUntil = T0 + 3600 * SEC;
+    UA_DateTime due = 0;
+    CHECK_EQ_INT(push_due(&st, &timing, tlA, T0 + 1, &due), 0);
+    CHECK_EQ_INT(push_due(&st, &timing, tlB, T0 + 1, &due), GDS_PUSH_TRUSTLIST);
+    st.lastRejected = T0 + 3600 * SEC;
+    CHECK_EQ_INT(push_due(&st, &timing, tlA, T0 + 3600 * SEC, &due), GDS_PUSH_RENEW);
+    CHECK_EQ_INT(due, T0 + 3600 * SEC);
+}
+
 static void test_backoff(void) {
     CHECK_EQ_INT(push_backoff(&timing, 0), 0);
     CHECK_EQ_INT(push_backoff(&timing, 1), 60 * SEC);
@@ -168,6 +182,7 @@ int main(void) {
     test_jitter();
     test_first_look();
     test_renewal();
+    test_held_renewal();
     test_trust_list_change();
     test_rejected_period();
     test_failures();

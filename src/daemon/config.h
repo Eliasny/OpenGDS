@@ -59,7 +59,8 @@
  *   push_rejected_interval = 3600  GetRejectedList period, seconds; 0 = never
  *   push_hostname_check = report   (default) a Server whose certificate does not
  *                      name the host of its endpoint is pushed to all the same,
- *                      with a log line and an audit event; enforce: it is not
+ *                      with a log line and an audit event; enforce: it is not,
+ *                      and no certificate is renewed that would not name it
  *   mdns             = false                        (default) true: announce the GDS on
  *                      the MulticastSubnet with capability GDS and answer
  *                      FindServersOnNetwork (OPC 10000-12 Annex C; src/disc/).
