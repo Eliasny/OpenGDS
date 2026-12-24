@@ -357,6 +357,28 @@ static void case_encrypted_by_service(UA_Client *c) {
     CHECK(!rep.updated && strcmp(rep.credentialId, "cred-1") == 0);
 }
 
+static gds_status issue(void *ctx, char credentialId[GDSC_KC_ID_MAX + 1], gds_buf *secret) {
+    (void)ctx;
+    memcpy(credentialId, "cred-1", sizeof("cred-1"));
+    return gds_buf_dup(SECRET, sizeof(SECRET) - 1, secret);
+}
+
+/* push_keycred_run, whose issue callback gives the plain secret */
+static void case_plain_issue(UA_Client *c) {
+    printf("push_keycred_run, no GetEncryptingKey, a chain on the channel\n");
+    reset();
+    push_kc_job job;
+    memset(&job, 0, sizeof(job));
+    job.name = "mqtt";
+    job.resourceUri = RES_NOKEY;
+    job.profileUri = PROFILE;
+    job.issue = issue;
+    job.serverCert = &chain;
+    push_kc_report rep;
+    CHECK_EQ_INT(push_keycred_run(c, &job, &rep), GDS_OK);
+    check_secret(GDS_POLICY_AES256_RSAPSS);
+}
+
 static void case_no_encrypting_key(UA_Client *c) {
     printf("a plain secret, and no GetEncryptingKey\n");
     reset();
@@ -477,6 +499,7 @@ int main(void) {
         case_policy(c);
         case_encrypted_by_service(c);
         case_no_encrypting_key(c);
+        case_plain_issue(c);
         case_not_allowed(c);
         case_not_yet(c);
         UA_Client_disconnect(c);
