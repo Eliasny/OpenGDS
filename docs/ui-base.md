@@ -21,6 +21,10 @@ OPC UA, and what is missing, is in `frontends/screen-gaps.md` there.
 | `ogui_gtk`  | `ogui_core`, GTK 4.12+     | style and icons (`ogui_style`), window (`ogui_shell`), tables (`ogui_table`), tree (`ogui_nav`), properties (`ogui_props`), alarm markers and lists (`ogui_alarm`), confirmations and errors (`ogui_dialog`), certificate and trust list views (`ogui_certview`), the program's own certificates (`ogui_pki`) |
 | `ogui_net`  | `ogui_gtk`, open62541, `gds_client` | the session on a worker thread (`ogui_session`), the sign-in dialog (`ogui_signin`) |
 
+The base's readers of certificates and CRLs, `ogui_session_new` and
+`ogui_fetch_server_cert` keep OpenSSL from asking for a pass phrase at the
+terminal from then on (`src/common/no_prompt.h`).
+
 `#include "ogui.h"` gives all of them. `ogui-demo` is a gallery of every
 part with sample data: `ogui-demo --screenshot DIR` writes the pictures,
 `ogui-demo --smoke` opens and closes every part.
@@ -246,7 +250,7 @@ reads a TrustList object with Open, Read and Close (OPC 10000-12 §7.8.2.2).
 
 | Test | What |
 |------|------|
-| `ui_core` | certificate and CRL facts, CRL signer and age, comparison cases, StatusCode names against open62541, priority bands, audit event types |
+| `ui_core` | certificate and CRL facts, CRL signer and age, comparison cases, StatusCode names against open62541, priority bands, audit event types; no pass phrase asked at the terminal |
 | `integration_ui_session` | `OguiSession` against a real `opengdsd`: no trust, server certificate fetch, wrong password, sign-in, a waiting request as a DialogCondition with ConditionRefresh, a job, the DefaultApplicationGroup trust list, Respond2 approval (the pull client then finishes), disconnect, pinned certificate with and without its issuer, and `ogui_session_shutdown` |
 | `ui_trust_list` | `ogui_session_read_trust_list` against a GDS whose Reads return less than asked for (the same list), or more (Bad_UnexpectedError), or whose last one is a Null Variant |
 | `ui_smoke` | every part on a display (xvfb-run) |
