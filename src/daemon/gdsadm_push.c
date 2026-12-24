@@ -109,6 +109,7 @@
 #include "client/gdsc_session.h"
 #include "common/limits.h"
 #include "common/safeint.h"
+#include "common/url_host.h"
 #include "push/push_keycred.h"
 #include "push/push_setup.h"
 #include "push/push_trust.h"
@@ -1118,9 +1119,28 @@ static gds_status enroll_via_gds(void *ctx, const UA_ApplicationDescription *ad,
     return check_own_cert(ec->f, tl) == 0 ? GDS_OK : GDS_ESTATE;
 }
 
-static void print_setup_failure(const push_setup_report *rep, gds_status s, const char *uri) {
+/* push setup stopped before writing: the new certificate would not name the
+ * host of url */
+static void print_host_advice(const push_report *rep, const char *url) {
+    char host[GDS_MAX_HOST + 1] = "", names[512];
+    bool isIp = false;
+    const UA_String u = UA_STRING((char *)(uintptr_t)url);
+    if(gds_url_host(&u, host, sizeof(host), &isIp) != GDS_OK)
+        host[0] = '\0'; /* the session refuses such a URL */
+    gds_cert_host_list(rep->issued.data, rep->issued.len, names, sizeof(names));
+    fprintf(stderr, "gdsadm: the device was not changed: its record names %s, and --server-url "
+                    "has the host %s\n", names[0] ? names : "no host", host);
+    fprintf(stderr, "gdsadm: use a URL the device advertises, have the record name this address, "
+                    "or pass --suppress-device-hostname-invalid\n");
+}
+
+static void print_setup_failure(const push_setup_report *rep, gds_status s, const char *uri,
+                                const char *url) {
     if(rep->failedStep == PUSH_SETUP_STEP_PUSH)
         print_report(&rep->push, uri);
+    if(rep->failedStep == PUSH_SETUP_STEP_PUSH && rep->push.failedStep == PUSH_STEP_SIGN &&
+       rep->push.failedCode == UA_STATUSCODE_BADCERTIFICATEHOSTNAMEINVALID)
+        print_host_advice(&rep->push, url);
     if(rep->failedStep == PUSH_SETUP_STEP_ENROLL && s == GDS_ESTATE) { /* enroll_via_gds */
         fprintf(stderr, "gdsadm: push setup stopped because of --cert; %s stays registered with "
                         "the GDS, and the next push setup uses that record\n", uri);
@@ -1194,7 +1214,7 @@ int gdsadm_push_setup(int argc, char **argv) {
     printf("before: State %s, InApplicationSetup %s\n", state_name(rep.before.state),
            in_setup_name(&rep.before));
     if(rep.failedStep != PUSH_SETUP_STEP_NONE || s != GDS_OK) {
-        print_setup_failure(&rep, s, a.serverUri);
+        print_setup_failure(&rep, s, a.serverUri, a.serverUrl);
         rc = 1;
     } else {
         print_report(&rep.push, a.serverUri);

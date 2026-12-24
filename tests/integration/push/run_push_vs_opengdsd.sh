@@ -29,6 +29,9 @@
 #   12. gdsadm roles (OPC 10000-18 §4.4): a SecurityAdmin maps the viewer to
 #       DiscoveryAdmin, which lets the viewer register; a non-SecurityAdmin is
 #       refused; add-app/remove-app and remove-identity round trip
+#   13. gdsadm push setup by an address the device's record lacks: the
+#       certificate would not name it, so the device is left as it is; with
+#       --suppress-device-hostname-invalid the setup completes
 # Usage: run_push_vs_opengdsd.sh <build-dir> <work-dir>
 # SPDX-License-Identifier: MPL-2.0
 set -u
@@ -428,4 +431,43 @@ expect "BadNotFound" "$W/roles6.txt"
 # shellcheck disable=SC2046
 "$GDSADM" roles list $(conn secadm "$W/secadm.pw") > "$W/roles7.txt" 2>&1 || fail "roles list"
 grep -q "identity UserName viewer" "$W/roles7.txt" && { cat "$W/roles7.txt"; fail "the rule is still listed"; }
+echo "=============== 13. push setup by an address the record lacks ==============="
+kill "$DPID" && wait "$DPID" 2>/dev/null
+"$DEV" --port "$DEV_PORT" --pki "$W/pki-setup" --setup --admin setup:secret > "$W/setup-device.log" 2>&1 &
+DPID=$!
+wait_log "$DPID" "$W/setup-device.log" "push_test_server --setup"
+SETUP_CERT=$(ls "$W"/pki-setup/ApplCerts/own/certs/selfsigned*.der 2>/dev/null | head -1)
+[ -n "$SETUP_CERT" ] || fail "device has no self-signed certificate"
+setup_state() { # the device's certificates, keys and lists
+    (cd "$W/pki-setup/ApplCerts" && find . -type f -exec sha256sum {} + 2>/dev/null | grep -v rejected | sort)
+}
+push_setup() { # push_setup [option]
+    # shellcheck disable=SC2046
+    "$GDSADM" push setup --server-url "opc.tcp://127.0.0.1:$DEV_PORT" --server-uri "$DEV_URI" \
+        --server-cert "$SETUP_CERT" --setup-user setup --setup-password-file "$W/admin.pw" "$@" \
+        $(conn admin "$W/admin.pw")
+}
+# the record the certificate comes from names another address. (A device
+# built on open62541 lists the host it was dialled by among its DiscoveryUrls,
+# so only a record made beforehand lacks it here.)
+# shellcheck disable=SC2046
+"$GDSADM" apps register --uri "$DEV_URI" --name "OpenGDS push test server" --type Server \
+    --discovery-url "opc.tcp://press.invalid:$DEV_PORT" $(conn admin "$W/admin.pw") \
+    > "$W/register3.txt" 2>&1 || { cat "$W/register3.txt"; fail "apps register"; }
+setup_state > "$W/state1.txt"
+push_setup > "$W/setup1.txt" 2>&1 && { cat "$W/setup1.txt"; fail "push setup left the device with a certificate that lacks its address"; }
+cat "$W/setup1.txt"
+expect "failed at sign: BadCertificateHostNameInvalid" "$W/setup1.txt"
+expect "trust list unchanged, certificate unchanged, ApplyChanges not called" "$W/setup1.txt"
+expect "the device was not changed: its record names press.invalid, and --server-url has the host 127.0.0.1$" \
+    "$W/setup1.txt"
+expect "use a URL the device advertises, .* or pass --suppress-device-hostname-invalid" "$W/setup1.txt"
+setup_state > "$W/state2.txt"
+cmp "$W/state1.txt" "$W/state2.txt" || fail "the refused setup changed the device"
+# it is still in the setup state: the setup runs, and completes
+push_setup --suppress-device-hostname-invalid > "$W/setup2.txt" 2>&1 \
+    || { cat "$W/setup2.txt"; fail "push setup with the device check suppressed"; }
+cat "$W/setup2.txt"
+expect "let pass because of --suppress-device-hostname-invalid" "$W/setup2.txt"
+expect "after: State Running; the device left the application setup state" "$W/setup2.txt"
 echo "PUSH TRACER PASSED"
