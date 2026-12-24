@@ -50,6 +50,9 @@ OguiEvent *ogui_event_new(void);
 OguiEvent *ogui_event_copy(const OguiEvent *e);
 void ogui_event_free(OguiEvent *e);
 int ogui_event_priority(const OguiEvent *e); /* from severity; 0 for audit events */
+/* AuditEventType and its subtypes by name: "Audit..." (OPC 10000-5) or
+ * "...AuditEventType" (OPC 10000-12, e.g. CertificateDeliveredAuditEventType) */
+gboolean ogui_event_is_audit(const char *eventType);
 /* "10:42:16" today, "21.12. 10:42" on another day, local time */
 char *ogui_event_time_text(const OguiEvent *e);
 

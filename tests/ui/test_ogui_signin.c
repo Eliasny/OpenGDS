@@ -13,6 +13,9 @@
  *      failed, and no longer once a new reading starts (the failure is set
  *      by hand)
  * In 1 the page must never have said so.
+ *   10. what the dialog says: each missing thing in a sentence of its own, a
+ *       wrong password, and a server that is trusted but did not send its
+ *       CA's certificate
  * With "close" as the last argument, instead:
  *   5. a form open over the manager's pages goes with their window
  *   6. the window of embedded pages is destroyed while their calls are not
@@ -542,6 +545,73 @@ static void test_cancelled_question(void) {
     g_clear_weak_pointer(&pending.win);
 }
 
+/* ---- 10. what the dialog says ---- */
+
+/* The dialog's error, "" while it shows none. */
+static const char *said(void) {
+    GtkWindow *w = dialog_titled(TITLE);
+    GtkWidget *e = w ? first_widget(GTK_WIDGET(w), has_class, "ogui-error") : NULL;
+    return e && gtk_widget_get_visible(e) ? gtk_label_get_text(GTK_LABEL(e)) : "";
+}
+
+static void check_said(const char *want) {
+    CHECK(wait_for(dialog_answered));
+    if(!CHECK(strcmp(said(), want) == 0))
+        printf("the dialog says \"%s\", not \"%s\"\n", said(), want);
+}
+
+static void trust_without_ca(void) {
+    dialog d = {0};
+    if(open_dialog(&d, T.password)) {
+        GtkWidget *root = GTK_WIDGET(d.win);
+        GtkWidget *byPassword = first_widget(root, has_label, "User name and password");
+        byPassword = byPassword ? gtk_widget_get_ancestor(byPassword, GTK_TYPE_CHECK_BUTTON) : NULL;
+        if(CHECK(byPassword != NULL))
+            gtk_check_button_set_active(GTK_CHECK_BUTTON(byPassword), TRUE);
+        CHECK(fill(root, "CA certificate of the server (optional)", "") &&
+              fill(root, "Its revocation list (optional)", ""));
+        press(d.connect);
+        if(CHECK(wait_for(asked))) {
+            GtkWidget *w = GTK_WIDGET(dialog_titled("Trust this server?"));
+            GtkWidget *label = first_widget(w, has_label, "Trust this server");
+            if(CHECK(label != NULL))
+                press(gtk_widget_get_ancestor(label, GTK_TYPE_BUTTON));
+            /* the first failure after it says what is missing */
+            check_said("The server's certificate is trusted, but the server did not send the "
+                       "certificate of the CA that issued it. Choose that CA certificate in the "
+                       "field Trust and connect again, or ask the server's administrator for it.");
+        }
+        press(d.cancel);
+    }
+    g_clear_weak_pointer(&d.win);
+}
+
+static void test_texts(void) {
+    printf("=== 10. what the dialog says\n");
+    sign_out();
+    dialog d = {0};
+    if(open_dialog(&d, "")) {
+        GtkWidget *root = GTK_WIDGET(d.win);
+        CHECK(fill(root, "opc.tcp://host:4840", ""));
+        press(d.connect);
+        CHECK(strcmp(said(), "Enter your user name and password. Write the server address as "
+                             "opc.tcp://host:port.") == 0);
+        press(d.cancel);
+    }
+    g_clear_weak_pointer(&d.win);
+
+    if(open_dialog(&d, "not the password")) {
+        press(d.connect);
+        check_said("Connecting failed: the user name or password is wrong, or this user may not "
+                   "sign in here. (BadUserAccessDenied)");
+        press(d.cancel);
+    }
+    g_clear_weak_pointer(&d.win);
+
+    /* last: "Trust this server" stays in this run's settings */
+    trust_without_ca();
+}
+
 /* ---- the program ---- */
 
 static void nothing(GSimpleAction *a, GVariant *v, gpointer data) {
@@ -584,6 +654,7 @@ static void on_activate(GtkApplication *app, gpointer data) {
         test_failed_over_session();
         test_overtaken();
         test_failed_reading();
+        test_texts();
     }
 
     gtk_window_destroy(ogui_shell_window(T.shell));

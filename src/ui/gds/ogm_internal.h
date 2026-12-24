@@ -28,6 +28,7 @@ struct OgmPage {
     void (*connected)(OgmPage *p, gboolean connected);
     void (*free)(OgmPage *p);
     const char *findPlaceholder;
+    char *findText;     /* what this page is filtered by; NULL: "" */
     gpointer priv;
 };
 
@@ -38,7 +39,12 @@ typedef struct {
     char *message;
     ogm_request_job *detail; /* GetCertificateRequest result, or NULL while it loads */
     UA_StatusCode detailStatus;
+    char *comment;         /* typed for Approve or Reject; NULL: none */
 } ogm_pending;
+
+/* Sees every job of ogm_run on the main thread before it starts. Only tests
+ * set one. */
+typedef void (*OgmJobObserver)(OguiJobFunc job, gpointer jobData, gpointer data);
 
 struct _OgmManager {
     GtkApplication *app;
@@ -69,12 +75,18 @@ struct _OgmManager {
      * nor its pages. */
     GCancellable *gone;
     GtkWidget *sessionTool;     /* the first tool, Connect or Disconnect; NULL when embedded */
+    GtkWidget *form;            /* the open form (ogm_forms.c), weak; NULL: none */
+    OgmJobObserver observer;    /* NULL: none */
+    gpointer observerData;
 };
 
 /* ---- the manager (ogm_manager.c) ---- */
 void ogm_add_page(OgmManager *m, OgmPage *p);
 OgmPage *ogm_find_page(OgmManager *m, const char *id);
 void ogm_open_page(OgmManager *m, OgmPage *p);
+/* Filter the page by text (kept in findText). The search field is not
+ * touched: it shows the page's text when the page becomes current. */
+void ogm_page_set_find(OgmPage *p, const char *text);
 /* Tools of the current page: the session's tool and Refresh come first.
  * The session's tool is Connect while there is no session and Disconnect
  * while there is one; an embedder's is always its own Disconnect. */
@@ -91,6 +103,7 @@ void ogm_run(OgmManager *m, OguiJobFunc job, gpointer jobData, GDestroyNotify fr
              gpointer data);
 void ogm_run_owned(OgmManager *m, OguiJobFunc job, gpointer jobData, GDestroyNotify freeJob,
                    OgmDone done, gpointer data, GDestroyNotify freeData);
+void ogm_set_job_observer(OgmManager *m, OgmJobObserver f, gpointer data); /* NULL: none */
 void ogm_reload_apps(OgmManager *m);
 void ogm_changed(OgmManager *m);         /* apps or requests: tell the pages */
 const ogm_app *ogm_app_by_id(OgmManager *m, const UA_NodeId *id);
@@ -110,14 +123,24 @@ OgmPage *ogm_users_page_new(OgmManager *m);
 OgmPage *ogm_roles_page_new(OgmManager *m);
 OgmPage *ogm_audit_page_new(OgmManager *m);
 
-/* the forms (ogm_forms.c) */
-typedef void (*OgmAppFormDone)(ogm_app_edit_job *edit, gpointer data);
-void ogm_app_form(OgmManager *m, const ogm_app *app, OgmAppFormDone done, gpointer data);
-typedef void (*OgmUserFormDone)(const char *name, const char *password, const char *description,
-                                gpointer data);
-void ogm_user_form(OgmManager *m, OgmUserFormDone done, gpointer data);
-typedef void (*OgmPasswordDone)(const char *password, gpointer data);
-void ogm_password_form(OgmManager *m, const char *user, OgmPasswordDone done, gpointer data);
+/* the trust list page's steps after a file was read (ogm_trust.c); each does
+ * nothing without a connection */
+void ogm_trust_add_cert(OgmPage *p, GBytes *der);    /* checks, then the question */
+void ogm_trust_add_chosen(OgmPage *p, GBytes *der, const ogm_tl_choice *c);
+void ogm_trust_add_crl(OgmPage *p, GBytes *der);
+
+/* the forms (ogm_forms.c). A form builds and runs its own job and stays open
+ * until the server has accepted it. Its window owns what it holds; the call
+ * it waits for owns only itself and a weak pointer to the window, never the
+ * manager. A form closed while it waits shows nothing of the answer. The
+ * manager closes the form of a connection that ends (m->form). `after` (NULL:
+ * none) runs after every answer of the same connection, to read the list
+ * again. pwMin, pwMax: the server's PasswordLength, 0 and 0 if not known. */
+typedef void (*OgmFormAfter)(OgmManager *m, UA_StatusCode status, gpointer data);
+void ogm_app_form(OgmManager *m, const ogm_app *app, OgmFormAfter after, gpointer data);
+void ogm_user_form(OgmManager *m, guint pwMin, guint pwMax, OgmFormAfter after, gpointer data);
+void ogm_password_form(OgmManager *m, const char *user, guint pwMin, guint pwMax,
+                       OgmFormAfter after, gpointer data);
 
 /* Status texts of an application's certificate, as in the list. */
 void ogm_app_status(OgmManager *m, const ogm_app *a, ogui_cert_info *ci, gboolean *hasCert,

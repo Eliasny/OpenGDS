@@ -33,6 +33,12 @@ if(TARGET ogui_net)
         add_executable(test_ogm_rights test_ogm_rights.c)
         target_include_directories(test_ogm_rights PRIVATE "${PROJECT_SOURCE_DIR}/tests/unit")
         target_link_libraries(test_ogm_rights PRIVATE ogui_gds)
+
+        # The Manager's forms and pages, driven in the test's own window; it
+        # needs a display (below)
+        add_executable(test_ogm_pages test_ogm_pages.c)
+        target_include_directories(test_ogm_pages PRIVATE "${PROJECT_SOURCE_DIR}/tests/unit")
+        target_link_libraries(test_ogm_pages PRIVATE ogui_gds)
     endif()
 
     # The sign-in dialog against a real opengdsd; it needs a display (below)
@@ -125,6 +131,13 @@ if(TARGET ogui_net)
             set_tests_properties(integration_ui_manager PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE
                                  ENVIRONMENT "LSAN_OPTIONS=suppressions=${PROJECT_SOURCE_DIR}/tools/auditor/ui/lsan.supp:print_suppressions=0"
                                  PASS_REGULAR_EXPRESSION "MANAGER TEST PASSED")
+            add_test(NAME integration_ui_pages
+                     COMMAND "${XVFB_RUN}" -a -s "-screen 0 1600x1000x24"
+                             sh "${CMAKE_CURRENT_SOURCE_DIR}/run_ogm_pages.sh" "${CMAKE_BINARY_DIR}"
+                             "${CMAKE_CURRENT_BINARY_DIR}/pages-run")
+            set_tests_properties(integration_ui_pages PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE
+                                 ENVIRONMENT "${_ogui_env}"
+                                 PASS_REGULAR_EXPRESSION "UI PAGES TEST PASSED")
         endif()
 
         # The Manager's end, also with a server that does not answer: no

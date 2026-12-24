@@ -84,7 +84,14 @@ void ogm_run_owned(OgmManager *m, OguiJobFunc job, gpointer jobData, GDestroyNot
 
 void ogm_run(OgmManager *m, OguiJobFunc job, gpointer jobData, GDestroyNotify freeJob, OgmDone done,
              gpointer data) {
+    if(m->observer)
+        m->observer(job, jobData, m->observerData);
     ogm_run_owned(m, job, jobData, freeJob, done, data, NULL);
+}
+
+void ogm_set_job_observer(OgmManager *m, OgmJobObserver f, gpointer data) {
+    m->observer = f;
+    m->observerData = data;
 }
 
 /* ---- pages, tools, properties ---- */
@@ -174,11 +181,41 @@ OgmPage *ogm_find_page(OgmManager *m, const char *id) {
     return NULL;
 }
 
+/* ---- the search field: each page keeps what it is filtered by ---- */
+
+static const char *find_text(const OgmPage *p) {
+    return p && p->findText ? p->findText : "";
+}
+
+void ogm_page_set_find(OgmPage *p, const char *text) {
+    char *own = g_strdup(text); /* text may be the old findText or the entry's own */
+    g_free(p->findText);
+    p->findText = own;
+    if(p->find)
+        p->find(p, p->findText);
+}
+
+/* What the field holds goes to the page that is open. "search-changed" comes
+ * a moment after the last key, so this also runs before the page changes. */
+static void keep_typed(OgmManager *m) {
+    if(!m->current || !m->current->find)
+        return;
+    const char *typed = gtk_editable_get_text(GTK_EDITABLE(ogui_shell_search(m->shell, NULL)));
+    if(strcmp(typed, find_text(m->current)) != 0)
+        ogm_page_set_find(m->current, typed);
+}
+
 static void activate_page(OgmManager *m, OgmPage *p) {
+    keep_typed(m);
     m->current = p;
     ogm_tools_begin(m);
     GtkSearchEntry *e = ogui_shell_search(m->shell, p && p->findPlaceholder ? p->findPlaceholder : "Find");
-    gtk_editable_set_text(GTK_EDITABLE(e), "");
+    /* set only when it differs: typing goes on where the cursor is */
+    if(g_strcmp0(gtk_editable_get_text(GTK_EDITABLE(e)), find_text(p)) != 0) {
+        char *text = g_strdup(find_text(p)); /* setting it reports an empty field first */
+        gtk_editable_set_text(GTK_EDITABLE(e), text);
+        g_free(text);
+    }
     ogm_props_begin(m, "Properties");
     for(GtkWidget *c = gtk_widget_get_first_child(m->propsFooter); c; c = gtk_widget_get_next_sibling(c))
         gtk_widget_set_visible(c, FALSE);
@@ -200,10 +237,15 @@ void ogm_open_page(OgmManager *m, OgmPage *p) {
 }
 
 static void on_switch_page(GtkNotebook *nb, GtkWidget *w, guint n, gpointer data) {
-    (void)nb, (void)n;
+    (void)n;
+    /* A window that closes takes its tabs away one by one, and each removal
+     * opens the next tab: by then the tree and the search field are gone. */
+    if(!gtk_widget_get_root(GTK_WIDGET(nb)))
+        return;
     OgmManager *m = data;
     OgmPage *p = g_object_get_data(G_OBJECT(w), "ogm-page");
     if(!p && m->embedded) {
+        keep_typed(m);
         m->current = NULL; /* the embedder's own tab: its tools, its properties */
         return;
     }
@@ -211,9 +253,8 @@ static void on_switch_page(GtkNotebook *nb, GtkWidget *w, guint n, gpointer data
 }
 
 static void on_search(GtkSearchEntry *e, gpointer data) {
-    OgmManager *m = data;
-    if(m->current && m->current->find)
-        m->current->find(m->current, gtk_editable_get_text(GTK_EDITABLE(e)));
+    (void)e;
+    keep_typed(data);
 }
 
 static void set_user_text(OgmManager *m);
@@ -485,6 +526,7 @@ static void pending_free(gpointer p) {
     g_free(q->conditionId);
     g_free(q->message);
     ogm_request_job_free(q->detail);
+    g_free(q->comment);
     g_free(q);
 }
 
@@ -563,6 +605,12 @@ static void fetch_details(OgmManager *m) {
 
 /* ---- connection ---- */
 
+/* A form belongs to the connection it was opened on. */
+static void close_form(OgmManager *m) {
+    if(m->form)
+        gtk_window_destroy(GTK_WINDOW(m->form));
+}
+
 /* The status bar's user (an embedder has its own status bar). */
 static void set_user_text(OgmManager *m) {
     if(!m->stUser)
@@ -640,6 +688,7 @@ void ogm_manager_connected(OgmManager *m) {
     if(!m->embedded && !ogui_session_is_connected(m->session))
         return;
     m->generation++;
+    close_form(m);
     session_changed(m);
     m->ns = 0;
     m->appsStatus = UA_STATUSCODE_GOOD;
@@ -654,6 +703,7 @@ void ogm_manager_connected(OgmManager *m) {
 
 void ogm_manager_disconnected(OgmManager *m) {
     m->generation++;
+    close_form(m);
     m->may = 0;
     set_connected(m, FALSE);
     session_changed(m);
@@ -715,6 +765,8 @@ gboolean ogm_manager_select(OgmManager *m, const char *rowId) {
 static void manager_free(gpointer p) {
     OgmManager *m = p;
     g_cancellable_cancel(m->gone); /* first: late answers, open file dialogs */
+    close_form(m);
+    g_clear_weak_pointer(&m->form);
     g_clear_weak_pointer(&m->sessionTool);
     if(m->eventHandler)
         g_signal_handler_disconnect(m->session, m->eventHandler);
@@ -727,6 +779,7 @@ static void manager_free(gpointer p) {
         if(pg->free)
             pg->free(pg);
         g_free(pg->title);
+        g_free(pg->findText);
         g_object_unref(pg->widget);
         g_free(pg);
     }

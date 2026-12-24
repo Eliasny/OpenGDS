@@ -155,9 +155,14 @@ GType ogui_event_get_type(void) {
     return (GType)type;
 }
 
+gboolean ogui_event_is_audit(const char *eventType) {
+    return eventType && (strncmp(eventType, "Audit", 5) == 0 ||
+                         g_str_has_suffix(eventType, "AuditEventType"));
+}
+
 int ogui_event_priority(const OguiEvent *e) {
     /* audit events record what someone did: information, not an alarm */
-    if(e->eventType && g_str_has_prefix(e->eventType, "Audit"))
+    if(ogui_event_is_audit(e->eventType))
         return 0;
     return ogui_priority_from_severity(e->severity);
 }

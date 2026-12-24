@@ -1,12 +1,10 @@
 /* OpenGDS Manager pages - the DefaultApplicationGroup trust list
  * (ui-drawings 7): what every application of the group accepts, read with
  * Open/Read/Close (OPC 10000-12 §7.8.2.1) and changed with AddCertificate,
- * RemoveCertificate (§7.8.2.6-7) and, for revocation lists, a whole new
- * list with Open/Write/CloseAndUpdate (§7.8.2.2-3).
+ * RemoveCertificate (§7.8.2.6-7). CA certificates and revocation lists, which
+ * AddCertificate does not take, go in by writing their one list with
+ * Open/Write/CloseAndUpdate (§7.8.2.2-3, §7.8.2.5).
  * SPDX-License-Identifier: MPL-2.0 */
-#include <openssl/pem.h>
-#include <openssl/x509.h>
-
 #include <string.h>
 #include <time.h>
 
@@ -46,27 +44,34 @@ static tl_entry *selected(OgmPage *p) {
     return r && !ogui_row_get_group(r) ? ogui_row_get_data(r) : NULL;
 }
 
-/* The CRL of `ca` in the list, the newest one. */
+/* The newest full revocation list in tl that `ca` signed; a list of another
+ * authority with the same name is not this one's. NULL with *partial: there
+ * are only deltas or partitions of this CA's. */
 static const UA_ByteString *crl_of(const UA_TrustListDataType *tl, const UA_ByteString *ca,
-                                   ogui_crl_info *info) {
+                                   ogui_crl_info *info, gboolean *partial) {
     const UA_ByteString *best = NULL;
     const struct {
         const UA_ByteString *a;
         size_t n;
     } parts[] = {{tl->trustedCrls, tl->trustedCrlsSize}, {tl->issuerCrls, tl->issuerCrlsSize}};
+    *partial = FALSE;
     for(size_t k = 0; k < 2; k++) {
         for(size_t i = 0; i < parts[k].n; i++) {
             const UA_ByteString *c = &parts[k].a[i];
             ogui_crl_info ci;
-            if(!ogui_crl_issued_by(c->data, c->length, ca->data, ca->length) ||
+            if(!ogui_crl_signed_by(c->data, c->length, ca->data, ca->length) ||
                !ogui_crl_parse(c->data, c->length, &ci))
                 continue;
-            if(!best || ci.thisUpdate > info->thisUpdate) {
+            if(ci.partial) {
+                *partial = TRUE;
+            } else if(!best || ogui_crl_newer(&ci, info)) {
                 best = c;
                 *info = ci;
             }
         }
     }
+    if(best)
+        *partial = FALSE;
     return best;
 }
 
@@ -97,6 +102,18 @@ static gboolean find_hit(const char *find, const ogui_cert_info *c) {
     return hit;
 }
 
+/* The Revocation list column of a CA. */
+static void crl_cell(const UA_TrustListDataType *tl, const UA_ByteString *ca, char *out,
+                     size_t len) {
+    ogui_crl_info ci;
+    memset(&ci, 0, sizeof(ci));
+    gboolean stale = FALSE, partial = FALSE;
+    if(crl_of(tl, ca, &ci, &partial))
+        crl_text(&ci, out, len, &stale);
+    else
+        (void)g_strlcpy(out, partial ? "Partial" : "Missing", len);
+}
+
 static guint add_certs(OgmPage *p, GListStore *st, const UA_ByteString *certs, size_t n,
                        gboolean trusted) {
     const UA_TrustListDataType *tl = P(p)->tl;
@@ -113,14 +130,7 @@ static guint add_certs(OgmPage *p, GListStore *st, const UA_ByteString *certs, s
         int prio = 0;
         guint32 dim = 0;
         if(c.isCa) {
-            ogui_crl_info ci;
-            memset(&ci, 0, sizeof(ci));
-            gboolean stale = FALSE;
-            if(crl_of(tl, &certs[i], &ci))
-                crl_text(&ci, crl, sizeof(crl), &stale);
-            else
-                (void)g_strlcpy(crl, "Missing", sizeof(crl));
-            (void)stale;
+            crl_cell(tl, &certs[i], crl, sizeof(crl));
         } else {
             (void)g_strlcpy(crl, "Not needed", sizeof(crl));
             dim |= 1u << T_CRL;
@@ -180,18 +190,25 @@ static void fill(OgmPage *p) {
     show_props(p);
 }
 
-/* Each button by the method it calls (OGM_MAY_*); a revocation list goes
- * in with Open, Write and CloseAndUpdate, and CloseAndUpdate changes the
- * list. */
+/* Each button by the method it calls (OGM_MAY_*); a CA certificate and a
+ * revocation list go in with Open, Write and CloseAndUpdate, and
+ * CloseAndUpdate changes the list. */
 static void update_actions(OgmPage *p) {
     guint32 may = p->m->may;
     gboolean have = P(p)->tl != NULL;
     tl_entry *e = selected(p);
-    ogm_action_enable(p->m, "tl-add-cert", (may & OGM_MAY_TL_ADD) && have);
+    /* a certificate goes in with AddCertificate, a CA with the list's write */
+    ogm_action_enable(p->m, "tl-add-cert", (may & (OGM_MAY_TL_ADD | OGM_MAY_TL_UPDATE)) && have);
     ogm_action_enable(p->m, "tl-add-crl", (may & OGM_MAY_TL_UPDATE) && have);
     ogm_action_enable(p->m, "tl-remove", (may & OGM_MAY_TL_REMOVE) && e);
     ogm_action_enable(p->m, "tl-view", e != NULL);
     ogm_action_enable(p->m, "tl-export", e != NULL);
+}
+
+static const char *no_crl_note(gboolean partial) {
+    return partial ? "The revocation lists of this authority in the trust list are a delta or "
+                     "belong to one distribution point. They may not cover all its certificates."
+                   : "The list holds no revocation list of this authority.";
 }
 
 static void show_props(OgmPage *p) {
@@ -243,7 +260,8 @@ static void show_props(OgmPage *p) {
         ogui_crl_info ci;
         memset(&ci, 0, sizeof(ci));
         ogui_props_group(g, "Revocation list");
-        if(crl_of(P(p)->tl, &self, &ci)) {
+        gboolean partial = FALSE;
+        if(crl_of(P(p)->tl, &self, &ci, &partial)) {
             char issued[32], next[32], n[16];
             ogui_format_date(ci.thisUpdate, TRUE, issued, sizeof(issued));
             ogui_format_date(ci.nextUpdate, FALSE, next, sizeof(next));
@@ -254,7 +272,7 @@ static void show_props(OgmPage *p) {
                            stale ? OGUI_PROP_FAIL : OGUI_PROP_TEXT);
             ogui_props_row(g, "Entries", n, OGUI_PROP_TEXT);
         } else {
-            ogui_props_note(g, "The list holds no revocation list of this authority.");
+            ogui_props_note(g, no_crl_note(partial));
         }
     }
     g_free(serial);
@@ -315,110 +333,122 @@ static void reload(OgmPage *p) {
 /* ---- changing ---- */
 
 static void on_changed(OgmManager *m, UA_StatusCode status, gpointer job, gpointer data) {
-    ogm_tl_job *j = job;
-    static const char *what[] = {"Adding the certificate", "Removing the certificate",
-                                 "Adding the revocation list"};
-    if(status != UA_STATUSCODE_GOOD)
-        ogm_error(m, what[j->op], status);
-    reload(data);
-}
-
-/* A certificate or CRL file, DER or PEM. */
-static GBytes *load_file(GFile *f, gboolean crl, GError **err) {
-    char *data = NULL;
-    gsize len = 0;
-    if(!g_file_load_contents(f, NULL, &data, &len, NULL, err))
-        return NULL;
-    GBytes *out = NULL;
-    const unsigned char *p = (const unsigned char *)data;
-    if(crl) {
-        X509_CRL *x = d2i_X509_CRL(NULL, &p, (long)len);
-        if(!x) {
-            BIO *b = BIO_new_mem_buf(data, (int)len);
-            x = b ? PEM_read_bio_X509_CRL(b, NULL, NULL, NULL) : NULL;
-            BIO_free(b);
-        }
-        unsigned char *der = NULL;
-        int n = x ? i2d_X509_CRL(x, &der) : -1;
-        if(n > 0)
-            out = g_bytes_new(der, (gsize)n);
-        OPENSSL_free(der);
-        X509_CRL_free(x);
+    const ogm_tl_job *j = job;
+    const char *heading = NULL, *text = NULL;
+    ogm_tl_message(j->op, j->result, status, &heading, &text);
+    if(status == UA_STATUSCODE_GOOD) {
+        if(text)
+            ogui_show_message(ogm_window(m), heading, text);
+    } else if(text) {
+        ogui_show_error_text(ogm_window(m), heading, text, status);
     } else {
-        X509 *x = d2i_X509(NULL, &p, (long)len);
-        if(!x) {
-            BIO *b = BIO_new_mem_buf(data, (int)len);
-            x = b ? PEM_read_bio_X509(b, NULL, NULL, NULL) : NULL;
-            BIO_free(b);
-        }
-        unsigned char *der = NULL;
-        int n = x ? i2d_X509(x, &der) : -1;
-        if(n > 0)
-            out = g_bytes_new(der, (gsize)n);
-        OPENSSL_free(der);
-        X509_free(x);
+        ogm_error(m, heading, status);
     }
-    g_free(data);
-    if(!out)
-        g_set_error(err, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
-                    crl ? "The file holds no revocation list (DER or PEM)."
-                        : "The file holds no certificate (DER or PEM).");
-    return out;
+    reload(data);
 }
 
 typedef struct {
     OgmPage *p;
     GBytes *der;
+    ogm_tl_choice choices[2];
+    guint n;
 } add_ctx;
+
+void ogm_trust_add_chosen(OgmPage *p, GBytes *der, const ogm_tl_choice *c) {
+    if(!p->m->connected)
+        return;
+    ogm_tl_job *j = g_new0(ogm_tl_job, 1);
+    j->ns = p->m->ns;
+    j->op = c->op;
+    j->cert = g_bytes_ref(der);
+    j->trusted = c->trusted;
+    ogm_run(p->m, ogm_job_trust_list, j, ogm_tl_job_free, on_changed, p);
+}
 
 static void on_add_choice(GObject *src, GAsyncResult *res, gpointer data) {
     add_ctx *c = data;
     int b = gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(src), res, NULL);
-    if(b == 1 || b == 2) {
-        ogm_tl_job *j = g_new0(ogm_tl_job, 1);
-        j->ns = c->p->m->ns;
-        j->op = OGM_TL_ADD_CERT;
-        j->cert = g_bytes_ref(c->der);
-        j->trusted = b == 2;
-        ogm_run(c->p->m, ogm_job_trust_list, j, ogm_tl_job_free, on_changed, c->p);
-    }
+    if(b >= 1 && (guint)b <= c->n)
+        ogm_trust_add_chosen(c->p, c->der, &c->choices[b - 1]);
     g_bytes_unref(c->der);
     g_free(c);
 }
 
-static void on_cert_file(GObject *src, GAsyncResult *res, gpointer data) {
-    OgmPage *p = data;
-    GFile *f = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(src), res, NULL);
-    if(!f)
+void ogm_trust_add_cert(OgmPage *p, GBytes *der) {
+    if(!p->m->connected || !P(p)->tl)
         return;
-    GError *err = NULL;
-    GBytes *der = load_file(f, FALSE, &err);
-    g_object_unref(f);
-    if(!der) {
-        ogui_show_message(ogm_window(p->m), "The certificate cannot be added", err->message);
-        g_error_free(err);
-        return;
-    }
     gsize len = 0;
     const unsigned char *d = g_bytes_get_data(der, &len);
     ogui_cert_info c;
     (void)ogui_cert_parse(d, len, &c);
+    UA_ByteString self = {len, (UA_Byte *)(uintptr_t)d};
+    const UA_TrustListDataType *tl = P(p)->tl;
+    const char *there = NULL;
+    for(size_t i = 0; !there && i < tl->trustedCertificatesSize; i++)
+        if(UA_ByteString_equal(&tl->trustedCertificates[i], &self))
+            there = "It is there as Trusted.";
+    for(size_t i = 0; !there && i < tl->issuerCertificatesSize; i++)
+        if(UA_ByteString_equal(&tl->issuerCertificates[i], &self))
+            there = "It is there as Issuer only. Remove it first to change that.";
+    if(there) {
+        ogui_show_message(ogm_window(p->m), "The certificate is in the list already", there);
+        return;
+    }
+    add_ctx *ac = g_new0(add_ctx, 1);
+    ac->p = p;
+    ac->der = g_bytes_ref(der);
+    ac->n = ogm_tl_add_choices(c.isCa, p->m->may, ac->choices);
+    if(!ac->n) {
+        ogui_show_message(ogm_window(p->m), "The certificate cannot be added",
+                          c.isCa ? "A CA certificate goes in by writing the trust list, which "
+                                   "this user may not do."
+                                 : "This user may add CA certificates only.");
+        g_bytes_unref(ac->der);
+        g_free(ac);
+        return;
+    }
     char *title = g_strdup_printf("Add %s to DefaultApplicationGroup?", c.commonName[0] ? c.commonName : c.subject);
     GtkAlertDialog *dlg = gtk_alert_dialog_new("%s", title);
     gtk_alert_dialog_set_detail(
         dlg, c.isCa ? "Trusted: every application of the group accepts every certificate this "
-                      "authority signs. Issuer only: it completes chains but vouches for nothing."
+                      "authority signs. Issuer only: it completes chains but vouches for nothing. "
+                      "Add its revocation list afterwards with Add revocation list."
                     : "Trusted: every application of the group accepts this one certificate.");
-    const char *buttons[] = {"Cancel", "Add as issuer only", "Add as trusted", NULL};
+    const char *buttons[4] = {"Cancel"};
+    for(guint i = 0; i < ac->n; i++)
+        buttons[i + 1] = ac->choices[i].label;
     gtk_alert_dialog_set_buttons(dlg, buttons);
     gtk_alert_dialog_set_cancel_button(dlg, 0);
     gtk_alert_dialog_set_default_button(dlg, 0);
-    add_ctx *ac = g_new0(add_ctx, 1);
-    ac->p = p;
-    ac->der = der;
     gtk_alert_dialog_choose(dlg, ogm_window(p->m), p->m->gone, on_add_choice, ac);
     g_object_unref(dlg);
     g_free(title);
+}
+
+/* The bytes of the file the dialog gave, or NULL: none chosen, or the
+ * message said why. */
+static GBytes *chosen_file(OgmPage *p, GObject *src, GAsyncResult *res, gboolean crl,
+                           const char *heading) {
+    GFile *f = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(src), res, NULL);
+    if(!f)
+        return NULL;
+    GError *err = NULL;
+    GBytes *der = ogm_load_pki_file(f, crl, &err);
+    g_object_unref(f);
+    if(!der) {
+        ogui_show_message(ogm_window(p->m), heading, err->message);
+        g_error_free(err);
+    }
+    return der;
+}
+
+static void on_cert_file(GObject *src, GAsyncResult *res, gpointer data) {
+    OgmPage *p = data;
+    GBytes *der = chosen_file(p, src, res, FALSE, "The certificate cannot be added");
+    if(!der)
+        return;
+    ogm_trust_add_cert(p, der);
+    g_bytes_unref(der);
 }
 
 static GtkFileDialog *file_dialog(const char *title, const char *patterns) {
@@ -446,61 +476,23 @@ static void on_add_cert(GSimpleAction *a, GVariant *v, gpointer data) {
     g_object_unref(d);
 }
 
-static UA_StatusCode append_bytes(UA_ByteString **arr, size_t *n, GBytes *b) {
-    gsize len = 0;
-    const void *d = g_bytes_get_data(b, &len);
-    UA_ByteString bs = {len, (UA_Byte *)(uintptr_t)d};
-    return UA_Array_appendCopy((void **)arr, n, &bs, &UA_TYPES[UA_TYPES_BYTESTRING]);
+void ogm_trust_add_crl(OgmPage *p, GBytes *der) {
+    if(!p->m->connected)
+        return;
+    ogm_tl_job *j = g_new0(ogm_tl_job, 1);
+    j->ns = p->m->ns;
+    j->op = OGM_TL_ADD_CRL;
+    j->crl = g_bytes_ref(der);
+    ogm_run(p->m, ogm_job_trust_list, j, ogm_tl_job_free, on_changed, p);
 }
 
 static void on_crl_file(GObject *src, GAsyncResult *res, gpointer data) {
     OgmPage *p = data;
-    GFile *f = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(src), res, NULL);
-    if(!f || !P(p)->tl) {
-        if(f)
-            g_object_unref(f);
+    GBytes *der = chosen_file(p, src, res, TRUE, "The revocation list cannot be added");
+    if(!der)
         return;
-    }
-    GError *err = NULL;
-    GBytes *der = load_file(f, TRUE, &err);
-    g_object_unref(f);
-    if(!der) {
-        ogui_show_message(ogm_window(p->m), "The revocation list cannot be added", err->message);
-        g_error_free(err);
-        return;
-    }
-    /* the CRL goes with its issuer: trusted part or issuer part */
-    gsize len = 0;
-    const unsigned char *d = g_bytes_get_data(der, &len);
-    const UA_TrustListDataType *tl = P(p)->tl;
-    int part = -1;
-    for(size_t i = 0; part < 0 && i < tl->trustedCertificatesSize; i++)
-        if(ogui_crl_issued_by(d, len, tl->trustedCertificates[i].data, tl->trustedCertificates[i].length))
-            part = 0;
-    for(size_t i = 0; part < 0 && i < tl->issuerCertificatesSize; i++)
-        if(ogui_crl_issued_by(d, len, tl->issuerCertificates[i].data, tl->issuerCertificates[i].length))
-            part = 1;
-    if(part < 0) {
-        ogui_show_message(ogm_window(p->m), "The revocation list cannot be added",
-                          "No authority in this trust list signed it. Add the authority's "
-                          "certificate first.");
-        g_bytes_unref(der);
-        return;
-    }
-    ogm_tl_job *j = g_new0(ogm_tl_job, 1);
-    j->ns = p->m->ns;
-    j->op = OGM_TL_WRITE;
-    UA_StatusCode r = UA_TrustListDataType_copy(tl, &j->tl);
-    if(r == UA_STATUSCODE_GOOD)
-        r = part == 0 ? append_bytes(&j->tl.trustedCrls, &j->tl.trustedCrlsSize, der)
-                      : append_bytes(&j->tl.issuerCrls, &j->tl.issuerCrlsSize, der);
-    j->tl.specifiedLists = UA_TRUSTLISTMASKS_ALL;
+    ogm_trust_add_crl(p, der);
     g_bytes_unref(der);
-    if(r != UA_STATUSCODE_GOOD) {
-        ogm_tl_job_free(j);
-        return;
-    }
-    ogm_run(p->m, ogm_job_trust_list, j, ogm_tl_job_free, on_changed, p);
 }
 
 static void on_add_crl(GSimpleAction *a, GVariant *v, gpointer data) {

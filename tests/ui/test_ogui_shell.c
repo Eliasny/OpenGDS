@@ -17,6 +17,10 @@
  *      and app.disconnect off; an embedder's app.connect, app.disconnect
  *      and win.refresh stay as it sets them, and the first tool is its
  *      Disconnect (run_manager.sh checks the first case with a session)
+ *   6. the Manager's trust list: the ways a certificate goes in, by whether
+ *      it is a CA and by what the session may call, and the files it takes
+ *   7. the PasswordLength values a form names
+ *   8. what is said after a change of the trust list
  *
  * With --keys the window waits for real key presses, which
  * run_ogui_keys.sh sends with xdotool. The program has a win.copy, a
@@ -34,11 +38,16 @@
  * SPDX-License-Identifier: MPL-2.0 */
 #include <gtk/gtk.h>
 
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "check.h"
 #include "ogm.h"
+#include "ogm_data.h"
 #include "ogui_dialog.h"
 #include "ogui_props.h"
 #include "ogui_shell.h"
@@ -365,6 +374,240 @@ static void test_pages(GtkApplication *app) {
     g_object_unref(session);
 }
 
+/* ---- 6. the trust list's choices and files ---- */
+
+static void choices(gboolean isCa, guint32 may, const char *first, const char *second,
+                    ogm_tl_op op) {
+    ogm_tl_choice c[2];
+    memset(c, 0, sizeof(c));
+    guint n = ogm_tl_add_choices(isCa, may, c);
+    guint want = second ? 2 : first ? 1 : 0;
+    if(!CHECK_EQ_INT(n, want))
+        return;
+    const char *const labels[2] = {first, second};
+    for(guint i = 0; i < n; i++) {
+        CHECK(strcmp(c[i].label, labels[i]) == 0);
+        CHECK_EQ_INT(c[i].op, op);
+        CHECK_EQ_INT(c[i].trusted, strcmp(labels[i], "Add as trusted") == 0);
+    }
+}
+
+static void test_choices(void) {
+    printf("=== 6. the ways a certificate goes in\n");
+    const guint32 add = OGM_MAY_TL_ADD, write = OGM_MAY_TL_UPDATE;
+    /* AddCertificate takes no CA and no issuer (OPC 10000-12 §7.8.2.6) */
+    choices(FALSE, add, "Add as trusted", NULL, OGM_TL_ADD_CERT);
+    choices(FALSE, add | write, "Add as trusted", NULL, OGM_TL_ADD_CERT);
+    choices(FALSE, write, NULL, NULL, OGM_TL_ADD_CERT);
+    choices(FALSE, 0, NULL, NULL, OGM_TL_ADD_CERT);
+    choices(TRUE, write, "Add as issuer only", "Add as trusted", OGM_TL_ADD_CA);
+    choices(TRUE, add | write, "Add as issuer only", "Add as trusted", OGM_TL_ADD_CA);
+    choices(TRUE, add, NULL, NULL, OGM_TL_ADD_CA);
+    choices(TRUE, 0, NULL, NULL, OGM_TL_ADD_CA);
+}
+
+/* A self-signed certificate as DER, its one extension `extra` bytes long. */
+static GByteArray *big_cert(EVP_PKEY *key, int extra) {
+    X509 *x = X509_new();
+    CHECK(x && X509_set_version(x, 2) == 1 && ASN1_INTEGER_set(X509_get_serialNumber(x), 1) == 1);
+    CHECK(X509_gmtime_adj(X509_getm_notBefore(x), 0) && X509_gmtime_adj(X509_getm_notAfter(x), 60));
+    X509_NAME *name = X509_get_subject_name(x);
+    CHECK(X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const unsigned char *)"big", -1, -1,
+                                     0) == 1);
+    CHECK(X509_set_issuer_name(x, name) == 1 && X509_set_pubkey(x, key) == 1);
+    if(extra) {
+        unsigned char *filler = g_malloc0((gsize)extra);
+        ASN1_OCTET_STRING *value = ASN1_OCTET_STRING_new();
+        ASN1_OBJECT *oid = OBJ_txt2obj("1.3.6.1.4.1.99999.1", 1);
+        CHECK(value && oid && ASN1_OCTET_STRING_set(value, filler, extra) == 1);
+        X509_EXTENSION *e = X509_EXTENSION_create_by_OBJ(NULL, oid, 0, value);
+        CHECK(e && X509_add_ext(x, e, -1) == 1);
+        X509_EXTENSION_free(e);
+        ASN1_OBJECT_free(oid);
+        ASN1_OCTET_STRING_free(value);
+        g_free(filler);
+    }
+    CHECK(X509_sign(x, key, EVP_sha256()) > 0);
+    unsigned char *der = NULL;
+    int n = i2d_X509(x, &der);
+    GByteArray *out = g_byte_array_new();
+    if(CHECK(n > 0))
+        g_byte_array_append(out, der, (guint)n);
+    OPENSSL_free(der);
+    X509_free(x);
+    return out;
+}
+
+/* The bytes written to a file and loaded from it: NULL `want` loads,
+ * else the message holds `want`. */
+static void load(const char *path, const void *data, gsize len, gboolean crl, const char *want) {
+    CHECK(g_file_set_contents(path, data, (gssize)len, NULL));
+    GFile *f = g_file_new_for_path(path);
+    GError *e = NULL;
+    GBytes *b = ogm_load_pki_file(f, crl, &e);
+    if(!want) {
+        if(!CHECK(b != NULL))
+            printf("%s\n", e ? e->message : "?");
+    } else if(!CHECK(!b && e && strstr(e->message, want))) {
+        printf("not \"%s\": %s\n", want, b ? "loaded" : e ? e->message : "?");
+    }
+    if(b)
+        g_bytes_unref(b);
+    g_clear_error(&e);
+    g_object_unref(f);
+}
+
+static void crl_over_cap(const char *path, EVP_PKEY *key) {
+    X509_CRL *crl = X509_CRL_new();
+    ASN1_TIME *now = ASN1_TIME_set(NULL, time(NULL));
+    CHECK(crl && now && X509_CRL_set1_lastUpdate(crl, now) == 1);
+    for(int i = 0; i < 60000; i++) { /* over 1 MiB (GDS_MAX_CRL_SIZE) */
+        X509_REVOKED *r = X509_REVOKED_new();
+        ASN1_INTEGER *n = ASN1_INTEGER_new();
+        if(!r || !n || ASN1_INTEGER_set(n, i + 1) != 1 || X509_REVOKED_set_serialNumber(r, n) != 1 ||
+           X509_REVOKED_set_revocationDate(r, now) != 1 || X509_CRL_add0_revoked(crl, r) != 1) {
+            CHECK(FALSE); /* a revoked entry was not made */
+            break;
+        }
+        ASN1_INTEGER_free(n);
+    }
+    CHECK(X509_CRL_sign(crl, key, EVP_sha256()) > 0);
+    unsigned char *der = NULL;
+    int n = i2d_X509_CRL(crl, &der);
+    if(CHECK(n > 1024 * 1024))
+        load(path, der, (gsize)n, TRUE, "The revocation list is larger than a server accepts (1 MiB).");
+    OPENSSL_free(der);
+    ASN1_TIME_free(now);
+    X509_CRL_free(crl);
+}
+
+static void test_files(void) {
+    printf("=== 6. certificate and revocation list files\n");
+    char *dir = g_dir_make_tmp("ogm-pki-XXXXXX", NULL);
+    EVP_PKEY *key = EVP_RSA_gen(2048);
+    if(!CHECK(dir && key))
+        return;
+    char *path = g_build_filename(dir, "file", NULL);
+
+    GByteArray *small = big_cert(key, 0);
+    BIO *b = BIO_new(BIO_s_mem());
+    GString *text = g_string_new(NULL);
+    while(text->len < (gsize)40 * 1024)
+        g_string_append(text, "Certificate: what openssl prints before the PEM block\n");
+    const unsigned char *p = small->data;
+    X509 *x = d2i_X509(NULL, &p, (long)small->len);
+    char *pem = NULL;
+    CHECK(b && x && PEM_write_bio_X509(b, x) == 1);
+    long pemLen = BIO_get_mem_data(b, &pem);
+    g_string_append_len(text, pem, pemLen);
+    load(path, text->str, text->len, FALSE, NULL);
+    X509_free(x);
+    BIO_free(b);
+    g_string_free(text, TRUE);
+
+    /* 16 KiB is what a server takes (GDS_MAX_CERT_SIZE) */
+    GByteArray *big = big_cert(key, 17 * 1024);
+    load(path, big->data, big->len, FALSE, "The certificate is larger than a server accepts (16 KiB).");
+    gsize cap = (gsize)8 * 1024 * 1024 + 1;
+    char *huge = g_malloc0(cap);
+    load(path, huge, 256u * 1024 + 1, FALSE, "The file is too large to hold a certificate.");
+    load(path, huge, cap, TRUE, "The file is too large to hold a revocation list.");
+
+    crl_over_cap(path, key);
+
+    g_free(huge);
+    g_byte_array_unref(big);
+    g_byte_array_unref(small);
+    (void)remove(path);
+    (void)remove(dir);
+    g_free(path);
+    g_free(dir);
+    EVP_PKEY_free(key);
+}
+
+/* ---- 7. PasswordLength ---- */
+
+static void range(double low, double high, gboolean want) {
+    UA_Range r = {low, high};
+    guint l = 7, h = 7;
+    if(!CHECK_EQ_INT(ogm_pw_range(&r, &l, &h), want))
+        printf("%f to %f\n", low, high);
+    CHECK(want ? l == (guint)low && h == (guint)high : l == 7 && h == 7);
+}
+
+static void test_range(void) {
+    printf("=== 7. the server's PasswordLength\n");
+    range(15, 256, TRUE);
+    range(0, 1, TRUE);
+    range(8, 4096, TRUE);
+    range(8, 4097, FALSE);
+    range(0, 0, FALSE);
+    range(9, 8, FALSE);
+    range(-1, 8, FALSE);
+    range(8.5, 16, FALSE);
+    range(8, 16.5, FALSE);
+    range((double)NAN, 16, FALSE);
+    range(8, (double)INFINITY, FALSE);
+}
+
+/* ---- 8. the trust list's messages ---- */
+
+/* `text`: what it begins with; NULL: the status code's own text. */
+static void message(ogm_tl_op op, ogm_tl_result result, UA_StatusCode status, const char *heading,
+                    const char *text) {
+    const char *h = NULL, *t = NULL;
+    ogm_tl_message(op, result, status, &h, &t);
+    if(!CHECK(h && strcmp(h, heading) == 0 &&
+              (text ? t && strncmp(t, text, strlen(text)) == 0 : t == NULL)))
+        printf("op %d, result %d, status 0x%08x: \"%s\" / \"%s\"\n", (int)op, (int)result,
+               (unsigned)status, h ? h : "(null)", t ? t : "(null)");
+}
+
+static void test_messages(void) {
+    printf("=== 8. the trust list's messages\n");
+    const char *add = "Adding the certificate", *rm = "Removing the certificate",
+               *list = "Adding the revocation list";
+    const ogm_tl_result w = OGM_TL_WRITTEN;
+    message(OGM_TL_ADD_CERT, w, UA_STATUSCODE_GOOD, add, NULL);
+    message(OGM_TL_ADD_CA, w, UA_STATUSCODE_GOOD, add, NULL);
+    message(OGM_TL_REMOVE_CERT, w, UA_STATUSCODE_GOOD, rm, NULL);
+    message(OGM_TL_ADD_CRL, w, UA_STATUSCODE_GOOD, list, NULL);
+    message(OGM_TL_WRITE, w, UA_STATUSCODE_GOOD, list, NULL);
+    /* NOLINTBEGIN(clang-analyzer-optin.core.EnumCastOutOfRange): an op nobody knows */
+    message((ogm_tl_op)99, w, UA_STATUSCODE_GOOD, "Changing the trust list", NULL);
+    message((ogm_tl_op)99, w, UA_STATUSCODE_BADTIMEOUT, "Changing the trust list", NULL);
+    /* NOLINTEND(clang-analyzer-optin.core.EnumCastOutOfRange) */
+    message(OGM_TL_ADD_CA, OGM_TL_ALREADY, UA_STATUSCODE_GOOD,
+            "The certificate is in the list already", "Nothing was changed.");
+    message(OGM_TL_ADD_CRL, OGM_TL_ALREADY, UA_STATUSCODE_GOOD, "The revocation list was not added",
+            "The trust list already holds");
+    message(OGM_TL_ADD_CRL, OGM_TL_SERVER_KEEPS, UA_STATUSCODE_GOOD,
+            "The revocation list was not added", "The server manages");
+    const char *keeps = "The server keeps this certificate";
+    message(OGM_TL_REMOVE_CERT, w, UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE, rm, keeps);
+    message(OGM_TL_REMOVE_CERT, w, UA_STATUSCODE_BADCERTIFICATEINVALID, rm, keeps);
+    message(OGM_TL_ADD_CA, w, UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE, add, "The CA that issued");
+    message(OGM_TL_ADD_CA, w, UA_STATUSCODE_BADALREADYEXISTS, add, "The certificate is in the other");
+    message(OGM_TL_ADD_CA, w, UA_STATUSCODE_BADNOTWRITABLE, add, "Someone has the trust list open");
+    message(OGM_TL_ADD_CRL, w, UA_STATUSCODE_BADNOTWRITABLE, list, "Someone has the trust list open");
+    message(OGM_TL_ADD_CRL, w, UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE, list, "No authority in");
+    message(OGM_TL_ADD_CRL, w, UA_STATUSCODE_BADCERTIFICATEREVOKED, list, "The list revokes");
+    message(OGM_TL_ADD_CA, w, UA_STATUSCODE_BADCERTIFICATEREVOKED, add, "A revocation list in");
+    message(OGM_TL_ADD_CERT, w, UA_STATUSCODE_BADCERTIFICATEREVOKED, add, "A revocation list in");
+    const UA_StatusCode times[] = {UA_STATUSCODE_BADCERTIFICATETIMEINVALID,
+                                   UA_STATUSCODE_BADCERTIFICATEISSUERTIMEINVALID};
+    for(size_t i = 0; i < G_N_ELEMENTS(times); i++) {
+        message(OGM_TL_ADD_CA, w, times[i], add, "A certificate has expired");
+        message(OGM_TL_ADD_CERT, w, times[i], add, "A certificate has expired");
+        message(OGM_TL_ADD_CRL, w, times[i], list, "A certificate in this trust list has expired");
+        message(OGM_TL_REMOVE_CERT, w, times[i], rm, "A certificate in this trust list has expired");
+    }
+    /* codes with no sentence of their own for that step */
+    message(OGM_TL_ADD_CERT, w, UA_STATUSCODE_BADCERTIFICATEINVALID, add, NULL);
+    message(OGM_TL_REMOVE_CERT, w, UA_STATUSCODE_BADCERTIFICATEREVOKED, rm, NULL);
+    message(OGM_TL_ADD_CRL, w, UA_STATUSCODE_BADUSERACCESSDENIED, list, NULL);
+}
+
 static void on_activate(GtkApplication *app, gpointer data) {
     (void)data;
     OguiShell *first = NULL, *second = NULL;
@@ -373,6 +616,10 @@ static void on_activate(GtkApplication *app, gpointer data) {
     test_find(first);
     test_tool(app, first);
     test_pages(app);
+    test_choices();
+    test_files();
+    test_range();
+    test_messages();
     gtk_window_destroy(ogui_shell_window(second));
     gtk_window_destroy(ogui_shell_window(first));
 }

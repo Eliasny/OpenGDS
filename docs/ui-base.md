@@ -120,7 +120,9 @@ shape, so it reads without colour vision too:
 | 401–600  | 3 | orange circle |
 | 1–400    | none | no marker |
 
-Audit events never get a marker: they record what someone did. OpenGDS
+Audit events never get a marker: they record what someone did
+(`ogui_event_is_audit`: a type that begins with "Audit", OPC 10000-5, or
+ends in "AuditEventType", OPC 10000-12). OpenGDS
 raises its approval dialogs (DialogConditionType) at severity 500, so a
 waiting certificate request shows as priority 3.
 
@@ -158,7 +160,9 @@ at the end for the server's log:
 
 `ogui_text.c` has the texts for the codes that the GDS, push, sign-in and
 certificate checks return. A code without a text shows its name. The test
-checks every name against open62541's.
+checks every name against open62541's. `ogui_show_error` shows the same as a
+message window; `ogui_show_error_text` takes the caller's heading and
+sentence instead of the table's.
 
 ## Connection and sign-in
 
@@ -181,7 +185,8 @@ dialog trusts that one certificate, not its CA:
   and vouch for no other server.
 - If it did not, a CA-issued server still fails with
   BadCertificateChainIncomplete. The dialog then asks for the CA
-  certificate (the integration test covers both cases).
+  certificate, in the field **Trust** (the integration test covers both
+  cases).
 
 `OguiSession` runs the open62541 client on a worker thread. The window
 never waits on the network. `ogui_session_run` runs a job on that thread
@@ -218,7 +223,13 @@ map this certificate like any client's.
 
 `ogui_certview_new` shows a certificate or CRL in groups: General,
 Application, Key, Use and Fingerprints. Dates are shown as dd.mm.yyyy and
-validity as text ("Expires in 6 days").
+validity as text ("Expires in 6 days"). A certificate counts as a CA when
+its basicConstraints say cA, whatever its keyUsage.
+
+For revocation lists, `ogui_crl_signed_by` says whether a CA signed one
+(name and signature), `ogui_crl_newer` orders two by CRL number, then
+thisUpdate, and `ogui_crl_info.partial` marks a delta CRL or a partition
+(RFC 5280 §5.2.4, §5.2.5).
 
 `ogui_trustview_new("GDS", "PLC 5")` compares two trust lists (OPC 10000-12
 §7.8.2.1 TrustListDataType). Certificates match by SHA-256. CRLs match by
@@ -232,14 +243,15 @@ reads a TrustList object with Open, Read and Close (OPC 10000-12 §7.8.2.2).
 
 | Test | What |
 |------|------|
-| `ui_core` | certificate and CRL facts, comparison cases, StatusCode names against open62541, priority bands |
+| `ui_core` | certificate and CRL facts, CRL signer and age, comparison cases, StatusCode names against open62541, priority bands, audit event types |
 | `integration_ui_session` | `OguiSession` against a real `opengdsd`: no trust, server certificate fetch, wrong password, sign-in, a waiting request as a DialogCondition with ConditionRefresh, a job, the DefaultApplicationGroup trust list, Respond2 approval (the pull client then finishes), disconnect, pinned certificate with and without its issuer, and `ogui_session_shutdown` |
 | `ui_trust_list` | `ogui_session_read_trust_list` against a GDS whose Reads return less than asked for (the same list), or more (Bad_UnexpectedError), or whose last one is a Null Variant |
 | `ui_smoke` | every part on a display (xvfb-run) |
 | `ui_screenshots` | the gallery pictures |
-| `integration_ui_signin` | the sign-in dialog in a window with the Manager's pages against a real `opengdsd`, which is stopped for a moment to hold an answer back: a sign-in cancelled while it runs, then a second one; a failed sign-in while the program signs in by itself; the text of the page Applications while and after a reading (display needed) |
-| `ui_shell` | the shortcuts and tools of the window, on a display (xvfb-run); the first tool of the OpenGDS Manager's pages in a window of their own and embedded |
+| `integration_ui_signin` | the sign-in dialog in a window with the Manager's pages against a real `opengdsd`, which is stopped for a moment to hold an answer back: a sign-in cancelled while it runs, then a second one; a failed sign-in while the program signs in by itself; the text of the page Applications while and after a reading; the dialog's error texts (display needed) |
+| `ui_shell` | the shortcuts and tools of the window, on a display (xvfb-run); the first tool of the OpenGDS Manager's pages in a window of their own and embedded; the trust list's choices, messages and files, and the password length range |
 | `ui_shell_keys` | real key presses (`xdotool`; left out without it): Ctrl+C in a text field, a property and a table, typing around Ctrl+F, F5 and Ctrl+Q from a text field, and the keys in a dialog |
 | `integration_ui_close` | the same window and server: a form that goes with its window; the pages' window and the sign-in dialog destroyed before their answers; a sign-in cancelled, also under the trust question (display needed; the memory faults show under ASan) |
 | `integration_ui_quit` | the OpenGDS Manager is quit with Ctrl+Q while the server answers, while it is stopped, and while a call is not answered: gone soon, with no session thread left for the exit handlers (display, `xdotool`, Linux) |
 | `integration_ui_manager` | the OpenGDS Manager against a real `opengdsd` (`docs/opengds-manager.md`) |
+| `integration_ui_pages` | the forms, the trust list, search, Pause, the request comment (`docs/opengds-manager.md`) |

@@ -197,27 +197,24 @@ static void fill(OgmPage *p) {
 /* ---- actions ---- */
 
 static void on_edited(OgmManager *m, UA_StatusCode status, gpointer job, gpointer data) {
-    (void)data;
-    ogm_app_edit_job *j = job;
-    static const char *what[] = {"Registering the application", "Saving the application",
-                                 "Unregistering the application"};
+    (void)job, (void)data;
     if(status != UA_STATUSCODE_GOOD) {
-        ogm_error(m, what[j->op], status);
+        ogm_error(m, "Unregistering the application", status);
         return;
     }
     ogm_reload_apps(m);
 }
 
-static void form_done(ogm_app_edit_job *edit, gpointer data) {
-    OgmPage *p = data;
-    if(edit)
-        ogm_run(p->m, ogm_job_app_edit, edit, ogm_app_edit_job_free, on_edited, NULL);
+/* whatever the server answered to a form, the list shows what it has now */
+static void form_answered(OgmManager *m, UA_StatusCode status, gpointer data) {
+    (void)status, (void)data;
+    ogm_reload_apps(m);
 }
 
 static void on_register(GSimpleAction *a, GVariant *v, gpointer data) {
     (void)a, (void)v;
     OgmPage *p = data;
-    ogm_app_form(p->m, NULL, form_done, p);
+    ogm_app_form(p->m, NULL, form_answered, NULL);
 }
 
 static void on_edit(GSimpleAction *a, GVariant *v, gpointer data) {
@@ -225,7 +222,7 @@ static void on_edit(GSimpleAction *a, GVariant *v, gpointer data) {
     OgmPage *p = data;
     const ogm_app *app = selected(p);
     if(app)
-        ogm_app_form(p->m, app, form_done, p);
+        ogm_app_form(p->m, app, form_answered, NULL);
 }
 
 static void on_activate(GtkWidget *t, OguiRow *r, gpointer data) {

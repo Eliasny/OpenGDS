@@ -5,11 +5,15 @@
 #include <open62541/client_highlevel.h>
 #include <open62541/nodeids.h>
 #include <open62541/nodeids_gds.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
 
 #include <string.h>
 
 #include "client/gdsc_gds.h"
+#include "client/gdsc_push.h"
 #include "common/limits.h"
+#include "ogui_cert.h"
 #include "common/banned.h"
 
 #define APP_NS 1 /* the server's own namespace: Approvals */
@@ -559,6 +563,135 @@ static UA_StatusCode tl_write(UA_Client *c, UA_UInt16 ns, const UA_TrustListData
     return r;
 }
 
+static bool among(const UA_ByteString *a, size_t n, const UA_ByteString *b) {
+    for(size_t i = 0; i < n; i++)
+        if(UA_ByteString_equal(&a[i], b))
+            return true;
+    return false;
+}
+
+/* The bytes, borrowed. */
+static UA_ByteString borrowed(GBytes *b) {
+    gsize len = 0;
+    const void *d = g_bytes_get_data(b, &len);
+    return (UA_ByteString){len, (UA_Byte *)(uintptr_t)d};
+}
+
+/* A CA certificate goes in by writing its list: AddCertificate takes none
+ * (OPC 10000-12 §7.8.2.6). tl is the list as it is now. */
+static UA_StatusCode add_ca(UA_Client *c, ogm_tl_job *j, UA_TrustListDataType *tl) {
+    UA_ByteString ca = borrowed(j->cert);
+    UA_ByteString **list = j->trusted ? &tl->trustedCertificates : &tl->issuerCertificates;
+    size_t *n = j->trusted ? &tl->trustedCertificatesSize : &tl->issuerCertificatesSize;
+    if(among(*list, *n, &ca)) {
+        j->result = OGM_TL_ALREADY;
+        return UA_STATUSCODE_GOOD;
+    }
+    if(j->trusted ? among(tl->issuerCertificates, tl->issuerCertificatesSize, &ca)
+                  : among(tl->trustedCertificates, tl->trustedCertificatesSize, &ca))
+        return UA_STATUSCODE_BADALREADYEXISTS;
+    UA_StatusCode r = UA_Array_appendCopy((void **)list, n, &ca, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    if(r != UA_STATUSCODE_GOOD)
+        return r;
+    /* that one list, the others stay as the server has them (§7.8.2.5) */
+    tl->specifiedLists = j->trusted ? UA_TRUSTLISTMASKS_TRUSTEDCERTIFICATES
+                                    : UA_TRUSTLISTMASKS_ISSUERCERTIFICATES;
+    return tl_write(c, j->ns, tl);
+}
+
+/* The first certificate of the list whose key signed the CRL; a name alone
+ * does not tell which of two CAs it is. */
+static const UA_ByteString *signer_of(const UA_ByteString *crl, const UA_ByteString *certs,
+                                      size_t n) {
+    for(size_t i = 0; i < n; i++)
+        if(ogui_crl_signed_by(crl->data, crl->length, certs[i].data, certs[i].length))
+            return &certs[i];
+    return NULL;
+}
+
+/* Take the signer's full lists that are older than the new full one out of
+ * list. FALSE: one of them is not older, and nothing was taken out.
+ * A delta or a partition never replaces and is never replaced: an open62541
+ * application looks a serial number up in every list of the issuer's name,
+ * so lists side by side only add revoked numbers. */
+static bool drop_older(UA_ByteString *list, size_t *n, const UA_ByteString *signer,
+                       const ogui_crl_info *info) {
+    bool old[GDS_MAX_TRUSTLIST_ENTRIES] = {false};
+    if(*n > GDS_MAX_TRUSTLIST_ENTRIES)
+        return false;
+    for(size_t i = 0; i < *n; i++) {
+        ogui_crl_info have;
+        if(!ogui_crl_signed_by(list[i].data, list[i].length, signer->data, signer->length) ||
+           !ogui_crl_parse(list[i].data, list[i].length, &have) || have.partial)
+            continue;
+        if(!ogui_crl_newer(info, &have))
+            return false;
+        old[i] = true;
+    }
+    size_t kept = 0;
+    for(size_t i = 0; i < *n; i++) {
+        if(old[i])
+            UA_ByteString_clear(&list[i]);
+        else
+            list[kept++] = list[i];
+    }
+    *n = kept;
+    return true;
+}
+
+/* A revocation list goes into the part of its CA's certificate, decided on
+ * the list as it is now. */
+static UA_StatusCode add_crl(UA_Client *c, ogm_tl_job *j, UA_TrustListDataType *tl) {
+    UA_ByteString crl = borrowed(j->crl);
+    ogui_crl_info info;
+    if(!ogui_crl_parse(crl.data, crl.length, &info))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    bool trusted = true;
+    const UA_ByteString *signer = signer_of(&crl, tl->trustedCertificates,
+                                            tl->trustedCertificatesSize);
+    if(!signer) {
+        trusted = false;
+        signer = signer_of(&crl, tl->issuerCertificates, tl->issuerCertificatesSize);
+    }
+    if(!signer)
+        return UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE;
+    UA_ByteString **list = trusted ? &tl->trustedCrls : &tl->issuerCrls;
+    size_t *n = trusted ? &tl->trustedCrlsSize : &tl->issuerCrlsSize;
+    if(among(*list, *n, &crl) || (!info.partial && !drop_older(*list, n, signer, &info))) {
+        j->result = OGM_TL_ALREADY;
+        return UA_STATUSCODE_GOOD;
+    }
+    UA_StatusCode r = UA_Array_appendCopy((void **)list, n, &crl, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    if(r != UA_STATUSCODE_GOOD)
+        return r;
+    tl->specifiedLists = trusted ? UA_TRUSTLISTMASKS_TRUSTEDCRLS : UA_TRUSTLISTMASKS_ISSUERCRLS;
+    r = tl_write(c, j->ns, tl);
+    if(r != UA_STATUSCODE_GOOD)
+        return r;
+    /* a server may answer Good and keep its own list of that name */
+    UA_NodeId id = ogm_trust_list_id(j->ns);
+    UA_TrustListDataType now;
+    UA_TrustListDataType_init(&now);
+    if(gdsc_trustlist_read(c, &id, &now) == UA_STATUSCODE_GOOD &&
+       !(trusted ? among(now.trustedCrls, now.trustedCrlsSize, &crl)
+                 : among(now.issuerCrls, now.issuerCrlsSize, &crl)))
+        j->result = OGM_TL_SERVER_KEEPS;
+    UA_TrustListDataType_clear(&now);
+    return UA_STATUSCODE_GOOD;
+}
+
+/* The two ops that write one list: read it, change it, write it. */
+static UA_StatusCode change_list(UA_Client *c, ogm_tl_job *j) {
+    UA_NodeId id = ogm_trust_list_id(j->ns);
+    UA_TrustListDataType tl;
+    UA_TrustListDataType_init(&tl);
+    UA_StatusCode r = gdsc_trustlist_read(c, &id, &tl);
+    if(r == UA_STATUSCODE_GOOD)
+        r = j->op == OGM_TL_ADD_CA ? add_ca(c, j, &tl) : add_crl(c, j, &tl);
+    UA_TrustListDataType_clear(&tl);
+    return r;
+}
+
 UA_StatusCode ogm_job_trust_list(UA_Client *c, gpointer data) {
     ogm_tl_job *j = data;
     UA_Variant in[2], *out = NULL;
@@ -584,6 +717,9 @@ UA_StatusCode ogm_job_trust_list(UA_Client *c, gpointer data) {
     }
     case OGM_TL_WRITE:
         return tl_write(c, j->ns, &j->tl);
+    case OGM_TL_ADD_CA:
+    case OGM_TL_ADD_CRL:
+        return change_list(c, j);
     default:
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     }
@@ -597,9 +733,176 @@ void ogm_tl_job_free(gpointer p) {
         return;
     if(j->cert)
         g_bytes_unref(j->cert);
+    if(j->crl)
+        g_bytes_unref(j->crl);
     g_free(j->thumbprint);
     UA_TrustListDataType_clear(&j->tl);
     g_free(j);
+}
+
+guint ogm_tl_add_choices(gboolean isCa, guint32 may, ogm_tl_choice out[2]) {
+    /* AddCertificate takes a certificate as trusted and no CA (§7.8.2.6) */
+    if(!isCa && (may & OGM_MAY_TL_ADD)) {
+        out[0] = (ogm_tl_choice){"Add as trusted", OGM_TL_ADD_CERT, TRUE};
+        return 1;
+    }
+    if(isCa && (may & OGM_MAY_TL_UPDATE)) {
+        out[0] = (ogm_tl_choice){"Add as issuer only", OGM_TL_ADD_CA, FALSE};
+        out[1] = (ogm_tl_choice){"Add as trusted", OGM_TL_ADD_CA, TRUE};
+        return 2;
+    }
+    return 0;
+}
+
+/* A refusal that comes from the server checking the whole list. */
+static const char *whole_list_text(ogm_tl_op op, UA_StatusCode status) {
+    gboolean cert = op == OGM_TL_ADD_CA || op == OGM_TL_ADD_CERT;
+    gboolean other = op == OGM_TL_ADD_CRL || op == OGM_TL_REMOVE_CERT;
+    if(status == UA_STATUSCODE_BADCERTIFICATEREVOKED) {
+        if(cert)
+            return "A revocation list in this trust list names this certificate as revoked. It "
+                   "was not added.";
+        if(op == OGM_TL_ADD_CRL)
+            return "The list revokes a certificate that is in this trust list. Remove that "
+                   "certificate first, then add the list again.";
+    }
+    if(status == UA_STATUSCODE_BADCERTIFICATETIMEINVALID ||
+       status == UA_STATUSCODE_BADCERTIFICATEISSUERTIMEINVALID) {
+        if(cert)
+            return "A certificate has expired or is not valid yet: the new one, or one that is "
+                   "in this trust list already. The server refuses the whole list as long as it "
+                   "is there.";
+        if(other)
+            return "A certificate in this trust list has expired or is not valid yet, and the "
+                   "server refuses every change that leaves it in the list. If it is the only "
+                   "one, remove it first.";
+    }
+    return NULL;
+}
+
+static const char *refusal_text(ogm_tl_op op, UA_StatusCode status) {
+    /* another certificate needs it, or it is one of the server's own CAs
+     * (§7.8.2.7); with a second CA of the name the server says Invalid */
+    if(op == OGM_TL_REMOVE_CERT && (status == UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE ||
+                                    status == UA_STATUSCODE_BADCERTIFICATEINVALID))
+        return "The server keeps this certificate: it is one of the GDS's own CA certificates, "
+               "or another certificate in the list was issued by it.";
+    if(op == OGM_TL_ADD_CA && status == UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE)
+        return "The CA that issued this certificate is not in the list. Add that CA's "
+               "certificate first.";
+    if(op == OGM_TL_ADD_CA && status == UA_STATUSCODE_BADALREADYEXISTS)
+        return "The certificate is in the other part of the list. Remove it first to change "
+               "that.";
+    if((op == OGM_TL_ADD_CA || op == OGM_TL_ADD_CRL) && status == UA_STATUSCODE_BADNOTWRITABLE)
+        return "Someone has the trust list open. Try again in a minute.";
+    if(op == OGM_TL_ADD_CRL && status == UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE)
+        return "No authority in this trust list signed it. Add the authority's certificate "
+               "first.";
+    return whole_list_text(op, status);
+}
+
+void ogm_tl_message(ogm_tl_op op, ogm_tl_result result, UA_StatusCode status,
+                    const char **heading, const char **text) {
+    switch(op) {
+    case OGM_TL_ADD_CERT:
+    case OGM_TL_ADD_CA:
+        *heading = "Adding the certificate";
+        break;
+    case OGM_TL_REMOVE_CERT:
+        *heading = "Removing the certificate";
+        break;
+    case OGM_TL_ADD_CRL:
+    case OGM_TL_WRITE:
+        *heading = "Adding the revocation list";
+        break;
+    default:
+        *heading = "Changing the trust list";
+        break;
+    }
+    *text = NULL;
+    if(status != UA_STATUSCODE_GOOD) {
+        *text = refusal_text(op, status);
+    } else if(op == OGM_TL_ADD_CA && result == OGM_TL_ALREADY) {
+        *heading = "The certificate is in the list already";
+        *text = "Nothing was changed.";
+    } else if(op == OGM_TL_ADD_CRL && result != OGM_TL_WRITTEN) {
+        *heading = "The revocation list was not added";
+        *text = result == OGM_TL_ALREADY
+                    ? "The trust list already holds this revocation list or a newer one of the "
+                      "same authority."
+                    : "The server manages the revocation lists of its own certificate "
+                      "authorities itself, and this list names one of them as its issuer.";
+    }
+}
+
+/* The file's first cap + 1 bytes, or NULL with err set. */
+static char *read_capped(GFile *f, size_t cap, gsize *len, GError **err) {
+    GFileInputStream *in = g_file_read(f, NULL, err);
+    if(!in)
+        return NULL;
+    char *data = g_malloc(cap + 1);
+    if(!g_input_stream_read_all(G_INPUT_STREAM(in), data, cap + 1, len, NULL, err)) {
+        g_free(data);
+        data = NULL;
+    }
+    g_object_unref(in);
+    return data;
+}
+
+/* DER of a certificate or a CRL in data, DER or PEM; NULL: neither. */
+static GBytes *to_der(const char *data, gsize len, gboolean crl) {
+    GBytes *out = NULL;
+    const unsigned char *p = (const unsigned char *)data;
+    unsigned char *der = NULL;
+    int n = -1;
+    if(crl) {
+        X509_CRL *x = d2i_X509_CRL(NULL, &p, (long)len);
+        if(!x) {
+            BIO *b = BIO_new_mem_buf(data, (int)len);
+            x = b ? PEM_read_bio_X509_CRL(b, NULL, NULL, NULL) : NULL;
+            BIO_free(b);
+        }
+        n = x ? i2d_X509_CRL(x, &der) : -1;
+        X509_CRL_free(x);
+    } else {
+        X509 *x = d2i_X509(NULL, &p, (long)len);
+        if(!x) {
+            BIO *b = BIO_new_mem_buf(data, (int)len);
+            x = b ? PEM_read_bio_X509(b, NULL, NULL, NULL) : NULL;
+            BIO_free(b);
+        }
+        n = x ? i2d_X509(x, &der) : -1;
+        X509_free(x);
+    }
+    if(n > 0)
+        out = g_bytes_new(der, (gsize)n);
+    OPENSSL_free(der);
+    return out;
+}
+
+GBytes *ogm_load_pki_file(GFile *f, gboolean crl, GError **err) {
+    size_t cap = crl ? OGM_MAX_CRL_FILE : OGM_MAX_CERT_FILE;
+    gsize len = 0;
+    char *data = read_capped(f, cap, &len, err);
+    if(!data)
+        return NULL;
+    const char *wrong = NULL;
+    GBytes *out = NULL;
+    if(len > cap) {
+        wrong = crl ? "The file is too large to hold a revocation list."
+                    : "The file is too large to hold a certificate.";
+    } else if(!(out = to_der(data, len, crl))) {
+        wrong = crl ? "The file holds no revocation list (DER or PEM)."
+                    : "The file holds no certificate (DER or PEM).";
+    } else if(g_bytes_get_size(out) > (crl ? GDS_MAX_CRL_SIZE : GDS_MAX_CERT_SIZE)) {
+        wrong = crl ? "The revocation list is larger than a server accepts (1 MiB)."
+                    : "The certificate is larger than a server accepts (16 KiB).";
+        g_clear_pointer(&out, g_bytes_unref);
+    }
+    g_free(data);
+    if(wrong)
+        g_set_error_literal(err, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, wrong);
+    return out;
 }
 
 /* ---- users and roles ---- */
@@ -723,6 +1026,28 @@ static gint role_order(gconstpointer a, gconstpointer b) {
     return g_strcmp0((*(ogm_role *const *)a)->name, (*(ogm_role *const *)b)->name);
 }
 
+gboolean ogm_pw_range(const UA_Range *r, guint *low, guint *high) {
+    /* a NaN fails every comparison */
+    if(!(r->low >= 0 && r->low <= r->high && r->high >= 1 && r->high <= 4096))
+        return FALSE;
+    guint l = (guint)r->low, h = (guint)r->high;
+    if(r->low > (double)l || r->high > (double)h)
+        return FALSE;
+    *low = l;
+    *high = h;
+    return TRUE;
+}
+
+static void read_password_length(UA_Client *c, ogm_access_job *j) {
+    UA_Variant v;
+    UA_Variant_init(&v);
+    if(UA_Client_readValueAttribute(c, UA_NODEID_NUMERIC(0, UA_NS0ID_USERMANAGEMENT_PASSWORDLENGTH),
+                                    &v) == UA_STATUSCODE_GOOD &&
+       UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_RANGE]))
+        j->pwKnown = ogm_pw_range(v.data, &j->pwMin, &j->pwMax);
+    UA_Variant_clear(&v);
+}
+
 UA_StatusCode ogm_job_load_access(UA_Client *c, gpointer data) {
     ogm_access_job *j = data;
     j->roles = g_ptr_array_new_with_free_func(ogm_role_free);
@@ -740,6 +1065,7 @@ UA_StatusCode ogm_job_load_access(UA_Client *c, gpointer data) {
         }
     }
     UA_Variant_clear(&v);
+    read_password_length(c, j);
 
     /* the Roles: components of ServerCapabilities/RoleSet (OPC 10000-18 §4.2) */
     UA_BrowseRequest br;

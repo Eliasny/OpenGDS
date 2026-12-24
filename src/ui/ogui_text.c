@@ -63,6 +63,9 @@ static const entry table[] = {
                    "Add the issuing CA certificates to the trust list."}},
     {0x80130000u, {"BadSecurityChecksFailed", "The security check of the connection failed.",
                    "Check that both sides trust each other's certificate."}},
+    {0x80150000u, {"BadCertificateIssuerTimeInvalid",
+                   "A CA certificate has expired or is not valid yet.",
+                   "Use a CA certificate that is valid now."}},
     /* sign-in and rights */
     {0x80200000u, {"BadIdentityTokenInvalid", "This way of signing in is not offered here.",
                    "Sign in with a user name or a certificate that the server accepts."}},
@@ -77,6 +80,10 @@ static const entry table[] = {
     /* the request */
     {0x80AB0000u, {"BadInvalidArgument", "The server refused a value in the request.",
                    "Check the values and try again."}},
+    {0x803C0000u, {"BadOutOfRange", "A value is outside what the server allows.",
+                   "Check the values and try again."}},
+    {0x803B0000u, {"BadNotWritable", "It cannot be changed now.", "Try again in a minute."}},
+    {0x803A0000u, {"BadNotReadable", "It cannot be read now.", "Try again in a minute."}},
     {0x80AF0000u, {"BadInvalidState", "This cannot be done in the current state.",
                    "Refresh the view and try again."}},
     {0x80E40000u, {"BadRequestNotAllowed", "The server does not allow this request.",

@@ -3,16 +3,22 @@
  *   facts, a CRL that lists a serial, PEM as well as DER, garbage refused;
  * - ogui_trustdiff: the demo's GDS and device lists (same, only at one
  *   side, a newer CRL), identical lists, an empty side;
+ * - CAs and CRLs made here: cA without keyCertSign, which of two CRLs is
+ *   newer, who signed a CRL, delta and distribution point lists;
  * - ogui_text: every name in the table is open62541's name for its code,
  *   unknown codes, the one-line form, the Severity to priority bands.
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/types.h>
+#include <openssl/evp.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
 #include <stdio.h>
 #include <string.h>
 
 #include "check.h"
 #include "demo_certs.h"
+#include "ogui_alarm.h"
 #include "ogui_cert.h"
 #include "ogui_text.h"
 #include "ogui_trustdiff.h"
@@ -87,11 +93,144 @@ static void test_crl(demo_certs *d) {
     CHECK(strcmp(c.issuerCommonName, "Plant 1 CA (RSA)") == 0);
     CHECK(c.nextUpdate > c.thisUpdate);
     const unsigned char *ca = data(d->plantCa, &clen);
-    CHECK(ogui_crl_issued_by(der, len, ca, clen));
+    CHECK(ogui_crl_signed_by(der, len, ca, clen));
     size_t plen;
     const unsigned char *plc = data(d->plc1, &plen);
     CHECK(!ogui_crl_lists(der, len, plc, plen)); /* PLC 1 is not revoked */
     CHECK(!ogui_crl_parse(ca, clen, &c));        /* a certificate is no CRL */
+}
+
+/* ---- CAs and CRLs made here ---- */
+
+#define KEY_BITS 2048
+
+static X509 *make_ca(const char *cn, EVP_PKEY *key, const char *usage) {
+    X509 *x = X509_new();
+    if(!x)
+        return NULL;
+    X509_NAME *n = X509_get_subject_name(x);
+    bool ok = X509_set_version(x, X509_VERSION_3) == 1 &&
+              ASN1_INTEGER_set(X509_get_serialNumber(x), 1) == 1 &&
+              X509_NAME_add_entry_by_txt(n, "CN", MBSTRING_ASC, (const unsigned char *)cn, -1, -1,
+                                         0) == 1 &&
+              X509_set_issuer_name(x, n) == 1 && X509_gmtime_adj(X509_getm_notBefore(x), -60) &&
+              X509_gmtime_adj(X509_getm_notAfter(x), 86400) && X509_set_pubkey(x, key) == 1;
+    X509_EXTENSION *bc = X509V3_EXT_conf_nid(NULL, NULL, NID_basic_constraints, "critical,CA:TRUE");
+    X509_EXTENSION *ku = X509V3_EXT_conf_nid(NULL, NULL, NID_key_usage, usage);
+    ok = ok && bc && ku && X509_add_ext(x, bc, -1) == 1 && X509_add_ext(x, ku, -1) == 1 &&
+         X509_sign(x, key, EVP_sha256()) > 0;
+    X509_EXTENSION_free(bc);
+    X509_EXTENSION_free(ku);
+    CHECK(ok);
+    return x;
+}
+
+static GBytes *cert_der(X509 *x) {
+    unsigned char *der = NULL;
+    int n = i2d_X509(x, &der);
+    GBytes *b = g_bytes_new(der, n > 0 ? (gsize)n : 0);
+    OPENSSL_free(der);
+    X509_free(x);
+    return b;
+}
+
+/* number < 0: no CRLNumber; extension 0, NID_delta_crl or
+ * NID_issuing_distribution_point; thisUpdate `age` seconds ago */
+static GBytes *make_crl(const char *issuer, EVP_PKEY *key, long number, long age, int extension) {
+    X509_CRL *c = X509_CRL_new();
+    X509_NAME *n = X509_NAME_new();
+    ASN1_TIME *last = X509_gmtime_adj(NULL, -age), *next = X509_gmtime_adj(NULL, 86400);
+    ASN1_INTEGER *num = ASN1_INTEGER_new();
+    bool ok = c && n && last && next && num &&
+              X509_NAME_add_entry_by_txt(n, "CN", MBSTRING_ASC, (const unsigned char *)issuer, -1,
+                                         -1, 0) == 1 &&
+              X509_CRL_set_version(c, X509_CRL_VERSION_2) == 1 &&
+              X509_CRL_set_issuer_name(c, n) == 1 && X509_CRL_set1_lastUpdate(c, last) == 1 &&
+              X509_CRL_set1_nextUpdate(c, next) == 1;
+    if(ok && number >= 0)
+        ok = ASN1_INTEGER_set(num, number) == 1 &&
+             X509_CRL_add1_ext_i2d(c, NID_crl_number, num, 0, 0) == 1;
+    if(ok && extension == NID_delta_crl)
+        ok = ASN1_INTEGER_set(num, 1) == 1 && X509_CRL_add1_ext_i2d(c, NID_delta_crl, num, 1, 0) == 1;
+    if(ok && extension == NID_issuing_distribution_point) {
+        ISSUING_DIST_POINT *idp = ISSUING_DIST_POINT_new();
+        ok = idp != NULL;
+        if(ok) {
+            idp->onlyuser = 0xFF;
+            ok = X509_CRL_add1_ext_i2d(c, NID_issuing_distribution_point, idp, 1, 0) == 1;
+        }
+        ISSUING_DIST_POINT_free(idp);
+    }
+    ok = ok && X509_CRL_sign(c, key, EVP_sha256()) > 0;
+    CHECK(ok);
+    unsigned char *der = NULL;
+    int len = ok ? i2d_X509_CRL(c, &der) : 0;
+    GBytes *b = g_bytes_new(der, len > 0 ? (gsize)len : 0);
+    OPENSSL_free(der);
+    ASN1_INTEGER_free(num);
+    ASN1_TIME_free(last);
+    ASN1_TIME_free(next);
+    X509_NAME_free(n);
+    X509_CRL_free(c);
+    return b;
+}
+
+static ogui_crl_info crl_info(GBytes *b) {
+    size_t len;
+    const unsigned char *d = data(b, &len);
+    ogui_crl_info ci;
+    CHECK(ogui_crl_parse(d, len, &ci));
+    g_bytes_unref(b);
+    return ci;
+}
+
+static bool signed_by(GBytes *crl, GBytes *ca) {
+    size_t len, clen;
+    const unsigned char *d = data(crl, &len), *c = data(ca, &clen);
+    return ogui_crl_signed_by(d, len, c, clen);
+}
+
+static void test_authority(void) {
+    EVP_PKEY *k1 = EVP_RSA_gen(KEY_BITS), *k2 = EVP_RSA_gen(KEY_BITS);
+    if(!CHECK(k1 && k2))
+        return;
+    /* cA without keyCertSign is a CA too */
+    GBytes *odd = cert_der(make_ca("Odd CA", k1, "critical,digitalSignature"));
+    size_t len;
+    const unsigned char *d = data(odd, &len);
+    ogui_cert_info ci;
+    CHECK(ogui_cert_parse(d, len, &ci));
+    CHECK(ci.isCa);
+
+    const char *usage = "critical,keyCertSign,cRLSign";
+    GBytes *ca = cert_der(make_ca("CA 1", k1, usage));
+    GBytes *sameName = cert_der(make_ca("CA 1", k2, usage));
+    GBytes *sameKey = cert_der(make_ca("CA 2", k1, usage));
+    GBytes *crl = make_crl("CA 1", k1, 1, 0, 0);
+    CHECK(signed_by(crl, ca));
+    CHECK(!signed_by(crl, sameName));
+    CHECK(!signed_by(crl, sameKey));
+    CHECK(!signed_by(ca, ca)); /* a certificate is no CRL */
+
+    /* by CRLNumber, although number 2 says it is older */
+    ogui_crl_info one = crl_info(make_crl("CA 1", k1, 1, 10, 0));
+    ogui_crl_info two = crl_info(make_crl("CA 1", k1, 2, 1000, 0));
+    CHECK(ogui_crl_newer(&two, &one) && !ogui_crl_newer(&one, &two));
+    ogui_crl_info old = crl_info(make_crl("CA 1", k1, -1, 1000, 0));
+    ogui_crl_info fresh = crl_info(make_crl("CA 1", k1, -1, 10, 0));
+    CHECK(ogui_crl_newer(&fresh, &old) && !ogui_crl_newer(&old, &fresh));
+
+    CHECK(!one.partial);
+    CHECK(crl_info(make_crl("CA 1", k1, 3, 0, NID_delta_crl)).partial);
+    CHECK(crl_info(make_crl("CA 1", k1, 4, 0, NID_issuing_distribution_point)).partial);
+
+    g_bytes_unref(odd);
+    g_bytes_unref(ca);
+    g_bytes_unref(sameName);
+    g_bytes_unref(sameKey);
+    g_bytes_unref(crl);
+    EVP_PKEY_free(k1);
+    EVP_PKEY_free(k2);
 }
 
 static ogui_blob *blobs(GPtrArray *a) {
@@ -176,7 +315,8 @@ static void test_text(void) {
         0x80AB0000u, 0x80AF0000u, 0x80E40000u, 0x800F0000u, 0x81130000u, 0x803E0000u, 0x80340000u,
         0x803D0000u, 0x80750000u, 0x81150000u, 0x80CD0000u, 0x80CF0000u, 0x80990000u, 0x809A0000u,
         0x80E80000u, 0x80B80000u, 0x80B90000u, 0x80080000u, 0x80100000u, 0x80EE0000u, 0x80040000u,
-        0x800E0000u, 0x800C0000u, 0x80030000u, 0x80020000u, 0x809F0000u,
+        0x800E0000u, 0x800C0000u, 0x80030000u, 0x80020000u, 0x809F0000u, 0x803C0000u,
+        0x803B0000u, 0x803A0000u, 0x80150000u,
     };
     for(size_t i = 0; i < sizeof(codes) / sizeof(codes[0]); i++) {
         ogui_status_text t = ogui_status_describe(codes[i]);
@@ -204,12 +344,23 @@ static void test_text(void) {
     CHECK(ogui_priority_from_severity(1) == 0);
 }
 
+static void test_audit_types(void) {
+    /* audit events of both namings get no marker */
+    CHECK(ogui_event_is_audit("AuditSecurityEventType"));
+    CHECK(ogui_event_is_audit("CertificateRevokedAuditEventType"));
+    CHECK(!ogui_event_is_audit("CertificateExpirationAlarmType") && !ogui_event_is_audit(NULL));
+    OguiEvent revoked = {.eventType = "CertificateRevokedAuditEventType", .severity = 500};
+    CHECK_EQ_INT(ogui_event_priority(&revoked), 0);
+}
+
 int main(void) {
     demo_certs *d = demo_certs_new();
     test_cert(d);
     test_crl(d);
     test_diff(d);
+    test_authority();
     test_text();
+    test_audit_types();
     demo_certs_free(d);
     return CHECK_DONE();
 }

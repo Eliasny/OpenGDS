@@ -25,6 +25,7 @@ typedef struct {
     GtkWidget *passwordRows, *certRows;
     GtkWidget *error, *spinner, *busyLabel, *connect, *cancel;
     gboolean busy, cancelled, finished, askedTrust;
+    gboolean certSignin; /* what the last connect signed in with */
     /* The program destroyed the window. A call to the session holds a
      * reference to it, so this struct is still there for the answer. */
     gboolean destroyed;
@@ -144,6 +145,19 @@ static void signin_free(gpointer p) {
 
 /* ---- connect ---- */
 
+/* The trusted server's certificate comes from a CA that nobody sent. */
+#define NEEDS_CA                                                                               \
+    "The server's certificate is trusted, but the server did not send the certificate of the " \
+    "CA that issued it. Choose that CA certificate in the field Trust and connect again, or "  \
+    "ask the server's administrator for it."
+
+/* Each thing that is missing is a sentence of its own. */
+static void add_err(GString *err, const char *text) {
+    if(err->len)
+        g_string_append_c(err, ' ');
+    g_string_append(err, text);
+}
+
 static void add_files(GPtrArray *out, const char *list, GString *err) {
     char **paths = g_strsplit(list ? list : "", ";", -1);
     for(char **p = paths; *p; p++) {
@@ -155,7 +169,7 @@ static void add_files(GPtrArray *out, const char *list, GString *err) {
         if(b)
             g_ptr_array_add(out, b);
         else
-            g_string_append_printf(err, "%s%s", err->len ? " " : "", e ? e->message : path);
+            add_err(err, e ? e->message : path);
         g_clear_error(&e);
     }
     g_strfreev(paths);
@@ -230,10 +244,7 @@ static void take_cert(signin *st, GBytes *der, guint32 status) {
     if(ogui_pki_is_trusted(der)) {
         /* trusted already, yet refused: something else is wrong */
         if((st->lastStatus & 0xFFFF0000u) == 0x810D0000u)
-            show_error(st, "The server's certificate is trusted, but the server did not send the "
-                           "certificate of the CA that issued it. Choose that CA certificate "
-                           "under Certificate authorities, or ask the server's administrator "
-                           "for it.");
+            show_error(st, NEEDS_CA);
         else
             show_error(st, "The server's certificate is trusted, but the secure connection still "
                            "failed. Check the clocks of both computers and the server's log.");
@@ -296,7 +307,17 @@ static void take_answer(signin *st, guint32 status) {
     }
     char line[512];
     ogui_status_line(status, "Connecting", line, sizeof(line));
-    show_error(st, line);
+    const char *text = line;
+    /* a server answers a wrong password with BadUserAccessDenied, whose own
+     * text is about Roles */
+    if((status & 0xFFFF0000u) == 0x801F0000u)
+        text = st->certSignin ? "Connecting failed: the server does not accept this user "
+                                "certificate. (BadUserAccessDenied)"
+                              : "Connecting failed: the user name or password is wrong, or this "
+                                "user may not sign in here. (BadUserAccessDenied)";
+    else if((status & 0xFFFF0000u) == 0x810D0000u && st->askedTrust)
+        text = NEEDS_CA; /* right after "Trust this server" */
+    show_error(st, text);
     set_busy(st, FALSE, NULL);
 }
 
@@ -317,28 +338,29 @@ static void start_connect(signin *st) {
     GString *err = g_string_new(NULL);
     char *url = g_strstrip(g_strdup(gtk_editable_get_text(GTK_EDITABLE(st->url))));
     p->url = url;
-    if(gtk_check_button_get_active(GTK_CHECK_BUTTON(st->byCert))) {
+    st->certSignin = gtk_check_button_get_active(GTK_CHECK_BUTTON(st->byCert));
+    if(st->certSignin) {
         p->kind = OGUI_SIGNIN_CERTIFICATE;
         GError *e = NULL;
         const char *cp = gtk_editable_get_text(GTK_EDITABLE(st->cert));
         const char *kp = gtk_editable_get_text(GTK_EDITABLE(st->key));
         p->userCert = *cp ? ogui_pki_load_der(cp, &e) : NULL;
         if(e)
-            g_string_append_printf(err, "%s ", e->message);
+            add_err(err, e->message);
         g_clear_error(&e);
         p->userKey = *kp ? ogui_pki_load_der(kp, &e) : NULL;
         if(e)
-            g_string_append(err, e->message);
+            add_err(err, e->message);
         g_clear_error(&e);
         if(!*cp || !*kp)
-            g_string_append(err, "Choose your user certificate and its key.");
+            add_err(err, "Choose your user certificate and its key.");
     } else {
         p->kind = OGUI_SIGNIN_USERNAME;
         p->user = g_strdup(gtk_editable_get_text(GTK_EDITABLE(st->user)));
         const char *pw = gtk_editable_get_text(GTK_EDITABLE(st->password));
         p->password = g_bytes_new(pw, strlen(pw));
         if(!*p->user || !*pw)
-            g_string_append(err, "Enter your user name and password.");
+            add_err(err, "Enter your user name and password.");
     }
     add_files(p->trust, gtk_editable_get_text(GTK_EDITABLE(st->ca)), err);
     add_files(p->crls, gtk_editable_get_text(GTK_EDITABLE(st->crl)), err);
@@ -351,7 +373,7 @@ static void start_connect(signin *st) {
         g_ptr_array_add(p->issuers, g_bytes_ref(issuers->pdata[i]));
     g_ptr_array_unref(issuers);
     if(!g_str_has_prefix(url, "opc.tcp://"))
-        g_string_append(err, "Write the server address as opc.tcp://host:port.");
+        add_err(err, "Write the server address as opc.tcp://host:port.");
     if(err->len) {
         show_error(st, err->str);
         set_busy(st, FALSE, NULL);
@@ -568,7 +590,9 @@ void ogui_signin_dialog(GtkWindow *parent, OguiSession *session, const char *pro
     gtk_grid_attach(GTK_GRID(grid), label("Revocation _list", st->crl), 0, r, 1, 1);
     gtk_grid_attach(GTK_GRID(grid), crlr, 1, r++, 1, 1);
     GtkWidget *hint = gtk_label_new("Without a CA certificate you are shown the server's own "
-                                    "certificate and asked whether to trust it.");
+                                    "certificate and asked whether to trust it. A server whose "
+                                    "certificate comes from a CA, as an OpenGDS server's does, "
+                                    "also needs that CA certificate here unless it sends it.");
     gtk_label_set_xalign(GTK_LABEL(hint), 0);
     gtk_label_set_wrap(GTK_LABEL(hint), TRUE);
     gtk_widget_add_css_class(hint, "ogui-dim");

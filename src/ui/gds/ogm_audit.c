@@ -24,16 +24,11 @@ typedef struct {
     UA_StatusCode status;
     char *find;
     guint fills;
+    GtkWidget *pauseTool; /* weak: the toolbar's, while this page's tools are in it */
 } audit_page;
 
 static audit_page *P(OgmPage *p) {
     return p->priv;
-}
-
-/* AuditEventType and its subtypes by name: "Audit..." (OPC 10000-5) or
- * "...AuditEventType" (OPC 10000-12, e.g. CertificateDeliveredAuditEventType) */
-static gboolean is_audit(const char *type) {
-    return type && strstr(type, "Audit") != NULL;
 }
 
 /* "AuditCertificateRevokedEventType" -> "CertificateRevoked",
@@ -274,7 +269,7 @@ static void reload(OgmPage *p) {
 
 static void event(OgmPage *p, const OguiEvent *e) {
     audit_page *ap = P(p);
-    if(e->refresh || !is_audit(e->eventType))
+    if(e->refresh || !ogui_event_is_audit(e->eventType))
         return;
     ogm_audit_record *a = g_new0(ogm_audit_record, 1);
     a->time = e->time;
@@ -294,12 +289,18 @@ static void event(OgmPage *p, const OguiEvent *e) {
 
 /* ---- actions ---- */
 
+static const struct {
+    const char *icon, *label;
+} pauseFaces[2] = {{"pause", "Pause live view"}, {"play", "Resume live view"}};
+
 static void on_pause(GSimpleAction *a, GVariant *v, gpointer data) {
     (void)a, (void)v;
     OgmPage *p = data;
     P(p)->paused = !P(p)->paused;
-    if(p->m->current == p)
-        p->activate(p); /* the tool's label follows */
+    size_t i = P(p)->paused ? 1 : 0;
+    if(P(p)->pauseTool)
+        ogui_shell_set_tool(P(p)->pauseTool, pauseFaces[i].icon, pauseFaces[i].label,
+                            "win.audit-pause", NULL);
     if(!P(p)->paused)
         fill(p);
 }
@@ -382,8 +383,10 @@ static void activate(OgmPage *p) {
     ogui_shell_add_tool(m->shell, "download", "Export", "win.audit-export",
                         "Save the records shown as CSV");
     ogui_shell_add_tool_separator(m->shell);
-    ogui_shell_add_tool(m->shell, P(p)->paused ? "play" : "pause",
-                        P(p)->paused ? "Resume live view" : "Pause live view", "win.audit-pause", NULL);
+    size_t i = P(p)->paused ? 1 : 0;
+    g_set_weak_pointer(&P(p)->pauseTool,
+                       ogui_shell_add_tool(m->shell, pauseFaces[i].icon, pauseFaces[i].label,
+                                           "win.audit-pause", NULL));
     if(P(p)->fills == 0 || (!P(p)->historyOk && !P(p)->loading && P(p)->status == UA_STATUSCODE_GOOD))
         reload(p);
     show_props(p);
@@ -413,6 +416,7 @@ static void connected(OgmPage *p, gboolean on) {
 }
 
 static void page_free(OgmPage *p) {
+    g_clear_weak_pointer(&P(p)->pauseTool);
     g_ptr_array_unref(P(p)->records);
     g_free(P(p)->find);
     g_free(P(p));
