@@ -46,7 +46,7 @@ gdsctl push-targets list   --store /var/lib/opengds/opengds.db
 gdsctl push-targets remove --store /var/lib/opengds/opengds.db --uri urn:example:press8
 ```
 
-Without `--endpoint`, the first `opc.tcp://` DiscoveryUrl of the record is used. A target goes away with its record (UnregisterApplication). `opengdsd` picks up changes at its next look, so it can keep running. These offline writes raise no OPC UA audit event.
+Without `--endpoint`, the first `opc.tcp://` DiscoveryUrl of the record is used. A device that the GDS keeps up to date by push cannot add host names, or change its first ApplicationName, itself (UpdateApplication answers Bad_UserAccessDenied, unless `approval` is `auto`); an administrator changes the record, and the next renewal takes the names over. A target goes away with its record (UnregisterApplication). `opengdsd` picks up changes at its next look, so it can keep running. These offline writes raise no OPC UA audit event.
 
 ### What the engine does
 

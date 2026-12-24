@@ -98,17 +98,17 @@ Registering an ApplicationUri that has a record answers Bad_EntryExists (§6.5.6
 
 A DiscoveryAdmin may update and unregister any record. An application that connects with its certificate from this GDS may do both for its own record (§6.5.7, §6.5.8). Unregistering revokes its certificates.
 
-The certificate the GDS issues is built from the record (docs/ca.md), so an application that changes its own record can change what its next certificate names. Two limits apply unless `approval` is `auto`: a renewal that adds a name waits for an administrator (below), and while a certificate request of the application is waiting or being signed, an update by the application that adds a name answers Bad_InvalidState. A name here is the first ApplicationName (the certificate's common name), or the host of a DiscoveryUrl of anything but a Client. A name an administrator added to the record counts the same at the next renewal, which therefore waits once. A renewal whose certificate only loses names is approved on arrival: a Client whose certificate from an earlier version has DNS names gets one without them.
+The certificate the GDS issues is built from the record (docs/ca.md), so an application that changes its own record can change what its next certificate names. Limits apply unless `approval` is `auto`: a renewal that adds a name, or that makes a Client's certificate one for a server, waits for an administrator (below), and while a certificate request of the application is waiting or being signed, or an embedding program is asked whether to approve it, an update by the application that adds a name answers Bad_InvalidState. A name here is the first ApplicationName (the certificate's common name), or the host of a DiscoveryUrl of anything but a Client. A device that the GDS keeps up to date by push (docs/push.md) cannot add host names, or change that ApplicationName, itself (Bad_UserAccessDenied); an administrator changes the record, and the next renewal takes the names over. A name an administrator added to the record counts the same at the next renewal, which therefore waits once. A renewal whose certificate only loses names is approved on arrival: a Client whose certificate from an earlier version has DNS names gets one without them.
 
-QueryApplications and QueryServers take LIKE patterns (OPC 10000-4 §7.7.3): `%`, `_`, `\`, `[abc]`, `[a-f]` and `[^abc]`, compared case sensitive. A pattern with a list that does not end, or with `\` as its last character, matches nothing. An empty filter matches everything.
+QueryApplications and QueryServers take LIKE patterns (OPC 10000-4 §7.7.3): `%`, `_`, `\`, `[abc]`, `[a-f]` and `[^abc]`, compared case-sensitively. A pattern with a list that does not end, or with `\` as its last character, matches nothing. An empty filter matches everything.
 
 QueryServers has no NextRecordId; a client continues with the recordId of the last entry (§6.5.11). One answer therefore never splits the URLs of a record: it can hold more entries than maxRecordsToReturn when the first record alone has more. An answer that would have more than 1000 entries is refused with Bad_ResponseTooLarge, so ask for at most 1000. QueryApplications returns at most 1000 records and sets NextRecordId when there are more.
 
-Both queries and FindApplications give the application name that fits the session's locales best: the same locale, else the same language, else the record's first name.
+Both queries give the application name that fits the session's locales best: the same locale, else the same language, else the record's first name.
 
 ## When an application renews
 
-GetCertificateStatus (OPC 10000-12 §7.9.10) answers UpdateRequired TRUE when the application has to request a new certificate from the GDS. `opengdsd` answers TRUE when it holds no certificate of that group and type for the application, and when the newest one is due: `renew_before_days` days before it expires (default 30, 1 to 3650), but not before two thirds of its lifetime, so that a certificate that lives 30 days or less is not due as soon as it is issued. An application that asks often enough then renews while its certificate is still valid. With `approval = renewals` such a request over a secure channel that uses that certificate needs no administrator.
+GetCertificateStatus (OPC 10000-12 §7.9.10) answers UpdateRequired TRUE when the application has to request a new certificate from the GDS. `opengdsd` answers TRUE when it holds no certificate of that group and type for the application, and when the newest one is due: `renew_before_days` days before it expires (default 30, 1 to 3650), but not before two thirds of its lifetime, so that a certificate that lives 30 days or less is not due as soon as it is issued. An application that asks often enough then renews while its certificate is still valid. With `approval = renewals` such a request over a secure channel that uses that certificate needs no administrator, unless its certificate would name something new (see Application records).
 
 ## Approving certificate requests
 
@@ -116,7 +116,7 @@ GetCertificateStatus (OPC 10000-12 §7.9.10) answers UpdateRequired TRUE when th
 
 | `approval` | Approved on arrival | Waits for an administrator |
 |---|---|---|
-| `renewals` (default) | a request from an application over a secure channel that uses its newest valid certificate of that group and type (the holder of the prior certificate), when the new certificate would name nothing that one lacks | every other request |
+| `renewals` (default) | a request from an application over a secure channel that uses its newest valid certificate of that group and type (the holder of the prior certificate), when the new certificate would name nothing that one lacks, or that makes a Client's certificate one for a server | every other request |
 | `manual` | none | every request |
 | `auto` | every request (test benches) | none |
 
