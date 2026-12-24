@@ -165,7 +165,7 @@ static void t_not_early(ga_ctx *ctx, void *p) {
 
 /* The endpoint presents t-good and a new connection reads t->queued; the
  * verdict of SRV-TXN-03 (decision D7 for the time it took). */
-static void both_in_use(ga_ctx *ctx, srv_target *t) {
+static void both_in_use(ga_ctx *ctx, srv_target *t, long firstSec) {
     long certSec = 0, listSec = 0;
     bool cert = st_wait_presented(t, &t->tGood, &certSec);
     char tp[X509_THUMBPRINT_LEN] = "?";
@@ -180,6 +180,7 @@ static void both_in_use(ga_ctx *ctx, srv_target *t) {
     st_close(t); /* a new connection */
     bool list = st_wait_trustlist(t, &t->queued, &listSec, why, sizeof(why));
     long sec = certSec > listSec ? certSec : listSec;
+    sec = firstSec > sec ? firstSec : sec;
     if(!list) {
         ga_fail(ctx, "t-good presented, but the trust list is not the one queued after %ld s: %s",
                 listSec, why);
@@ -207,6 +208,7 @@ static void t_apply_both(ga_ctx *ctx, void *p) {
     st_supports_transactions(t->client, &present, &txn);
     txn = present && txn;
     UA_StatusCode r = UA_STATUSCODE_GOOD;
+    long firstSec = 0; /* without transactions: t-good, finished on its own */
     if(txn && !st_apply_pending(t->client)) {
         ga_not_tested(ctx, "the admin session that queued t-good was lost");
         return;
@@ -216,9 +218,8 @@ static void t_apply_both(ga_ctx *ctx, void *p) {
             ga_fail(ctx, "ApplyChanges for t-good -> %s", UA_StatusCode_name(r));
             return;
         }
-        long sec = 0;
-        if(!st_wait_presented(t, &t->tGood, &sec)) {
-            ga_fail(ctx, "the endpoint does not present t-good after %ld s", sec);
+        if(!st_wait_presented(t, &t->tGood, &firstSec)) {
+            ga_fail(ctx, "the endpoint does not present t-good after %ld s", firstSec);
             return;
         }
         r = st_admin(t);
@@ -236,7 +237,7 @@ static void t_apply_both(ga_ctx *ctx, void *p) {
                 UA_StatusCode_name(r));
         return;
     }
-    both_in_use(ctx, t);
+    both_in_use(ctx, t, firstSec);
 }
 
 /* ---------------- SRV-TXN-04: CancelChanges ---------------- */

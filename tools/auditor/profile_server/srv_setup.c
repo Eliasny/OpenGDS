@@ -22,7 +22,8 @@
 
 #define IAS UA_NS0ID_SERVERCONFIGURATION_INAPPLICATIONSETUP
 #define SETUP_PREFIX "SRV-SET"
-#define SHUTDOWN_WAIT_MS 10000
+/* how long the drop of the session is waited for after the notice */
+#define SHUTDOWN_WAIT_SEC 10
 #define SECADMIN UA_NS0ID_WELLKNOWNROLE_SECURITYADMIN
 #define PEER_UNKNOWN_URI "urn:opengds:auditor:peer-unknown"
 
@@ -437,11 +438,16 @@ static void t_set_closed(ga_ctx *ctx, void *p) {
 }
 
 /* Poll State and ShutdownReason until the session is lost or the wait
- * ends. *notice: State Shutdown seen with a ShutdownReason text. *lost: the
- * session went, so the server did shut down. */
+ * ends: the settle timeout from the response, as 12 §7.10.13 names no time,
+ * or, once the notice was seen, SHUTDOWN_WAIT_SEC. *notice: State Shutdown
+ * seen with a ShutdownReason text. *lost: the session went, so the server did
+ * shut down. A read the server refuses is neither. */
 static void watch_shutdown(srv_target *t, bool *notice, bool *lost, ga_ctx *ctx) {
     *notice = *lost = false;
-    for(long waited = 0; waited < SHUTDOWN_WAIT_MS; waited += 100) {
+    for(;;) {
+        long sec = (long)(time(NULL) - st_changed_at());
+        if(sec > (*notice ? SHUTDOWN_WAIT_SEC : t->settleSec))
+            return;
         UA_ServerState s = UA_SERVERSTATE_UNKNOWN;
         UA_LocalizedText why;
         UA_LocalizedText_init(&why);
@@ -456,8 +462,11 @@ static void watch_shutdown(srv_target *t, bool *notice, bool *lost, ga_ctx *ctx)
                     (const char *)why.text.data);
         }
         UA_LocalizedText_clear(&why);
-        if(r != UA_STATUSCODE_GOOD) {
-            ga_note(ctx, "session lost after %ld ms (%s)", waited, UA_StatusCode_name(r));
+        UA_SessionState ss = UA_SESSIONSTATE_CLOSED;
+        if(t->client)
+            UA_Client_getState(t->client, NULL, &ss, NULL);
+        if(ss != UA_SESSIONSTATE_ACTIVATED || st_no_answer(t->client, r)) {
+            ga_note(ctx, "session lost after %ld s (%s)", sec, UA_StatusCode_name(r));
             *lost = true;
             return;
         }
@@ -518,6 +527,7 @@ static void t_set_reset(ga_ctx *ctx, void *p) {
         ga_fail(ctx, "ResetToServerDefaults as SecurityAdmin -> %s", UA_StatusCode_name(r));
         return;
     }
+    st_mark_changed();
     /* the defaults: what this run pushed is gone, the snapshot stays */
     t->setupPushed = t->setupEnded = false;
     bool notice = false, lost = false, inSetup = false;

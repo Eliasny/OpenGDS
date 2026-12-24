@@ -52,6 +52,7 @@ static UA_StatusCode last_update(UA_Client *c, UA_DateTime *out) {
 
 /* The applied list as the persistent admin session reads it. */
 static UA_StatusCode applied(srv_target *t, UA_TrustListDataType *out) {
+    UA_TrustListDataType_init(out);
     UA_StatusCode r = st_admin(t);
     return r == UA_STATUSCODE_GOOD ? st_read_trustlist(t->client, ST_MASK_ALL, out) : r;
 }
@@ -535,14 +536,15 @@ static void t_tl_add_nochain(ga_ctx *ctx, void *p) {
                 UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE, UA_STATUSCODE_BADCERTIFICATEINVALID);
 }
 
-static UA_StatusCode call_h(UA_Client *c, UA_UInt32 method, UA_UInt32 h, const UA_ByteString *data) {
+static UA_StatusCode call_h(UA_Client *c, const char *name, UA_UInt32 method, UA_UInt32 h,
+                            const UA_ByteString *data) {
     UA_Variant in[2];
     UA_Variant_setScalar(&in[0], &h, &UA_TYPES[UA_TYPES_UINT32]);
     if(data)
         UA_Variant_setScalar(&in[1], (void *)(uintptr_t)data, &UA_TYPES[UA_TYPES_BYTESTRING]);
     size_t outN = 0;
     UA_Variant *out = NULL;
-    UA_StatusCode r = st_seen(c, UA_Client_call(c, ns0(TLOBJ), ns0(method), data ? 2 : 1, in, &outN, &out), "a trust list Method");
+    UA_StatusCode r = st_seen(c, UA_Client_call(c, ns0(TLOBJ), ns0(method), data ? 2 : 1, in, &outN, &out), name);
     if(out)
         UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
     return r;
@@ -567,7 +569,7 @@ static bool add_while_reading(ga_ctx *ctx, srv_target *t, const gds_buf *extra) 
         return false;
     }
     UA_StatusCode a = add_cert(t->client, extra, true);
-    (void)call_h(t->client, TLM(CLOSE), h, NULL);
+    (void)call_h(t->client, "Close", TLM(CLOSE), h, NULL);
     ga_note(ctx, "AddCertificate while open for reading -> %s", UA_StatusCode_name(a));
     if(a != UA_STATUSCODE_GOOD)
         return true;
@@ -825,7 +827,7 @@ static void t_tl_idle(ga_ctx *ctx, void *p) {
     if(r == UA_STATUSCODE_GOOD && !hp)
         r = UA_STATUSCODE_BADUNEXPECTEDERROR;
     if(r == UA_STATUSCODE_GOOD)
-        r = call_h(c, TLM(WRITE), h, &file);
+        r = call_h(c, "Write", TLM(WRITE), h, &file);
     UA_ByteString_clear(&file);
     if(r != UA_STATUSCODE_GOOD) {
         if(c)
@@ -851,7 +853,7 @@ static void t_tl_idle(ga_ctx *ctx, void *p) {
             UA_Variant_clear(&v);
         }
     }
-    UA_StatusCode cu = call_h(c, TLM(CLOSEANDUPDATE), h, NULL);
+    UA_StatusCode cu = call_h(c, "CloseAndUpdate", TLM(CLOSEANDUPDATE), h, NULL);
     ga_note(ctx, "CloseAndUpdate after the idle time -> %s", UA_StatusCode_name(cu));
     st_discard(c);
     r = applied(t, &l1);

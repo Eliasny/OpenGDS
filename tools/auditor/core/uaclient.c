@@ -112,6 +112,31 @@ UA_Client *uac_new_secure_mode(const gds_buf *cert, const gds_buf *key, const gd
     return c;
 }
 
+/* Set for the clients of uac_accept_expired only; they all verify with the
+ * same library function */
+static UA_StatusCode (*libVerify)(UA_CertificateGroup *, const UA_ByteString *);
+static const gds_buf *expiredLeaf;
+
+static UA_StatusCode verify_but_expired(UA_CertificateGroup *g, const UA_ByteString *cert) {
+    UA_StatusCode r = libVerify(g, cert);
+    /* open62541 checks the leaf's validity period last: with this code its
+     * chain, trust and revocation checks have passed */
+    if(r == UA_STATUSCODE_BADCERTIFICATETIMEINVALID && expiredLeaf &&
+       uac_first_cert_len(cert) == expiredLeaf->len &&
+       memcmp(cert->data, expiredLeaf->data, expiredLeaf->len) == 0)
+        return UA_STATUSCODE_GOOD;
+    return r;
+}
+
+void uac_accept_expired(UA_Client *c, const gds_buf *cert) {
+    UA_CertificateGroup *g = &UA_Client_getConfig(c)->certificateVerification;
+    if(!cert->len || g->verifyCertificate == verify_but_expired)
+        return;
+    libVerify = g->verifyCertificate;
+    expiredLeaf = cert;
+    g->verifyCertificate = verify_but_expired;
+}
+
 /* GetEndpoints on a client of its own; the caller frees *eps */
 static UA_StatusCode get_endpoints(const char *url, size_t *n, UA_EndpointDescription **eps) {
     *n = 0;

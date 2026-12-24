@@ -95,45 +95,78 @@ static void t_update_valid(ga_ctx *ctx, void *p) {
 
 #define WRONG_URI "urn:opengds:auditor:not-the-target"
 
+/* The certificate presented before a call that must be refused: what
+ * put_back compares with. Empty if it cannot be read. */
+static void remember_presented(srv_target *t) {
+    gds_buf_free(&t->before);
+    UA_StatusCode r = st_presented(t, &t->before);
+    if(r != UA_STATUSCODE_GOOD)
+        ga_note(NULL, "endpoint certificate before the call -> %s", UA_StatusCode_name(r));
+}
+
 static bool queued_or_not_tested(ga_ctx *ctx, srv_target *t) {
     if(!t->certQueued || st_admin(t) != UA_STATUSCODE_GOOD) {
         ga_not_tested(ctx, "builds on SRV-UPD-01 (t-good queued, the test CA trusted)");
         return false;
     }
+    remember_presented(t);
     return true;
 }
 
-/* t-good again after the target accepted a change that replaces it; acr is
- * the ApplyChangesRequired of that change. With a transaction, t-good is
- * queued in its place. Without one, no second change is queued (12 §7.10.2
- * leaves that undefined): the accepted one is cancelled and t-good queued
- * instead, or, where it is in use already or cannot be cancelled, it is put
- * in use and t-good after it. */
+static bool presents_before(const srv_target *t) {
+    gds_buf now = {0};
+    bool same = st_presented(t, &now) == UA_STATUSCODE_GOOD && now.len == t->before.len &&
+                now.len && memcmp(now.data, t->before.data, now.len) == 0;
+    gds_buf_free(&now);
+    return same;
+}
+
+/* The target accepted a change it had to refuse; acr is the
+ * ApplyChangesRequired of that change. With a transaction, t-good is queued
+ * in its place. Without one, the change is never applied: it is cancelled,
+ * or, where CancelChanges (Optional, 12 §7.10.3) does not answer Good,
+ * discarded with its Session (§7.10.2). Then t-good is queued again, and put
+ * in use only if the target presents another certificate than before the
+ * call. */
 static void put_back(ga_ctx *ctx, srv_target *t, bool acr) {
-    bool present = false, txn = false, inUse = !acr;
-    if(inUse)
-        st_close(t); /* the target may have closed the channel (§7.10.9) */
-    UA_StatusCode r = st_admin(t);
-    if(r == UA_STATUSCODE_GOOD)
+    bool present = false, txn = false;
+    UA_StatusCode r = UA_STATUSCODE_GOOD;
+    if(acr && st_admin(t) == UA_STATUSCODE_GOOD) {
         st_supports_transactions(t->client, &present, &txn);
-    if(r == UA_STATUSCODE_GOOD && acr && !(present && txn) &&
-       st_cancel(t->client) != UA_STATUSCODE_GOOD) {
-        inUse = true;
-        r = st_finish(t, ctx, t->client);
-        if(r == UA_STATUSCODE_GOOD)
-            r = st_admin(t);
+        if(present && txn) {
+            if(!t->certQueued)
+                st_close(t); /* there is no t-good: the accepted one goes */
+            else if((r = st_update_cert(t, t->client, &t->tGood, &t->caDer, 1, &acr)) !=
+                    UA_STATUSCODE_GOOD) {
+                ga_note(ctx, "queueing t-good in its place -> %s", UA_StatusCode_name(r));
+                st_close(t);
+                t->certQueued = false;
+            }
+            return;
+        }
+        r = st_cancel(t->client);
+        ga_note(ctx, "CancelChanges -> %s", UA_StatusCode_name(r));
     }
+    st_close(t); /* discards what is still queued */
+    if(!acr)
+        st_wait_server(t); /* in use at once: the target may restart (§7.10.9) */
+    if(!t->certQueued)
+        return; /* there is no t-good: the restore puts the snapshot back */
+    bool changed = !presents_before(t);
+    r = st_admin_recover(t);
     if(r == UA_STATUSCODE_GOOD)
         r = st_update_cert(t, t->client, &t->tGood, &t->caDer, 1, &acr);
-    if(r == UA_STATUSCODE_GOOD && inUse) {
+    if(r == UA_STATUSCODE_GOOD && changed)
         r = st_finish(t, ctx, t->client);
+    if(r == UA_STATUSCODE_GOOD && (changed || !acr)) {
         long sec = 0;
-        if(r == UA_STATUSCODE_GOOD && !st_wait_presented(t, &t->tGood, &sec))
+        if(!st_wait_presented(t, &t->tGood, &sec))
             r = UA_STATUSCODE_BADINVALIDSTATE;
         st_close(t);
     }
     if(r != UA_STATUSCODE_GOOD) {
         ga_note(ctx, "putting t-good back -> %s", UA_StatusCode_name(r));
+        st_close(t);
         t->certQueued = false; /* what builds on t-good is not tested */
     }
 }
@@ -334,9 +367,10 @@ static void t_update_expired(ga_ctx *ctx, void *p) {
         ga_not_tested(ctx, "setup: t-expired: %s", gds_status_name(gs));
         return;
     }
+    gds_buf_free(&t->tExpired);
+    t->tExpired = cert; /* for the way back, should the target put it in use */
     bool acr = false;
-    UA_StatusCode r = st_update_cert(t, t->client, &cert, &t->caDer, 1, &acr);
-    gds_buf_free(&cert);
+    UA_StatusCode r = st_update_cert(t, t->client, &t->tExpired, &t->caDer, 1, &acr);
     /* decision D2: a Warn either way. §7.10.5 has a server ignore the
      * suppressible errors, good practice has it refuse an expired one */
     if(r == UA_STATUSCODE_GOOD) {
@@ -484,14 +518,12 @@ static void t_update_bad_key(ga_ctx *ctx, void *p) {
         return;
     }
     bool acr = false;
+    remember_presented(t);
     UA_StatusCode r = st_update_cert_key(t, t->client, &cert, &t->caDer, 1, fmt, &otherPem, &acr);
     gds_buf_free_secret(&otherPem);
     gds_buf_free(&cert);
     if(r == UA_STATUSCODE_GOOD) {
-        if(t->certQueued)
-            put_back(ctx, t, acr);
-        else
-            st_close(t); /* discards what was queued (12 §7.10.2) */
+        put_back(ctx, t, acr);
         ga_fail(ctx, "UpdateCertificate accepted a %s private key of another certificate", fmt);
     } else if(r == UA_STATUSCODE_BADNOTSUPPORTED)
         ga_pass(ctx, "a private key that does not match -> Bad_NotSupported");
@@ -508,7 +540,7 @@ static bool optional_method(ga_ctx *ctx, srv_target *t, const char *name, UA_Nod
     if(!st_admin_or_not_tested(ctx, t))
         return false;
     UA_StatusCode r =
-        st_seen(t->client, uac_find_child(t->client, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION), name, m), "Browse for a member");
+        st_seen(t->client, uac_find_child(t->client, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION), name, m), name);
     if(!st_answered_or_not_tested(ctx, t->client, r, name))
         return false;
     if(r != UA_STATUSCODE_GOOD) {
@@ -583,13 +615,13 @@ static void expect_invalid_state(ga_ctx *ctx, srv_target *t, const char *name, s
         return;
     size_t outN = 0;
     UA_Variant *out = NULL;
+    remember_presented(t);
     UA_StatusCode r = st_seen(t->client, UA_Client_call(t->client, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION),
-                                     m, inN, in, &outN, &out), "a certificate Method");
+                                     m, inN, in, &outN, &out), name);
     UA_NodeId_clear(&m);
     UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
     if(r == UA_STATUSCODE_GOOD) {
-        if(t->certQueued)
-            put_back(ctx, t, true);
+        put_back(ctx, t, true);
         ga_fail(ctx, "%s on the occupied DefaultApplicationGroup slot in use -> Good", name);
     } else if(r == UA_STATUSCODE_BADINVALIDSTATE)
         ga_pass(ctx, "%s -> Bad_InvalidState", name);
@@ -699,6 +731,7 @@ static void t_update_delete_in_use(ga_ctx *ctx, void *p) {
         ga_not_tested(ctx, "setup: endpoint certificate -> %s", UA_StatusCode_name(r));
         return;
     }
+    remember_presented(t);
     st_close(t); /* what was queued goes with the session */
     if((r = st_admin(t)) != UA_STATUSCODE_GOOD) {
         t->certQueued = false;

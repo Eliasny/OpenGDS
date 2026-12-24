@@ -22,9 +22,11 @@
 
 #define TLOBJ UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST
 #define TLM(x) UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_##x
-#define SETTLE_MS 1500  /* events of a change arrive within this */
-#define APPLY_WAIT_MS 10000
-/* events of earlier changes that a server raises late are let pass first */
+#define SETTLE_MS 1500  /* a second event of a change arrives within this */
+/* Events of earlier changes that a server raises late are let pass first.
+ * This alone bounds what is let pass: an event that comes later than this for
+ * a change of an earlier test is counted for the first step here. From step
+ * to step, each waits for its own event before the next change is made. */
 #define EARLIER_MS 5000
 
 static UA_NodeId ns0(UA_UInt32 id) {
@@ -34,10 +36,6 @@ static UA_NodeId ns0(UA_UInt32 id) {
 static void nap_ms(long ms) {
     struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
     nanosleep(&ts, NULL);
-}
-
-static bool same(const gds_buf *a, const gds_buf *b) {
-    return a->len == b->len && a->len && memcmp(a->data, b->data, a->len) == 0;
 }
 
 /* ---------------- The event watcher ---------------- */
@@ -85,6 +83,7 @@ typedef struct {
     size_t tl, cert, certWrongSource;
     unsigned tlMissing, certMissing; /* fields an event lacked */
     bool tlWrongList;
+    long lateSec; /* the longest wait for an event that came */
 } watcher;
 
 static void on_event(UA_Client *client, UA_UInt32 subId, void *subContext, UA_UInt32 monId,
@@ -232,13 +231,19 @@ static void pump(watcher *w, long ms) {
             nap_ms(50);
 }
 
-/* Pump until an event of the kind looked for is there, for APPLY_WAIT_MS at
- * most (a Server that works asynchronously raises it late, §7.8.2.13), then
- * for SETTLE_MS in case there is another. */
-static void await_events(watcher *w, bool cert) {
-    for(long waited = 0;; waited += 200) {
+/* Pump until an event of the kind looked for is there, up to the settle
+ * timeout from the response of the change (a Server that works
+ * asynchronously raises it late, §7.8.2.13), then for SETTLE_MS in case there
+ * is another. */
+static void await_events(const srv_target *t, watcher *w, bool cert) {
+    for(;;) {
         tally(w);
-        if((cert ? w->cert : w->tl) || waited >= APPLY_WAIT_MS)
+        long sec = (long)(time(NULL) - st_changed_at());
+        if(cert ? w->cert : w->tl) {
+            w->lateSec = sec > w->lateSec ? sec : w->lateSec;
+            break;
+        }
+        if(sec > t->settleSec)
             break;
         pump(w, 200);
     }
@@ -288,6 +293,8 @@ static UA_StatusCode apply_watching(UA_Client *c, watcher *w) {
     }
     if(r == UA_STATUSCODE_GOOD)
         r = a.done ? a.r : UA_STATUSCODE_BADTIMEOUT;
+    if(r == UA_STATUSCODE_GOOD)
+        st_mark_changed();
     pump(w, 300);
     return r;
 }
@@ -399,11 +406,34 @@ static bool subscribed(watcher *w) {
     return ok;
 }
 
+/* After a step with no TrustListUpdated event: why the Auditor's own trouble
+ * may be the reason. channel: the status of its new channel, if it needed
+ * one. */
+static void may_be_lost(watcher *w, UA_StatusCode channel, const char **why) {
+    if(w->tl)
+        return;
+    if(unclassified(w))
+        *why = "an event arrived whose type the Auditor could not browse";
+    else if(channel != UA_STATUSCODE_GOOD || !subscribed(w))
+        *why = "the event session or its subscription did not survive a change";
+}
+
+/* The change to `want` is waited for before its event is */
+static void in_use(srv_target *t, ga_ctx *ctx, const UA_TrustListDataType *want,
+                   const char **why) {
+    long sec = 0;
+    char diff[160] = "";
+    if(!st_wait_trustlist(t, want, &sec, diff, sizeof(diff))) {
+        ga_note(ctx, "not in use after %ld s: %s", sec, diff);
+        *why = "a change was not in use within the settle timeout";
+    }
+}
+
 /* A change: the applied list plus a new TEST certificate, then the list as it
- * was. *write: the events of the first. *lost: no event, but it may have gone
- * with the watcher's channel, Session or subscription. */
+ * was. *write: the events of the first. *lost: why an event may be missing
+ * through no fault of the target. */
 static UA_StatusCode aud_change_list(srv_target *t, ga_ctx *ctx, watcher *w, size_t *write,
-                                     bool *lost) {
+                                     const char **lost) {
     UA_TrustListDataType l, more;
     UA_TrustListDataType_init(&l);
     UA_TrustListDataType_init(&more);
@@ -428,9 +458,9 @@ static UA_StatusCode aud_change_list(srv_target *t, ga_ctx *ctx, watcher *w, siz
         if(r == UA_STATUSCODE_GOOD) {
             st_wait_server(t); /* the change may have restarted it */
             UA_StatusCode rc = rechannel(w, t->url); /* or closed the channels */
-            await_events(w, false);
-            if(w->tl == 0 && (rc != UA_STATUSCODE_GOOD || !subscribed(w)))
-                *lost = true;
+            in_use(t, ctx, step ? &l : &more, lost);
+            await_events(t, w, false);
+            may_be_lost(w, rc, lost);
             if(step == 0)
                 *write = w->tl;
         }
@@ -445,34 +475,57 @@ static UA_StatusCode aud_change_list(srv_target *t, ga_ctx *ctx, watcher *w, siz
 
 /* AddCertificate and RemoveCertificate of a TEST certificate, and the events
  * of each. False: not both done. */
-static bool aud_add_remove(srv_target *t, ga_ctx *ctx, watcher *w, size_t *add, size_t *rem) {
+static bool aud_add_remove(srv_target *t, ga_ctx *ctx, watcher *w, size_t *add, size_t *rem,
+                           const char **lost) {
+    UA_TrustListDataType l, more;
+    UA_TrustListDataType_init(&l);
+    UA_TrustListDataType_init(&more);
     gds_buf peer = {0};
     bool addDone = false;
-    if(aud_peer(&peer) == GDS_OK) {
+    UA_StatusCode ra = gds_status_to_ua(aud_peer(&peer));
+    if(ra == UA_STATUSCODE_GOOD)
+        ra = st_admin(t);
+    if(ra == UA_STATUSCODE_GOOD)
+        ra = st_read_trustlist(t->client, ST_MASK_ALL, &l);
+    if(ra == UA_STATUSCODE_GOOD)
+        ra = st_list_copy_add(&l, &peer, NULL, &more);
+    if(ra == UA_STATUSCODE_GOOD) {
         UA_ByteString b = {peer.len, peer.data};
         UA_Boolean trusted = true;
         UA_Variant in[2];
         UA_Variant_setScalar(&in[0], &b, &UA_TYPES[UA_TYPES_BYTESTRING]);
         UA_Variant_setScalar(&in[1], &trusted, &UA_TYPES[UA_TYPES_BOOLEAN]);
-        UA_StatusCode ra = st_admin(t);
-        if(ra == UA_STATUSCODE_GOOD)
-            ra = call2(t->client, TLM(ADDCERTIFICATE), in);
-        await_events(w, false);
-        *add = w->tl;
+        ra = call2(t->client, TLM(ADDCERTIFICATE), in);
+        if(ra == UA_STATUSCODE_GOOD) {
+            st_mark_changed();
+            in_use(t, ctx, &more, lost);
+            await_events(t, w, false);
+            may_be_lost(w, UA_STATUSCODE_GOOD, lost);
+            *add = w->tl;
+        }
         counts_reset(w);
         char tp[X509_THUMBPRINT_LEN] = "";
         UA_StatusCode rr = UA_STATUSCODE_BADNOTHINGTODO;
         if(ra == UA_STATUSCODE_GOOD && x509_thumbprint(&peer, tp) == GDS_OK) {
             UA_String thumb = UA_STRING(tp);
             UA_Variant_setScalar(&in[0], &thumb, &UA_TYPES[UA_TYPES_STRING]);
-            rr = call2(t->client, TLM(REMOVECERTIFICATE), in);
-            await_events(w, false);
-            *rem = w->tl;
+            rr = st_admin(t);
+            if(rr == UA_STATUSCODE_GOOD)
+                rr = call2(t->client, TLM(REMOVECERTIFICATE), in);
+            if(rr == UA_STATUSCODE_GOOD) {
+                st_mark_changed();
+                in_use(t, ctx, &l, lost);
+                await_events(t, w, false);
+                may_be_lost(w, UA_STATUSCODE_GOOD, lost);
+                *rem = w->tl;
+            }
         }
         ga_note(ctx, "AddCertificate -> %s, RemoveCertificate -> %s", UA_StatusCode_name(ra),
                 UA_StatusCode_name(rr));
         addDone = ra == UA_STATUSCODE_GOOD && rr == UA_STATUSCODE_GOOD;
     }
+    UA_TrustListDataType_clear(&l);
+    UA_TrustListDataType_clear(&more);
     gds_buf_free(&peer);
     return addDone;
 }
@@ -496,7 +549,7 @@ static void t_aud_trustlist(ga_ctx *ctx, void *p) {
     pump(&w, EARLIER_MS);
     counts_reset(&w);
     size_t write = 0, add = 0, rem = 0;
-    bool lost = false;
+    const char *lost = NULL;
     r = aud_change_list(t, ctx, &w, &write, &lost);
     if(r != UA_STATUSCODE_GOOD) {
         unwatch(&w);
@@ -505,7 +558,8 @@ static void t_aud_trustlist(ga_ctx *ctx, void *p) {
                       UA_StatusCode_name(r));
         return;
     }
-    bool addDone = aud_add_remove(t, ctx, &w, &add, &rem);
+    bool addDone = aud_add_remove(t, ctx, &w, &add, &rem, &lost);
+    long late = w.lateSec;
     unsigned missing = w.tlMissing;
     bool wrongList = w.tlWrongList, overflow = w.overflow;
     unwatch(&w);
@@ -514,14 +568,15 @@ static void t_aud_trustlist(ga_ctx *ctx, void *p) {
     if(overflow)
         ga_not_tested(ctx, "more events arrived than the Auditor holds: the counts may be wrong");
     else if(!ok && lost)
-        ga_not_tested(ctx, "no event, but the event session or its subscription did not survive "
-                           "a change: it may be lost");
+        ga_not_tested(ctx, "no event, but %s: it may be lost", lost);
     else if(ok && (missing & 1u << F_TRUSTLIST))
         ga_fail(ctx, "the TrustListUpdatedAuditEventType has no TrustListId (§7.8.2.13)");
     else if(ok && wrongList)
         ga_fail(ctx, "TrustListId does not name the TrustList that was changed");
     else if(ok && missing)
         ga_warn(ctx, "one event per update, but without %s", field_list(missing));
+    else if(ok && late > ST_SLOW_SEC)
+        ga_warn(ctx, "one event per update, but one came only %ld s after its change", late);
     else if(ok)
         ga_pass(ctx, "one TrustListUpdatedAuditEventType per update (write%s)",
                 addDone ? ", AddCertificate, RemoveCertificate" : "; Add/RemoveCertificate not done");
@@ -547,21 +602,6 @@ static UA_StatusCode update_wrong_key(srv_target *t) {
         bad = st_update_cert(t, t->client, &wrong, &t->caDer, 1, &acr);
     gds_buf_free(&wrong);
     return bad;
-}
-
-/* Does the target present cert within APPLY_WAIT_MS? Pumps the watcher. */
-static bool wait_presented(srv_target *t, watcher *w, const gds_buf *cert) {
-    gds_buf now = {0};
-    for(long waited = 0;; waited += 200) {
-        gds_buf_free(&now);
-        UA_StatusCode pr = st_presented(t, &now);
-        if((pr == UA_STATUSCODE_GOOD && same(&now, cert)) || waited >= APPLY_WAIT_MS)
-            break;
-        pump(w, 200);
-    }
-    bool inUse = same(&now, cert);
-    gds_buf_free(&now);
-    return inUse;
 }
 
 /* SRV-AUD-02 (12 §7.10.27): one CertificateUpdatedAuditEventType per
@@ -621,7 +661,8 @@ static void t_aud_cert(ga_ctx *ctx, void *p) {
         return;
     }
     st_wait_server(t); /* the change may have restarted it */
-    bool inUse = wait_presented(t, &w, &good);
+    long sec = 0;
+    bool inUse = st_wait_presented(t, &good, &sec);
     if(inUse) { /* the target's certificate from here on */
         gds_buf_free(&t->tGood);
         t->tGood = good;
@@ -631,13 +672,14 @@ static void t_aud_cert(ga_ctx *ctx, void *p) {
     pump(&w, 200);
     UA_StatusCode rc = rechannel(&w, t->url);
     ga_note(ctx, "event session on a new channel -> %s", UA_StatusCode_name(rc));
-    await_events(&w, true);
+    await_events(t, &w, true);
     size_t changed = w.cert, wrongSource = w.certWrongSource;
     unsigned missing = w.certMissing;
     /* an event lost with the channel or the Session is no fault of the server */
     bool cannotTell = changed == 0 && (rc != UA_STATUSCODE_GOOD || !subscribed(&w) ||
                                        unclassified(&w));
     bool overflow = w.overflow;
+    long late = w.lateSec;
     unwatch(&w);
     ga_note(ctx, "CertificateUpdatedAuditEventType: failed call %zu, change %zu (SourceNode not "
                  "ServerConfiguration: %zu)",
@@ -661,6 +703,8 @@ static void t_aud_cert(ga_ctx *ctx, void *p) {
                 field_list(missing & (1u << F_GROUP | 1u << F_CERTTYPE)));
     else if(missing)
         ga_warn(ctx, "one CertificateUpdatedAuditEventType, but without %s", field_list(missing));
+    else if(late > ST_SLOW_SEC)
+        ga_warn(ctx, "one CertificateUpdatedAuditEventType, but only %ld s after the change", late);
     else
         ga_pass(ctx, "one CertificateUpdatedAuditEventType from ServerConfiguration; none for the "
                      "failed call");

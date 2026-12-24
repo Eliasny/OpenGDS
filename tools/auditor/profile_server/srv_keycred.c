@@ -71,7 +71,7 @@ static UA_StatusCode kc_create(UA_Client *c, const char *name, const char *res,
     size_t outN = 0;
     UA_Variant *out = NULL;
     UA_StatusCode r = st_seen(
-        c, uac_call(c, "CreateCredential", ns0(KC_FOLDER), ns0(KC_CREATE), 4, in, 1, &outN, &out), "a KeyCredential Method");
+        c, uac_call(c, "CreateCredential", ns0(KC_FOLDER), ns0(KC_CREATE), 4, in, 1, &outN, &out), "CreateCredential");
     if(r == UA_STATUSCODE_GOOD) {
         const UA_NodeId *n = uac_out_scalar(out, outN, 0, &UA_TYPES[UA_TYPES_NODEID]);
         r = n ? UA_NodeId_copy(n, node) : UA_STATUSCODE_BADTYPEMISMATCH;
@@ -91,7 +91,7 @@ static UA_StatusCode kc_call(UA_Client *c, const UA_NodeId *node, const char *na
     if(r == UA_STATUSCODE_GOOD)
         r = uac_call(c, name, *node, m, inN, in, minOut, outN, out);
     UA_NodeId_clear(&m);
-    return st_seen(c, r, "Browse for a KeyCredential member");
+    return st_seen(c, r, name);
 }
 
 static UA_StatusCode kc_delete(UA_Client *c, const UA_NodeId *node) {

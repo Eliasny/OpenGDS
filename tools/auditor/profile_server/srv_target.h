@@ -50,6 +50,8 @@ typedef struct {
     gds_buf caIntDer, caIntCrl, peerInt; /* ca-int, its CRL, peer-int (from ca-int) */
     gds_buf snapCert;          /* snapshot: the certificate the endpoint presented */
     gds_buf tGood;             /* t-good, queued by SRV-UPD-01 */
+    gds_buf tExpired;          /* t-expired, pushed by SRV-UPD-08 */
+    gds_buf before;            /* the certificate presented before a call to be refused */
     UA_NodeId certType;        /* the DefaultApplicationGroup CertificateType under test */
     UA_TrustListDataType snap;   /* snapshot before the first write (README, "Safety") */
     UA_TrustListDataType pushed; /* applied by SRV-TL-02 */
@@ -110,6 +112,9 @@ GDS_MUST_CHECK UA_StatusCode st_open(const srv_target *t, st_role role, const ch
 /* Connect as SecurityAdmin over SignAndEncrypt, or reuse the open session.
  * Bad_UserAccessDenied for an identity found to lack the Role. */
 GDS_MUST_CHECK UA_StatusCode st_admin(srv_target *t);
+/* st_admin for putting back and restoring: a new session also connects when
+ * the target presents the expired certificate of this run (t->tExpired) */
+GDS_MUST_CHECK UA_StatusCode st_admin_recover(srv_target *t);
 /* st_admin as the first step of a test. When the session does not open, the
  * test is decided Not tested ("setup: admin session -> <status>") and false
  * is returned: a session the Auditor could not open says nothing about the

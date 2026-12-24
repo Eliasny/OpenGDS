@@ -74,8 +74,7 @@ UA_Client *st_new_client(const srv_target *t, st_role role, bool withPinned,
     return cl;
 }
 
-/* The last call of the running test that got no answer (Good: none), and
- * the name of the first one */
+/* The first call of the running test that got no answer (Good: none) */
 static UA_StatusCode unanswered = UA_STATUSCODE_GOOD;
 static char unansweredCall[64];
 static bool gated; /* a gate made the running test Not tested for it */
@@ -84,8 +83,9 @@ static size_t lostTests;
 static char lostCalls[640];
 
 static void note_unanswered(UA_StatusCode r, const char *what) {
-    if(unanswered == UA_STATUSCODE_GOOD &&
-       gds_path(unansweredCall, sizeof(unansweredCall), "%s", what) != GDS_OK)
+    if(unanswered != UA_STATUSCODE_GOOD)
+        return;
+    if(gds_path(unansweredCall, sizeof(unansweredCall), "%s", what) != GDS_OK)
         unansweredCall[0] = '\0';
     unanswered = r;
 }
@@ -212,7 +212,7 @@ void st_client_free(UA_Client *c) {
 
 static void ask_role(srv_target *t);
 
-UA_StatusCode st_admin(srv_target *t) {
+static UA_StatusCode admin_session(srv_target *t, bool recover) {
     if(t->noRole)
         return UA_STATUSCODE_BADUSERACCESSDENIED;
     if(t->client) {
@@ -227,6 +227,8 @@ UA_StatusCode st_admin(srv_target *t) {
     t->client = st_new_client(t, ST_ADMIN, true, NULL, UA_MESSAGESECURITYMODE_SIGNANDENCRYPT);
     if(!t->client)
         return UA_STATUSCODE_BADOUTOFMEMORY;
+    if(recover)
+        uac_accept_expired(t->client, &t->tExpired);
     UA_StatusCode r = st_connect(t, ST_ADMIN, t->client);
     if(r == UA_STATUSCODE_GOOD && !t->roleKnown)
         ask_role(t);
@@ -235,6 +237,14 @@ UA_StatusCode st_admin(srv_target *t) {
     if(r != UA_STATUSCODE_GOOD)
         st_close(t);
     return r;
+}
+
+UA_StatusCode st_admin(srv_target *t) {
+    return admin_session(t, false);
+}
+
+UA_StatusCode st_admin_recover(srv_target *t) {
+    return admin_session(t, true);
 }
 
 bool st_admin_or_not_tested(ga_ctx *ctx, srv_target *t) {
@@ -316,6 +326,8 @@ void st_clear(srv_target *t) {
     gds_buf_free_secret(&t->peerKey);
     gds_buf_free(&t->snapCert);
     gds_buf_free(&t->tGood);
+    gds_buf_free(&t->tExpired);
+    gds_buf_free(&t->before);
     UA_TrustListDataType_clear(&t->snap);
     UA_TrustListDataType_clear(&t->pushed);
     UA_TrustListDataType_clear(&t->queued);
@@ -1089,14 +1101,14 @@ static void say(char *out, size_t outLen, const char *fmt, ...) {
  * still hold ones the Auditor lost: try for longer than their timeout. */
 static UA_StatusCode restore_admin(srv_target *t) {
     time_t start = time(NULL);
-    UA_StatusCode r = st_admin(t);
+    UA_StatusCode r = st_admin_recover(t);
     if(r == UA_STATUSCODE_BADTOOMANYSESSIONS)
         ga_note(NULL, "restore: the target has no Session free; trying again for up to %u s",
                 ST_SESSION_MS / 1000u + 30u);
     while(r == UA_STATUSCODE_BADTOOMANYSESSIONS &&
           (long)(time(NULL) - start) < (long)(ST_SESSION_MS / 1000u + 30u)) {
         nap_ms(2000);
-        r = st_admin(t);
+        r = st_admin_recover(t);
     }
     return r;
 }
@@ -1144,7 +1156,20 @@ static UA_StatusCode push_snapshot(srv_target *t, bool putCert, UA_StatusCode *r
     return r == UA_STATUSCODE_GOOD ? st_finish(t, NULL, t->client) : r;
 }
 
-UA_StatusCode st_restore(srv_target *t, char *why, size_t whyLen) {
+/* After a failed restore: does the target still present t-expired? */
+static void say_expired(const srv_target *t, char *why, size_t whyLen) {
+    gds_buf now = {0};
+    size_t used = strlen(why);
+    char tp[X509_THUMBPRINT_LEN] = "?";
+    if(t->tExpired.len && st_presented(t, &now) == UA_STATUSCODE_GOOD &&
+       same_bytes(&now, &t->tExpired))
+        say(why + used, whyLen - used,
+            "; the target still holds the Auditor's expired TEST certificate (thumbprint %s)",
+            x509_thumbprint(&t->tExpired, tp) == GDS_OK ? tp : "?");
+    gds_buf_free(&now);
+}
+
+static UA_StatusCode restore(srv_target *t, char *why, size_t whyLen) {
     why[0] = '\0';
     /* A new session: any transaction left open by a test is discarded with
      * the old one (12 §7.10.2) */
@@ -1204,6 +1229,13 @@ UA_StatusCode st_restore(srv_target *t, char *why, size_t whyLen) {
                          "target's own certificate and key");
     t->restored = true;
     return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode st_restore(srv_target *t, char *why, size_t whyLen) {
+    UA_StatusCode r = restore(t, why, whyLen);
+    if(r != UA_STATUSCODE_GOOD)
+        say_expired(t, why, whyLen);
+    return r;
 }
 
 static bool cert_body(X509 *x, const testca_t *issuer, EVP_PKEY *key, const char *cn,
