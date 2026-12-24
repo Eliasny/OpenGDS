@@ -94,13 +94,15 @@ static void on_direct(OguiSession *s, guint32 status, gpointer data) {
     (void)s;
     prog *p = data;
     const char *names = ogui_session_host_names(p->session);
+    /* with names and any other status the mismatch was let pass */
+    const gboolean refused = status == UA_STATUSCODE_BADCERTIFICATEHOSTNAMEINVALID;
     if(names)
         g_printerr("opengds-manager: %sthe server's certificate does not name the host of %s (it "
-                   "names: %s)%s\n", status == 0 ? "warning: " : "", p->url,
+                   "names: %s)%s\n", refused ? "" : "warning: ", p->url,
                    *names ? names : "no host",
-                   status == 0 ? "; let pass because of --suppress-hostname-invalid"
-                               : "; use one of these names, have the certificate name this "
-                                 "address, or pass --suppress-hostname-invalid");
+                   refused ? "; use one of these names, have the certificate name this "
+                             "address, or pass --suppress-hostname-invalid"
+                           : "; let pass because of --suppress-hostname-invalid");
     if(status != 0) {
         char line[512];
         ogui_status_line(status, "Signing in", line, sizeof(line));
