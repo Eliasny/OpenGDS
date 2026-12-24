@@ -146,6 +146,8 @@ target to put a change in use (after ApplyChanges a target may close
 channels or restart), to re-key channels, to close sessions and to raise a
 change's audit event; past 30 s it
 warns, past S it fails. The time counts from the response of the change.
+For a server that raises no audit events the two audit tests wait S once each,
+plus 30 s for each further change of SRV-AUD-01.
 `--request-timeout S` (default 30, 1 to 600) is how long the Auditor waits
 for the answer to one request. The target learns the limit: it is the
 request's timeoutHint (OPC 10000-4 v1.05.07 §7.32), and the target may cancel
