@@ -787,6 +787,11 @@ static void test_renewals(fixture *f) {
     }
     pair_clear(&a.p);
 
+}
+
+/* Renewals that name less than the prior certificate are approved on arrival */
+static void test_renewals_with_less(fixture *f) {
+    application a;
     /* hosts only disappear: on arrival */
     if(enrol(f, &a, "less", UA_APPLICATIONTYPE_SERVER, "opc.tcp://less.example:4840",
              "opc.tcp://192.0.2.1:4840")) {
@@ -907,6 +912,7 @@ static void serve(fixture *f, UA_UInt16 port) {
         test_locales(f);
         test_self(f);
         test_renewals(f);
+        test_renewals_with_less(f);
         test_open_request(f);
     }
     drop(f->admin);
