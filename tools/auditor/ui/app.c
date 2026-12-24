@@ -3,6 +3,8 @@
  *   gdsaudit-gui [PLAN.toml]   the desktop app, with a plan file opened
  *   gdsaudit-gui --smoke       build the window, open every tab and dialog,
  *                              check them and quit (tests)
+ *   gdsaudit-gui --clicks DIR  use the window as a person would, check it and
+ *                              quit (CTest gui_clicks, ui/clicks.c)
  *   gdsaudit-gui --screenshot DIR [--plan PLAN.toml] [--run RUNDIR]
  *                [--compare OLDER NEWER] [--select TEST-ID]
  *                              write target.png, tests.png, run.png,
@@ -21,6 +23,7 @@
 #include <string.h>
 
 #include "aud.h"
+#include "clicks.h"
 #include "win_main.h"
 
 #include "common/no_prompt.h"
@@ -28,7 +31,7 @@
 
 static struct {
     gboolean smoke;
-    const char *shotDir, *plan, *run, *cmpA, *cmpB, *select;
+    const char *shotDir, *clicks, *plan, *run, *cmpA, *cmpB, *select;
     int result;
     int step, tries;
     gboolean noPicture;
@@ -242,6 +245,8 @@ static void on_activate(GtkApplication *app, gpointer data) {
     gtk_window_present(win);
     if(opt.smoke)
         g_timeout_add(500, smoke_check, win);
+    else if(opt.clicks)
+        clicks_start(win, opt.clicks, &opt.result);
     else if(opt.shotDir)
         g_timeout_add(700, shot_step, NULL);
 }
@@ -275,6 +280,8 @@ static const GOptionEntry options[] = {
     {"plan", 0, 0, G_OPTION_ARG_FILENAME, NULL,
      "Open this plan file, as PLAN.toml alone does", "PLAN.toml"},
     {"smoke", 0, 0, G_OPTION_ARG_NONE, NULL, "Open every tab and dialog, check them, quit", NULL},
+    {"clicks", 0, 0, G_OPTION_ARG_FILENAME, NULL, "Test the window with its test's files, quit",
+     "DIR"},
     {"screenshot", 0, 0, G_OPTION_ARG_FILENAME, NULL,
      "Write a picture of every tab and dialog, quit", "DIR"},
     {"run", 0, 0, G_OPTION_ARG_FILENAME, NULL, "With --screenshot: the run folder to show", "RUNDIR"},
@@ -291,7 +298,7 @@ static int on_local_options(GApplication *app, GVariantDict *found, gpointer dat
     (void)data;
     if(g_variant_dict_contains(found, "version")) {
         g_print("gdsaudit-gui %s\n", OPENGDS_VERSION); /* the project's, from CMake */
-        opt.result = 0; /* also beside --smoke or --screenshot */
+        opt.result = 0; /* also beside --smoke, --clicks or --screenshot */
         return 0;
     }
     for(const GOptionEntry *e = options; e->long_name; e++)
@@ -310,6 +317,8 @@ int main(int argc, char **argv) {
         const char *v = NULL;
         if(!strcmp(a, "--smoke"))
             opt.smoke = TRUE;
+        else if(option_value(argc, argv, &i, "--clicks", &v))
+            opt.clicks = v;
         else if(option_value(argc, argv, &i, "--screenshot", &v))
             opt.shotDir = v;
         else if(option_value(argc, argv, &i, "--plan", &v))
@@ -338,7 +347,7 @@ int main(int argc, char **argv) {
     g_signal_connect(app, "activate", G_CALLBACK(on_activate), NULL);
     int rc = g_application_run(G_APPLICATION(app), argc, argv);
     g_object_unref(app);
-    if(opt.smoke || opt.shotDir)
+    if(opt.smoke || opt.clicks || opt.shotDir)
         return rc != 0 ? rc : opt.result;
     return rc;
 }

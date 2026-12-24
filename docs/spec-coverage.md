@@ -99,6 +99,13 @@ the Roles; opengdsd lets a SecurityAdmin configure them over SignAndEncrypt.
 | ModifyUser (Disabled) | Method | M | §5.2.3, §5.2.6 | `gds.p18.disable_user` (pass) |
 | ChangePassword | Method | M | §5.2.8 | `gds.p18.change_password` (pass) |
 
+## Failed sign-ins (OPC 10000-4)
+
+| Spec item | Rule | Clause | Tests |
+|---|---|---|---|
+| Lock out a client application after five failures, in ActivateSession, FinishRequestToken and ChangePassword. Partly: at ActivateSession open62541 refuses a password that does not decrypt, a wrong user token signature and an untrusted user certificate before opengdsd is asked, and these are not counted | M | §7.40.2.1 | `unit_lockout`, `unit_authz` |
+| Protection against repeated attempts with invalid user identity tokens: lock-out per client (the ApplicationUri of a registered application, else the certificate), and one check every ten seconds for all unknown certificates together; the same tokens are not counted | M | §5.7.3.1 | `unit_lockout` |
+
 ## Push side (Auditor server profile, `docs/auditor/server-profile.md`)
 
 ServerConfigurationType (§7.10), the push TrustList (§7.8.2) and the

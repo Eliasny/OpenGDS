@@ -350,9 +350,13 @@ static void take_answer(signin *st, guint32 status) {
      * text is about Roles */
     if((status & 0xFFFF0000u) == 0x801F0000u)
         text = st->certSignin ? "Connecting failed: the server does not accept this user "
-                                "certificate. (BadUserAccessDenied)"
+                                "certificate. After too many failed sign-ins OpenGDS refuses "
+                                "the right one too, for five minutes or longer. "
+                                "(BadUserAccessDenied)"
                               : "Connecting failed: the user name or password is wrong, or this "
-                                "user may not sign in here. (BadUserAccessDenied)";
+                                "user may not sign in here. After too many failed sign-ins "
+                                "OpenGDS refuses the right password too, for five minutes or "
+                                "longer. (BadUserAccessDenied)";
     else if((status & 0xFFFF0000u) == 0x810D0000u && st->askedTrust)
         text = NEEDS_CA; /* right after "Trust this server" */
     if((status & 0xFFFF0000u) == 0x80160000u) { /* BadCertificateHostNameInvalid */

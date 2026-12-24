@@ -28,6 +28,7 @@
 #   31100 unit_revoked_app (400)
 #   31500, 32000 unit_own_config (500 each)
 #   20100 unit_renew_live_exchange, unit_renew_live_connecting (900)
+#   32500 unit_lockout (250)
 add_executable(test_store test_store.c)
 target_link_libraries(test_store PRIVATE gds_store)
 add_test(NAME unit_store COMMAND test_store "${CMAKE_CURRENT_BINARY_DIR}/store-run")
@@ -312,6 +313,14 @@ add_executable(test_keycred_source test_keycred_source.c)
 target_link_libraries(test_keycred_source PRIVATE gds_server)
 add_test(NAME unit_keycred_source COMMAND test_keycred_source "${CMAKE_CURRENT_BINARY_DIR}/keycred-source-run")
 set_tests_properties(unit_keycred_source PROPERTIES TIMEOUT 120)
+
+# failed identity checks and their limits (src/server/gds_lockout.c)
+add_executable(test_lockout test_lockout.c)
+target_link_libraries(test_lockout PRIVATE gds_server)
+# the test counts the passwords the server hashes
+target_link_options(test_lockout PRIVATE "LINKER:--wrap=PKCS5_PBKDF2_HMAC")
+add_test(NAME unit_lockout COMMAND test_lockout "${CMAKE_CURRENT_BINARY_DIR}/lockout-run")
+set_tests_properties(unit_lockout PROPERTIES TIMEOUT 240)
 
 # OpenGDS O5: the AuthorizationService (Part 12 §9.6)
 add_executable(test_authz test_authz.c)

@@ -60,6 +60,40 @@ void avm_plan_extra_set(AvmPlan *p, const char *key, char **values) {
     g_ptr_array_add(p->extra, x);
 }
 
+char *const *avm_plan_kept_crls(const AvmPlan *p) {
+    if(p->profile != AVM_PROFILE_GDS || set(p->crlFile))
+        return NULL;
+    for(guint i = 0; p->extra && i < p->extra->len; i++) {
+        const AvmPlanExtra *x = g_ptr_array_index(p->extra, i);
+        if(!strcmp(x->key, "target.crl"))
+            return x->values;
+    }
+    return NULL;
+}
+
+#define MAX_CRLS_TEXT 80 /* characters */
+
+char *avm_plan_crls_text(const AvmPlan *p) {
+    char *const *crls = avm_plan_kept_crls(p);
+    if(!crls)
+        return NULL;
+    guint n = 0;
+    while(crls[n])
+        n++;
+    GString *s = g_string_new(NULL);
+    g_string_printf(s, "%u CRL%s from the plan: ", n, n == 1 ? "" : "s");
+    for(guint i = 0; i < n; i++) {
+        char *name = g_filename_display_basename(crls[i]);
+        g_string_append_printf(s, "%s%s", i ? ", " : "", name);
+        g_free(name);
+    }
+    if(g_utf8_strlen(s->str, -1) > MAX_CRLS_TEXT) {
+        g_string_truncate(s, (gsize)(g_utf8_offset_to_pointer(s->str, MAX_CRLS_TEXT - 1) - s->str));
+        g_string_append(s, "\u2026");
+    }
+    return g_string_free(s, FALSE);
+}
+
 /* A path as the plan keeps it: absolute (from the current folder). */
 static char *abs_path(const char *v) {
     return g_canonicalize_filename(v, NULL);
@@ -158,11 +192,18 @@ static gboolean put_form(ga_plan *g, const AvmPlan *p, GError **error) {
 }
 
 ga_plan *avm_plan_to_ga(const AvmPlan *p, GError **error) {
+    if(p->noTests) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "No test is chosen.");
+        return NULL;
+    }
     ga_plan *g = ga_plan_new(avm_profile_name(p->profile));
     gboolean ok = g && put_form(g, p, error);
     for(guint i = 0; ok && p->extra && i < p->extra->len; i++) {
         const AvmPlanExtra *x = g_ptr_array_index(p->extra, i);
-        if(use_of(p->profile, x->key) != K_EXTRA ||
+        /* several CRLs have no place in the form's field (from_ga): they are
+         * written as long as the field is empty */
+        gboolean crls = !strcmp(x->key, "target.crl") && avm_plan_kept_crls(p);
+        if((use_of(p->profile, x->key) != K_EXTRA && !crls) ||
            !ga_plan_key_type(avm_profile_name(p->profile), x->key, NULL))
             continue; /* another profile's key, after a change of profile */
         for(guint j = 0; ok && x->values[j]; j++)
@@ -284,7 +325,10 @@ gboolean avm_plan_from_ga(AvmPlan *p, const ga_plan *g, const char *baseDir, GEr
         if(!strcmp(preset, presetNames[i]))
             ps = (AvmPreset)i;
     avm_plan_apply_preset(p, ps);
-    p->allowChanges = get_bool(g, "tests.allow_changes"); /* the plan's own choice */
+    if(pr != AVM_PROFILE_CLIENT) { /* a client's plan has no key for it */
+        p->allowChanges = get_bool(g, "tests.allow_changes"); /* the plan's own choice */
+        avm_plan_agree_preset(p);
+    }
     avm_plan_set(&p->name, ga_plan_name(g));
     take(&p->workDir, get(g, "identity.work", baseDir));
     take(&p->url, get(g, "target.url", baseDir));

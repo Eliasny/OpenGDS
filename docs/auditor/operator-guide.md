@@ -191,6 +191,19 @@ Prepare three things in the GDS:
   ApplicationAdmin Privilege to a certificate (§6.2, Table 2); the tests of
   what others must not do would then fail, because their Sessions use this
   certificate too. The rights belong to `--user`.
+  Some tests sign in with a wrong password on purpose, and a GDS may limit
+  sign-ins after that, most of all from a certificate it does not know. Trust
+  or register the Auditor's certificate at the GDS under test, and leave five
+  minutes between runs.
+  `gds.p18.user_rule_grants_role`, `change_password`, `disable_user` and
+  `remove_self` therefore sign in as `--user` just before each sign-in they
+  judge and, when it is refused, twice just after it. A refusal is judged only
+  when all three work within 30 seconds; else the test is Not tested. A sign-in
+  that works needs no such control: it passes where it had to work, and a
+  disabled user or an old password that is accepted is a Fail.
+  Two things cannot be told. Without `--user` these four tests are Not tested
+  when a sign-in is refused. A GDS that locks out by user name instead of by
+  client is not seen by a control with another user name.
 - **`--user`: the administrator.** It needs these Roles for the whole
   profile. BadUserAccessDenied in the evidence of a test means that one of
   them is missing; the certificate and KeyCredential tests that need the call
@@ -236,7 +249,8 @@ gdsaudit run plans/plc.toml
 ```
 
 The desktop UI (`gdsaudit-gui`) runs the same engine, so it gives the same
-verdicts. Read-only is its default; allowing changes asks for a confirmation
+verdicts. Read-only is its default, and a change of the kind of target starts
+a new read-only plan; allowing changes asks for a confirmation
 naming the device, its address and the pinned certificate's thumbprint. Its
 tabs follow the work: Target (what is tested and how the Auditor reaches it),
 Tests (a preset: quick read-only check, full run, or preparation for
@@ -245,6 +259,11 @@ Incomplete; and the checklist of tests), Run, Results (each test's evidence,
 notes, clause and ConformanceUnit; Copy as bug report) and Compare runs (a run
 next to the one of the same target before it). The checklist is saved as
 `tests.only`, so the plan runs the same tests headless.
+A server plan runs its slow tests only with `tests.slow = true`; where a full
+run or a certification preparation leaves them out, the window says so. While
+the CRL field is empty it shows the several CRLs that a GDS plan holds from
+its file: type a CRL there to replace them, and choosing another kind of
+target drops them.
 
 ## 8. Reading the results
 
