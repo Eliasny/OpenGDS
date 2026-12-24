@@ -25,9 +25,11 @@
  *   - with enforceHostName holds that renewal back while the record's
  *     certificate would not name the host of the endpoint: it could not
  *     connect to the device again. The trust list is still pushed; the hold
- *     is logged and audited when it begins, logged when it ends, and the
- *     record is looked at again at every job, at the latest backoffMaxS
- *     after the last;
+ *     is logged and audited when it begins, logged when it ends. Every tick
+ *     looks at the record of a held Server, without connecting, and renews at
+ *     its next job once the record names the host; a changed endpoint is
+ *     noticed at the next tick. Without a correction the next job comes
+ *     backoffMaxS, plus the jitter, after the last;
  *   - writes the DefaultApplicationGroup trust list again (§7.7.3) when
  *     it or one of its CRLs changes, always before a new certificate;
  *   - reads the Server's rejected list (§7.10.12) every rejectedS seconds

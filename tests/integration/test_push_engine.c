@@ -51,8 +51,9 @@
  *                  pass it is audited also when no session comes up
  *   held           enforce, a renewal due, and the record lacks the host the
  *                  engine dials: the trust list is pushed, nothing is signed,
- *                  logged and audited once, until the record names the host.
- *                  By default it renews as before
+ *                  logged and audited once, no further job while nothing is
+ *                  due, renewed as soon as the record names the host. By
+ *                  default it renews as before
  *   setup-state    a device whose self-signed certificate the GDS trusts,
  *                  but which is in the application setup state (Annex G.2):
  *                  the job fails and nothing is pushed
@@ -942,6 +943,22 @@ static bool held_looked_twice(void) {
     return s.jobs >= jobsBefore + 2 && tl_pushed();
 }
 
+static bool held_said(void) {
+    const push_target_status s = status_of(SERVER_URI);
+    return s.jobs >= 1 && s.certHeld[0];
+}
+
+/* Held, the target gets no job however often the engine looks */
+static bool held_stays_quiet(unsigned long long *jobs, unsigned long long *after) {
+    *jobs = status_of(SERVER_URI).jobs;
+    for(int i = 0; i < 20; i++) {
+        push_engine_kick(F.engine);
+        nap_ms(100);
+    }
+    *after = status_of(SERVER_URI).jobs;
+    return *after == *jobs;
+}
+
 static bool cert_renewed(void) {
     const push_target_status s = status_of(SERVER_URI);
     return s.certificatePushes >= 1 && s.lastResult == UA_STATUSCODE_GOOD && !s.certHeld[0];
@@ -1002,15 +1019,20 @@ static void case_held(const char *bin, long port) {
                             audit_count(words) == 1,
            NULL);
 
-    /* the record gains the address; a new engine would say the hold again,
-     * so this one holds first */
-    ok = ok && restart_engine(true);
-    jobsBefore = 0;
-    tlPushesWanted = 0;
-    ok = ok && wait_for(held_looked_twice, WAIT_S) &&
-         set_record(SERVER_URI, disc, 2) && wait_for(cert_renewed, WAIT_S);
+    /* the record gains the address; a new engine says the hold again, so
+     * this one holds first. No rejected list and a back-off of an hour: only
+     * the hold's end gives a job */
+    F.pc.rejectedS = 0;
+    F.pc.backoffMaxS = 3600;
+    ok = ok && restart_engine(true) && wait_for(held_said, WAIT_S);
+    unsigned long long jobs = 0, after = 0;
+    const bool quiet = ok && held_stays_quiet(&jobs, &after);
+    char d[64];
+    (void)snprintf(d, sizeof(d), "jobs %llu, then %llu", jobs, after);
+    result("held-quiet", quiet, d);
+    ok = ok && set_record(SERVER_URI, disc, 2) && wait_for(cert_renewed, WAIT_S);
     log_back(was);
-    result("held-renewed",
+    result("held-corrected",
            ok && issued() == before + 1 && in_file(log, words) == 2 && in_file(log, over) == 1 &&
                audit_count(words) == 2,
            NULL);
@@ -1021,6 +1043,8 @@ static void case_held(const char *bin, long port) {
     push_engine_stop(F.engine);
     F.engine = NULL;
     F.pc.issuers = &F.outDer;
+    F.pc.rejectedS = 1;
+    F.pc.backoffMaxS = 2;
     ok = ok && set_record(SERVER_URI, disc, 1) && !mismatch_audited();
     const int again = log_to("engine-report.log", log, sizeof(log));
     ok = ok && again >= 0 && restart_engine(false) && wait_for(cert_renewed, WAIT_S) &&

@@ -649,6 +649,61 @@ static void listing_clear(listing *l) {
     free(l->v);
 }
 
+/* ---- held renewals ---- */
+
+typedef struct {
+    UA_NodeId appId;
+    char host[GDS_MAX_HOST + 1];
+    bool named; /* the record names host now */
+} held_look;
+
+/* The held targets that wait, into v (e->n entries). Lock held. */
+static size_t collect_held(const push_engine *e, held_look *v) {
+    size_t n = 0;
+    for(size_t i = 0; i < e->n; i++) {
+        const target *t = e->targets[i];
+        if(!t->enabled || t->running || !t->st.certHeldUntil ||
+           UA_NodeId_copy(&t->appId, &v[n].appId) != UA_STATUSCODE_GOOD)
+            continue;
+        memcpy(v[n].host, t->heldHost, sizeof(v[n].host));
+        n++;
+    }
+    return n;
+}
+
+/* false also when the record cannot be read */
+static bool record_names(const push_engine *e, const UA_NodeId *id, const char *host) {
+    UA_ApplicationRecordDataType rec;
+    UA_ApplicationRecordDataType_init(&rec);
+    char names[512];
+    bool named = false;
+    if(gds_load_app(e->cfg.server, &id->identifier.guid, &rec) == UA_STATUSCODE_GOOD &&
+       gds_record_names_host(&rec, host, &named, names, sizeof(names)) != GDS_OK)
+        named = false;
+    UA_ApplicationRecordDataType_clear(&rec);
+    return named;
+}
+
+/* A held target whose record names the host now is due at once, not only at
+ * its next job. Costs one read of the record per held target per tick. */
+static void release_holds(push_engine *e) {
+    pthread_mutex_lock(&e->lock);
+    held_look *v = e->n ? calloc(e->n, sizeof(*v)) : NULL; /* NULL: next tick */
+    size_t n = v ? collect_held(e, v) : 0;
+    pthread_mutex_unlock(&e->lock);
+    for(size_t i = 0; i < n; i++) /* the store is never read under the lock */
+        v[i].named = record_names(e, &v[i].appId, v[i].host);
+    pthread_mutex_lock(&e->lock);
+    for(size_t i = 0; i < n; i++) {
+        target *t = v[i].named ? find_target(e, &v[i].appId) : NULL;
+        if(t && !t->running && strcmp(t->heldHost, v[i].host) == 0)
+            t->st.certHeldUntil = 0;
+        UA_NodeId_clear(&v[i].appId);
+    }
+    pthread_mutex_unlock(&e->lock);
+    free(v);
+}
+
 /* ---- the tick ---- */
 
 typedef struct {
@@ -743,6 +798,8 @@ static void tick(push_engine *e) {
     haveTl = haveTl && tl_hash(&tl, cur);
     if(haveTl || tl.trustedCertificatesSize)
         UA_TrustListDataType_clear(&tl);
+    if(e->cfg.enforceHostName)
+        release_holds(e);
     UA_DateTime now = UA_DateTime_now();
     pthread_mutex_lock(&e->lock);
     if(e->wasStandby) {

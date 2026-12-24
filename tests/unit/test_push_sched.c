@@ -56,6 +56,14 @@ static void test_held_renewal(void) {
     st.lastRejected = T0 + 3600 * SEC;
     CHECK_EQ_INT(push_due(&st, &timing, tlA, T0 + 3600 * SEC, &due), GDS_PUSH_RENEW);
     CHECK_EQ_INT(due, T0 + 3600 * SEC);
+    /* the same for a GDS-issued certificate past its renewal time */
+    push_timing tm = timing;
+    tm.rejectedInterval = 0;
+    st = known_state();
+    st.certHeldUntil = T0 + 200 * DAY;
+    CHECK_EQ_INT(push_due(&st, &tm, tlA, T0 + 200 * DAY - SEC, &due), 0);
+    CHECK_EQ_INT(push_due(&st, &tm, tlA, T0 + 200 * DAY, &due), GDS_PUSH_RENEW);
+    CHECK_EQ_INT(due, T0 + 200 * DAY);
 }
 
 static void test_backoff(void) {
