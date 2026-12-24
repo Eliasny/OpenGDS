@@ -12,9 +12,9 @@
 
 #include <stdio.h>
 #include <stdlib.h>
-#include <time.h>
 
 #include "common/limits.h"
+#include "common/monotonic.h"
 #include "gds_internal.h"
 #include "common/banned.h"
 
@@ -59,15 +59,29 @@ static UA_StatusCode set_none_policy(UA_Server *ua, const UA_ByteString *cert) {
     return r;
 }
 
+/* Does every SecurityPolicy hold cert already? */
+static bool in_place(UA_Server *ua, const UA_ByteString *cert) {
+    const UA_ServerConfig *c = UA_Server_getConfig(ua);
+    for(size_t i = 0; i < c->securityPoliciesSize; i++)
+        if(!UA_ByteString_equal(&c->securityPolicies[i].localCertificate, cert))
+            return false;
+    return c->securityPoliciesSize > 0;
+}
+
 static UA_StatusCode exchange(gds_cert_job *j) {
     UA_ByteString cert = {j->cert.len, j->cert.data};
     UA_ByteString key = {j->key.len, j->key.data};
-    UA_StatusCode r = UA_Server_updateCertificate(
-        j->s->ua,
-        UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP),
-        UA_NODEID_NUMERIC(0, UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE), cert, &key);
-    if(r == UA_STATUSCODE_GOOD)
-        r = set_none_policy(j->s->ua, &cert);
+    UA_StatusCode r = UA_STATUSCODE_GOOD;
+    /* the library closes the SecureChannels even when nothing changes */
+    if(!in_place(j->s->ua, &cert)) {
+        r = UA_Server_updateCertificate(
+            j->s->ua,
+            UA_NODEID_NUMERIC(
+                0, UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP),
+            UA_NODEID_NUMERIC(0, UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE), cert, &key);
+        if(r == UA_STATUSCODE_GOOD)
+            r = set_none_policy(j->s->ua, &cert);
+    }
     if(r == UA_STATUSCODE_GOOD)
         gds_authz_set_own_cert(j->s, &j->authzCert);
     return r;
@@ -125,45 +139,59 @@ static bool sized(const gds_buf *b) {
     return b && b->data && b->len > 0 && b->len <= GDS_MAX_CERT_SIZE;
 }
 
-/* The job, queued; NULL: out of memory */
-static gds_cert_job *queue_job(gds_server *s, const gds_buf *cert, const gds_buf *key) {
+/* The job, queued. One at a time: GDS_EREMOTE while another waits for the
+ * server's thread. */
+static gds_status queue_job(gds_server *s, const gds_buf *cert, const gds_buf *key,
+                            gds_cert_job **out) {
     gds_cert_job *j = calloc(1, sizeof(*j));
     if(!j)
-        return NULL;
+        return GDS_ENOMEM;
     j->s = s;
     j->refs = 2; /* the caller and the callback */
     pthread_mutex_init(&j->lock, NULL);
-    pthread_cond_init(&j->cond, NULL);
-    bool ok = gds_buf_dup(cert->data, cert->len, &j->cert) == GDS_OK &&
-              gds_buf_dup(key->data, key->len, &j->key) == GDS_OK &&
-              gds_buf_dup(cert->data, cert->len, &j->authzCert) == GDS_OK;
-    if(ok) {
-        pthread_mutex_lock(&s->certLock);
-        j->next = s->certJobs;
-        s->certJobs = j;
-        pthread_mutex_unlock(&s->certLock);
-        ok = UA_Server_addTimedCallback(s->ua, set_cert_cb, j, UA_DateTime_nowMonotonic(), NULL) ==
-             UA_STATUSCODE_GOOD;
-        if(!ok)
-            unlink_job(s, j);
+    gds_status st = gds_cond_init_monotonic(&j->cond);
+    if(st != GDS_OK) {
+        pthread_mutex_destroy(&j->lock);
+        free(j);
+        return st;
     }
-    if(!ok) {
+    if(gds_buf_dup(cert->data, cert->len, &j->cert) != GDS_OK ||
+       gds_buf_dup(key->data, key->len, &j->key) != GDS_OK ||
+       gds_buf_dup(cert->data, cert->len, &j->authzCert) != GDS_OK)
+        st = GDS_ENOMEM;
+    if(st == GDS_OK) {
+        pthread_mutex_lock(&s->certLock);
+        if(s->certJobs) {
+            st = GDS_EREMOTE;
+        } else {
+            j->next = NULL;
+            s->certJobs = j;
+        }
+        pthread_mutex_unlock(&s->certLock);
+    }
+    if(st == GDS_OK && UA_Server_addTimedCallback(s->ua, set_cert_cb, j, UA_DateTime_nowMonotonic(),
+                                                  NULL) != UA_STATUSCODE_GOOD) {
+        unlink_job(s, j);
+        st = GDS_ENOMEM;
+    }
+    if(st != GDS_OK) {
         j->refs = 1;
         release(j);
-        return NULL;
+        return st;
     }
-    return j;
+    *out = j;
+    return GDS_OK;
 }
 
 gds_status gds_server_set_own_cert(gds_server *s, const gds_buf *cert, const gds_buf *key) {
     if(!s || !sized(cert) || !sized(key) || !pair_ok(cert, key))
         return GDS_EINVAL;
-    gds_cert_job *j = queue_job(s, cert, key);
-    if(!j)
-        return GDS_ENOMEM;
+    gds_cert_job *j = NULL;
+    gds_status st = queue_job(s, cert, key, &j);
+    if(st != GDS_OK)
+        return st;
     struct timespec until;
-    clock_gettime(CLOCK_REALTIME, &until);
-    until.tv_sec += WAIT_SECONDS;
+    gds_deadline_in_ms(WAIT_SECONDS * 1000u, &until);
     pthread_mutex_lock(&j->lock);
     while(!j->done && pthread_cond_timedwait(&j->cond, &j->lock, &until) == 0) {
     }
