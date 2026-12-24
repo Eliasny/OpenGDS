@@ -502,8 +502,20 @@ static void ack_audit(gds_alarm *a, const gds_session *ss, const UA_ByteString *
     c.abi_minor = GDS_PLUGIN_ABI_MINOR;
     c.struct_size = sizeof(c);
     c.userName = gds_session_anonymous(ss) ? NULL : ss->user;
-    gds_event_field f[2];
+    /* SourceName and the call, as OPC 10000-9 §5.10.2 has an audit event */
+    UA_String name = UA_STRING("Method/Acknowledge");
+    UA_NodeId method = UA_NS0ID(ACKNOWLEDGEABLECONDITIONTYPE_ACKNOWLEDGE);
+    UA_Variant args[2];
+    UA_Variant_setScalar(&args[0], (void *)(uintptr_t)eventId, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    UA_Variant_setScalar(&args[1], (void *)(uintptr_t)comment, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]);
+    gds_event_field f[5];
     memset(f, 0, sizeof(f));
+    f[2].name = "SourceName";
+    UA_Variant_setScalar(&f[2].value, &name, &UA_TYPES[UA_TYPES_STRING]);
+    f[3].name = "MethodId";
+    UA_Variant_setScalar(&f[3].value, &method, &UA_TYPES[UA_TYPES_NODEID]);
+    f[4].name = "InputArguments";
+    UA_Variant_setArray(&f[4].value, args, 2, &UA_TYPES[UA_TYPES_VARIANT]);
     f[0].name = "ConditionEventId";
     UA_Variant_setScalar(&f[0].value, (void *)(uintptr_t)eventId, &UA_TYPES[UA_TYPES_BYTESTRING]);
     f[1].name = "Comment";
@@ -520,7 +532,7 @@ static void ack_audit(gds_alarm *a, const gds_session *ss, const UA_ByteString *
     ev.message = ok ? "Alarm acknowledged" : "Alarm acknowledgement refused";
     ev.status = ok;
     ev.fields = f;
-    ev.fieldsSize = 2;
+    ev.fieldsSize = 5;
     ev.visibleTo = a->ackRoles;
     ev.visibleToSize = a->nAckRoles;
     if(gds_server_raise_audit_event(a->s, &c, &ev, NULL) != GDS_OK)

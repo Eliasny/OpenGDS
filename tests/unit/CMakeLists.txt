@@ -9,6 +9,7 @@
 # (unit_approvals serves no client and lets the system choose its port.)
 # A new test takes 1000 ports that are not in this list:
 #    8000 unit_library_patches
+#    9000 unit_approval_audit
 #   10000 unit_directory_records
 #   11000 ui_trust_list (tests/ui)     12000 unit_pull_agent
 #   13000 unit_user_executable
@@ -120,6 +121,11 @@ add_executable(test_approvals test_approvals.c)
 target_link_libraries(test_approvals PRIVATE gds_server)
 add_test(NAME unit_approvals COMMAND test_approvals "${CMAKE_CURRENT_BINARY_DIR}/approvals-run")
 set_tests_properties(unit_approvals PROPERTIES TIMEOUT 120)
+add_executable(test_approval_audit test_approval_audit.c)
+target_link_libraries(test_approval_audit PRIVATE gds_server)
+add_test(NAME unit_approval_audit
+         COMMAND test_approval_audit "${CMAKE_CURRENT_BINARY_DIR}/approval-audit-run")
+set_tests_properties(unit_approval_audit PROPERTIES TIMEOUT 120)
 
 add_executable(test_audit test_audit.c)
 target_link_libraries(test_audit PRIVATE gds_server)

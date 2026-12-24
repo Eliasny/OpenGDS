@@ -9,14 +9,21 @@
  *   before the endpoint opens;
  * - Respond2 (Part 9 v1.05 §5.6.4) and Respond (§5.6.3, behaving as
  *   Respond2 with a NULL Comment, decision D3) share one handler; the
- *   decision is committed to the store first, then the dialog goes
- *   Inactive, Retain false, its last event is sent and it is deleted;
- * - every call emits AuditConditionRespondEventType, failed ones too.
+ *   decision is committed to the store first, then its audit record is
+ *   written and raised, then the dialog goes Inactive, Retain false, its
+ *   last event is sent with the decision as its Message and it is deleted;
+ * - the dialogs' events, live and in ConditionRefresh, reach only sessions
+ *   with SecurityAdmin or RegistrationAuthorityAdmin;
+ * - every call a RegistrationAuthorityAdmin makes on the PRIMARY is audited
+ *   as AuditConditionRespondEventType (§5.10.5), failed ones too, through
+ *   the audit log like the GDS methods (docs/opengdsd.md, "Audit events").
  * The dialog's NodeId is ns=1;g=<RequestId>, so it names its request.
  * When the node role changes (gds_server_set_role, a cluster failover) the
  * dialogs are synchronised with the store: a STANDBY shows none, a PRIMARY
  * shows one for every Pending request, including those another node
  * received, and none for requests another node decided.
+ * Who receives: one restriction on the Approvals object, the SourceNode of
+ * every dialog's events (gds_cond_restrict).
  * Who may answer is decided in access control (RegistrationAuthorityAdmin,
  * gds_access.c); the handler checks again.
  * GetCertificateRequest (ns=1;s=Approvals.GetCertificateRequest) reads a
@@ -44,7 +51,11 @@
 #define RESP_APPROVE 0
 #define RESP_REJECT 1
 #define DIALOG_SEVERITY 500
+#define AUDIT_SEVERITY 500 /* as the other audited changes */
 #define MAX_COMMENT 1024 /* characters, Part 9 §5.6.4 Bad_InvalidArgument beyond */
+#define MAX_COMMENT_LOCALE 64 /* bytes of its LocaleId, as for names (gds_validate.c) */
+/* "... request <id> from <uri> for <service> awaits approval" */
+#define REQUEST_TEXT (GDS_MAX_APPLICATION_URI + GDS_MAX_KC_SERVICE + 160)
 
 /* ---- condition fields (gds_cond_* in gds_alarms.c) ---- */
 
@@ -54,25 +65,35 @@ static UA_NodeId source_id(void) {
 
 /* ---- raise ---- */
 
-/* A certificate request (service NULL) or a KeyCredential request for a
- * KeyCredentialService. */
-static UA_StatusCode dialog_fields(UA_Server *ua, UA_NodeId c, const UA_Guid *reqId,
-                                   const UA_String *appUri, const char *service) {
-    char rid[40], msg[GDS_MAX_APPLICATION_URI + GDS_MAX_KC_SERVICE + 160];
+/* What a request's dialog and its audit record say: "Certificate request
+ * <id> from <uri> <what>", or for a KeyCredential request (service not
+ * NULL) "KeyCredential request <id> from <uri> for <service> <what>". */
+static gds_status request_text(char *out, size_t len, const UA_Guid *reqId,
+                               const UA_String *appUri, const char *service, const char *what) {
+    char rid[40];
     UA_String ridStr = UA_STRING_NULL;
     if(UA_Guid_print(reqId, &ridStr) != UA_STATUSCODE_GOOD)
-        return UA_STATUSCODE_BADOUTOFMEMORY;
+        return GDS_ENOMEM;
     gds_status st = gds_path(rid, sizeof(rid), "%.*s", (int)ridStr.length,
                              (const char *)ridStr.data);
     UA_String_clear(&ridStr);
     if(st == GDS_OK && service)
-        st = gds_path(msg, sizeof(msg), "KeyCredential request %s from %.*s for %s awaits approval",
-                      rid, (int)appUri->length, (const char *)appUri->data, service);
+        st = gds_path(out, len, "KeyCredential request %s from %.*s for %s %s", rid,
+                      (int)appUri->length, (const char *)appUri->data, service, what);
     else if(st == GDS_OK)
-        st = gds_path(msg, sizeof(msg), "Certificate request %s from %.*s awaits approval", rid,
-                      (int)appUri->length, (const char *)appUri->data);
+        st = gds_path(out, len, "Certificate request %s from %.*s %s", rid, (int)appUri->length,
+                      (const char *)appUri->data, what);
+    return st;
+}
+
+/* A certificate request (service NULL) or a KeyCredential request for a
+ * KeyCredentialService. */
+static UA_StatusCode dialog_fields(UA_Server *ua, UA_NodeId c, const UA_Guid *reqId,
+                                   const UA_String *appUri, const char *service) {
+    char msg[REQUEST_TEXT];
+    gds_status st = request_text(msg, sizeof(msg), reqId, appUri, service, "awaits approval");
     if(st != GDS_OK)
-        return UA_STATUSCODE_BADINTERNALERROR;
+        return st == GDS_ENOMEM ? UA_STATUSCODE_BADOUTOFMEMORY : UA_STATUSCODE_BADINTERNALERROR;
     UA_LocalizedText message = UA_LOCALIZEDTEXT("en", msg);
     UA_LocalizedText prompt =
         UA_LOCALIZEDTEXT("en", service ? (char *)(uintptr_t)"Issue a KeyCredential for this application?"
@@ -164,50 +185,86 @@ void gds_approvals_drop(gds_server *s, const UA_Guid *reqId) {
 
 /* ---- respond ---- */
 
-typedef struct {
-    const UA_NodeId *dialog;
-    UA_Int32 response;
-    UA_Boolean status;
-    const char *user;
-} respond_audit;
-
-/* AuditConditionRespondEventType (Part 9 §5.10.6), for every call. */
-static void emit_audit(UA_Server *ua, const respond_audit *a, bool respond2) {
-    UA_NodeId method = respond2 ? UA_NS0ID(DIALOGCONDITIONTYPE_RESPOND2)
-                                : UA_NS0ID(DIALOGCONDITIONTYPE_RESPOND);
-    UA_String user = UA_STRING((char *)(uintptr_t)a->user);
-    UA_DateTime now = UA_DateTime_now();
-    UA_Boolean status = a->status;
-    UA_Int32 resp = a->response;
-    UA_KeyValuePair kv[5];
-    kv[0].key = UA_QUALIFIEDNAME(0, "/Status");
-    UA_Variant_setScalar(&kv[0].value, &status, &UA_TYPES[UA_TYPES_BOOLEAN]);
-    kv[1].key = UA_QUALIFIEDNAME(0, "/SelectedResponse");
-    UA_Variant_setScalar(&kv[1].value, &resp, &UA_TYPES[UA_TYPES_INT32]);
-    kv[2].key = UA_QUALIFIEDNAME(0, "/MethodId");
-    UA_Variant_setScalar(&kv[2].value, &method, &UA_TYPES[UA_TYPES_NODEID]);
-    kv[3].key = UA_QUALIFIEDNAME(0, "/ClientUserId");
-    UA_Variant_setScalar(&kv[3].value, &user, &UA_TYPES[UA_TYPES_STRING]);
-    kv[4].key = UA_QUALIFIEDNAME(0, "/ActionTimeStamp");
-    UA_Variant_setScalar(&kv[4].value, &now, &UA_TYPES[UA_TYPES_DATETIME]);
-    UA_KeyValueMap map = {5, kv};
-    UA_LocalizedText msg = UA_LOCALIZEDTEXT("en", respond2 ? "Respond2 on an approval dialog"
-                                                           : "Respond on an approval dialog");
-    UA_StatusCode r = UA_Server_createEvent(ua, *a->dialog, UA_NS0ID(AUDITCONDITIONRESPONDEVENTTYPE),
-                                            100, msg, &map, NULL, NULL);
-    if(r != UA_STATUSCODE_GOOD)
-        fprintf(stderr, "opengds: audit event for an approval: %s\n", UA_StatusCode_name(r));
+bool gds_comment_ok(const UA_LocalizedText *comment) {
+    return !comment || (comment->text.length <= MAX_COMMENT &&
+                        comment->locale.length <= MAX_COMMENT_LOCALE);
 }
+
+void gds_respond_audit(gds_server *s, const gds_respond_record *rec) {
+    if(!gds_audit_result(rec->result))
+        return;
+    bool ok = rec->result == UA_STATUSCODE_GOOD;
+    UA_NodeId method = rec->respond2 ? UA_NS0ID(DIALOGCONDITIONTYPE_RESPOND2)
+                                     : UA_NS0ID(DIALOGCONDITIONTYPE_RESPOND);
+    UA_String name = UA_STRING(rec->respond2 ? "Method/Respond2" : "Method/Respond");
+    UA_Int32 resp = rec->response;
+    UA_UInt32 selected = resp >= 0 ? (UA_UInt32)resp : 0;
+    UA_LocalizedText comment = {UA_STRING_NULL, UA_STRING_NULL};
+    if(rec->comment)
+        comment = *rec->comment;
+    UA_Variant args[2];
+    UA_Variant_setScalar(&args[0], &resp, &UA_TYPES[UA_TYPES_INT32]);
+    UA_Variant_setScalar(&args[1], &comment, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]);
+    gds_event_field f[4];
+    memset(f, 0, sizeof(f));
+    size_t n = 0;
+    /* given here, so that open62541 does not read it from the dialog */
+    f[n].name = "SourceName";
+    UA_Variant_setScalar(&f[n].value, &name, &UA_TYPES[UA_TYPES_STRING]);
+    n++;
+    f[n].name = "MethodId";
+    UA_Variant_setScalar(&f[n].value, &method, &UA_TYPES[UA_TYPES_NODEID]);
+    n++;
+    f[n].name = "InputArguments";
+    UA_Variant_setArray(&f[n].value, args, rec->respond2 ? 2 : 1, &UA_TYPES[UA_TYPES_VARIANT]);
+    n++;
+    /* UInt32 in the event (§5.10.5), Int32 in the call: an index below 0
+     * is left out, InputArguments has it as sent */
+    if(resp >= 0) {
+        f[n].name = "SelectedResponse";
+        UA_Variant_setScalar(&f[n].value, &selected, &UA_TYPES[UA_TYPES_UINT32]);
+        n++;
+    }
+    gds_audit_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.abi_major = GDS_PLUGIN_ABI_MAJOR;
+    ev.abi_minor = GDS_PLUGIN_ABI_MINOR;
+    ev.struct_size = sizeof(ev);
+    ev.eventType = UA_NS0ID(AUDITCONDITIONRESPONDEVENTTYPE);
+    ev.sourceNode = *rec->dialog;
+    ev.severity = AUDIT_SEVERITY;
+    ev.message = ok ? rec->message : UA_StatusCode_name(rec->result);
+    ev.status = ok;
+    ev.fields = f;
+    ev.fieldsSize = n;
+    ev.visibleTo = rec->visibleTo;
+    ev.visibleToSize = rec->visibleToSize;
+    gds_status a = gds_audit_raise(s, rec->user, &ev, NULL);
+    if(a != GDS_OK && a != GDS_EUNSUPPORTED)
+        fprintf(stderr, "opengds: audit of a dialog response: %s\n", gds_status_name(a));
+}
+
+/* What decide() read of the request, for its audit record. */
+typedef struct {
+    bool kc;
+    UA_Guid appId;
+    char service[GDS_MAX_KC_SERVICE + 1]; /* of a KeyCredential request */
+} decided;
 
 /* The decision, in the store first. Bad_DialogNotActive when the request
  * is no longer Pending (decided already, or not a dialog of ours). */
 /* A KeyCredential request (gds_keycred.c): Approved or Rejected. */
-static gds_status decide_kc(gds_server *s, const UA_Guid *reqId, UA_Int32 resp, bool *kc) {
+static gds_status decide_kc(gds_server *s, const UA_Guid *reqId, UA_Int32 resp, decided *d) {
     gds_kc_request q;
     gds_status st = gds_store_kc_req_get(s->store, reqId, &q);
     if(st == GDS_EUNSUPPORTED)
         st = GDS_ENOTFOUND;
-    *kc = st == GDS_OK;
+    d->kc = st == GDS_OK;
+    if(st == GDS_OK) {
+        d->appId = q.appId;
+        memcpy(d->service, q.service, sizeof(d->service));
+        d->service[sizeof(d->service) - 1] = '\0';
+    }
     if(st == GDS_OK && q.state != GDS_KC_PENDING)
         st = GDS_ESTATE;
     if(st == GDS_OK)
@@ -217,12 +274,14 @@ static gds_status decide_kc(gds_server *s, const UA_Guid *reqId, UA_Int32 resp, 
     return st;
 }
 
-static UA_StatusCode decide(gds_server *s, const UA_Guid *reqId, UA_Int32 resp, bool *kc) {
+static UA_StatusCode decide(gds_server *s, const UA_Guid *reqId, UA_Int32 resp, decided *d) {
     gds_request q;
     memset(&q, 0, sizeof(q));
-    *kc = false;
+    memset(d, 0, sizeof(*d));
     gds_lock(s);
     gds_status st = gds_store_req_get(s->store, reqId, &q);
+    if(st == GDS_OK)
+        d->appId = q.appId;
     if(st == GDS_OK && q.state != GDS_REQ_PENDING)
         st = GDS_ESTATE;
     if(st == GDS_OK)
@@ -232,7 +291,7 @@ static UA_StatusCode decide(gds_server *s, const UA_Guid *reqId, UA_Int32 resp, 
                  : gds_store_req_set_state(s->store, reqId, GDS_REQ_FAILED, NULL,
                                            UA_STATUSCODE_BADREQUESTNOTALLOWED);
     if(st == GDS_ENOTFOUND)
-        st = decide_kc(s, reqId, resp, kc);
+        st = decide_kc(s, reqId, resp, d);
     gds_unlock(s);
     gds_request_clear(&q);
     if(st == GDS_ENOTFOUND || st == GDS_ESTATE)
@@ -240,12 +299,32 @@ static UA_StatusCode decide(gds_server *s, const UA_Guid *reqId, UA_Int32 resp, 
     return st == GDS_OK ? UA_STATUSCODE_GOOD : gds_status_to_ua(st);
 }
 
-/* The dialog after the decision: Inactive, Retain false, its last event,
- * then gone (decided dialogs are not kept). */
+/* "Certificate request <id> from <uri> approved" (or rejected, or the
+ * KeyCredential wording): the Message of the audit record and of the
+ * dialog's last event. */
+static const char *decision_text(gds_server *s, const UA_Guid *reqId, const decided *d,
+                                 UA_Int32 resp, char *out, size_t len) {
+    const char *what = resp == RESP_APPROVE ? "approved" : "rejected";
+    UA_ApplicationRecordDataType rec;
+    UA_ApplicationRecordDataType_init(&rec);
+    UA_String none = UA_STRING("an unknown application");
+    bool known = gds_load_app(s, &d->appId, &rec) == UA_STATUSCODE_GOOD;
+    gds_status st = request_text(out, len, reqId, known ? &rec.applicationUri : &none,
+                                 d->kc ? d->service : NULL, what);
+    UA_ApplicationRecordDataType_clear(&rec);
+    if(st != GDS_OK) /* no memory for the id: the SourceNode still names the request */
+        st = gds_path(out, len, "Request %s", what);
+    return st == GDS_OK ? out : what;
+}
+
+/* The dialog after the decision: Inactive, Retain false, the decision as
+ * its Message, its last event, then gone (decided dialogs are not kept). */
 static UA_StatusCode close_dialog(UA_Server *ua, UA_NodeId c, UA_Int32 resp,
-                                  const UA_LocalizedText *comment, const char *user) {
+                                  const UA_LocalizedText *comment, const char *user,
+                                  const char *text) {
     UA_Boolean retain = false;
     UA_String u = UA_STRING((char *)(uintptr_t)user);
+    UA_LocalizedText message = UA_LOCALIZEDTEXT("en", (char *)(uintptr_t)text);
     UA_StatusCode r = gds_cond_set_field(ua, c, "LastResponse", &resp, &UA_TYPES[UA_TYPES_INT32]);
     if(r == UA_STATUSCODE_GOOD)
         r = gds_cond_set_two_state(ua, c, "DialogState", false, "Inactive");
@@ -256,6 +335,8 @@ static UA_StatusCode close_dialog(UA_Server *ua, UA_NodeId c, UA_Int32 resp,
     if(r == UA_STATUSCODE_GOOD)
         r = gds_cond_set_field(ua, c, "ClientUserId", &u, &UA_TYPES[UA_TYPES_STRING]);
     if(r == UA_STATUSCODE_GOOD)
+        r = gds_cond_set_field(ua, c, "Message", &message, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]);
+    if(r == UA_STATUSCODE_GOOD)
         r = gds_cond_set_field(ua, c, "Retain", &retain, &UA_TYPES[UA_TYPES_BOOLEAN]);
     UA_NodeId src = source_id();
     if(r == UA_STATUSCODE_GOOD)
@@ -264,38 +345,71 @@ static UA_StatusCode close_dialog(UA_Server *ua, UA_NodeId c, UA_Int32 resp,
     return r;
 }
 
+/* The Roles that receive the dialogs' events and the audit events about
+ * them: SecurityAdmin and the Role that may answer. */
+static void approval_roles(const gds_server *s, UA_NodeId roles[2]) {
+    roles[0] = UA_NODEID_NUMERIC(0, UA_NS0ID_WELLKNOWNROLE_SECURITYADMIN);
+    roles[1] = UA_NODEID_NUMERIC(s->ns, UA_GDSID_WELLKNOWNROLE_REGISTRATIONAUTHORITYADMIN);
+}
+
+/* The checks, the session's rights first: a call the session may not make
+ * leaves no audit record, and a STANDBY writes none. */
+static UA_StatusCode respond_checks(gds_server *s, const UA_NodeId *objectId,
+                                    const void *sessionContext, UA_Int32 resp,
+                                    const UA_LocalizedText *comment) {
+    if(!gds_session_has(sessionContext, GDS_ROLE_REGISTRATION_AUTHORITY_ADMIN))
+        return UA_STATUSCODE_BADUSERACCESSDENIED;
+    if(gds_refuse_on_standby(s) != UA_STATUSCODE_GOOD)
+        return UA_STATUSCODE_BADINVALIDSTATE;
+    if(objectId->namespaceIndex != APP_NS || objectId->identifierType != UA_NODEIDTYPE_GUID)
+        return UA_STATUSCODE_BADMETHODINVALID; /* not one of our dialogs */
+    if(resp != RESP_APPROVE && resp != RESP_REJECT)
+        return UA_STATUSCODE_BADDIALOGRESPONSEINVALID;
+    if(!gds_comment_ok(comment))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    return UA_STATUSCODE_GOOD;
+}
+
 static UA_StatusCode respond(gds_server *s, const UA_NodeId *objectId, const void *sessionContext,
                              UA_Int32 resp, const UA_LocalizedText *comment, bool respond2) {
     const gds_session *sess = gds_session_get(sessionContext);
     const char *user = sess && sess->user[0] ? sess->user : "";
-    respond_audit a = {objectId, resp, false, user};
-    UA_StatusCode r = UA_STATUSCODE_GOOD;
-    if(objectId->namespaceIndex != APP_NS || objectId->identifierType != UA_NODEIDTYPE_GUID)
-        r = UA_STATUSCODE_BADMETHODINVALID; /* not one of our dialogs */
-    else if(!gds_session_has(sessionContext, GDS_ROLE_REGISTRATION_AUTHORITY_ADMIN))
-        r = UA_STATUSCODE_BADUSERACCESSDENIED;
-    else if(gds_refuse_on_standby(s) != UA_STATUSCODE_GOOD)
-        r = UA_STATUSCODE_BADINVALIDSTATE;
-    else if(resp != RESP_APPROVE && resp != RESP_REJECT)
-        r = UA_STATUSCODE_BADDIALOGRESPONSEINVALID;
-    else if(comment && comment->text.length > MAX_COMMENT)
-        r = UA_STATUSCODE_BADINVALIDARGUMENT;
-    bool kc = false;
+    decided d;
+    memset(&d, 0, sizeof(d));
+    char text[REQUEST_TEXT];
+    const char *msg = NULL;
+    UA_StatusCode r = respond_checks(s, objectId, sessionContext, resp, comment);
     if(r == UA_STATUSCODE_GOOD)
-        r = decide(s, &objectId->identifier.guid, resp, &kc);
+        r = decide(s, &objectId->identifier.guid, resp, &d);
     if(r == UA_STATUSCODE_GOOD) {
         if(s->pendingApprovals > 0)
             s->pendingApprovals--;
-        a.status = true;
+        msg = decision_text(s, &objectId->identifier.guid, &d, resp, text, sizeof(text));
+    }
+    /* the record, right after the decision and while the dialog exists */
+    UA_NodeId visible[2];
+    approval_roles(s, visible);
+    gds_respond_record rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.dialog = objectId;
+    rec.respond2 = respond2;
+    rec.response = resp;
+    rec.comment = comment;
+    rec.user = gds_session_actor(sessionContext);
+    rec.result = r;
+    rec.message = msg;
+    rec.visibleTo = visible;
+    rec.visibleToSize = 2;
+    gds_respond_audit(s, &rec);
+    if(r == UA_STATUSCODE_GOOD) {
         /* committed: a failure from here on leaves a stale view, not a
          * wrong decision; the request's state is what FinishRequest reads */
-        UA_StatusCode v = close_dialog(s->ua, *objectId, resp, comment, user);
+        UA_StatusCode v = close_dialog(s->ua, *objectId, resp, comment, user, msg);
         if(v != UA_STATUSCODE_GOOD)
             fprintf(stderr, "opengds: closing an approval dialog: %s\n", UA_StatusCode_name(v));
-        if(resp == RESP_APPROVE && !kc)
+        if(resp == RESP_APPROVE && !d.kc)
             gds_worker_kick(s);
     }
-    emit_audit(s->ua, &a, respond2);
     return r;
 }
 
@@ -610,6 +724,12 @@ UA_StatusCode gds_approvals_install(gds_server *s) {
     if(r == UA_STATUSCODE_GOOD)
         r = UA_Server_addReference(ua, UA_NS0ID(SERVER), UA_NS0ID(HASNOTIFIER),
                                    UA_EXPANDEDNODEID_STRING(APP_NS, "Approvals"), true);
+    if(r == UA_STATUSCODE_GOOD) { /* before the first dialog */
+        UA_NodeId roles[2], src = source_id();
+        approval_roles(s, roles);
+        gds_status st = gds_cond_restrict(s, &src, roles, 2);
+        r = st == GDS_OK ? UA_STATUSCODE_GOOD : gds_status_to_ua(st);
+    }
     if(r == UA_STATUSCODE_GOOD)
         r = add_get_request(s);
     /* one method node serves every dialog: the context is the server */

@@ -421,8 +421,15 @@ GDS_MUST_CHECK gds_status gds_server_set_alarm(gds_alarm *alarm, bool active, ui
  * Bad_DialogNotActive / Bad_DialogResponseInvalid (or another Bad code) to
  * refuse it; the caller gets that code. On Good the core sets LastResponse,
  * Comment and ClientUserId, makes DialogState Inactive and Retain false and
- * fires the event. Every call is audited as AuditConditionRespondEventType
- * (§5.10.6). The dialog stays in the address space until
+ * fires the event. Every call a session with one of respondRoles makes on
+ * the PRIMARY is audited as AuditConditionRespondEventType (§5.10.5): the
+ * record goes to the store's audit log first, like
+ * gds_server_raise_audit_event, with the dialog as SourceNode, SourceName
+ * "Method/Respond" or "Method/Respond2", the SelectedResponse and the
+ * arguments as sent (the Comment among them), and is then raised to the
+ * sessions that receive the dialog's events. A Comment over 1,024 bytes of
+ * text or 64 of LocaleId is refused with Bad_InvalidArgument. The dialog
+ * stays in the address space until
  * gds_server_remove_dialog, which closes it first if it is still active
  * (Retain false, an event). A response already being handled may still
  * reach respond after remove returned.

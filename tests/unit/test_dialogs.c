@@ -9,7 +9,9 @@
  * checked; the plugin's callback runs off the server thread and may refuse
  * a response; an accepted Respond2 closes the dialog (LastResponse,
  * Comment, DialogState Inactive, Retain false); removing an active dialog
- * closes it first.
+ * closes it first. Every answer a session may give, refused ones too, is
+ * an AuditConditionRespondEventType in the audit log and reaches those who
+ * receive the dialog's events.
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/client_config_default.h>
 #include <open62541/client_highlevel.h>
@@ -151,10 +153,11 @@ typedef struct {
     pthread_mutex_t lock;
     seen_event ev[64];
     size_t n;
+    size_t answers; /* audit events of Respond calls, counted apart */
 } seen_list;
 
-static seen_list seenAdmin = {PTHREAD_MUTEX_INITIALIZER, {{0}}, 0};
-static seen_list seenPlain = {PTHREAD_MUTEX_INITIALIZER, {{0}}, 0};
+static seen_list seenAdmin = {.lock = PTHREAD_MUTEX_INITIALIZER};
+static seen_list seenPlain = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
 static void on_event(UA_Client *c, UA_UInt32 subId, void *subCtx, UA_UInt32 monId, void *monCtx,
                      const UA_KeyValueMap fields) {
@@ -171,10 +174,10 @@ static void on_event(UA_Client *c, UA_UInt32 subId, void *subCtx, UA_UInt32 monI
         e.retain = *(UA_Boolean *)fields.map[1].value.data;
     if(f && UA_Variant_hasScalarType(&fields.map[2].value, &UA_TYPES[UA_TYPES_BOOLEAN]))
         e.dialogActive = *(UA_Boolean *)fields.map[2].value.data;
-    if(e.type == UA_NS0ID_AUDITCONDITIONRESPONDEVENTTYPE)
-        return; /* counted apart from the condition events */
     pthread_mutex_lock(&l->lock);
-    if(l->n < 64)
+    if(e.type == UA_NS0ID_AUDITCONDITIONRESPONDEVENTTYPE)
+        l->answers++; /* apart from the condition events */
+    else if(l->n < 64)
         l->ev[l->n++] = e;
     pthread_mutex_unlock(&l->lock);
 }
@@ -191,8 +194,65 @@ static void seen_reset(void) {
     for(size_t i = 0; i < 2; i++) {
         pthread_mutex_lock(&ls[i]->lock);
         ls[i]->n = 0;
+        ls[i]->answers = 0;
         pthread_mutex_unlock(&ls[i]->lock);
     }
+}
+
+static size_t answers_of(seen_list *l) {
+    pthread_mutex_lock(&l->lock);
+    size_t n = l->answers;
+    pthread_mutex_unlock(&l->lock);
+    return n;
+}
+
+/* Runs both until the SecurityAdmin has `want` answers, then long enough
+ * for one more publish of each subscription. */
+static void wait_answers(UA_Client *a, UA_Client *p, size_t want) {
+    for(int i = 0; i < 200 && answers_of(&seenAdmin) < want; i++) {
+        (void)UA_Client_run_iterate(a, 25);
+        (void)UA_Client_run_iterate(p, 25);
+    }
+    for(int i = 0; i < 30; i++) {
+        (void)UA_Client_run_iterate(a, 25);
+        (void)UA_Client_run_iterate(p, 25);
+    }
+}
+
+/* The audit records of Respond calls (gds_audit.c: item 0 the EventType, 3
+ * the Message, 6 ClientUserId). */
+typedef struct {
+    size_t n;
+    bool answered; /* one says "Dialog RegisterPlc7 answered" */
+} answer_rows;
+
+static bool count_answer(void *ctx, const gds_audit_row *row) {
+    answer_rows *a = ctx;
+    UA_ByteString body = {row->body.len, row->body.data};
+    UA_Variant v;
+    if(!CHECK(UA_decodeBinary(&body, &v, &UA_TYPES[UA_TYPES_VARIANT], NULL) ==
+              UA_STATUSCODE_GOOD))
+        return false;
+    const UA_Variant *item = v.data;
+    if(v.arrayLength == 9 &&
+       ((const UA_ExpandedNodeId *)item[0].data)->nodeId.identifier.numeric ==
+           UA_NS0ID_AUDITCONDITIONRESPONDEVENTTYPE) {
+        a->n++;
+        UA_String msg = UA_STRING("Dialog RegisterPlc7 answered"), user = UA_STRING("admin");
+        a->answered |= UA_String_equal(item[3].data, &msg);
+        CHECK(UA_String_equal(item[6].data, &user));
+    }
+    UA_Variant_clear(&v);
+    return true;
+}
+
+static void check_records(gds_server *s, size_t want) {
+    answer_rows a = {0, false};
+    gds_lock(s);
+    CHECK(gds_store_audit_scan(s->store, 1, count_answer, &a) == GDS_OK);
+    gds_unlock(s);
+    CHECK_EQ_INT(a.n, want);
+    CHECK(a.answered);
 }
 
 static bool seen_is(seen_list *l, size_t i, UA_UInt32 type, bool retain, bool active) {
@@ -485,6 +545,18 @@ static void test_clients(gds_server *s, UA_Client *admin, UA_Client *plain) {
 
     seen_reset();
     test_respond(admin, plain, &hidden);
+    /* five answers of the SecurityAdmin, none of them for the other */
+    wait_answers(admin, plain, 5);
+    CHECK_EQ_INT(answers_of(&seenAdmin), 5);
+    CHECK_EQ_INT(answers_of(&seenPlain), 0);
+    check_records(s, 5);
+
+    /* a dialog without visibleTo: everyone gets the answer's record */
+    seen_reset();
+    CHECK_EQ_INT(respond(admin, &open, 1, NULL), UA_STATUSCODE_BADDIALOGRESPONSEINVALID);
+    wait_answers(admin, plain, 1);
+    CHECK_EQ_INT(answers_of(&seenAdmin), 1);
+    CHECK_EQ_INT(answers_of(&seenPlain), 1);
 
     /* removing the open one closes it first: both see that */
     seen_reset();
