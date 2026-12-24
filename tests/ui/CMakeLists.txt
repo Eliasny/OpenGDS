@@ -54,6 +54,17 @@ if(TARGET ogui_net)
                              ENVIRONMENT "LSAN_OPTIONS=suppressions=${PROJECT_SOURCE_DIR}/tools/auditor/ui/lsan.supp:print_suppressions=0")
     endif()
 
+    # The session's trust list reader against a GDS that returns less, or more,
+    # than a Read asks for (tests/unit/fault_gds.c). Left out under TSan: GLib is
+    # not instrumented, so every job in the session's queue looks like a race.
+    add_executable(test_ogui_trust_list test_ogui_trust_list.c)
+    target_link_libraries(test_ogui_trust_list PRIVATE ogui_net fault_gds)
+    if(NOT OPENGDS_SANITIZE MATCHES "thread")
+        add_test(NAME ui_trust_list
+                 COMMAND test_ogui_trust_list "${CMAKE_CURRENT_BINARY_DIR}/trust-list-run")
+        set_tests_properties(ui_trust_list PROPERTIES TIMEOUT 120)
+    endif()
+
     # Every part on a real display, and the screenshots of the gallery.
     # GTK keeps allocations until exit: the sanitizer builds suppress leaks
     # inside GTK and the graphics stack, as gdsaudit-gui's gui_smoke does.

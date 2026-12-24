@@ -40,8 +40,8 @@ GDS_MUST_CHECK gds_status cax_add_key_ids(X509 *x, X509 *issuer);
 /* subjectAltName: URI = applicationUri, then one DNS or IP entry per
  * distinct DiscoveryUrl host. */
 GDS_MUST_CHECK gds_status cax_add_san(X509 *x, const UA_ApplicationRecordDataType *rec);
-/* Host of an opc.tcp / opc.https / https URL. IPv6 literals lose their
- * brackets. Refuses anything that is not a DNS name or an IP literal. */
+/* Host of an opc.tcp / opc.https / https URL: gds_url_host
+ * (common/url_host.h), which libgdsclient uses as well. */
 GDS_MUST_CHECK gds_status cax_url_host(const UA_String *url, char *host, size_t hostLen,
                                        bool *isIp);
 /* x's subjectPublicKeyInfo: the request's, copied as it is when it is in

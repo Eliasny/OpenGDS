@@ -6,6 +6,7 @@
 #include <open62541/client_highlevel.h>
 #include <open62541/nodeids_gds.h>
 
+#include <stdint.h>
 #include <string.h>
 #include <time.h>
 
@@ -36,21 +37,52 @@ UA_NodeId gdsc_gds_default_group(UA_UInt16 ns) {
     return UA_NODEID_NUMERIC(ns, UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
 }
 
+/* Call a Method of the Directory. On Good there are at least minOut outputs.
+ * *answered: the status is the GDS's answer, the Method's own result. When it
+ * is false the call got none: a timeout, a closed connection, a ServiceFault,
+ * an error in the client. UA_Client_call returns both through one code, and
+ * the two sets of codes overlap (Bad_Timeout, Bad_InvalidArgument). */
+static UA_StatusCode dir_call_answer(UA_Client *c, UA_UInt16 ns, UA_UInt32 method, size_t inN,
+                                     const UA_Variant *in, size_t minOut, UA_Variant **out,
+                                     size_t *outN, bool *answered) {
+    *out = NULL;
+    *outN = 0;
+    *answered = false;
+    UA_CallMethodRequest item;
+    UA_CallMethodRequest_init(&item);
+    item.objectId = UA_NODEID_NUMERIC(ns, UA_GDSID_DIRECTORY);
+    item.methodId = UA_NODEID_NUMERIC(ns, method);
+    item.inputArguments = (UA_Variant *)(uintptr_t)in; /* borrowed */
+    item.inputArgumentsSize = inN;
+    UA_CallRequest req;
+    UA_CallRequest_init(&req);
+    req.methodsToCall = &item;
+    req.methodsToCallSize = 1;
+    UA_CallResponse resp = UA_Client_Service_call(c, req);
+    UA_StatusCode r = resp.responseHeader.serviceResult;
+    if(r == UA_STATUSCODE_GOOD && resp.resultsSize != 1)
+        r = UA_STATUSCODE_BADUNEXPECTEDERROR;
+    if(r == UA_STATUSCODE_GOOD) {
+        *answered = true;
+        r = resp.results[0].statusCode;
+        if(r == UA_STATUSCODE_GOOD && resp.results[0].outputArgumentsSize < minOut)
+            r = UA_STATUSCODE_BADUNEXPECTEDERROR;
+    }
+    if(r == UA_STATUSCODE_GOOD) {
+        *out = resp.results[0].outputArguments;
+        *outN = resp.results[0].outputArgumentsSize;
+        resp.results[0].outputArguments = NULL;
+        resp.results[0].outputArgumentsSize = 0;
+    }
+    UA_CallResponse_clear(&resp);
+    return r;
+}
+
 static UA_StatusCode dir_call(UA_Client *c, UA_UInt16 ns, UA_UInt32 method, size_t inN,
                               const UA_Variant *in, size_t minOut, UA_Variant **out,
                               size_t *outN) {
-    *out = NULL;
-    *outN = 0;
-    UA_StatusCode r = UA_Client_call(c, UA_NODEID_NUMERIC(ns, UA_GDSID_DIRECTORY),
-                                     UA_NODEID_NUMERIC(ns, method), inN, in, outN, out);
-    if(r == UA_STATUSCODE_GOOD && *outN < minOut)
-        r = UA_STATUSCODE_BADUNEXPECTEDERROR;
-    if(r != UA_STATUSCODE_GOOD && *out) {
-        UA_Array_delete(*out, *outN, &UA_TYPES[UA_TYPES_VARIANT]);
-        *out = NULL;
-        *outN = 0;
-    }
-    return r;
+    bool answered = false;
+    return dir_call_answer(c, ns, method, inN, in, minOut, out, outN, &answered);
 }
 
 static void out_free(UA_Variant *out, size_t outN) {
@@ -132,10 +164,12 @@ UA_StatusCode gdsc_revoke_certificate(UA_Client *c, UA_UInt16 ns, const UA_NodeI
     return r;
 }
 
-UA_StatusCode gdsc_start_signing_request(UA_Client *c, UA_UInt16 ns, const UA_NodeId *appId,
-                                         const UA_NodeId *group, const UA_NodeId *certType,
-                                         const gds_buf *csr, UA_NodeId *reqId) {
+UA_StatusCode gdsc_start_signing_request_answer(UA_Client *c, UA_UInt16 ns,
+                                                const UA_NodeId *appId, const UA_NodeId *group,
+                                                const UA_NodeId *certType, const gds_buf *csr,
+                                                UA_NodeId *reqId, bool *answered) {
     UA_NodeId_init(reqId);
+    *answered = false;
     if(!csr || !csr->data || csr->len == 0 || csr->len > GDS_MAX_CSR_SIZE)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     UA_ByteString csrBs = {csr->len, csr->data};
@@ -145,12 +179,22 @@ UA_StatusCode gdsc_start_signing_request(UA_Client *c, UA_UInt16 ns, const UA_No
     UA_Variant_setScalar(&in[1], (void *)(uintptr_t)group, &UA_TYPES[UA_TYPES_NODEID]);
     UA_Variant_setScalar(&in[2], (void *)(uintptr_t)certType, &UA_TYPES[UA_TYPES_NODEID]);
     UA_Variant_setScalar(&in[3], &csrBs, &UA_TYPES[UA_TYPES_BYTESTRING]);
-    UA_StatusCode r =
-        dir_call(c, ns, UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST, 4, in, 1, &out, &outN);
-    if(r == UA_STATUSCODE_GOOD)
+    UA_StatusCode r = dir_call_answer(c, ns, UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST, 4, in, 1,
+                                      &out, &outN, answered);
+    if(r == UA_STATUSCODE_GOOD) {
         r = out_nodeid(out, 0, reqId);
+        *answered = r != UA_STATUSCODE_BADOUTOFMEMORY; /* lost here, not at the GDS */
+    }
     out_free(out, outN);
     return r;
+}
+
+UA_StatusCode gdsc_start_signing_request(UA_Client *c, UA_UInt16 ns, const UA_NodeId *appId,
+                                         const UA_NodeId *group, const UA_NodeId *certType,
+                                         const gds_buf *csr, UA_NodeId *reqId) {
+    bool answered = false;
+    return gdsc_start_signing_request_answer(c, ns, appId, group, certType, csr, reqId,
+                                             &answered);
 }
 
 /* FinishRequest outputs (§7.9.6): certificate, privateKey, issuerCertificates */
@@ -160,11 +204,14 @@ static UA_StatusCode take_issued(const UA_Variant *out, gds_buf *certOut, gds_bu
     const void *iss = NULL;
     size_t nIss = 0;
     if(gds_arg_bytes(&out[0], GDS_MAX_CERT_SIZE, &cert) != UA_STATUSCODE_GOOD ||
-       cert->length == 0 || gds_arg_bytes(&out[1], GDS_MAX_KEY_SIZE, &key) != UA_STATUSCODE_GOOD ||
+       cert->length == 0 ||
+       (!UA_Variant_isEmpty(&out[1]) &&
+        gds_arg_bytes(&out[1], GDS_MAX_KEY_SIZE, &key) != UA_STATUSCODE_GOOD) ||
        gds_arg_array(&out[2], &UA_TYPES[UA_TYPES_BYTESTRING], GDS_MAX_CHAIN_LEN, &iss, &nIss) !=
            UA_STATUSCODE_GOOD)
         return UA_STATUSCODE_BADUNEXPECTEDERROR;
-    if(key->length > 0)
+    /* "null if no private key was requested" (§7.9.5): empty, or a Null Variant */
+    if(key && key->length > 0)
         return UA_STATUSCODE_BADUNEXPECTEDERROR; /* the device made its own key */
     const UA_ByteString *ib = iss;
     for(size_t i = 0; i < nIss; i++)
@@ -186,22 +233,33 @@ static void issued_free(gds_buf *certOut, gds_buf *issuersOut, size_t *issuersN)
     *issuersN = 0;
 }
 
-UA_StatusCode gdsc_finish_request(UA_Client *c, UA_UInt16 ns, const UA_NodeId *appId,
-                                  const UA_NodeId *reqId, gds_buf *certOut, gds_buf *issuersOut,
-                                  size_t *issuersN) {
+UA_StatusCode gdsc_finish_request_answer(UA_Client *c, UA_UInt16 ns, const UA_NodeId *appId,
+                                         const UA_NodeId *reqId, gds_buf *certOut,
+                                         gds_buf *issuersOut, size_t *issuersN, bool *answered) {
     memset(certOut, 0, sizeof(*certOut));
     *issuersN = 0;
     UA_Variant in[2], *out = NULL;
     size_t outN = 0;
     UA_Variant_setScalar(&in[0], (void *)(uintptr_t)appId, &UA_TYPES[UA_TYPES_NODEID]);
     UA_Variant_setScalar(&in[1], (void *)(uintptr_t)reqId, &UA_TYPES[UA_TYPES_NODEID]);
-    UA_StatusCode r = dir_call(c, ns, UA_GDSID_DIRECTORY_FINISHREQUEST, 2, in, 3, &out, &outN);
-    if(r == UA_STATUSCODE_GOOD)
+    UA_StatusCode r = dir_call_answer(c, ns, UA_GDSID_DIRECTORY_FINISHREQUEST, 2, in, 3, &out,
+                                      &outN, answered);
+    if(r == UA_STATUSCODE_GOOD) {
         r = take_issued(out, certOut, issuersOut, issuersN);
+        *answered = r != UA_STATUSCODE_BADOUTOFMEMORY; /* lost here, not at the GDS */
+    }
     if(r != UA_STATUSCODE_GOOD)
         issued_free(certOut, issuersOut, issuersN);
     out_free(out, outN);
     return r;
+}
+
+UA_StatusCode gdsc_finish_request(UA_Client *c, UA_UInt16 ns, const UA_NodeId *appId,
+                                  const UA_NodeId *reqId, gds_buf *certOut, gds_buf *issuersOut,
+                                  size_t *issuersN) {
+    bool answered = false;
+    return gdsc_finish_request_answer(c, ns, appId, reqId, certOut, issuersOut, issuersN,
+                                      &answered);
 }
 
 UA_StatusCode gdsc_sign_csr(UA_Client *c, UA_UInt16 ns, const UA_NodeId *appId,
@@ -338,9 +396,9 @@ UA_StatusCode gdsc_update_application(UA_Client *c, UA_UInt16 ns,
     return r;
 }
 
-UA_StatusCode gdsc_get_certificates(UA_Client *c, UA_UInt16 ns, const UA_NodeId *appId,
-                                    const UA_NodeId *group, UA_NodeId **types,
-                                    UA_ByteString **certs, size_t *n) {
+UA_StatusCode gdsc_get_certificates_answer(UA_Client *c, UA_UInt16 ns, const UA_NodeId *appId,
+                                           const UA_NodeId *group, UA_NodeId **types,
+                                           UA_ByteString **certs, size_t *n, bool *answered) {
     *types = NULL;
     *certs = NULL;
     *n = 0;
@@ -350,7 +408,8 @@ UA_StatusCode gdsc_get_certificates(UA_Client *c, UA_UInt16 ns, const UA_NodeId 
     UA_Variant_setScalar(&in[0], (void *)(uintptr_t)appId, &UA_TYPES[UA_TYPES_NODEID]);
     UA_Variant_setScalar(&in[1], (void *)(uintptr_t)(group ? group : &anyGroup),
                          &UA_TYPES[UA_TYPES_NODEID]);
-    UA_StatusCode r = dir_call(c, ns, UA_GDSID_DIRECTORY_GETCERTIFICATES, 2, in, 2, &out, &outN);
+    UA_StatusCode r = dir_call_answer(c, ns, UA_GDSID_DIRECTORY_GETCERTIFICATES, 2, in, 2, &out,
+                                      &outN, answered);
     if(r != UA_STATUSCODE_GOOD)
         return r;
     const void *tp = NULL, *cp = NULL;
@@ -367,10 +426,18 @@ UA_StatusCode gdsc_get_certificates(UA_Client *c, UA_UInt16 ns, const UA_NodeId 
         if(r != UA_STATUSCODE_GOOD) {
             UA_Array_delete(*types, tn, &UA_TYPES[UA_TYPES_NODEID]);
             *types = NULL;
+            *answered = false; /* out of memory here, not the GDS's answer */
         }
     }
     if(r == UA_STATUSCODE_GOOD)
         *n = tn;
     out_free(out, outN);
     return r;
+}
+
+UA_StatusCode gdsc_get_certificates(UA_Client *c, UA_UInt16 ns, const UA_NodeId *appId,
+                                    const UA_NodeId *group, UA_NodeId **types,
+                                    UA_ByteString **certs, size_t *n) {
+    bool answered = false;
+    return gdsc_get_certificates_answer(c, ns, appId, group, types, certs, n, &answered);
 }

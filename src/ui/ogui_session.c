@@ -875,12 +875,46 @@ static UA_StatusCode call1(UA_Client *c, const UA_NodeId *obj, const char *name,
 }
 
 #define TL_CHUNK 65536
-#define TL_MAX (64 * 1024 * 1024)
+#define TL_MAX ((size_t)64 * 1024 * 1024)
+/* Reads of one list: TL_MAX in blocks of at least 1 KiB, so that a server that
+ * hands out a byte at a time cannot hold the session for ever */
+#define TL_MAX_READS (TL_MAX / 1024)
+
+/* One Read of at most TL_CHUNK bytes, added to `all`. *end: it was empty. A
+ * shorter one than asked for is not the end of the file (OPC 10000-20
+ * §4.2.4), a longer one is an error. */
+static UA_StatusCode tl_read_chunk(UA_Client *c, const UA_NodeId *tl, UA_UInt32 handle,
+                                   GByteArray *all, gboolean *end) {
+    UA_Int32 len = TL_CHUNK;
+    UA_Variant in[2];
+    UA_Variant_setScalar(&in[0], &handle, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_Variant_setScalar(&in[1], &len, &UA_TYPES[UA_TYPES_INT32]);
+    size_t outN = 0;
+    UA_Variant *out = NULL;
+    UA_StatusCode r = call1(c, tl, "Read", 2, in, &outN, &out);
+    const UA_ByteString *b = NULL;
+    if(r == UA_STATUSCODE_GOOD && outN >= 1 &&
+       UA_Variant_hasScalarType(&out[0], &UA_TYPES[UA_TYPES_BYTESTRING]))
+        b = out[0].data;
+    else if(r == UA_STATUSCODE_GOOD && outN >= 1 && UA_Variant_isEmpty(&out[0]))
+        b = &UA_BYTESTRING_NULL; /* a null ByteString, encoded as a Null Variant */
+    if(r == UA_STATUSCODE_GOOD && (!b || b->length > TL_CHUNK))
+        r = UA_STATUSCODE_BADUNEXPECTEDERROR;
+    else if(r == UA_STATUSCODE_GOOD && all->len + b->length > TL_MAX)
+        r = UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
+    if(r == UA_STATUSCODE_GOOD) {
+        *end = b->length == 0;
+        if(b->length > 0)
+            g_byte_array_append(all, b->data, (guint)b->length);
+    }
+    UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
+    return r;
+}
 
 static UA_StatusCode tl_read(UA_Client *c, gpointer data) {
     tl_job *j = data;
     UA_Byte mode = 0x01; /* Read */
-    UA_Variant in[2];
+    UA_Variant in[1];
     UA_Variant_setScalar(&in[0], &mode, &UA_TYPES[UA_TYPES_BYTE]);
     size_t outN = 0;
     UA_Variant *out = NULL;
@@ -892,28 +926,11 @@ static UA_StatusCode tl_read(UA_Client *c, gpointer data) {
     if(r != UA_STATUSCODE_GOOD)
         return r;
     GByteArray *all = g_byte_array_new();
-    UA_Int32 len = TL_CHUNK;
-    for(;;) {
-        UA_Variant_setScalar(&in[0], &handle, &UA_TYPES[UA_TYPES_UINT32]);
-        UA_Variant_setScalar(&in[1], &len, &UA_TYPES[UA_TYPES_INT32]);
-        out = NULL;
-        outN = 0;
-        r = call1(c, &j->node, "Read", 2, in, &outN, &out);
-        if(r == UA_STATUSCODE_GOOD && (outN < 1 || !UA_Variant_hasScalarType(&out[0], &UA_TYPES[UA_TYPES_BYTESTRING])))
-            r = UA_STATUSCODE_BADUNEXPECTEDERROR;
-        size_t got = 0;
-        if(r == UA_STATUSCODE_GOOD) {
-            const UA_ByteString *b = out[0].data;
-            got = b->length;
-            if(all->len + got > TL_MAX)
-                r = UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
-            else if(got)
-                g_byte_array_append(all, b->data, (guint)got);
-        }
-        UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
-        if(r != UA_STATUSCODE_GOOD || got < (size_t)len)
-            break;
-    }
+    gboolean end = FALSE;
+    for(size_t i = 0; r == UA_STATUSCODE_GOOD && !end && i <= TL_MAX_READS; i++)
+        r = tl_read_chunk(c, &j->node, handle, all, &end);
+    if(r == UA_STATUSCODE_GOOD && !end)
+        r = UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
     UA_Variant_setScalar(&in[0], &handle, &UA_TYPES[UA_TYPES_UINT32]);
     out = NULL;
     outN = 0;

@@ -27,14 +27,50 @@
  *                repeated finishRepeat times (default 2) while
  *                Bad_NothingToDo; then the RequestId is persisted and the next
  *                run continues it.
+ *   GetCertificates (§7.9.8) when no update is required: the GDS may hold a
+ *                certificate that we never got. When it holds one of our type
+ *                and it is not ours, a new one is requested. When the GDS does
+ *                not offer the Method (it is Optional), one is requested while
+ *                ours is self-signed.
  *   GetTrustList (§7.9.9): LastUpdateTime is read first and the TrustList is
- *                downloaded only when it changed (Table 21 "GetTrustList").
+ *                downloaded only when it changed (Table 21 "GetTrustList"), or
+ *                when the GDS cannot tell (DateTime.MinValue, §7.8.2.1). Not
+ *                while an application is still waiting for its first
+ *                certificate and list: an update is required, none was issued
+ *                and the state holds no TrustList (Table 21: the TrustList is
+ *                checked when the certificates are up-to-date). One that has a
+ *                copy checks it in every run (§7.8.2.1: "within 2 times the
+ *                UpdateFrequency").
  *   Persist      a new certificate, key and trust list are handed to the
  *                persist callback together (Table 21 "Persist TrustList":
  *                "persisted at the same time to ensure a consistent setup").
  *   Disconnect.
  * The next run is due after the TrustList's UpdateFrequency (Table 21,
- * option 2); gdsc_pull_result.nextRunMs carries it. */
+ * option 2); gdsc_pull_result.nextRunMs carries it.
+ *
+ * A run that came with a pending request sends no new one (Table 21: "a new
+ * request must be sent in the next cycle"). A request that failed is the run's
+ * status, and a later step does not replace it; the run still reads the
+ * TrustList as above, unless a signing call got no answer.
+ *
+ * When StartSigningRequest or FinishRequest gets no answer (a timeout, a lost
+ * connection), the run ends there, with no further call to the GDS. After
+ * StartSigningRequest there is no RequestId and nothing is pending.
+ *
+ * When FinishRequest fails:
+ *   no answer    the RequestId and the key stay in the state, and the next
+ *                run calls FinishRequest again. If the GDS answers
+ *                Bad_InvalidArgument then, it may have issued the certificate
+ *                in the answer that got lost: the run takes it from
+ *                GetCertificates (§7.9.5), with the issuer chain from the
+ *                TrustList, and goes on. The run ends too when GetCertificates
+ *                or that TrustList cannot be had.
+ *   a refusal    any other Bad answer, or no such certificate: the request is
+ *                dropped and the next run sends a new one (Table 21).
+ *
+ * The GDS knows an application by its ApplicationUri. Two installations with
+ * the same one but each with a state of its own get in each other's way: each
+ * finds the other's certificate at the GDS and asks for a new one. */
 #ifndef OPENGDS_CLIENT_GDSC_PULL_AGENT_H
 #define OPENGDS_CLIENT_GDSC_PULL_AGENT_H
 
@@ -102,13 +138,15 @@ typedef enum {
 } gdsc_pull_step;
 
 typedef struct {
-    gdsc_pull_step failedStep;
+    gdsc_pull_step failedStep; /* the first step that failed, and its status */
     UA_StatusCode failedCode;
     bool registered;          /* RegisterApplication ran in this run */
     bool updateRequired;      /* GetCertificateStatus said so */
     bool certificateIssued;   /* a new certificate is in the state */
-    bool pending;             /* a signing request is still pending */
-    bool trustListDownloaded; /* the TrustList changed and was read */
+    /* A signing request is still pending, or its answer got lost. The run may
+     * have a new trust list all the same. */
+    bool pending;
+    bool trustListDownloaded; /* the TrustList was read and its content is new */
     UA_Double nextRunMs;      /* the TrustList's UpdateFrequency; 0 = unknown */
 } gdsc_pull_result;
 
@@ -120,10 +158,20 @@ const char *gdsc_pull_step_name(gdsc_pull_step s);
 GDS_MUST_CHECK gds_status gdsc_make_csr(const UA_NodeId *certType, const char *applicationUri,
                                         const char *commonName, gds_buf *keyOut,
                                         gds_buf *csrOut);
+/* The same for a Server: the SubjectAltName also names the host of each
+ * DiscoveryUrl, as dNSName or iPAddress and each one once (§7.9.3 "For Servers,
+ * the list of domain names shall be specified in the CSR"). A URL that does
+ * not parse is left out; more than GDS_MAX_ARRAY_FIELD hosts are
+ * GDS_ETOOBIG. The agent uses it for every application that is not a Client. */
+GDS_MUST_CHECK gds_status gdsc_make_csr_hosts(const UA_NodeId *certType,
+                                              const char *applicationUri, const char *commonName,
+                                              const UA_String *discoveryUrls,
+                                              size_t discoveryUrlsN, gds_buf *keyOut,
+                                              gds_buf *csrOut);
 
 /* One run. The state is updated in place and persisted through the callback
- * whenever it changed. Good when every step succeeded, including a request
- * that is still pending (result.pending). */
+ * whenever it changed, also when the run failed. Good when every step
+ * succeeded, including a request that is still pending (result.pending). */
 GDS_MUST_CHECK UA_StatusCode gdsc_pull_agent_run(const gdsc_pull_cfg *cfg, gdsc_pull_state *st,
                                                  gdsc_pull_result *res);
 

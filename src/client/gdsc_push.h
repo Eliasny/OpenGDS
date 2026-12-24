@@ -28,9 +28,10 @@
 #define GDSC_RSA_SHA256_APP_CERT \
     UA_NODEID_NUMERIC(0, UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE)
 
-/* Largest block one TrustList Write sends. 12 §7.7.3 bounds a block by the
- * Server's MaxByteStringLength; open62541 and the .NET stack accept far more,
- * and the Server's limit is honoured when it is lower. */
+/* Largest block of one TrustList Write or Read. 12 §7.7.3 bounds a block by
+ * MaxByteStringLength; open62541 and the .NET stack accept far more. A lower
+ * limit is honoured: the TrustList's own MaxByteStringLength or, when it has
+ * none, that of the ServerCapabilities (OPC 10000-20 §4.2.1). */
 #define GDSC_TL_BLOCK ((size_t)64 * 1024)
 
 /* Resolve parent/0:<browseName> (TranslateBrowsePathsToNodeIds). */
@@ -50,8 +51,12 @@ GDS_MUST_CHECK UA_StatusCode gdsc_trustlist_write(UA_Client *c, const UA_NodeId 
                                                   UA_UInt32 maxSize,
                                                   bool *applyChangesRequired);
 
-/* Read a TrustList: Open(Read) -> Read... -> Close (12 §7.8.2.2, §7.8.2.4),
- * bounded by GDS_MAX_TRUSTLIST_SIZE and GDS_MAX_TRUSTLIST_ENTRIES. */
+/* Read a TrustList: Open(Read) -> Read... -> Close (12 §7.8.2.2, §7.8.2.4).
+ * Only an empty Read is the end of the file: a Server may return less than it
+ * was asked for (OPC 10000-20 §4.2.4). Bounded by GDS_MAX_TRUSTLIST_SIZE,
+ * GDS_MAX_TRUSTLIST_ENTRIES and a number of Reads (GDS_MAX_TRUSTLIST_SIZE in
+ * blocks of 1 KiB): Bad_EncodingLimitsExceeded beyond. A Read longer than
+ * asked for is Bad_UnexpectedError. */
 GDS_MUST_CHECK UA_StatusCode gdsc_trustlist_read(UA_Client *c, const UA_NodeId *trustList,
                                                  UA_TrustListDataType *out);
 /* Decode a TrustList file read from a Server (binary TrustListDataType) and

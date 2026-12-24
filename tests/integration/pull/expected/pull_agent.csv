@@ -1,0 +1,9 @@
+# Verdicts of gdsaudit client for examples/pull_agent, one run per line
+# (run_client_profile_agent.sh). Only tests that need no connection but the one
+# to the GDS: the program makes no other.
+CLI-CSR-05,pass
+CLI-PEN-06,pass
+CLI-REN-01,pass
+CLI-REN-02,pass
+CLI-TL-01,pass
+CLI-TL-07,pass

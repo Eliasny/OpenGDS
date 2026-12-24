@@ -309,6 +309,7 @@ New or changed files, in the plan's file-by-file style.
 | `src/common/buf.h/.c` | `gds_buf`, bounded reads and writes, file I/O with size limits and atomic replace (`write` to temp, `fsync`, `rename`) |
 | `src/common/limits.h` | Compiled maxima and defaults for every input |
 | `src/common/args.h/.c` | Method argument and result checks (`gds_arg_scalar`, `gds_arg_array`) |
+| `src/common/url_host.h/.c` | The host in a URL, for subjectAltName entries |
 | `src/common/arena.c/.h` | Per-call arenas |
 | `src/common/secmem.c/.h` | `gds_secret` (from the plan, extended) |
 | `src/common/sandbox.c/.h` | Privilege drop, Landlock, seccomp |

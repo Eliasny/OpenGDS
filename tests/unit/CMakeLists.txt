@@ -8,6 +8,7 @@
 # from there up, and a server cannot listen on a port that a client holds.
 # (unit_approvals serves no client and lets the system choose its port.)
 # A new test takes 1000 ports that are not in this list:
+#   11000 ui_trust_list (tests/ui)     12000 unit_pull_agent
 #   13000 unit_user_executable
 #   14000 unit_embed             22000 unit_dca_rights
 #   15000 unit_audit             23000 unit_disc_mdns
@@ -158,6 +159,20 @@ add_executable(test_own_config test_own_config.c)
 target_link_libraries(test_own_config PRIVATE gds_server)
 add_test(NAME unit_own_config COMMAND test_own_config "${CMAKE_CURRENT_BINARY_DIR}/own-config-run")
 set_tests_properties(unit_own_config PROPERTIES TIMEOUT 120)
+
+# libgdsclient without a GDS: hosts in URLs, names in a CSR, no trust list
+add_executable(test_client test_client.c)
+target_link_libraries(test_client PRIVATE gds_client)
+add_test(NAME unit_client COMMAND test_client)
+# The pull agent against a GDS that loses answers, forgets requests, returns
+# short Reads and so on; tests/ui uses the same GDS
+add_library(fault_gds STATIC fault_gds.c)
+target_include_directories(fault_gds PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(fault_gds PUBLIC gds_server)
+add_executable(test_pull_agent test_pull_agent.c)
+target_link_libraries(test_pull_agent PRIVATE fault_gds gds_client)
+add_test(NAME unit_pull_agent COMMAND test_pull_agent "${CMAKE_CURRENT_BINARY_DIR}/pull-agent-run")
+set_tests_properties(unit_pull_agent PROPERTIES TIMEOUT 240)
 
 add_executable(test_backup test_backup.c)
 target_link_libraries(test_backup PRIVATE gds_backup)

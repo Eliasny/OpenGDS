@@ -8,12 +8,14 @@
 #include <openssl/x509v3.h>
 
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 
 #include "gdsc_gds.h"
 #include "gdsc_push.h"
 #include "gdsc_session.h"
 #include "common/ua_args.h"
+#include "common/url_host.h"
 #include "common/banned.h"
 
 #define DEFAULT_FINISH_REPEAT 2u
@@ -38,7 +40,7 @@ const char *gdsc_pull_step_name(gdsc_pull_step s) {
     case GDSC_PULL_STEP_CONNECT: return "connect";
     case GDSC_PULL_STEP_REGISTER: return "FindApplications/RegisterApplication";
     case GDSC_PULL_STEP_GROUPS: return "GetCertificateGroups";
-    case GDSC_PULL_STEP_STATUS: return "GetCertificateStatus";
+    case GDSC_PULL_STEP_STATUS: return "GetCertificateStatus/GetCertificates";
     case GDSC_PULL_STEP_CSR: return "create CSR";
     case GDSC_PULL_STEP_SIGN: return "StartSigningRequest/FinishRequest";
     case GDSC_PULL_STEP_TRUSTLIST: return "GetTrustList";
@@ -76,64 +78,206 @@ static gds_status der_out(unsigned char *p, int n, gds_buf *out, bool secret) {
     return s;
 }
 
-gds_status gdsc_make_csr(const UA_NodeId *certType, const char *applicationUri,
-                         const char *commonName, gds_buf *keyOut, gds_buf *csrOut) {
-    memset(keyOut, 0, sizeof(*keyOut));
-    memset(csrOut, 0, sizeof(*csrOut));
-    if(!certType || !applicationUri || !commonName ||
-       strlen(applicationUri) >= GDS_MAX_APPLICATION_URI || strlen(commonName) > CN_MAX)
-        return GDS_EINVAL;
-    EVP_PKEY *pk = new_key(certType);
-    if(!pk)
-        return GDS_EUNSUPPORTED;
+/* The entry is there already. Host names compare without regard to case. */
+static bool san_has(const GENERAL_NAMES *gens, int type, const ASN1_STRING *v) {
+    const unsigned char *a = ASN1_STRING_get0_data(v);
+    const int len = ASN1_STRING_length(v);
+    bool has = false;
+    for(int i = 0; i < sk_GENERAL_NAME_num(gens) && !has; i++) {
+        int t = 0;
+        const ASN1_STRING *e = GENERAL_NAME_get0_value(sk_GENERAL_NAME_value(gens, i), &t);
+        if(t != type || ASN1_STRING_length(e) != len)
+            continue;
+        const unsigned char *b = ASN1_STRING_get0_data(e);
+        has = type == GEN_DNS
+                  ? strncasecmp((const char *)a, (const char *)b, (size_t)len) == 0
+                  : memcmp(a, b, (size_t)len) == 0;
+    }
+    return has;
+}
+
+/* One more entry, unless it is there. Takes v; NULL is an error. */
+static gds_status san_push(GENERAL_NAMES *gens, int type, ASN1_STRING *v) {
+    if(v && san_has(gens, type, v)) {
+        ASN1_STRING_free(v);
+        return GDS_OK;
+    }
+    GENERAL_NAME *g = v ? GENERAL_NAME_new() : NULL;
+    if(!g) {
+        ASN1_STRING_free(v);
+        return GDS_ECRYPTO;
+    }
+    GENERAL_NAME_set0_value(g, type, v);
+    if(sk_GENERAL_NAME_push(gens, g) <= 0) {
+        GENERAL_NAME_free(g);
+        return GDS_ECRYPTO;
+    }
+    return GDS_OK;
+}
+
+static ASN1_STRING *ia5_new(const char *text) {
+    ASN1_STRING *v = ASN1_IA5STRING_new();
+    if(v && ASN1_STRING_set(v, text, (int)strlen(text)) != 1) {
+        ASN1_STRING_free(v);
+        v = NULL;
+    }
+    return v;
+}
+
+/* The hosts of the DiscoveryUrls (§7.9.3: "The domains shall include the
+ * domain(s) in the DiscoveryUrls known to the CertificateManager"), also of
+ * those with the rcp+ prefix (§6.5.5). What does not parse is skipped. */
+static gds_status san_push_hosts(GENERAL_NAMES *gens, const UA_String *urls, size_t urlsN) {
+    static const char rcp[] = "rcp+";
+    gds_status s = GDS_OK;
+    for(size_t i = 0; s == GDS_OK && i < urlsN; i++) {
+        UA_String url = urls[i];
+        if(url.length >= sizeof(rcp) &&
+           strncasecmp((const char *)url.data, rcp, sizeof(rcp) - 1) == 0) {
+            url.data += sizeof(rcp) - 1;
+            url.length -= sizeof(rcp) - 1;
+        }
+        char host[GDS_MAX_HOST + 1];
+        bool isIp = false;
+        if(gds_url_host(&url, host, sizeof(host), &isIp) != GDS_OK)
+            continue;
+        s = isIp ? san_push(gens, GEN_IPADD, a2i_IPADDRESS(host))
+                 : san_push(gens, GEN_DNS, ia5_new(host));
+        if(s == GDS_OK && (size_t)sk_GENERAL_NAME_num(gens) > GDS_MAX_ARRAY_FIELD + 1)
+            s = GDS_ETOOBIG; /* the ApplicationUri is the one more */
+    }
+    return s;
+}
+
+/* The request for this key and these names, signed with the key (DER) */
+static gds_status sign_req(EVP_PKEY *pk, const char *commonName, GENERAL_NAMES *gens,
+                           gds_buf *out) {
     X509_REQ *req = X509_REQ_new();
     X509_NAME *name = X509_NAME_new();
     STACK_OF(X509_EXTENSION) *exts = sk_X509_EXTENSION_new_null();
-    GENERAL_NAMES *gens = GENERAL_NAMES_new();
-    GENERAL_NAME *gn = GENERAL_NAME_new();
-    ASN1_IA5STRING *ia5 = ASN1_IA5STRING_new();
+    X509_EXTENSION *ext = X509V3_EXT_i2d(NID_subject_alt_name, 0, gens);
     gds_status s = GDS_ECRYPTO;
-    if(req && name && exts && gens && gn && ia5 &&
-       ASN1_STRING_set(ia5, applicationUri, (int)strlen(applicationUri)) == 1) {
-        GENERAL_NAME_set0_value(gn, GEN_URI, ia5);
-        ia5 = NULL;
-        if(sk_GENERAL_NAME_push(gens, gn) > 0) {
-            gn = NULL;
-            X509_EXTENSION *ext = X509V3_EXT_i2d(NID_subject_alt_name, 0, gens);
-            if(ext && sk_X509_EXTENSION_push(exts, ext) > 0 &&
-               X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_UTF8,
-                                          (const unsigned char *)commonName, -1, -1, 0) == 1 &&
-               X509_REQ_set_version(req, X509_REQ_VERSION_1) == 1 &&
-               X509_REQ_set_subject_name(req, name) == 1 && X509_REQ_set_pubkey(req, pk) == 1 &&
-               X509_REQ_add_extensions(req, exts) == 1 &&
-               X509_REQ_sign(req, pk, EVP_sha256()) > 0) {
-                /* i2d first: the order in which a call's arguments are
-                 * evaluated is unspecified (C11 6.5.2.2p10), and clang
-                 * reads d before i2d sets it */
-                unsigned char *d = NULL;
-                int n = i2d_X509_REQ(req, &d);
-                s = der_out(d, n, csrOut, false);
-                d = NULL;
-                if(s == GDS_OK) {
-                    n = i2d_PrivateKey(pk, &d);
-                    s = der_out(d, n, keyOut, true);
-                }
-            } else if(ext && sk_X509_EXTENSION_num(exts) == 0) {
-                X509_EXTENSION_free(ext);
-            }
+    if(req && name && exts && ext && sk_X509_EXTENSION_push(exts, ext) > 0) {
+        ext = NULL; /* exts owns it */
+        if(X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_UTF8,
+                                      (const unsigned char *)commonName, -1, -1, 0) == 1 &&
+           X509_REQ_set_version(req, X509_REQ_VERSION_1) == 1 &&
+           X509_REQ_set_subject_name(req, name) == 1 && X509_REQ_set_pubkey(req, pk) == 1 &&
+           X509_REQ_add_extensions(req, exts) == 1 &&
+           X509_REQ_sign(req, pk, EVP_sha256()) > 0) {
+            /* i2d first: the order in which a call's arguments are evaluated
+             * is unspecified (C11 6.5.2.2p10), and clang reads d before i2d
+             * sets it */
+            unsigned char *d = NULL;
+            int n = i2d_X509_REQ(req, &d);
+            s = der_out(d, n, out, false);
         }
     }
-    ASN1_IA5STRING_free(ia5);
-    GENERAL_NAME_free(gn);
-    GENERAL_NAMES_free(gens);
+    X509_EXTENSION_free(ext);
     sk_X509_EXTENSION_pop_free(exts, X509_EXTENSION_free);
     X509_NAME_free(name);
     X509_REQ_free(req);
+    return s;
+}
+
+gds_status gdsc_make_csr_hosts(const UA_NodeId *certType, const char *applicationUri,
+                               const char *commonName, const UA_String *discoveryUrls,
+                               size_t discoveryUrlsN, gds_buf *keyOut, gds_buf *csrOut) {
+    memset(keyOut, 0, sizeof(*keyOut));
+    memset(csrOut, 0, sizeof(*csrOut));
+    if(!certType || !applicationUri || !commonName || (discoveryUrlsN > 0 && !discoveryUrls) ||
+       strlen(applicationUri) >= GDS_MAX_APPLICATION_URI || strlen(commonName) > CN_MAX)
+        return GDS_EINVAL;
+    EVP_PKEY *pk = NULL;
+    GENERAL_NAMES *gens = GENERAL_NAMES_new();
+    gds_status s = gens ? san_push(gens, GEN_URI, ia5_new(applicationUri)) : GDS_ECRYPTO;
+    if(s == GDS_OK)
+        s = san_push_hosts(gens, discoveryUrls, discoveryUrlsN);
+    if(s == GDS_OK) {
+        pk = new_key(certType);
+        s = pk ? sign_req(pk, commonName, gens, csrOut) : GDS_EUNSUPPORTED;
+    }
+    if(s == GDS_OK) {
+        unsigned char *d = NULL;
+        int n = i2d_PrivateKey(pk, &d);
+        s = der_out(d, n, keyOut, true);
+    }
+    GENERAL_NAMES_free(gens);
     EVP_PKEY_free(pk);
     if(s != GDS_OK) {
         gds_buf_free(csrOut);
         gds_buf_free_secret(keyOut);
     }
+    return s;
+}
+
+gds_status gdsc_make_csr(const UA_NodeId *certType, const char *applicationUri,
+                         const char *commonName, gds_buf *keyOut, gds_buf *csrOut) {
+    return gdsc_make_csr_hosts(certType, applicationUri, commonName, NULL, 0, keyOut, csrOut);
+}
+
+/* ---- certificates ---- */
+
+/* The certificate in the DER; the first one of a chain. NULL when it is none. */
+static X509 *parse_cert(const uint8_t *der, size_t len) {
+    const unsigned char *p = der;
+    return der && len > 0 && len <= GDS_MAX_CERT_SIZE ? d2i_X509(NULL, &p, (long)len) : NULL;
+}
+
+static gds_status cert_der(X509 *x, gds_buf *out) {
+    unsigned char *d = NULL;
+    int n = i2d_X509(x, &d);
+    return der_out(d, n, out, false);
+}
+
+/* The certificate is for this private key (DER) */
+static bool cert_has_key(X509 *x, const gds_buf *key) {
+    const unsigned char *p = key->data;
+    EVP_PKEY *pk = p && key->len <= GDS_MAX_KEY_SIZE
+                       ? d2i_AutoPrivateKey(NULL, &p, (long)key->len)
+                       : NULL;
+    bool same = x && pk && EVP_PKEY_eq(X509_get0_pubkey(x), pk) == 1;
+    EVP_PKEY_free(pk);
+    return same;
+}
+
+/* The CA certificate in the list that signed x and has not expired, or NULL */
+static X509 *issuer_in(X509 *x, const UA_ByteString *list, size_t n) {
+    X509 *found = NULL;
+    for(size_t i = 0; i < n && !found; i++) {
+        X509 *ca = parse_cert(list[i].data, list[i].length);
+        if(ca && X509_check_issued(ca, x) == X509_V_OK &&
+           X509_verify(x, X509_get0_pubkey(ca)) == 1 &&
+           X509_cmp_current_time(X509_get0_notAfter(ca)) > 0)
+            found = ca;
+        else
+            X509_free(ca);
+    }
+    return found;
+}
+
+/* "The Certificates required to validate" cert (§7.9.5) as far as the
+ * TrustList has them, its issuer first. None: *issuersN is 0. */
+static gds_status chain_from_list(const gds_buf *cert, const UA_TrustListDataType *t,
+                                  gds_buf *issuers, size_t *issuersN) {
+    gds_status s = GDS_OK;
+    size_t n = 0;
+    X509 *x = parse_cert(cert->data, cert->len);
+    while(x && s == GDS_OK && n < GDS_MAX_CHAIN_LEN && X509_self_signed(x, 0) != 1) {
+        X509 *ca = issuer_in(x, t->trustedCertificates, t->trustedCertificatesSize);
+        if(!ca)
+            ca = issuer_in(x, t->issuerCertificates, t->issuerCertificatesSize);
+        X509_free(x);
+        x = ca;
+        if(ca)
+            s = cert_der(ca, &issuers[n]);
+        if(ca && s == GDS_OK)
+            n++;
+    }
+    X509_free(x);
+    while(s != GDS_OK && n > 0)
+        gds_buf_free(&issuers[--n]);
+    *issuersN = n;
     return s;
 }
 
@@ -146,12 +290,18 @@ typedef struct {
     UA_Client *c;
     UA_UInt16 ns;
     UA_NodeId group, type;
-    bool dirty; /* the state changed and must be persisted */
+    bool dirty;    /* the state changed and must be persisted */
+    bool listRead; /* the TrustList was checked in this run */
+    bool ours;     /* GetCertificates: the GDS holds the certificate we have */
+    bool noAnswer; /* a signing call got none: no further call to the GDS */
 } run_ctx;
 
+/* The first failure is the run's status: a later step does not replace it */
 static UA_StatusCode failed(run_ctx *x, gdsc_pull_step step, UA_StatusCode r) {
-    x->res->failedStep = step;
-    x->res->failedCode = r;
+    if(x->res->failedCode == UA_STATUSCODE_GOOD) {
+        x->res->failedStep = step;
+        x->res->failedCode = r;
+    }
     return r;
 }
 
@@ -191,6 +341,13 @@ static UA_StatusCode connect(const gdsc_pull_cfg *cfg, const gdsc_pull_state *st
     return gdsc_session_open(&c, s);
 }
 
+/* The signing request is over: forget it and its key */
+static void drop_request(run_ctx *x) {
+    UA_NodeId_clear(&x->st->pendingRequest);
+    gds_buf_free_secret(&x->st->pendingKey);
+    x->dirty = true;
+}
+
 static UA_StatusCode find_or_register(run_ctx *x) {
     char uri[GDS_MAX_APPLICATION_URI];
     const UA_String *u = &x->cfg->record->applicationUri;
@@ -217,10 +374,7 @@ static UA_StatusCode find_or_register(run_ctx *x) {
     UA_NodeId_clear(&x->st->applicationId);
     x->st->applicationId = id;
     x->res->registered = true;
-    x->dirty = true;
-    /* a request of an earlier registration is void */
-    UA_NodeId_clear(&x->st->pendingRequest);
-    gds_buf_free_secret(&x->st->pendingKey);
+    drop_request(x); /* a request of an earlier registration is void */
     return UA_STATUSCODE_GOOD;
 }
 
@@ -234,6 +388,100 @@ static UA_StatusCode check_groups(run_ctx *x) {
     UA_Array_delete(groups, n, &UA_TYPES[UA_TYPES_NODEID]);
     if(r == UA_STATUSCODE_GOOD && !found)
         r = UA_STATUSCODE_BADNOTFOUND;
+    return r;
+}
+
+static UA_StatusCode read_child(UA_Client *c, const UA_NodeId *tl, const char *name,
+                                UA_Variant *v) {
+    UA_NodeId n;
+    UA_StatusCode r = gdsc_find_child(c, tl, name, &n);
+    if(r == UA_STATUSCODE_GOOD)
+        r = UA_Client_readValueAttribute(c, n, v);
+    UA_NodeId_clear(&n);
+    return r;
+}
+
+static bool list_has(const UA_ByteString *l, size_t n, const UA_ByteString *v) {
+    bool has = false;
+    for(size_t i = 0; i < n && !has; i++)
+        has = UA_ByteString_equal(&l[i], v);
+    return has;
+}
+
+/* The same certificates or CRLs, in any order */
+static bool same_entries(const UA_ByteString *a, size_t an, const UA_ByteString *b, size_t bn) {
+    bool same = an == bn;
+    for(size_t i = 0; i < an && same; i++)
+        same = list_has(b, bn, &a[i]) && list_has(a, an, &b[i]);
+    return same;
+}
+
+static bool same_list(const UA_TrustListDataType *a, const UA_TrustListDataType *b) {
+    return a->specifiedLists == b->specifiedLists &&
+           same_entries(a->trustedCertificates, a->trustedCertificatesSize,
+                        b->trustedCertificates, b->trustedCertificatesSize) &&
+           same_entries(a->trustedCrls, a->trustedCrlsSize, b->trustedCrls, b->trustedCrlsSize) &&
+           same_entries(a->issuerCertificates, a->issuerCertificatesSize, b->issuerCertificates,
+                        b->issuerCertificatesSize) &&
+           same_entries(a->issuerCrls, a->issuerCrlsSize, b->issuerCrls, b->issuerCrlsSize);
+}
+
+/* Take the downloaded list. The one we have already is no change: a device
+ * must not write the same list to its storage in every run. */
+static void take_list(run_ctx *x, UA_TrustListDataType *t, UA_DateTime updated) {
+    gdsc_pull_state *st = x->st;
+    if(same_list(t, &st->trustList)) {
+        UA_TrustListDataType_clear(t);
+    } else {
+        UA_TrustListDataType_clear(&st->trustList);
+        st->trustList = *t;
+        x->res->trustListDownloaded = true;
+        x->dirty = true;
+    }
+    if(st->trustListTime != updated) {
+        st->trustListTime = updated;
+        x->dirty = true;
+    }
+}
+
+static bool has_list(const gdsc_pull_state *st) {
+    return st->trustList.specifiedLists != 0;
+}
+
+/* Table 21 GetTrustList: LastUpdateTime first, the content only if it
+ * changed; UpdateFrequency gives the next run. DateTime.MinValue (0) is what
+ * a Server reports that cannot tell (§7.8.2.1), so it is no reason to skip
+ * the download. Once in a run. */
+static UA_StatusCode trust_list(run_ctx *x, bool force) {
+    if(x->listRead)
+        return UA_STATUSCODE_GOOD;
+    UA_NodeId tl;
+    UA_StatusCode r = gdsc_get_trust_list_id(x->c, x->ns, &x->st->applicationId, &x->group, &tl);
+    if(r != UA_STATUSCODE_GOOD)
+        return r;
+    UA_Variant v;
+    UA_Variant_init(&v);
+    UA_DateTime updated = 0; /* 0 = unknown */
+    const void *p = NULL;
+    if(read_child(x->c, &tl, "LastUpdateTime", &v) == UA_STATUSCODE_GOOD &&
+       gds_arg_scalar(&v, &UA_TYPES[UA_TYPES_DATETIME], &p) == UA_STATUSCODE_GOOD &&
+       *(const UA_DateTime *)p > 0)
+        updated = *(const UA_DateTime *)p;
+    UA_Variant_clear(&v);
+    if(read_child(x->c, &tl, "UpdateFrequency", &v) == UA_STATUSCODE_GOOD &&
+       gds_arg_scalar(&v, &UA_TYPES[UA_TYPES_DOUBLE], &p) == UA_STATUSCODE_GOOD &&
+       *(const UA_Double *)p > 0)
+        x->res->nextRunMs = *(const UA_Double *)p;
+    UA_Variant_clear(&v);
+    /* Download when we have no list yet, the time is unknown, or it moved */
+    if(force || !has_list(x->st) || updated == 0 || updated != x->st->trustListTime) {
+        UA_TrustListDataType t;
+        r = gdsc_trustlist_read(x->c, &tl, &t);
+        if(r == UA_STATUSCODE_GOOD)
+            take_list(x, &t, updated);
+    }
+    UA_NodeId_clear(&tl);
+    x->listRead = r == UA_STATUSCODE_GOOD;
     return r;
 }
 
@@ -255,6 +503,105 @@ static void take(run_ctx *x, gds_buf *cert, gds_buf *issuers, size_t issuersN) {
     x->dirty = true;
 }
 
+/* A Good answer of FinishRequest. The GDS copies the CSR's Public Key into the
+ * Certificate (§7.9.3); one for another key would replace one that works. */
+static UA_StatusCode take_answer(run_ctx *x, gds_buf *cert, gds_buf *issuers, size_t issuersN) {
+    X509 *c = parse_cert(cert->data, cert->len);
+    const bool ok = cert_has_key(c, &x->st->pendingKey);
+    X509_free(c);
+    if(ok) {
+        take(x, cert, issuers, issuersN);
+        return UA_STATUSCODE_GOOD;
+    }
+    gds_buf_free(cert);
+    for(size_t i = 0; i < issuersN; i++)
+        gds_buf_free(&issuers[i]);
+    drop_request(x);
+    return failed(x, GDSC_PULL_STEP_SIGN, UA_STATUSCODE_BADCERTIFICATEINVALID);
+}
+
+/* No answer: the GDS may have issued the certificate all the same. The
+ * request and its key stay for the next run, which asks again. This run ends:
+ * every further call could wait for the time limit again. */
+static UA_StatusCode keep_request(run_ctx *x, gdsc_pull_step step, UA_StatusCode r) {
+    x->res->pending = true;
+    x->noAnswer = true;
+    return failed(x, step, r);
+}
+
+/* The certificates of our type that the GDS holds for us (§7.9.8), added to
+ * `held`. *answered: as gdsc_get_certificates_answer has it. */
+static UA_StatusCode held_certificates(run_ctx *x, STACK_OF(X509) *held, bool *answered) {
+    UA_NodeId *types = NULL;
+    UA_ByteString *certs = NULL;
+    size_t n = 0;
+    UA_StatusCode r = gdsc_get_certificates_answer(x->c, x->ns, &x->st->applicationId, &x->group,
+                                                   &types, &certs, &n, answered);
+    for(size_t i = 0; r == UA_STATUSCODE_GOOD && i < n; i++) {
+        X509 *c = UA_NodeId_equal(&types[i], &x->type)
+                      ? parse_cert(certs[i].data, certs[i].length)
+                      : NULL;
+        if(c && sk_X509_push(held, c) <= 0) {
+            X509_free(c);
+            *answered = false;
+            r = UA_STATUSCODE_BADOUTOFMEMORY;
+        }
+    }
+    UA_Array_delete(types, n, &UA_TYPES[UA_TYPES_NODEID]);
+    UA_Array_delete(certs, n, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    return r;
+}
+
+/* The certificate for the pending key, if the GDS holds it. *answered false:
+ * there is no telling. */
+static UA_StatusCode held_for_request(run_ctx *x, gds_buf *cert, bool *answered) {
+    memset(cert, 0, sizeof(*cert));
+    *answered = false;
+    STACK_OF(X509) *held = sk_X509_new_null();
+    if(!held)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    UA_StatusCode r = held_certificates(x, held, answered);
+    for(int i = 0; r == UA_STATUSCODE_GOOD && !cert->data && i < sk_X509_num(held); i++) {
+        if(!cert_has_key(sk_X509_value(held, i), &x->st->pendingKey))
+            continue;
+        r = gds_status_to_ua(cert_der(sk_X509_value(held, i), cert));
+        *answered = r == UA_STATUSCODE_GOOD;
+    }
+    sk_X509_pop_free(held, X509_free);
+    return r;
+}
+
+/* FinishRequest said Bad_InvalidArgument: the GDS does not know the RequestId
+ * (any more). It may have issued the certificate in an answer that never
+ * arrived; "it can retrieve the Certificate by calling GetCertificates"
+ * (§7.9.5). The certificate for our pending key is taken like an answer of
+ * FinishRequest, with the chain from the TrustList of this run. Without a
+ * chain it is not taken: issuersN 0 says that the GDS did not issue it. */
+static UA_StatusCode recover(run_ctx *x) {
+    gds_buf cert, issuers[GDS_MAX_CHAIN_LEN];
+    size_t issuersN = 0;
+    bool answered = false;
+    UA_StatusCode r = held_for_request(x, &cert, &answered);
+    if(!answered)
+        return keep_request(x, GDSC_PULL_STEP_SIGN, r);
+    if(cert.data) {
+        r = trust_list(x, true);
+        if(r == UA_STATUSCODE_GOOD)
+            r = gds_status_to_ua(chain_from_list(&cert, &x->st->trustList, issuers, &issuersN));
+        if(r != UA_STATUSCODE_GOOD) {
+            gds_buf_free(&cert);
+            return keep_request(x, GDSC_PULL_STEP_TRUSTLIST, r);
+        }
+    }
+    if(issuersN > 0) {
+        take(x, &cert, issuers, issuersN);
+        return UA_STATUSCODE_GOOD;
+    }
+    gds_buf_free(&cert);
+    drop_request(x);
+    return failed(x, GDSC_PULL_STEP_SIGN, UA_STATUSCODE_BADINVALIDARGUMENT);
+}
+
 /* FinishRequest up to `repeat` more times while Bad_NothingToDo */
 static UA_StatusCode finish(run_ctx *x, unsigned repeat) {
     const UA_UInt32 delay = x->cfg->finishDelayMs ? x->cfg->finishDelayMs : DEFAULT_FINISH_DELAY_MS;
@@ -262,19 +609,20 @@ static UA_StatusCode finish(run_ctx *x, unsigned repeat) {
     for(unsigned i = 0;; i++) {
         gds_buf cert = {0}, issuers[GDS_MAX_CHAIN_LEN];
         size_t issuersN = 0;
-        UA_StatusCode r = gdsc_finish_request(x->c, x->ns, &x->st->applicationId,
-                                              &x->st->pendingRequest, &cert, issuers, &issuersN);
-        if(r == UA_STATUSCODE_GOOD) {
-            take(x, &cert, issuers, issuersN);
-            x->res->pending = false;
-            return r;
-        }
+        bool answered = false;
+        UA_StatusCode r = gdsc_finish_request_answer(x->c, x->ns, &x->st->applicationId,
+                                                     &x->st->pendingRequest, &cert, issuers,
+                                                     &issuersN, &answered);
+        if(r == UA_STATUSCODE_GOOD)
+            return take_answer(x, &cert, issuers, issuersN);
+        if(!answered)
+            return keep_request(x, GDSC_PULL_STEP_SIGN, r);
+        if(r == UA_STATUSCODE_BADINVALIDARGUMENT)
+            return recover(x);
         if(r != UA_STATUSCODE_BADNOTHINGTODO) {
-            /* Table 21: any other Bad result -> a new request next cycle */
-            UA_NodeId_clear(&x->st->pendingRequest);
-            gds_buf_free_secret(&x->st->pendingKey);
-            x->dirty = true;
-            return r;
+            /* Table 21: any other Bad result -> a new request in the next cycle */
+            drop_request(x);
+            return failed(x, GDSC_PULL_STEP_SIGN, r);
         }
         if(i >= repeat) {
             x->res->pending = true; /* the RequestId stays persisted */
@@ -291,80 +639,107 @@ static UA_StatusCode request_certificate(run_ctx *x) {
     uri[rec->applicationUri.length] = '\0';
     size_t cl = 0;
     if(rec->applicationNamesSize > 0 && rec->applicationNames[0].text.length > 0) {
-        cl = rec->applicationNames[0].text.length > CN_MAX ? CN_MAX
-                                                            : rec->applicationNames[0].text.length;
-        memcpy(cn, rec->applicationNames[0].text.data, cl);
+        const UA_String *name = &rec->applicationNames[0].text;
+        cl = name->length;
+        if(cl > CN_MAX) { /* cut before a character, not inside its UTF-8 bytes */
+            cl = CN_MAX;
+            while(cl > 0 && (name->data[cl] & 0xC0) == 0x80)
+                cl--;
+        }
+        memcpy(cn, name->data, cl);
     }
     cn[cl] = '\0';
+    /* §7.9.3: "For Servers, the list of domain names shall be specified in
+     * the CSR" */
+    const size_t urlsN =
+        rec->applicationType == UA_APPLICATIONTYPE_CLIENT ? 0 : rec->discoveryUrlsSize;
     gds_buf key = {0}, csr = {0};
-    if(gdsc_make_csr(&x->type, uri, cl ? cn : uri, &key, &csr) != GDS_OK)
+    if(gdsc_make_csr_hosts(&x->type, uri, cl ? cn : uri, rec->discoveryUrls, urlsN, &key, &csr) !=
+       GDS_OK)
         return failed(x, GDSC_PULL_STEP_CSR, UA_STATUSCODE_BADINTERNALERROR);
     UA_NodeId req;
-    UA_StatusCode r = gdsc_start_signing_request(x->c, x->ns, &x->st->applicationId, &x->group,
-                                                 &x->type, &csr, &req);
+    bool answered = false;
+    UA_StatusCode r = gdsc_start_signing_request_answer(x->c, x->ns, &x->st->applicationId,
+                                                        &x->group, &x->type, &csr, &req,
+                                                        &answered);
     gds_buf_free(&csr);
     if(r != UA_STATUSCODE_GOOD) {
+        x->noAnswer = !answered; /* no RequestId: nothing is pending */
         gds_buf_free_secret(&key);
         return failed(x, GDSC_PULL_STEP_SIGN, r);
     }
-    gds_buf_free_secret(&x->st->pendingKey);
-    UA_NodeId_clear(&x->st->pendingRequest);
+    drop_request(x);
     x->st->pendingKey = key;
     x->st->pendingRequest = req;
-    x->dirty = true;
-    const unsigned repeat = x->cfg->finishRepeat ? x->cfg->finishRepeat : DEFAULT_FINISH_REPEAT;
-    r = finish(x, repeat);
-    return r == UA_STATUSCODE_GOOD ? r : failed(x, GDSC_PULL_STEP_SIGN, r);
+    return finish(x, x->cfg->finishRepeat ? x->cfg->finishRepeat : DEFAULT_FINISH_REPEAT);
 }
 
-static UA_StatusCode read_child(UA_Client *c, const UA_NodeId *tl, const char *name,
-                                UA_Variant *v) {
-    UA_NodeId n;
-    UA_StatusCode r = gdsc_find_child(c, tl, name, &n);
-    if(r == UA_STATUSCODE_GOOD)
-        r = UA_Client_readValueAttribute(c, n, v);
-    UA_NodeId_clear(&n);
+/* UpdateRequired FALSE: "the application can keep using the existing
+ * Certificate" (§7.9.10). That is not ours when the answer with it was lost,
+ * and Table 21 wants a new request then. *missing: the GDS holds a certificate
+ * of our type, and it is not the one we have. GetCertificates is Optional
+ * (§7.9.2 Table 74): a GDS that does not answer it cannot say, and we ask for
+ * a certificate only when ours is self-signed, so none of a CA's. */
+static UA_StatusCode certificate_missing(run_ctx *x, bool *missing) {
+    *missing = false;
+    STACK_OF(X509) *held = sk_X509_new_null();
+    if(!held)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    bool answered = false, ours = false;
+    UA_StatusCode r = held_certificates(x, held, &answered);
+    X509 *mine = parse_cert(x->st->cert.data, x->st->cert.len);
+    for(int i = 0; mine && !ours && i < sk_X509_num(held); i++)
+        ours = X509_cmp(sk_X509_value(held, i), mine) == 0;
+    x->ours = ours;
+    if(r == UA_STATUSCODE_GOOD) {
+        *missing = sk_X509_num(held) > 0 && !ours;
+    } else if(answered) {
+        *missing = x->st->issuersN == 0 && mine && X509_self_signed(mine, 0) == 1;
+        r = UA_STATUSCODE_GOOD;
+    }
+    X509_free(mine);
+    sk_X509_pop_free(held, X509_free);
     return r;
 }
 
-/* Table 21 GetTrustList: LastUpdateTime first, the content only if it
- * changed; UpdateFrequency gives the next run */
-static UA_StatusCode trust_list(run_ctx *x, bool force) {
-    UA_NodeId tl;
-    UA_StatusCode r = gdsc_get_trust_list_id(x->c, x->ns, &x->st->applicationId, &x->group, &tl);
+/* The trust list, and for a certificate that came without IssuerCertificates
+ * the chain from it: issuersN 0 would say that the GDS did not issue it. Only
+ * for one that the GDS did issue, in this run or as GetCertificates shows: the
+ * list may hold the CA of a certificate from elsewhere too, and with a chain
+ * connect() would sign in with that certificate in place of the user
+ * credentials (Annex G.1), which the GDS does not know. */
+static UA_StatusCode trust_list_and_chain(run_ctx *x) {
+    /* A new certificate goes with the trust list it was issued against */
+    UA_StatusCode r = trust_list(x, x->res->certificateIssued);
+    gdsc_pull_state *st = x->st;
+    if(r == UA_STATUSCODE_GOOD && st->issuersN == 0 &&
+       (x->res->certificateIssued || x->ours)) {
+        r = gds_status_to_ua(
+            chain_from_list(&st->cert, &st->trustList, st->issuers, &st->issuersN));
+        x->dirty = x->dirty || st->issuersN > 0;
+    }
+    return r == UA_STATUSCODE_GOOD ? r : failed(x, GDSC_PULL_STEP_TRUSTLIST, r);
+}
+
+/* GetCertificateStatus, and the request that follows from it. `resumed`: the
+ * run came with a request, finished, refused or still waiting, and "a new
+ * request must be sent in the next cycle" (Table 21 FinishRequest). Good: the
+ * status is known and the run goes on, however the request went. Not Good,
+ * too, when a signing call got no answer. */
+static UA_StatusCode check_certificate(run_ctx *x, bool resumed) {
+    if(x->noAnswer)
+        return x->res->failedCode;
+    bool request = false;
+    UA_StatusCode r = gdsc_get_certificate_status(x->c, x->ns, &x->st->applicationId, &x->group,
+                                                  &x->type, &request);
+    x->res->updateRequired = request;
+    if(r == UA_STATUSCODE_GOOD && !request && !resumed)
+        r = certificate_missing(x, &request);
     if(r != UA_STATUSCODE_GOOD)
-        return r;
-    UA_Variant v;
-    UA_Variant_init(&v);
-    UA_DateTime last = 0;
-    bool known = false; /* the GDS gave a LastUpdateTime (MinValue = never changed) */
-    const void *p = NULL;
-    if(read_child(x->c, &tl, "LastUpdateTime", &v) == UA_STATUSCODE_GOOD &&
-       gds_arg_scalar(&v, &UA_TYPES[UA_TYPES_DATETIME], &p) == UA_STATUSCODE_GOOD) {
-        last = *(const UA_DateTime *)p;
-        known = true;
-    }
-    UA_Variant_clear(&v);
-    if(read_child(x->c, &tl, "UpdateFrequency", &v) == UA_STATUSCODE_GOOD &&
-       gds_arg_scalar(&v, &UA_TYPES[UA_TYPES_DOUBLE], &p) == UA_STATUSCODE_GOOD &&
-       *(const UA_Double *)p > 0)
-        x->res->nextRunMs = *(const UA_Double *)p;
-    UA_Variant_clear(&v);
-    /* Download when we have no list yet, the time is unknown, or it moved */
-    const bool have = x->st->trustList.specifiedLists != 0;
-    if(force || !have || !known || last != x->st->trustListTime) {
-        UA_TrustListDataType t;
-        r = gdsc_trustlist_read(x->c, &tl, &t);
-        if(r == UA_STATUSCODE_GOOD) {
-            UA_TrustListDataType_clear(&x->st->trustList);
-            x->st->trustList = t;
-            x->st->trustListTime = last;
-            x->res->trustListDownloaded = true;
-            x->dirty = true;
-        }
-    }
-    UA_NodeId_clear(&tl);
-    return r;
+        return failed(x, GDSC_PULL_STEP_STATUS, r);
+    if(request && !resumed)
+        (void)request_certificate(x); /* its failure is in the result */
+    return x->noAnswer ? x->res->failedCode : UA_STATUSCODE_GOOD;
 }
 
 static UA_StatusCode run_steps(run_ctx *x) {
@@ -374,28 +749,18 @@ static UA_StatusCode run_steps(run_ctx *x) {
     r = check_groups(x);
     if(r != UA_STATUSCODE_GOOD)
         return failed(x, GDSC_PULL_STEP_GROUPS, r);
-    if(!UA_NodeId_isNull(&x->st->pendingRequest)) {
-        /* Table 21 SigningRequestPending: repeat count 0 */
-        if(finish(x, 0) != UA_STATUSCODE_GOOD) {
-            /* dropped: a new request below */
-        }
-        if(x->res->pending)
-            return UA_STATUSCODE_GOOD; /* still waiting: nothing else to do */
-    }
-    bool update = false;
-    r = gdsc_get_certificate_status(x->c, x->ns, &x->st->applicationId, &x->group, &x->type,
-                                    &update);
-    if(r != UA_STATUSCODE_GOOD)
-        return failed(x, GDSC_PULL_STEP_STATUS, r);
-    x->res->updateRequired = update;
-    if(update && !x->res->certificateIssued) {
-        r = request_certificate(x);
-        if(r != UA_STATUSCODE_GOOD || x->res->pending)
-            return r;
-    }
-    /* A new certificate goes with the trust list it was issued against */
-    r = trust_list(x, x->res->certificateIssued);
-    return r == UA_STATUSCODE_GOOD ? r : failed(x, GDSC_PULL_STEP_TRUSTLIST, r);
+    const bool resumed = !UA_NodeId_isNull(&x->st->pendingRequest);
+    if(resumed)
+        (void)finish(x, 0); /* Table 21 SigningRequestPending: repeat count 0 */
+    /* "If all Certificates for a CertificateGroup are up-to-date, the TrustList
+     * is checked for updates" (Table 21 GetCertificateStatus): that is for the
+     * first list. Who has a copy checks it whatever the certificates are
+     * (§7.8.2.1: "all Clients that read a copy of the TrustList should ...
+     * check for updates to the TrustList within 2 times the UpdateFrequency") */
+    if(check_certificate(x, resumed) == UA_STATUSCODE_GOOD &&
+       (x->res->certificateIssued || !x->res->updateRequired || has_list(x->st)))
+        (void)trust_list_and_chain(x);
+    return x->res->failedCode;
 }
 
 UA_StatusCode gdsc_pull_agent_run(const gdsc_pull_cfg *cfg, gdsc_pull_state *st,

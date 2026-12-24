@@ -11,10 +11,10 @@
 #include <strings.h>
 
 #include "common/limits.h"
+#include "common/url_host.h"
 #include "common/banned.h"
 
 #define SERIAL_BYTES 20
-#define MAX_HOST 253
 
 gds_status cax_set_random_serial(X509 *x, gds_buf *serialOut) {
     unsigned char b[SERIAL_BYTES];
@@ -138,53 +138,8 @@ done:
     return r;
 }
 
-static bool is_host_char(unsigned char c, bool bracketed) {
-    if(bracketed)
-        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') ||
-               c == ':' || c == '.';
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-           c == '-' || c == '.';
-}
-
-static size_t scheme_len(const UA_String *url) {
-    static const char *const schemes[] = {"opc.tcp://", "opc.https://", "https://",
-                                          "opc.wss://"};
-    for(size_t i = 0; i < sizeof(schemes) / sizeof(schemes[0]); i++) {
-        size_t n = strlen(schemes[i]);
-        if(url->length > n && strncasecmp((const char *)url->data, schemes[i], n) == 0)
-            return n;
-    }
-    return 0;
-}
-
 gds_status cax_url_host(const UA_String *url, char *host, size_t hostLen, bool *isIp) {
-    size_t pos = scheme_len(url);
-    if(pos == 0)
-        return GDS_EINVAL;
-    bool bracketed = url->data[pos] == '[';
-    if(bracketed)
-        pos++;
-    size_t start = pos;
-    while(pos < url->length && is_host_char(url->data[pos], bracketed))
-        pos++;
-    size_t n = pos - start;
-    if(n == 0 || n > MAX_HOST || n >= hostLen)
-        return GDS_EINVAL;
-    if(bracketed) {
-        if(pos >= url->length || url->data[pos] != ']')
-            return GDS_EINVAL;
-        pos++;
-    }
-    if(pos < url->length && url->data[pos] != ':' && url->data[pos] != '/')
-        return GDS_EINVAL;
-    memcpy(host, url->data + start, n);
-    host[n] = '\0';
-    ASN1_OCTET_STRING *ip = a2i_IPADDRESS(host);
-    *isIp = ip != NULL;
-    ASN1_OCTET_STRING_free(ip);
-    if(bracketed && !*isIp)
-        return GDS_EINVAL;
-    return GDS_OK;
+    return gds_url_host(url, host, hostLen, isIp);
 }
 
 static gds_status push_ia5(GENERAL_NAMES *gens, int type, const unsigned char *s, size_t len) {
@@ -222,12 +177,12 @@ static gds_status push_ip(GENERAL_NAMES *gens, const char *host) {
 }
 
 static gds_status push_hosts(GENERAL_NAMES *gens, const UA_ApplicationRecordDataType *rec) {
-    char seen[GDS_MAX_ARRAY_FIELD][MAX_HOST + 1];
+    char seen[GDS_MAX_ARRAY_FIELD][GDS_MAX_HOST + 1];
     size_t nSeen = 0;
     if(rec->discoveryUrlsSize > GDS_MAX_ARRAY_FIELD)
         return GDS_ETOOBIG;
     for(size_t i = 0; i < rec->discoveryUrlsSize; i++) {
-        char host[MAX_HOST + 1];
+        char host[GDS_MAX_HOST + 1];
         bool isIp = false;
         gds_status r = cax_url_host(&rec->discoveryUrls[i], host, sizeof(host), &isIp);
         if(r != GDS_OK)

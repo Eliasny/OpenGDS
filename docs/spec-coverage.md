@@ -144,6 +144,9 @@ end with opengdsd by `tests/spec/run_annex_g_vs_opengdsd.sh`.
 | Pull setup: register, CSR with a new key, FinishRequest, trust list, persisted together | 12 Annex G.1, §7.6 (Table 21) | `annexg.g1.first` (pass) |
 | Pull setup: the issued certificate instead of credentials; no connection to an untrusted GDS | 12 Annex G.1 | `annexg.g1.renew-check` (pass), `annexg.g1.untrusted-gds` (pass) |
 | Pull setup: a pending request continues in the next run | 12 §7.6 (Table 21, SigningRequestPending) | `annexg.g1.pending` (pass) |
+| Pull: an answer of FinishRequest that got lost: asked again, or the certificate from GetCertificates with the key that was kept | 12 §7.6 (Table 21, FinishRequest), §7.9.5, §7.9.8 | `annexg.g1.lost-answer` (pass), `annexg.g1.recover` (pass) |
+| Pull: the GDS holds a certificate that the application never got: one new request | 12 §7.6 (Table 21), §7.9.8, §7.9.10 | `annexg.g1.missed-renewal` (pass) |
+| Pull: a LastUpdateTime that is not known (DateTime.MinValue) does not stop the download, and the same list is no change | 12 §7.6 (Table 21, GetTrustList), §7.8.2.1 | `annexg.g1.list-unknown-time` (pass) |
 
 ## UASM (Part 14 SKS, Part 21 onboarding, Part 100)
 

@@ -90,7 +90,8 @@ add_library(gds_common STATIC
     src/common/ua_args.c
     src/common/enc_secret.c)
 if(NOT WIN32)
-    target_sources(gds_common PRIVATE src/common/sandbox.c)
+    # Windows builds the Auditor alone, which uses neither
+    target_sources(gds_common PRIVATE src/common/sandbox.c src/common/url_host.c)
 endif()
 target_include_directories(gds_common PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_compile_definitions(gds_common PUBLIC _DEFAULT_SOURCE)
