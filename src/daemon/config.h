@@ -57,6 +57,9 @@
  *   push_backoff_min = 60       first retry after a failure, seconds; doubles
  *   push_backoff_max = 21600    up to this (1..2592000, >= push_backoff_min)
  *   push_rejected_interval = 3600  GetRejectedList period, seconds; 0 = never
+ *   push_hostname_check = report   (default) a Server whose certificate does not
+ *                      name the host of its endpoint is pushed to all the same,
+ *                      with a log line and an audit event; enforce: it is not
  *   mdns             = false                        (default) true: announce the GDS on
  *                      the MulticastSubnet with capability GDS and answer
  *                      FindServersOnNetwork (OPC 10000-12 Annex C; src/disc/).
@@ -141,6 +144,7 @@ typedef struct {
     uint32_t renewBeforeDays;
     char moreHosts[GDSD_MAX_HOSTS - 1][GDS_MAX_HOST + 1]; /* the rest of `hostname` */
     uint8_t nMoreHosts;
+    bool pushEnforceHostname; /* push_hostname_check = enforce */
 } gdsd_config;
 
 #define GDSD_PASSWORD_MIN_DEFAULT 15

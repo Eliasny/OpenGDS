@@ -122,6 +122,7 @@ static struct {
     bool serverStarted;
     UA_Boolean running; /* written by the server thread's stop callback */
     push_engine *engine;
+    push_engine_cfg pc; /* what the engine was started with */
     gds_buf gdsCert, gdsKey, caDer, crlDer, testcaDer, testcaCrl, devSelf, setupSelf;
     gds_buf subDer, subCrl, outDer, outCrl, movedSelf;
     /* the scheduler slot */
@@ -731,6 +732,71 @@ static void case_moved_reset(void) {
     result("moved-reset", ok && status_of(DEAD_URI).jobs >= before.jobs, NULL);
 }
 
+/* ---- a certificate that does not name the host of the endpoint ---- */
+
+static const char *auditWanted;
+
+static bool audit_row(void *found, const gds_audit_row *row) {
+    const size_t n = strlen(auditWanted);
+    for(size_t i = 0; row->body.len >= n && i <= row->body.len - n; i++)
+        if(memcmp(row->body.data + i, auditWanted, n) == 0)
+            *(bool *)found = true;
+    return true;
+}
+
+static bool audited(const char *text) {
+    bool found = false;
+    auditWanted = text;
+    gds_lock(F.server);
+    const gds_status s = gds_store_audit_scan(F.store, 0, audit_row, &found);
+    gds_unlock(F.server);
+    return s == GDS_OK && found;
+}
+
+/* A new certificate for the device's TrustList: whether the push delivers it */
+static bool trust_new(const char *cn, UA_ByteString *cert) {
+    UA_ByteString key = UA_BYTESTRING_NULL;
+    const bool ok = self_signed(cn, FRIEND_URI, cert, &key) &&
+                    gds_server_trust_certificate(F.server, "test", cert, 10000) == GDS_OK;
+    UA_ByteString_clear(&key);
+    return ok;
+}
+
+static bool restart_engine(bool enforce) {
+    push_engine_stop(F.engine);
+    F.engine = NULL;
+    F.pc.enforceHostName = enforce;
+    return push_engine_start(&F.pc, &F.engine) == GDS_OK;
+}
+
+/* "127.1" is the device's address and in no name of its certificate. By
+ * default the push goes on and says so in the audit log; with
+ * push_hostname_check = enforce nothing is pushed */
+static void case_host_name(long port) {
+    char other[64];
+    (void)snprintf(other, sizeof(other), "opc.tcp://127.1:%ld", port);
+    static const char words[] = "does not name the host 127.1";
+    UA_ByteString first = UA_BYTESTRING_NULL, second = UA_BYTESTRING_NULL;
+    bool ok = !audited(words) && target(SERVER_URI, other) && trust_new("by default", &first);
+    tlPushesWanted = status_of(SERVER_URI).trustListPushes + 1;
+    ok = ok && wait_for(tl_pushed, WAIT_S) && device_trusts(&first);
+    result("host-name-report", ok && audited(words) && audited("InvalidHostname"), NULL);
+
+    resultWanted = UA_STATUSCODE_BADCERTIFICATEHOSTNAMEINVALID;
+    ok = restart_engine(true) && trust_new("enforced", &second) && wait_for(has_result, WAIT_S);
+    push_target_status s = status_of(SERVER_URI);
+    result("host-name-enforce",
+           ok && s.trustListPushes == 0 && s.certificatePushes == 0 && !device_trusts(&second),
+           UA_StatusCode_name(s.lastResult));
+
+    ok = target(SERVER_URI, F.devUrl);
+    tlPushesWanted = 1;
+    result("host-name-enforce-right", ok && wait_for(tl_pushed, WAIT_S) && device_trusts(&second),
+           NULL);
+    UA_ByteString_clear(&first);
+    UA_ByteString_clear(&second);
+}
+
 /* The target moves to a device in setup. Its self-signed certificate
  * is refused until the GDS trusts it: a trusted certificate need not be a CA */
 static void case_setup_state(const char *bin, long port) {
@@ -920,22 +986,21 @@ static bool setup(const char *bin, long devPort) {
     if(pthread_create(&F.serverThread, NULL, server_main, NULL) != 0)
         return false;
     F.serverStarted = true;
-    push_engine_cfg pc;
-    memset(&pc, 0, sizeof(pc));
-    pc.server = F.server;
-    pc.cert = F.gdsCert;
-    pc.key = F.gdsKey;
-    pc.issuers = &F.caDer;
-    pc.issuersN = 1;
-    pc.tickMs = 200;
-    pc.concurrency = 2;
-    pc.jitterS = 0;
-    pc.backoffMinS = 1;
-    pc.backoffMaxS = 2;
-    pc.rejectedS = 1;
-    pc.timeoutMs = CLIENT_TIMEOUT_MS;
-    pc.presentTimeoutMs = 20000;
-    return result("setup-engine", push_engine_start(&pc, &F.engine) == GDS_OK, NULL);
+    push_engine_cfg *pc = &F.pc;
+    pc->server = F.server;
+    pc->cert = F.gdsCert;
+    pc->key = F.gdsKey;
+    pc->issuers = &F.caDer;
+    pc->issuersN = 1;
+    pc->tickMs = 200;
+    pc->concurrency = 2;
+    pc->jitterS = 0;
+    pc->backoffMinS = 1;
+    pc->backoffMaxS = 2;
+    pc->rejectedS = 1;
+    pc->timeoutMs = CLIENT_TIMEOUT_MS;
+    pc->presentTimeoutMs = 20000;
+    return result("setup-engine", push_engine_start(&F.pc, &F.engine) == GDS_OK, NULL);
 }
 
 static void teardown(void) {
@@ -1001,6 +1066,7 @@ int main(int argc, char **argv) {
         case_standby();
         case_moved(argv[1], port + 4);
         case_moved_reset();
+        case_host_name(port);
         case_setup_state(argv[1], port + 3);
         result("slot", __atomic_load_n(&F.nextCalls, __ATOMIC_RELAXED) > 0 &&
                            __atomic_load_n(&F.doneCalls, __ATOMIC_RELAXED) > 0,

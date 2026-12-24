@@ -13,7 +13,7 @@
 #define MAX_CONFIG_FILE ((size_t)64 * 1024)
 #define DEFAULT_PORT 58810
 
-typedef enum { T_STR, T_PATH, T_BOOL, T_PORT, T_APPROVAL, T_U32, T_HOSTS } kind;
+typedef enum { T_STR, T_PATH, T_BOOL, T_PORT, T_APPROVAL, T_U32, T_HOSTS, T_CHECK } kind;
 
 typedef struct {
     const char *key;
@@ -46,6 +46,7 @@ static const field fields[] = {
     F("loopback_only", loopbackOnly, T_BOOL, false),
     F("approval", approval, T_APPROVAL, false),
     F("push", push, T_BOOL, false),
+    F("push_hostname_check", pushEnforceHostname, T_CHECK, false),
     U("push_interval", pushIntervalS, 1, DAY),
     U("push_concurrency", pushConcurrency, 1, 64),
     U("max_sessions", maxSessions, 1, 1000),
@@ -111,6 +112,15 @@ static bool set_approval(const char *v, char *dst) {
         }
     }
     return false;
+}
+
+/* true: enforce, false: report */
+static bool set_check(const char *v, char *dst) {
+    bool b = strcmp(v, "enforce") == 0;
+    if(!b && strcmp(v, "report") != 0)
+        return false;
+    memcpy(dst, &b, sizeof(b));
+    return true;
 }
 
 /* A name or an IP literal that can stand in a URL; an IPv6 literal may be
@@ -193,6 +203,8 @@ static bool set_value(const field *f, const char *v, size_t n, gdsd_config *c) {
         return set_approval(tmp, dst);
     case T_HOSTS:
         return set_hosts(tmp, c);
+    case T_CHECK:
+        return set_check(tmp, dst);
     case T_U32:
         GDS_ASSERT(f->size == sizeof(uint32_t));
         return set_u32(f, tmp, dst);

@@ -311,6 +311,7 @@ static gds_status start_push(daemon_state *d) {
     pc.backoffMinS = d->cfg.pushBackoffMinS;
     pc.backoffMaxS = d->cfg.pushBackoffMaxS;
     pc.rejectedS = d->cfg.pushRejectedS;
+    pc.enforceHostName = d->cfg.pushEnforceHostname;
     gds_status r = push_engine_start(&pc, &d->push);
     if(r != GDS_OK)
         fprintf(stderr, "opengdsd: push engine: %s\n", gds_status_name(r));

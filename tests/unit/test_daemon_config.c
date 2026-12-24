@@ -51,11 +51,13 @@ static void test_ok(void) {
           c.accessTokenLifetime == 60 && c.refreshTokenLifetime == 0);
 }
 
-/* hostname takes every name and address the GDS is reached at */
+/* hostname takes every name and address the GDS is reached at, and
+ * push_hostname_check what the push engine does about a wrong one */
 static void test_hosts(void) {
     gdsd_config c;
     unsigned line = 0;
-    CHECK(parse(BASE, &c, &line) == GDS_OK && c.hostname[0] == '\0' && c.nMoreHosts == 0);
+    CHECK(parse(BASE, &c, &line) == GDS_OK && c.hostname[0] == '\0' && c.nMoreHosts == 0 &&
+          !c.pushEnforceHostname);
     CHECK(parse(BASE "hostname = gds.example\n", &c, &line) == GDS_OK &&
           strcmp(c.hostname, "gds.example") == 0 && c.nMoreHosts == 0);
     CHECK(parse(BASE "hostname = gds.example , 10.0.0.7,[2001:db8::7],gds_2\n", &c, &line) ==
@@ -75,6 +77,11 @@ static void test_hosts(void) {
         if(!CHECK(parse(text, &c, &line) == GDS_EINVAL && line == 5))
             fprintf(stderr, "  %s", bad[i]);
     }
+    CHECK(parse(BASE "push_hostname_check = enforce\n", &c, &line) == GDS_OK &&
+          c.pushEnforceHostname);
+    CHECK(parse(BASE "push_hostname_check = report\n", &c, &line) == GDS_OK &&
+          !c.pushEnforceHostname);
+    CHECK(parse(BASE "push_hostname_check = off\n", &c, &line) == GDS_EINVAL && line == 5);
 }
 
 /* Values a key does not accept. */
