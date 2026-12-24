@@ -16,7 +16,7 @@
 
 #include "common/banned.h"
 
-/* longer than GTK holds an activated button down before it emits "clicked" */
+/* between the end of one step and the next, for the window to draw */
 #define TICK_MS 350
 #define MAX_TICKS 200 /* one step waits at most this long */
 
@@ -30,6 +30,7 @@ static struct {
     char *file;      /* a file's bytes before a step that must not write it */
     const AvmRun *run;
     char *url; /* the saved target's */
+    GtkWidget *held; /* a pressed button that has not clicked yet (a reference) */
 } c;
 
 static void check(gboolean ok, const char *what, int line) {
@@ -119,7 +120,17 @@ static gboolean any_dialog(void) {
 static gboolean press(GtkWidget *w) {
     if(!w || !gtk_widget_get_mapped(w) || !gtk_widget_is_sensitive(w))
         return FALSE;
+    if(GTK_IS_BUTTON(w))
+        g_set_object(&c.held, w);
     return gtk_widget_activate(w);
+}
+
+/* GTK holds an activated button down for a moment, then emits "clicked". */
+static gboolean held(void) {
+    if(c.held && (gtk_widget_get_state_flags(c.held) & GTK_STATE_FLAG_ACTIVE))
+        return TRUE;
+    g_clear_object(&c.held);
+    return FALSE;
 }
 
 static void action(const char *name) {
@@ -613,6 +624,18 @@ static gboolean endpoint_used(void) {
     return TRUE;
 }
 
+static gboolean card_over_target(void) {
+    CHECK(c.a->targetName != NULL);
+    CHECK(press(card(AUD_TAB_TARGET, "An application that uses a GDS")));
+    return TRUE;
+}
+
+static gboolean target_left(void) {
+    CHECK(!c.a->targetName && marked("saved") && file_name_is("plan.toml"));
+    pick("t:Push box");
+    return TRUE;
+}
+
 static gboolean plan_over_target(void) {
     CHECK(file_name_is("Push box.toml"));
     open_plan("line3.toml");
@@ -664,8 +687,8 @@ static const step_fn steps[] = {
     running_stop, running_ended,
     plan_open, plan_tests, plan_saved, panel_none, panel_preset, panel_one, panel_test, panel_stays,
     kind_card, kind_new_plan, name_loaded, name_again, port_loaded, port_again, save_as_new,
-    saved_new, delete_it, deleted, find_endpoints, use_endpoint, endpoint_used, plan_over_target,
-    no_prefill, head_target,
+    saved_new, delete_it, deleted, find_endpoints, use_endpoint, endpoint_used,
+    card_over_target, target_left, plan_over_target, no_prefill, head_target,
 };
 
 static void on_log(const gchar *domain, GLogLevelFlags level, const gchar *text, gpointer data) {
@@ -674,24 +697,31 @@ static void on_log(const gchar *domain, GLogLevelFlags level, const gchar *text,
     g_log_default_handler(domain, level, text, data);
 }
 
-static gboolean tick(gpointer data) {
-    (void)data;
-    if(c.step < G_N_ELEMENTS(steps)) {
-        if(steps[c.step]()) {
-            c.step++;
-            c.ticks = 0;
-            return G_SOURCE_CONTINUE;
-        }
-        if(++c.ticks < MAX_TICKS)
-            return G_SOURCE_CONTINUE;
-        g_printerr("clicks: FAIL step %u of %zu did not end\n", c.step + 1, G_N_ELEMENTS(steps));
-        c.failed++;
-    }
+static void finish(void) {
     g_print("clicks: %u of %zu steps, %u checks failed\n", c.step, G_N_ELEMENTS(steps), c.failed);
     g_clear_pointer(&c.file, g_free);
     g_clear_pointer(&c.url, g_free);
+    g_clear_object(&c.held);
     *c.result = c.failed ? 1 : 0;
     gtk_window_destroy(c.win);
+}
+
+/* One step, then the timer anew: a step that took long is not followed at
+ * once by the next, before the window has drawn what it did. */
+static gboolean tick(gpointer data) {
+    if(c.step < G_N_ELEMENTS(steps) && !held() && steps[c.step]()) {
+        c.step++;
+        c.ticks = 0;
+    } else if(c.step < G_N_ELEMENTS(steps) && ++c.ticks >= MAX_TICKS) {
+        g_printerr("clicks: FAIL step %u of %zu did not end\n", c.step + 1, G_N_ELEMENTS(steps));
+        c.failed++;
+        finish();
+        return G_SOURCE_REMOVE;
+    }
+    if(c.step < G_N_ELEMENTS(steps))
+        g_timeout_add(TICK_MS, tick, data);
+    else
+        finish();
     return G_SOURCE_REMOVE;
 }
 
