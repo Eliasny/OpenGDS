@@ -39,6 +39,7 @@
 #define TEST_URI    "urn:opengds:test:authz"
 #define CLIENT_URI  "urn:opengds:test:authz:client"
 #define CLIENT2_URI "urn:opengds:test:authz:client2"
+#define CLIENT3_URI "urn:opengds:test:authz:client3"
 #define RESOURCE    "urn:opengds:test:authz:target"
 #define CLIENTONLY  "urn:opengds:test:authz:only-a-client"
 #define PASSWORD    "authz-test-pw"
@@ -55,7 +56,7 @@ typedef struct {
 typedef struct {
     gds_store *store;
     gds_ca *ca;
-    pair own, svc, app, app2, stranger, admin;
+    pair own, svc, app, app2, app3, stranger, admin;
     char url[64];
     UA_UInt16 ns;
 } fixture;
@@ -616,6 +617,33 @@ static void test_username_policy(fixture *f, UA_Client *c) {
     CHECK(connect_as(f, &f->app2, CLIENT2_URI, true) == NULL);
 }
 
+static UA_StatusCode password_token(fixture *f, UA_Client *c, const char *name,
+                                    const char *password) {
+    UA_UserNameIdentityToken u;
+    UA_UserNameIdentityToken_init(&u);
+    u.policyId = UA_STRING("opengds-username");
+    u.userName = UA_STRING((char *)(uintptr_t)name);
+    u.password = UA_BYTESTRING((char *)(uintptr_t)password);
+    UA_Guid id;
+    tokens t;
+    UA_StatusCode r = start(f, c, RESOURCE, "opengds-username", NULL, &id, NULL);
+    if(r != UA_STATUSCODE_GOOD)
+        return r;
+    r = finish(f, c, &id, NULL, 0, &u, &UA_TYPES[UA_TYPES_USERNAMEIDENTITYTOKEN], NULL, &t);
+    tokens_clear(&t);
+    return r;
+}
+
+/* A success forgets the failures of its own user name only: guesses at
+ * another one stay counted. */
+static void test_two_users(fixture *f, UA_Client *c) {
+    for(int i = 0; i < 4; i++)
+        CHECK_EQ_INT(password_token(f, c, "other", "wrong"), UA_STATUSCODE_BADIDENTITYTOKENREJECTED);
+    CHECK_EQ_INT(password_token(f, c, "pw", PASSWORD), UA_STATUSCODE_GOOD);
+    CHECK_EQ_INT(password_token(f, c, "other", "wrong"), UA_STATUSCODE_BADIDENTITYTOKENREJECTED);
+    CHECK_EQ_INT(password_token(f, c, "pw", PASSWORD), UA_STATUSCODE_BADUSERACCESSDENIED);
+}
+
 /* Certificate policy: RSA-SHA256 over the GDS certificate || ServiceData. */
 static bool sign_x509(fixture *f, const UA_ByteString *key, const UA_ByteString *sd,
                       UA_SignatureData *sig) {
@@ -692,7 +720,9 @@ static void serve(fixture *f, gds_server *s, UA_UInt16 port) {
     UA_Client *user = connect_as(f, &f->app, CLIENT_URI, true);
     UA_Client *other = connect_as(f, &f->app2, CLIENT2_URI, false);
     UA_Client *stranger = connect_as(f, &f->stranger, "urn:opengds:test:authz:stranger", true);
-    if(CHECK(user && other && stranger) &&
+    /* an application with no failed sign-in yet */
+    UA_Client *fresh = connect_as(f, &f->app3, CLIENT3_URI, false);
+    if(CHECK(user && other && stranger && fresh) &&
        CHECK(UA_Client_getNamespaceIndex(user, UA_STRING("http://opcfoundation.org/UA/GDS/"), &f->ns) ==
              UA_STATUSCODE_GOOD)) {
         test_description(f, user);
@@ -700,10 +730,12 @@ static void serve(fixture *f, gds_server *s, UA_UInt16 port) {
         test_session_policy(f, user, other);
         test_x509_policy(f, user);
         test_username_policy(f, other);
+        test_two_users(f, fresh);
     }
     drop(user);
     drop(other);
     drop(stranger);
+    drop(fresh);
     (void)UA_Server_addTimedCallback(gds_server_ua(s), stop_cb, &running,
                                      UA_DateTime_nowMonotonic(), NULL);
     (void)pthread_join(loop, NULL);
@@ -800,10 +832,11 @@ int main(int argc, char **argv) {
        CHECK(make_cert("CN=OpenGDS tokens", "URI:" TEST_URI "/AuthorizationService", &f.svc)) &&
        CHECK(make_cert("CN=Stranger", "URI:urn:opengds:test:authz:stranger", &f.stranger)) &&
        CHECK(make_cert("CN=Admin", "URI:urn:opengds:test:user:admin", &f.admin)) &&
-       CHECK(issue_client(&f, CLIENT_URI, &f.app)) && CHECK(issue_client(&f, CLIENT2_URI, &f.app2)))
+       CHECK(issue_client(&f, CLIENT_URI, &f.app)) && CHECK(issue_client(&f, CLIENT2_URI, &f.app2)) &&
+       CHECK(issue_client(&f, CLIENT3_URI, &f.app3)))
         test_served(&f, argv[1]);
-    pair *all[] = {&f.own, &f.svc, &f.app, &f.app2, &f.stranger, &f.admin};
-    for(size_t i = 0; i < 6; i++)
+    pair *all[] = {&f.own, &f.svc, &f.app, &f.app2, &f.app3, &f.stranger, &f.admin};
+    for(size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++)
         pair_clear(all[i]);
     gds_store_close(f.store);
     gds_ca_close(f.ca);
