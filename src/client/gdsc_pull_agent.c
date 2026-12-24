@@ -241,6 +241,13 @@ static bool cert_has_key(X509 *x, const gds_buf *key) {
     return same;
 }
 
+bool gdsc_pull_pair_fits(const gds_buf *cert, const gds_buf *key) {
+    X509 *x = parse_cert(cert->data, cert->len);
+    const bool fits = cert_has_key(x, key);
+    X509_free(x);
+    return fits;
+}
+
 /* The CA certificate in the list that signed x and has not expired, or NULL */
 static X509 *issuer_in(X509 *x, const UA_ByteString *list, size_t n) {
     X509 *found = NULL;
