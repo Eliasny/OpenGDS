@@ -56,7 +56,10 @@ open62541 build as well, so the Auditor's GUI-only Windows build
   View menu (`win.show-navigation`, `win.show-properties`, `win.show-bottom`).
   Their default sizes are 236, 304 and 152 pixels.
 - A tab has a close button unless the frontend opens it as fixed. A frontend opens one tab for each
-  thing the user works on, as engineering tools do.
+  thing the user works on, as engineering tools do. Closing a tab in the background leaves the page
+  shown.
+- A table's column of URIs is of the kind `OGUI_COL_URI`: the mono font, cut in the middle, because
+  two ApplicationUris of one plant often differ only at their ends.
 - Toolbar buttons are an icon with a short label. A button the user cannot
   use right now is greyed out, not hidden.
 - One button can stand for the two sides of a state and change with it
@@ -157,6 +160,11 @@ does not show them as new.
 - `comment` is NONE, OPTIONAL or REQUIRED. A comment that is given goes to
   the server with the action (for example, the Respond2 comment of an
   approval), so it lands in the server's audit events.
+
+Every modal window closes on Escape, which is Cancel: `ogui_confirm`, the
+messages, the certificate viewer and the sign-in dialog do, and a window a
+program makes itself gets it with `ogui_dialog_escape`. A long name or word
+in a dialog wraps.
 
 ## Error texts
 
@@ -273,9 +281,9 @@ reads a TrustList object with Open, Read and Close (OPC 10000-12 §7.8.2.2).
 | `ui_smoke` | every part on a display (xvfb-run) |
 | `ui_screenshots` | the gallery pictures |
 | `integration_ui_signin` | the sign-in dialog in a window with the Manager's pages against a real `opengdsd`, which is stopped for a moment to hold an answer back: a sign-in cancelled while it runs, then a second one; a failed sign-in while the program signs in by itself; the text of the page Applications while and after a reading; the dialog's error texts (display needed) |
-| `ui_shell` | the shortcuts and tools of the window, on a display (xvfb-run); the first tool of the OpenGDS Manager's pages in a window of their own and embedded; the trust list's choices, messages and files, the password length range, a file that cannot be written, the order of the event list and the status of an application whose certificates are not given |
-| `ui_shell_keys` | real key presses (`xdotool`; left out without it): Ctrl+C in a text field, a property and a table, typing around Ctrl+F, F5 and Ctrl+Q from a text field, and the keys in a dialog |
+| `ui_shell` | the shortcuts and tools of the window, on a display (xvfb-run); the first tool of the OpenGDS Manager's pages in a window of their own and embedded; the trust list's choices, messages and files, the password length range, a file that cannot be written, the order of the event list, the status of an application whose certificates are not given, and that dialogs fit the screen and end at their buttons |
+| `ui_shell_keys` | real key presses (`xdotool`; left out without it): Ctrl+C in a text field, a property and a table, typing around Ctrl+F, F5 and Ctrl+Q from a text field, the keys in a dialog, Escape in each kind of modal window, Tab out of the Register form's Discovery URLs, and the close button of a tab in the background |
 | `integration_ui_close` | the same window and server: a form that goes with its window; the pages' window and the sign-in dialog destroyed before their answers; a sign-in cancelled, also under the trust question (display needed; the memory faults show under ASan) |
 | `integration_ui_quit` | the OpenGDS Manager is quit with Ctrl+Q while the server answers, while it is stopped, and while a call is not answered: gone soon, with no session thread left for the exit handlers (display, `xdotool`, Linux) |
 | `integration_ui_manager` | the OpenGDS Manager against a real `opengdsd` (`docs/opengds-manager.md`) |
-| `integration_ui_pages` | the forms, the trust list, search, Pause, the request comment, the exports, empty views (`docs/opengds-manager.md`) |
+| `integration_ui_pages` | the forms, the trust list, search, Pause, the request comment, the exports, empty views, the columns at 1360 px (`docs/opengds-manager.md`) |

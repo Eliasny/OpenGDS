@@ -165,10 +165,11 @@ chain is intact (`gdsctl verify-audit` on the server's host).
 
 `integration_ui_pages` (`tests/ui/run_ogm_pages.sh`) drives the forms, the
 trust list, the search field, Pause, the comment of a request, the exports
-(one into `/proc`, where no file can be made), the views with nothing to show
-and a form that loses its server, against a real `opengdsd` (display needed; port
+(one into `/proc`, where no file can be made), the views with nothing to show,
+a form that loses its server and the columns of the applications, the
+requests and the audit log in a window 1360 px wide, against a real `opengdsd` (display needed; port
 4865). Its first sign-in tells the pages about the session only after the
-server has reported the waiting requests, as an embedding program may. With `OGM_SHOTS=dir` it writes pictures of the forms and messages.
+server has reported the waiting requests, as an embedding program may. With `OGM_SHOTS=dir` it writes pictures of the forms, messages and tables.
 
 `integration_ui_manager` (`tests/ui/run_manager.sh`) runs a real
 `opengdsd`, imports a small plant, gives four applications certificates,
