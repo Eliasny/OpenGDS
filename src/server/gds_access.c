@@ -909,9 +909,28 @@ static UA_UInt32 no_rights(UA_Server *server, UA_AccessControl *ac, const UA_Nod
     (void)server, (void)ac, (void)sid, (void)sctx, (void)nodeId, (void)nctx;
     return 0; /* no attribute writes */
 }
+char gds_approval_node;
+
+/* The dialogs of waiting requests are for the Roles that receive their
+ * events (the Roles the session has now); every other node is for all. */
+static bool may_see(const void *sctx, const void *nctx) {
+    return nctx != &gds_approval_node ||
+           gds_session_has(sctx, GDS_ROLE_SECURITY_ADMIN | GDS_ROLE_REGISTRATION_AUTHORITY_ADMIN);
+}
+
+/* Browse (with patch 0014 also of the references that lead to the node),
+ * TranslateBrowsePathsToNodeIds and Read of every Attribute but Value. */
+static UA_Boolean may_browse(UA_Server *server, UA_AccessControl *ac, const UA_NodeId *sid,
+                             void *sctx, const UA_NodeId *nodeId, void *nctx) {
+    (void)server, (void)ac, (void)sid, (void)nodeId;
+    return may_see(sctx, nctx);
+}
+
 static UA_Byte read_only(UA_Server *server, UA_AccessControl *ac, const UA_NodeId *sid,
                          void *sctx, const UA_NodeId *nodeId, void *nctx) {
-    (void)server, (void)ac, (void)sid, (void)nctx;
+    (void)server, (void)ac, (void)sid;
+    if(!may_see(sctx, nctx))
+        return 0;
     /* OPC 10000-18 §4.4.1, §5.2.1: the Role configuration and the Users
      * Property are readable by administrators over an encrypted channel
      * only */
@@ -1073,6 +1092,7 @@ gds_status gds_access_install(UA_ServerConfig *config, const gds_users *users,
     config->accessControl.allowDeleteReference = deny_del_ref;
     config->accessControl.getUserRightsMask = no_rights;
     config->accessControl.getUserAccessLevel = read_only;
+    config->accessControl.allowBrowseNode = may_browse;
     config->accessControl.getUserExecutable = executable;
     config->accessControl.getUserExecutableOnObject = executable_on;
     config->accessControl.allowReceiveEvent = receive_event; /* patch 0006 */

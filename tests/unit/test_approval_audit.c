@@ -448,6 +448,151 @@ static void check_cut(UA_Client *ra, const UA_NodeId *d) {
     }
 }
 
+/* ---- the address space ---- */
+
+#define MAX_NODES 64
+
+typedef struct {
+    size_t n;
+    UA_NodeId id[MAX_NODES];
+    UA_NodeClass cls[MAX_NODES];
+} node_list;
+
+static UA_StatusCode browse(UA_Client *c, const UA_NodeId *node, node_list *l) {
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = *node;
+    bd.browseDirection = UA_BROWSEDIRECTION_FORWARD;
+    bd.referenceTypeId = UA_NODEID_NUMERIC(0, UA_NS0ID_HIERARCHICALREFERENCES);
+    bd.includeSubtypes = true;
+    bd.resultMask = UA_BROWSERESULTMASK_NODECLASS;
+    UA_BrowseRequest req;
+    UA_BrowseRequest_init(&req);
+    req.nodesToBrowse = &bd;
+    req.nodesToBrowseSize = 1;
+    UA_BrowseResponse res = UA_Client_Service_browse(c, req);
+    UA_StatusCode r = res.responseHeader.serviceResult;
+    if(r == UA_STATUSCODE_GOOD)
+        r = res.resultsSize == 1 ? res.results[0].statusCode : UA_STATUSCODE_BADUNEXPECTEDERROR;
+    for(size_t i = 0; r == UA_STATUSCODE_GOOD && i < res.results[0].referencesSize; i++) {
+        const UA_ReferenceDescription *d = &res.results[0].references[i];
+        if(CHECK(l->n < MAX_NODES) &&
+           CHECK(UA_NodeId_copy(&d->nodeId.nodeId, &l->id[l->n]) == UA_STATUSCODE_GOOD))
+            l->cls[l->n++] = d->nodeClass;
+    }
+    UA_BrowseResponse_clear(&res);
+    return r;
+}
+
+static void node_list_clear(node_list *l) {
+    for(size_t i = 0; i < l->n; i++)
+        UA_NodeId_clear(&l->id[i]);
+    l->n = 0;
+}
+
+/* The BrowseName, and the Value of a Variable: both as `want`. */
+static void check_read(UA_Client *c, const UA_NodeId *node, UA_NodeClass cls, UA_StatusCode want) {
+    UA_QualifiedName name;
+    UA_QualifiedName_init(&name);
+    CHECK_EQ_INT(UA_Client_readBrowseNameAttribute(c, *node, &name), want);
+    UA_QualifiedName_clear(&name);
+    if(cls != UA_NODECLASS_VARIABLE)
+        return;
+    UA_Variant v;
+    UA_Variant_init(&v);
+    CHECK_EQ_INT(UA_Client_readValueAttribute(c, *node, &v), want);
+    UA_Variant_clear(&v);
+}
+
+/* How many of the nodes that Browse lists under Approvals are dialogs. */
+static size_t dialogs_listed(UA_Client *c) {
+    UA_NodeId approvals = UA_NODEID_STRING(1, "Approvals");
+    static node_list l;
+    CHECK_EQ_INT(browse(c, &approvals, &l), UA_STATUSCODE_GOOD);
+    size_t n = 0, methods = 0;
+    for(size_t i = 0; i < l.n; i++) {
+        n += l.id[i].namespaceIndex == 1 && l.id[i].identifierType == UA_NODEIDTYPE_GUID;
+        methods += l.cls[i] == UA_NODECLASS_METHOD;
+    }
+    CHECK_EQ_INT(methods, 1); /* GetCertificateRequest is listed to all */
+    check_read(c, &approvals, UA_NODECLASS_OBJECT, UA_STATUSCODE_GOOD);
+    node_list_clear(&l);
+    return n;
+}
+
+/* `waiting` dialogs: the two Roles browse and read this one, its children and
+ * their Properties; the others find nothing and may read none of them. */
+static void check_nodes(const UA_NodeId *dialog, size_t waiting) {
+    static node_list l;
+    CHECK_EQ_INT(browse(W[1].c, dialog, &l), UA_STATUSCODE_GOOD);
+    for(size_t i = 0, end = l.n; i < end; i++) /* EnabledState/Id and the like */
+        if(l.cls[i] == UA_NODECLASS_VARIABLE)
+            CHECK_EQ_INT(browse(W[1].c, &l.id[i], &l), UA_STATUSCODE_GOOD);
+    CHECK(l.n > 20);
+    /* a path from Approvals to the dialog's Message */
+    UA_QualifiedName name = UA_QUALIFIEDNAME(0, "Message");
+    for(size_t k = 0; k < N_WATCHERS; k++) {
+        UA_Client *c = W[k].c;
+        bool sees = W[k].sees;
+        CHECK_EQ_INT(dialogs_listed(c), sees ? waiting : 0);
+        static node_list mine;
+        UA_StatusCode want = sees ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADUSERACCESSDENIED;
+        CHECK_EQ_INT(browse(c, dialog, &mine), want);
+        node_list_clear(&mine);
+        check_read(c, dialog, UA_NODECLASS_OBJECT, want);
+        size_t nodes = 0;
+        for(size_t i = 0; i < l.n; i++) {
+            if(l.id[i].namespaceIndex != 1)
+                continue; /* the type's Methods */
+            nodes++;
+            check_read(c, &l.id[i], l.cls[i], want);
+        }
+        CHECK(nodes > 20);
+        UA_BrowsePath bp;
+        UA_BrowsePath_init(&bp);
+        UA_RelativePathElement el;
+        UA_RelativePathElement_init(&el);
+        el.referenceTypeId = UA_NODEID_NUMERIC(0, UA_NS0ID_HIERARCHICALREFERENCES);
+        el.includeSubtypes = true;
+        el.targetName = name;
+        bp.startingNode = *dialog;
+        bp.relativePath.elements = &el;
+        bp.relativePath.elementsSize = 1;
+        UA_TranslateBrowsePathsToNodeIdsRequest req;
+        UA_TranslateBrowsePathsToNodeIdsRequest_init(&req);
+        req.browsePaths = &bp;
+        req.browsePathsSize = 1;
+        UA_TranslateBrowsePathsToNodeIdsResponse res =
+            UA_Client_Service_translateBrowsePathsToNodeIds(c, req);
+        CHECK(res.resultsSize == 1 && res.results[0].targetsSize == (sees ? 1u : 0u));
+        UA_TranslateBrowsePathsToNodeIdsResponse_clear(&res);
+        /* the type's instances do not list it either */
+        UA_NodeId type = UA_NODEID_NUMERIC(0, DIALOG_TYPE);
+        UA_BrowseDescription bd;
+        UA_BrowseDescription_init(&bd);
+        bd.nodeId = type;
+        bd.browseDirection = UA_BROWSEDIRECTION_INVERSE;
+        bd.referenceTypeId = UA_NODEID_NUMERIC(0, UA_NS0ID_HASTYPEDEFINITION);
+        UA_BrowseRequest br;
+        UA_BrowseRequest_init(&br);
+        br.nodesToBrowse = &bd;
+        br.nodesToBrowseSize = 1;
+        UA_BrowseResponse bres = UA_Client_Service_browse(c, br);
+        size_t found = 0;
+        for(size_t i = 0; bres.resultsSize == 1 && i < bres.results[0].referencesSize; i++)
+            found += UA_NodeId_equal(&bres.results[0].references[i].nodeId.nodeId, dialog);
+        CHECK_EQ_INT(found, sees ? 1 : 0);
+        UA_BrowseResponse_clear(&bres);
+    }
+    node_list_clear(&l);
+}
+
+/* Nothing waits: Approvals is as before for everybody. */
+static void check_no_nodes(void) {
+    for(size_t k = 0; k < N_WATCHERS; k++)
+        CHECK_EQ_INT(dialogs_listed(W[k].c), 0);
+}
+
 /* ---- the audit log ---- */
 
 typedef struct {
@@ -568,6 +713,7 @@ static void test_answers(UA_Client *ca, UA_UInt16 ns, const UA_Guid *app,
     for(size_t k = 0; k < N_WATCHERS; k++)
         CHECK_EQ_INT(refresh(&W[k]), UA_STATUSCODE_GOOD);
     check_dialog(kcDialog, true);
+    check_nodes(kcDialog, 1); /* raised when the server started */
 
     UA_NodeId a = UA_NODEID_NULL, b = UA_NODEID_NULL;
     seen_reset();
@@ -578,6 +724,7 @@ static void test_answers(UA_Client *ca, UA_UInt16 ns, const UA_Guid *app,
     if(!CHECK_EQ_INT(start(ca, ns, app, &b), UA_STATUSCODE_GOOD))
         return;
     check_dialog(&b, false);
+    check_nodes(&a, 3);
 
     /* a call the session may not make leaves no record */
     seen_reset();
@@ -617,6 +764,7 @@ static void test_answers(UA_Client *ca, UA_UInt16 ns, const UA_Guid *app,
                  text_of(kcDialog, true, "approved", text, sizeof(text)), NULL};
     CHECK_EQ_INT(respond(ra, kcDialog, 0, "", NULL), UA_STATUSCODE_GOOD);
     check_answer(&kc);
+    check_no_nodes();
 }
 
 /* ---- the server ---- */

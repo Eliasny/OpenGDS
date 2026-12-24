@@ -135,6 +135,43 @@ static UA_StatusCode dialog_fields(UA_Server *ua, UA_NodeId c, const UA_Guid *re
     return r;
 }
 
+/* A dialog has about 40 nodes. */
+#define MAX_DIALOG_NODES 128
+
+/* The dialog and every node below it get the context by which gds_access.c
+ * knows them. Its Methods are the type's own nodes (ns=0): not those. */
+static UA_StatusCode restrict_nodes(UA_Server *ua, const UA_NodeId *dialog) {
+    UA_NodeId nodes[MAX_DIALOG_NODES];
+    size_t n = 1;
+    UA_StatusCode r = UA_NodeId_copy(dialog, &nodes[0]);
+    for(size_t i = 0; r == UA_STATUSCODE_GOOD && i < n; i++) {
+        r = UA_Server_setNodeContext(ua, nodes[i], &gds_approval_node);
+        UA_BrowseDescription bd;
+        UA_BrowseDescription_init(&bd);
+        bd.nodeId = nodes[i];
+        bd.browseDirection = UA_BROWSEDIRECTION_FORWARD;
+        bd.referenceTypeId = UA_NS0ID(AGGREGATES);
+        bd.includeSubtypes = true;
+        bd.nodeClassMask = UA_NODECLASS_OBJECT | UA_NODECLASS_VARIABLE;
+        UA_BrowseResult br = UA_Server_browse(ua, 0, &bd);
+        if(r == UA_STATUSCODE_GOOD)
+            r = br.statusCode;
+        for(size_t k = 0; r == UA_STATUSCODE_GOOD && k < br.referencesSize; k++) {
+            const UA_NodeId *child = &br.references[k].nodeId.nodeId;
+            if(child->namespaceIndex != APP_NS)
+                continue;
+            if(n == MAX_DIALOG_NODES)
+                r = UA_STATUSCODE_BADINTERNALERROR;
+            else if((r = UA_NodeId_copy(child, &nodes[n])) == UA_STATUSCODE_GOOD)
+                n++;
+        }
+        UA_BrowseResult_clear(&br);
+    }
+    for(size_t i = 0; i < n; i++)
+        UA_NodeId_clear(&nodes[i]);
+    return r;
+}
+
 static UA_StatusCode raise_dialog(gds_server *s, const UA_Guid *reqId, const UA_String *appUri,
                                   const char *service) {
     UA_Server *ua = s->ua;
@@ -155,6 +192,8 @@ static UA_StatusCode raise_dialog(gds_server *s, const UA_Guid *reqId, const UA_
                                true);
     if(r == UA_STATUSCODE_GOOD)
         r = dialog_fields(ua, c, reqId, appUri, service);
+    if(r == UA_STATUSCODE_GOOD)
+        r = restrict_nodes(ua, &c);
     if(r == UA_STATUSCODE_GOOD)
         r = gds_cond_trigger(ua, c, src);
     if(r == UA_STATUSCODE_GOOD)
