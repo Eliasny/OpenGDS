@@ -134,11 +134,16 @@ static bool names_it(const GENERAL_NAME *g, const char *host, bool ignoreLocal) 
     return want > 0 && name_len(d, n, ignoreLocal) == want && same_name(d, h, want);
 }
 
-bool gds_cert_names_host(const uint8_t *der, size_t len, const char *host, bool ignoreLocal) {
-    GENERAL_NAMES *names = names_of(der, len);
+static bool any_names_it(const GENERAL_NAMES *names, const char *host, bool ignoreLocal) {
     bool found = false;
     for(int i = 0; names && !found && i < sk_GENERAL_NAME_num(names); i++)
         found = names_it(sk_GENERAL_NAME_value(names, i), host, ignoreLocal);
+    return found;
+}
+
+bool gds_cert_names_host(const uint8_t *der, size_t len, const char *host, bool ignoreLocal) {
+    GENERAL_NAMES *names = names_of(der, len);
+    bool found = any_names_it(names, host, ignoreLocal);
     GENERAL_NAMES_free(names);
     return found;
 }
@@ -162,12 +167,12 @@ static bool entry_text(const GENERAL_NAME *g, char *out, size_t outLen) {
     return i > 0;
 }
 
-void gds_cert_host_list(const uint8_t *der, size_t len, char *out, size_t outLen) {
+/* The host name entries into out, "a, b" */
+static void list_names(const GENERAL_NAMES *names, char *out, size_t outLen) {
     static const char more[] = ", ...";
     if(outLen == 0)
         return;
     out[0] = '\0';
-    GENERAL_NAMES *names = names_of(der, len);
     size_t at = 0;
     for(int i = 0; names && i < sk_GENERAL_NAME_num(names); i++) {
         char one[GDS_MAX_HOST + 1];
@@ -183,5 +188,68 @@ void gds_cert_host_list(const uint8_t *der, size_t len, char *out, size_t outLen
         memcpy(out + at + sep, one, n + 1);
         at += sep + n;
     }
+}
+
+void gds_cert_host_list(const uint8_t *der, size_t len, char *out, size_t outLen) {
+    GENERAL_NAMES *names = names_of(der, len);
+    list_names(names, out, outLen);
     GENERAL_NAMES_free(names);
+}
+
+/* The entry the CA writes for host */
+static gds_status add_host(GENERAL_NAMES *names, const char *host, bool isIp) {
+    GENERAL_NAME *g = GENERAL_NAME_new();
+    ASN1_STRING *v = isIp ? a2i_IPADDRESS(host) : ASN1_IA5STRING_new();
+    if(!g || !v || (!isIp && ASN1_STRING_set(v, host, -1) != 1)) {
+        GENERAL_NAME_free(g);
+        ASN1_STRING_free(v);
+        return GDS_ENOMEM;
+    }
+    GENERAL_NAME_set0_value(g, isIp ? GEN_IPADD : GEN_DNS, v);
+    if(sk_GENERAL_NAME_push(names, g) <= 0) {
+        GENERAL_NAME_free(g);
+        return GDS_ENOMEM;
+    }
+    return GDS_OK;
+}
+
+static gds_status record_hosts(const UA_ApplicationRecordDataType *rec, GENERAL_NAMES *names) {
+    const size_t n =
+        rec->applicationType == UA_APPLICATIONTYPE_CLIENT ? 0 : rec->discoveryUrlsSize;
+    if(n > GDS_MAX_ARRAY_FIELD)
+        return GDS_ETOOBIG;
+    char seen[GDS_MAX_ARRAY_FIELD][GDS_MAX_HOST + 1];
+    size_t nSeen = 0;
+    gds_status st = GDS_OK;
+    for(size_t i = 0; st == GDS_OK && i < n; i++) {
+        UA_String url = rec->discoveryUrls[i];
+        if(url.length > 4 && strncasecmp((const char *)url.data, "rcp+", 4) == 0) {
+            url.data += 4; /* reverse connect (OPC 10000-12 §6.5.5) */
+            url.length -= 4;
+        }
+        bool isIp = false, dup = false;
+        st = gds_url_host(&url, seen[nSeen], sizeof(seen[nSeen]), &isIp);
+        for(size_t j = 0; st == GDS_OK && !dup && j < nSeen; j++)
+            dup = strcasecmp(seen[j], seen[nSeen]) == 0;
+        if(st == GDS_OK && !dup)
+            st = add_host(names, seen[nSeen++], isIp);
+    }
+    return st;
+}
+
+gds_status gds_record_names_host(const UA_ApplicationRecordDataType *rec, const char *host,
+                                 bool *named, char *list, size_t listLen) {
+    *named = false;
+    if(listLen)
+        list[0] = '\0';
+    GENERAL_NAMES *names = sk_GENERAL_NAME_new_null();
+    if(!names)
+        return GDS_ENOMEM;
+    gds_status st = record_hosts(rec, names);
+    if(st == GDS_OK) {
+        *named = any_names_it(names, host, false);
+        list_names(names, list, listLen);
+    }
+    GENERAL_NAMES_free(names);
+    return st;
 }
