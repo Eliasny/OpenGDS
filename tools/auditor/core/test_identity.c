@@ -70,6 +70,7 @@ static gds_status load(const char *dir, char ca[X509_THUMBPRINT_LEN],
     return r;
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): one linear script
 int main(int argc, char **argv) {
     if(argc == 6 && !strcmp(argv[1], "redate")) {
         long from = 0, to = 0;

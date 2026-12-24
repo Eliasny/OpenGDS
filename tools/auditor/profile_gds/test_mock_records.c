@@ -23,6 +23,7 @@
 
 #define URI "urn:opengds:test:one-record"
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): one linear script
 int main(int argc, char **argv) {
     CHECK(argc == 3);
     static gds_target t; /* zeroed */
