@@ -93,6 +93,13 @@ void avm_plan_apply_preset(AvmPlan *p, AvmPreset preset) {
     p->slow = preset != AVM_PRESET_QUICK; /* a full run is every test */
 }
 
+void avm_plan_agree_preset(AvmPlan *p) {
+    if(p->profile == AVM_PROFILE_CLIENT)
+        return; /* its plan has no permission of its own */
+    if(!p->allowChanges && p->preset != AVM_PRESET_QUICK)
+        p->preset = AVM_PRESET_QUICK;
+}
+
 void avm_plan_set_profile(AvmPlan *p, AvmProfile profile) {
     if(p->profile == profile)
         return;
@@ -296,6 +303,7 @@ void avm_plan_from_keyfile(AvmPlan *p, GKeyFile *k, const char *group) {
             p->profile = (AvmProfile)i;
     g_free(profile);
     load_numbers(p, k, group);
+    avm_plan_agree_preset(p);
 #define LOAD(key, member) load_string(k, group, key, &p->member);
     PLAN_STRINGS(LOAD)
 #undef LOAD

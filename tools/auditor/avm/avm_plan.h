@@ -72,6 +72,9 @@ void avm_plan_extra_set(AvmPlan *p, const char *key, char **values);
 void avm_plan_clear(AvmPlan *p);
 /* Choose a preset: sets allowChanges from it. */
 void avm_plan_apply_preset(AvmPlan *p, AvmPreset preset);
+/* For a plan just read: a server or gds plan that may not change the target
+ * is shown as the quick check, because the other presets allow changes. */
+void avm_plan_agree_preset(AvmPlan *p);
 /* Another kind of target: a new plan. Nothing of the old one's test choice,
  * name or permission to change the target carries over. No effect for the
  * same profile. */

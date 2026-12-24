@@ -476,6 +476,26 @@ static void test_preset_of_file(void) {
               "profile = \"gds\"\npreset = \"certification\"\n[tests]\nallow_changes = true\n");
     g_assert_true(p.preset == AVM_PRESET_CERT && p.allowChanges);
     avm_plan_clear(&p);
+    /* and a saved target: the version before could keep such a pair */
+    char *ini = g_build_filename(dir, "targets.ini", NULL);
+    GError *e = NULL;
+    g_assert_true(g_file_set_contents(ini, "[A]\nprofile=gds\npreset=1\nallow_changes=false\n\n"
+                                           "[B]\nprofile=server\npreset=2\nallow_changes=false\n\n"
+                                           "[C]\nprofile=client\npreset=1\n", -1, NULL));
+    static const char *const names[] = {"A", "B"};
+    for(size_t i = 0; i < G_N_ELEMENTS(names); i++) {
+        avm_plan_init(&p);
+        g_assert_true(avm_target_load(ini, names[i], &p, &e));
+        g_assert_no_error(e);
+        g_assert_true(p.preset == AVM_PRESET_QUICK && !p.allowChanges);
+        avm_plan_clear(&p);
+    }
+    avm_plan_init(&p);
+    g_assert_true(avm_target_load(ini, "C", &p, &e));
+    g_assert_true(p.preset == AVM_PRESET_FULL); /* a client's: as the preset says */
+    avm_plan_clear(&p);
+    g_unlink(ini);
+    g_free(ini);
     g_unlink(path);
     g_rmdir(dir);
     g_free(path);
