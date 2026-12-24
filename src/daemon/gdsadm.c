@@ -21,6 +21,8 @@
  *   gdsadm roles list ...                   Role mapping rules (OPC 10000-18 §4.4)
  *   gdsadm roles add-identity|remove-identity ROLE TYPE CRITERIA ...
  *   gdsadm roles add-app|remove-app ROLE URI ...   (SecurityAdmin, SignAndEncrypt)
+ *   gdsadm roles add-endpoint ROLE URL [MODE [POLICY_URI]] ...
+ *   gdsadm roles remove-endpoint ROLE NUMBER ...
  *
  *   gdsadm --help | --version               the usage, or "gdsadm <version>"
  *
@@ -80,12 +82,17 @@ static void print_usage(FILE *stream) {
                     "       gdsadm roles list CONNECTION\n"
                     "       gdsadm roles add-identity|remove-identity ROLE TYPE CRITERIA CONNECTION\n"
                     "       gdsadm roles add-app|remove-app ROLE APPLICATION_URI CONNECTION\n"
+                    "       gdsadm roles add-endpoint ROLE URL [MODE [POLICY_URI]] CONNECTION\n"
+                    "       gdsadm roles remove-endpoint ROLE NUMBER CONNECTION\n"
                     "       gdsadm --help | --version\n"
                     "  CONNECTION: --gds URL --cert DER --key DER --trust DER... [--crl DER]...\n"
                     "              --user NAME --password-file FILE [--gds-uri URI]\n"
                     "              [--suppress-hostname-invalid]\n"
                     "  The certificate of the server has to name the host of its URL;\n"
-                    "  push commands take --suppress-device-hostname-invalid for the device.\n");
+                    "  push commands take --suppress-device-hostname-invalid for the device.\n"
+                    "  MODE: any (default) None Sign SignAndEncrypt. NUMBER: the entry's place in\n"
+                    "  `gdsadm roles list` as the list is now; run it again right before if\n"
+                    "  somebody else may be changing the list.\n");
 }
 
 static int usage(void) {
