@@ -317,6 +317,8 @@ static void on_comment(GtkEditable *e, gpointer data) {
     q->comment = g_strdup(gtk_editable_get_text(e));
 }
 
+static const char rights_unread[] = "Reading what this user may do failed. Choose Refresh.";
+
 /* What the page says while no request is selected. */
 static const char *empty_text(OgmManager *m) {
     if(!m->connected)
@@ -324,7 +326,7 @@ static const char *empty_text(OgmManager *m) {
     if(g_hash_table_size(m->pending))
         return "Select a request.";
     if(!m->rightsRead) /* who is told of them is not known either */
-        return "Reading what this user may do failed. Choose Refresh.";
+        return rights_unread;
     return ogm_knows_requests(m) ? "No certificate request is waiting for approval."
                                  : "Waiting requests are shown to a RegistrationAuthorityAdmin "
                                    "or a SecurityAdmin.";
@@ -352,7 +354,9 @@ static void show_detail(OgmPage *p) {
     if(!d) {
         char line[512] = "Reading the request…";
         /* the server does not let this session read it (GetCertificateRequest) */
-        if(!(m->may & OGM_MAY_READ_REQUEST))
+        if(!m->rightsRead)
+            (void)g_strlcpy(line, rights_unread, sizeof(line));
+        else if(!(m->may & OGM_MAY_READ_REQUEST))
             (void)g_strlcpy(line, "Only a RegistrationAuthorityAdmin can read and decide a request.", sizeof(line));
         else if(q->detailStatus != UA_STATUSCODE_GOOD)
             ogui_status_line(q->detailStatus, "Reading the request", line, sizeof(line));
@@ -365,6 +369,8 @@ static void show_detail(OgmPage *p) {
     gboolean parsed = d->csr && csr_parse(d->csr, &c);
     char *regUri = d->hasRec ? g_strndup((char *)d->rec.applicationUri.data, d->rec.applicationUri.length)
                              : g_strdup("");
+    if(!m->rightsRead) /* why Approve and Reject are off */
+        cmp_row(st, "Rights", "", "", rights_unread, FALSE);
     if(!parsed) {
         cmp_row(st, "Request", "", "(not a certificate request)", "✕ Cannot be read", FALSE);
     } else {

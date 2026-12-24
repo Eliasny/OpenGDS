@@ -1326,6 +1326,35 @@ static gboolean says_read_failed(void) {
     return shows(main_window(), "Reading what this user may do failed. Choose Refresh.");
 }
 
+/* A user who holds the Role, and a request that is listed: the page does
+ * not say that only that Role may decide it. */
+static void test_rights_unread_listed(void) {
+    const char *only = "Only a RegistrationAuthorityAdmin can read and decide a request.";
+    sign_in("approver");
+    CHECK(wait_for(two_requests));
+    open_page("requests");
+    CHECK(!says_read_failed());
+    ogm_set_job_observer(T.m, lose_rights_read, NULL);
+    ogm_manager_refresh(T.m);
+    CHECK(wait_for(settled));
+    ogm_set_job_observer(T.m, observe, NULL);
+    CHECK_EQ_INT(g_hash_table_size(T.m->pending), 2);
+    CHECK(says_read_failed()); /* the request whose details were read */
+    /* one that came after the failure has none */
+    GHashTableIter it;
+    gpointer v;
+    g_hash_table_iter_init(&it, T.m->pending);
+    while(g_hash_table_iter_next(&it, NULL, &v)) {
+        ogm_pending *q = v;
+        CHECK(q->detail != NULL);
+        ogm_request_job_free(q->detail);
+        q->detail = NULL;
+    }
+    page("requests")->refresh(page("requests"));
+    CHECK(says_read_failed() && !shows(main_window(), only));
+    close_extras();
+}
+
 static void test_rights_unread(void) {
     printf("=== the rights could not be read\n");
     const char *others = "Waiting requests are shown to a RegistrationAuthorityAdmin or a "
@@ -1340,6 +1369,8 @@ static void test_rights_unread(void) {
     ogm_set_job_observer(T.m, observe, NULL);
     CHECK(says_read_failed() && !shows(main_window(), others));
     close_extras();
+    sign_out();
+    test_rights_unread_listed();
     sign_out();
     sign_in("admin");
 }
