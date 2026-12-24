@@ -16,7 +16,10 @@
  * (gds_verify_audit_crl), an entry whose certificate is not in the store but
  * whose serial is on a CRL is "revoked, record removed": counted, not a
  * finding. A CRL counts only when the signature of a CA certificate with the
- * CRL's issuer name verifies; its age does not matter.
+ * CRL's issuer name verifies; its age does not matter. The CA certificates
+ * (a ca.der beside a journal, or the files the caller names) are believed as
+ * they are: nothing ties them to the store. Whoever can write beside a
+ * journal can therefore hide a finding, as by rewriting the journal itself.
  *
  * The journal names no issuer, so a serial on any of these CRLs does. The
  * built-in CA draws every serial at random (20 bytes), so two of its

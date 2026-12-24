@@ -6,6 +6,7 @@
  * The second part uses the CA code: a certificate that UnregisterApplication
  * revoked and removed is on a CRL of the CA directory and is no finding.
  * SPDX-License-Identifier: MPL-2.0 */
+#include <openssl/ec.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
 
@@ -14,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -473,6 +475,29 @@ static void never_stored(fixture *x) {
     CHECK_EQ_INT(sum.findings, 0); /* nothing was checked */
 }
 
+/* A certificate that is nobody's CA: self-signed, without basicConstraints. */
+static bool plain_cert(gds_buf *out) {
+    EVP_PKEY *key = EVP_EC_gen("P-256");
+    X509 *c = X509_new();
+    unsigned char *der = NULL;
+    int len = 0;
+    bool ok = key && c && X509_set_version(c, 2) == 1 &&
+              ASN1_INTEGER_set(X509_get_serialNumber(c), 7) == 1 &&
+              X509_gmtime_adj(X509_getm_notBefore(c), -3600) != NULL &&
+              X509_gmtime_adj(X509_getm_notAfter(c), 3600) != NULL &&
+              X509_NAME_add_entry_by_txt(X509_get_subject_name(c), "CN", MBSTRING_ASC,
+                                         (const unsigned char *)"not a CA", -1, -1, 0) == 1 &&
+              X509_set_issuer_name(c, X509_get_subject_name(c)) == 1 &&
+              X509_set_pubkey(c, key) == 1 && X509_sign(c, key, EVP_sha256()) > 0;
+    if(ok)
+        len = i2d_X509(c, &der);
+    ok = ok && len > 0 && gds_buf_dup(der, (size_t)len, out) == GDS_OK;
+    OPENSSL_free(der);
+    X509_free(c);
+    EVP_PKEY_free(key);
+    return ok;
+}
+
 /* verify-audit on the copied journal cannot check, and says why. */
 static void refused(fixture *x, const char *why) {
     const char *const bare[] = {"--journal", x->copied, NULL};
@@ -503,6 +528,17 @@ static void damaged_files(fixture *x) {
     copy_ca(x->caDir, x->copyDir, true, true);
     CHECK(gds_file_write_atomic(in(f, x->copyDir, "ca.der"), "junk", 4, 0600) == GDS_OK);
     refused(x, "/copy/ca.der: not a certificate in DER\n");
+    /* a certificate that is no CA's proves no CRL */
+    gds_buf plain = {0};
+    if(CHECK(plain_cert(&plain)))
+        CHECK(gds_file_write_atomic(f, plain.data, plain.len, 0600) == GDS_OK);
+    gds_buf_free(&plain);
+    refused(x, "/copy/ca.der: not a CA certificate that may sign CRLs\n");
+    /* and a file that is none is not opened: a FIFO would wait for ever */
+    copy_ca(x->caDir, x->copyDir, true, true);
+    CHECK(unlink(in(f, x->copyDir, "ca.crl")) == 0 && mkfifo(f, 0600) == 0);
+    refused(x, "/copy/ca.crl: not a regular file (a link is not followed)\n");
+    CHECK(unlink(f) == 0);
     const char *const missing[] = {"--journal", x->journal, "--crl", in(f, x->dir, "none.crl"),
                                    NULL};
     CHECK_EQ_INT(audit(x->gdsctl, x->db, missing, x->out), 2);

@@ -6,8 +6,10 @@
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "common/banned.h"
 
@@ -186,6 +188,10 @@ static gds_status bad_file(pki *k, const char *path, const char *why, gds_status
 
 /* A whole file. optional: a file that is not there gives GDS_OK, no data. */
 static gds_status read_der(pki *k, const char *path, size_t max, bool optional, gds_buf *out) {
+    /* before it is opened: opening a FIFO of that name would wait for ever */
+    struct stat sb;
+    if(lstat(path, &sb) == 0 && !S_ISREG(sb.st_mode))
+        return bad_file(k, path, "not a regular file (a link is not followed)", GDS_EINVAL);
     gds_status r = gds_file_read(path, max, out);
     if(r == GDS_OK || (r == GDS_ENOTFOUND && optional))
         return GDS_OK;
@@ -226,6 +232,9 @@ static gds_status load_ca(pki *k, const char *path, bool optional) {
     X509 *x = d2i_X509(NULL, &p, (long)b.len);
     if(!x || p != b.data + b.len)
         r = bad_file(k, path, "not a certificate in DER", GDS_EINVAL);
+    /* RFC 5280: a CRL is signed by a CA; where it has a keyUsage, with cRLSign */
+    else if(X509_check_ca(x) != 1 || !(X509_get_key_usage(x) & KU_CRL_SIGN))
+        r = bad_file(k, path, "not a CA certificate that may sign CRLs", GDS_EINVAL);
     else if(k->nCas == GDS_VA_MAX_CRL_FILES)
         r = bad_file(k, path, "too many CA certificates", GDS_ETOOBIG);
     if(r == GDS_OK)
