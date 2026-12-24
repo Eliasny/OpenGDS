@@ -33,7 +33,7 @@
 #define TEST_URI "urn:opengds:test:keycred"
 #define APP_URI TEST_URI ":app"
 #define BROKER "urn:opengds:test:broker"
-#define MQTT_PROFILE "http://opcfoundation.org/UA/Profile/Transport/pubsub-mqtt-uadp"
+#define MQTT_PROFILE "http://opcfoundation.org/UA-Profile/Authentication/mqtt-username"
 
 static gds_session admin, approver, outsider, plain, app, appOther;
 
@@ -459,6 +459,26 @@ static void test_renewals(gds_server *s) {
     UA_NodeId_clear(&c);
 }
 
+/* RequestedRoles the server does not use are ignored however many there are
+ * (§8.5.5). */
+static void test_many_roles(gds_server *s) {
+    UA_String u = UA_STRING(APP_URI), none = UA_STRING_NULL;
+    UA_ByteString key = UA_BYTESTRING_NULL;
+    UA_NodeId roles[100];
+    for(size_t i = 0; i < 100; i++)
+        roles[i] = UA_NODEID_NUMERIC(1, (UA_UInt32)i + 1);
+    UA_Variant in[4];
+    UA_Variant_setScalar(&in[0], &u, &UA_TYPES[UA_TYPES_STRING]);
+    UA_Variant_setScalar(&in[1], &key, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    UA_Variant_setScalar(&in[2], &none, &UA_TYPES[UA_TYPES_STRING]);
+    UA_Variant_setArray(&in[3], roles, 100, &UA_TYPES[UA_TYPES_NODEID]);
+    UA_NodeId m = child(s, "StartRequest");
+    UA_CallMethodResult res = call_on(s, &admin, svc_node(s), m, in, 4);
+    CHECK_EQ_INT(res.statusCode, UA_STATUSCODE_GOOD);
+    UA_CallMethodResult_clear(&res);
+    UA_NodeId_clear(&m);
+}
+
 /* Auto: approved on arrival. */
 static void test_auto(gds_server *s) {
     UA_NodeId a = UA_NODEID_NULL;
@@ -468,6 +488,7 @@ static void test_auto(gds_server *s) {
         CHECK_EQ_INT(finish(s, &a, &d), UA_STATUSCODE_GOOD);
     }
     UA_NodeId_clear(&a);
+    test_many_roles(s);
 }
 
 /* Configuration the server refuses. */

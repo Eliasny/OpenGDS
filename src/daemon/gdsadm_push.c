@@ -52,15 +52,17 @@
  *       certificate while in setup.
  *
  *   gdsadm push keycred URI --service NAME [--endpoint-url URL]...
+ *                           [--poll-seconds N] [--request-id ID]
  *                           [device options as in push now] CONNECTION
  *       a KeyCredential for the device (12 §8.4, push_keycred.h): find the
  *       service NAME under the GDS's KeyCredentialManagement; connect to
  *       the device and find its KeyCredentialConfiguration Object for the
  *       service's ResourceUri, or CreateCredential (§8.6.3) with the
  *       --endpoint-url URLs; StartRequest and FinishRequest on the GDS as
- *       KeyCredentialAdmin for the device's ApplicationUri (§8.5.5,
- *       §8.5.6); GetEncryptingKey and UpdateCredential with the secret
- *       encrypted for the device's certificate (§8.6.6, §8.6.7)
+ *       KeyCredentialAdmin for the device's ApplicationUri, with the
+ *       device's certificate, so that the GDS encrypts the secret for it
+ *       (§8.4, §8.5.5, §8.5.6); UpdateCredential (§8.6.7). A request the GDS
+ *       has not completed in --poll-seconds goes on with --request-id
  *
  *   gdsadm push keycred-delete URI --service NAME [device options] CONNECTION
  *       DeleteCredential on the device's Object for the service (§8.6.8),
@@ -143,7 +145,7 @@ typedef struct {
     /* certs revoke */
     const char *revokeCertFile;
     /* push keycred */
-    const char *service;
+    const char *service, *requestId;
     const char *kcUrls[MAX_URLS];
     size_t kcUrlN;
     const char *gdsUri;
@@ -203,6 +205,7 @@ static bool parse_opt(adm_args *a, const char *opt, const char *v) {
         {"--setup-user", &a->setupUser},
         {"--setup-password-file", &a->setupPasswordFile},
         {"--service", &a->service},
+        {"--request-id", &a->requestId},
         {"--gds-uri", &a->gdsUri},
     };
     for(size_t i = 0; i < GDS_ARRAY_SIZE(single); i++) {
@@ -891,19 +894,92 @@ typedef struct {
     const gdsc_kc_service *svc;
     const char *appUri;
     unsigned pollSeconds;
+    UA_NodeId requestId; /* null until StartRequest, or --request-id */
+    bool waiting;        /* the GDS has not completed the request */
+    int argc;            /* the command line, to say how to go on */
+    char **argv;
 } kc_ctx;
 
 /* The credential comes from the GDS, which keeps only its hash */
-static gds_status issue_via_gds(void *ctx, char credentialId[GDSC_KC_ID_MAX + 1],
-                                gds_buf *secret) {
+static UA_StatusCode request_via_gds(void *ctx, const gds_buf *publicKey, const char *policy,
+                                     gdsc_kc_credential *out) {
     kc_ctx *k = ctx;
-    UA_StatusCode r =
-        gdsc_kc_request(k->gds, k->svc, k->appUri, k->pollSeconds, credentialId, secret);
+    UA_StatusCode r = UA_STATUSCODE_GOOD;
+    if(UA_NodeId_isNull(&k->requestId))
+        r = gdsc_kc_start(k->gds, k->svc, k->appUri, publicKey, policy, &k->requestId);
     if(r != UA_STATUSCODE_GOOD) {
-        report("KeyCredential StartRequest/FinishRequest on the GDS", r);
-        return GDS_EREMOTE;
+        report("KeyCredential StartRequest on the GDS", r);
+        return r;
     }
-    return GDS_OK;
+    r = gdsc_kc_finish(k->gds, k->svc, &k->requestId, k->pollSeconds, out);
+    k->waiting = gdsc_kc_not_yet(r);
+    if(r != UA_STATUSCODE_GOOD)
+        report("KeyCredential FinishRequest on the GDS", r);
+    return r;
+}
+
+/* No control characters (C0, DEL, C1): safe to show as it is */
+static bool typable(const char *s, size_t n) {
+    for(size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if(c < 0x20 || c == 0x7f ||
+           (c == 0xc2 && i + 1 < n && (unsigned char)s[i + 1] < 0xa0))
+            return false;
+    }
+    return true;
+}
+
+/* One word of a shell command */
+static void print_word(const char *s, size_t n) {
+    static const char plain[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                                "0123456789_-./:=@%+,";
+    bool bare = n > 0;
+    for(size_t i = 0; bare && i < n; i++)
+        bare = s[i] && strchr(plain, s[i]);
+    if(bare) {
+        printf("%.*s", (int)n, s);
+        return;
+    }
+    putchar('\'');
+    for(size_t i = 0; i < n; i++) {
+        if(s[i] == '\'')
+            printf("'\\''");
+        else
+            putchar(s[i]);
+    }
+    putchar('\'');
+}
+
+/* The command that collects the credential of a request still waiting: this
+ * one, with its --request-id. The id is the GDS's text. */
+static void print_resume(const kc_ctx *k, bool resumed) {
+    UA_String id = UA_STRING_NULL;
+    if(UA_NodeId_print(&k->requestId, &id) != UA_STATUSCODE_GOOD || id.length > MAX_PRINT) {
+        printf("the request is still waiting, and its RequestId is too long to show\n");
+        UA_String_clear(&id);
+        return;
+    }
+    printf("the GDS has not completed the request yet. RequestId: ");
+    gdsadm_put_text(stdout, id.data, id.length);
+    bool ok = typable((const char *)id.data, id.length);
+    for(int i = 0; ok && i < k->argc; i++)
+        ok = typable(k->argv[i], strlen(k->argv[i]));
+    if(ok) {
+        printf("\nonce it is approved, this command collects the credential and delivers it:\n ");
+        for(int i = 0; i < k->argc; i++) {
+            putchar(' ');
+            print_word(k->argv[i], strlen(k->argv[i]));
+        }
+        if(!resumed) {
+            printf(" --request-id ");
+            print_word((const char *)id.data, id.length);
+        }
+    } else {
+        printf("\nonce it is approved, run the command again with --request-id and this "
+               "RequestId");
+    }
+    printf("\n");
+    UA_String_clear(&id);
 }
 
 static void print_kc_report(const push_kc_report *rep, const char *url, bool del) {
@@ -931,6 +1007,85 @@ static int revoke_deleted(const kc_ctx *k, const push_kc_report *rep) {
     return 0;
 }
 
+/* Does the device hold a credential for the resource? false if it does not
+ * say. */
+static bool holds_credential(UA_Client *dev, const char *resourceUri) {
+    UA_NodeId obj;
+    char id[GDSC_KC_ID_MAX + 1] = "";
+    bool held = gdsc_kc_config_find(dev, resourceUri, &obj) == UA_STATUSCODE_GOOD &&
+                gdsc_kc_config_id(dev, &obj, id) == UA_STATUSCODE_GOOD && id[0];
+    UA_NodeId_clear(&obj);
+    return held;
+}
+
+/* What to say beyond "failed at ..." */
+static void explain_kc(const push_kc_report *rep, const char *service, bool held,
+                       bool resumed) {
+    if(rep->failedStep == PUSH_KC_STEP_POLICY)
+        fprintf(stderr, "gdsadm: the KeyCredentialService %s lists no SecurityPolicy that gdsadm "
+                        "can encrypt with; nothing was requested from the GDS and nothing was "
+                        "changed on the device\n", service);
+    else if(rep->failedStep == PUSH_KC_STEP_ACCESS)
+        fprintf(stderr, "gdsadm: %s; the GDS was not asked for a credential\n",
+                rep->failedCode == UA_STATUSCODE_BADNOTFOUND
+                    ? "the device's KeyCredentialConfiguration Object has no UpdateCredential"
+                    : "this user may not call UpdateCredential on the device");
+    else if(rep->failedStep == PUSH_KC_STEP_KEY || rep->failedStep == PUSH_KC_STEP_ENCRYPT ||
+            rep->failedStep == PUSH_KC_STEP_UPDATE) {
+        /* a credential was issued, and the GDS has replaced the earlier one */
+        fprintf(stderr, "gdsadm: The GDS has issued a new credential%s%s%s, but the device did "
+                        "not take it: %s failed with %s. ",
+                rep->credentialId[0] ? " (id " : "", rep->credentialId,
+                rep->credentialId[0] ? ")" : "", push_kc_step_name(rep->failedStep),
+                UA_StatusCode_name(rep->failedCode));
+        if(held)
+            fprintf(stderr, "The device still uses its old secret, which the GDS no longer "
+                            "knows. ");
+        fprintf(stderr, "%s to issue and deliver a new one.\n",
+                resumed ? "Run the command again without --request-id"
+                        : "Run the same command again");
+    }
+}
+
+/* push keycred on the device's session: 0 when the credential is there */
+static int kc_push(const adm_args *a, gdsc_session *dev, kc_ctx *k, const char *url) {
+    UA_Client *c = gdsc_session_client(dev);
+    bool resumed = a->requestId != NULL;
+    char policy[GDSC_KC_URI_MAX + 1] = "";
+    if(!resumed) {
+        UA_StatusCode r =
+            gdsc_kc_service_policy(k->gds, k->svc, gdsc_session_policy(dev), policy);
+        if(r != UA_STATUSCODE_GOOD && r != UA_STATUSCODE_BADSECURITYPOLICYREJECTED)
+            return report("SecurityPolicyUris of the KeyCredentialService", r);
+    }
+    gds_buf seen = {0};
+    if(gdsc_session_server_cert(dev, &seen) != GDS_OK)
+        gds_buf_free(&seen); /* GetEncryptingKey must then return the certificate */
+    push_kc_job job;
+    memset(&job, 0, sizeof(job));
+    job.name = a->service;
+    job.resourceUri = k->svc->resourceUri;
+    job.profileUri = k->svc->profileUri;
+    job.endpointUrls = a->kcUrls;
+    job.endpointUrlsN = a->kcUrlN;
+    job.issueCtx = k;
+    job.serverCert = seen.len ? &seen : NULL;
+    bool held = holds_credential(c, k->svc->resourceUri);
+    push_kc_report rep;
+    bool otherCert = false;
+    gds_status s = push_keycred_run_cert(c, &job, resumed ? NULL : policy, request_via_gds, &rep,
+                                         &otherCert);
+    gds_buf_free(&seen);
+    if(otherCert)
+        fprintf(stderr, "gdsadm: the GDS encrypted the secret for another certificate than the "
+                        "one the device presented on this connection\n");
+    print_kc_report(&rep, url, false);
+    explain_kc(&rep, a->service, held, resumed);
+    if(k->waiting)
+        print_resume(k, resumed);
+    return s == GDS_OK ? 0 : 1;
+}
+
 static int kc_to_device(const adm_args *a, adm_files *f, kc_ctx *k, const char *url, bool del) {
     gdsc_session_cfg c = device_cfg(a, f, url);
     gdsc_session *dev = NULL;
@@ -939,47 +1094,45 @@ static int kc_to_device(const adm_args *a, adm_files *f, kc_ctx *k, const char *
     report_device_host(f, url, r);
     if(failed != 0)
         return failed;
-    gds_buf seen = {0};
-    if(gdsc_session_server_cert(dev, &seen) != GDS_OK)
-        gds_buf_free(&seen); /* GetEncryptingKey must then return the certificate */
-    push_kc_report rep;
-    gds_status s;
-    if(del) {
-        s = push_keycred_delete(gdsc_session_client(dev), k->svc->resourceUri, &rep);
-    } else {
-        push_kc_job job;
-        memset(&job, 0, sizeof(job));
-        job.name = a->service;
-        job.resourceUri = k->svc->resourceUri;
-        job.profileUri = k->svc->profileUri;
-        job.endpointUrls = a->kcUrls;
-        job.endpointUrlsN = a->kcUrlN;
-        job.issue = issue_via_gds;
-        job.issueCtx = k;
-        job.serverCert = seen.len ? &seen : NULL;
-        s = push_keycred_run(gdsc_session_client(dev), &job, &rep);
+    if(!del) {
+        int rc = kc_push(a, dev, k, url);
+        gdsc_session_close(dev);
+        return rc;
     }
+    push_kc_report rep;
+    gds_status s = push_keycred_delete(gdsc_session_client(dev), k->svc->resourceUri, &rep);
     gdsc_session_close(dev);
-    gds_buf_free(&seen);
-    print_kc_report(&rep, url, del);
-    if(s != GDS_OK)
-        return 1;
-    return del ? revoke_deleted(k, &rep) : 0;
+    print_kc_report(&rep, url, true);
+    return s == GDS_OK ? revoke_deleted(k, &rep) : 1;
 }
 
 static int keycred_cmd(int argc, char **argv, bool del) {
     adm_args a;
     if(argc < 4 || argv[3][0] == '-' || !parse_args(argc, argv, 4, &a, true) || !a.service ||
        !a.deviceUser != !a.devicePasswordFile || a.setupUser || a.setupPasswordFile ||
-       a.serverUri || (a.reversePort && a.serverUrl) || (del && a.kcUrlN)) {
+       a.serverUri || (a.reversePort && a.serverUrl) || (del && (a.kcUrlN || a.requestId))) {
         fprintf(stderr, "usage: gdsadm push %s URI --service NAME%s "
                         "[--server-url URL | --reverse-port PORT] [--server-cert DER] "
                         "[--device-user NAME --device-password-file FILE] "
-                        "[--poll-seconds N] CONNECTION\n",
-                del ? "keycred-delete" : "keycred", del ? "" : " [--endpoint-url URL]...");
+                        "[--poll-seconds N]%s CONNECTION\n",
+                del ? "keycred-delete" : "keycred", del ? "" : " [--endpoint-url URL]...",
+                del ? "" : " [--request-id ID]");
         return 2;
     }
     a.uri = argv[3];
+    kc_ctx k = {0};
+    k.appUri = a.uri;
+    k.pollSeconds = (unsigned)a.pollSeconds;
+    k.argc = argc;
+    k.argv = argv;
+    if(a.requestId &&
+       (UA_NodeId_parse(&k.requestId, UA_STRING((char *)(uintptr_t)a.requestId)) !=
+            UA_STATUSCODE_GOOD ||
+        UA_NodeId_isNull(&k.requestId))) {
+        fprintf(stderr, "gdsadm: --request-id is not a NodeId\n");
+        UA_NodeId_clear(&k.requestId);
+        return 2;
+    }
     adm_files f;
     memset(&f, 0, sizeof(f));
     gdsc_session *gds = NULL;
@@ -997,9 +1150,11 @@ static int keycred_cmd(int argc, char **argv, bool del) {
         rc = r == UA_STATUSCODE_GOOD ? 0 : report("KeyCredentialService on the GDS", r);
     }
     if(rc == 0) {
-        kc_ctx k = {gdsc_session_client(gds), &svc, a.uri, (unsigned)a.pollSeconds};
+        k.gds = gdsc_session_client(gds);
+        k.svc = &svc;
         rc = kc_to_device(&a, &f, &k, url, del);
     }
+    UA_NodeId_clear(&k.requestId);
     gdsc_kc_service_clear(&svc);
     UA_ApplicationRecordDataType_clear(&rec);
     gdsc_session_close(gds);

@@ -20,9 +20,13 @@
 #      tests/integration/test_push_flow.c)
 #   7. gdsadm certs status shows the device's certificate in the store
 #   7b. gdsadm push keycred: a KeyCredential from the GDS's KeyCredential
-#       service pushed to the device (12 §8.4, §8.6), pushed again into the
-#       same Object, refused without KeyCredentialAdmin, then deleted on the
-#       device and revoked on the GDS (keycred-delete)
+#       service pushed to the device (12 §8.4, §8.6), encrypted by the GDS
+#       for the device's certificate, pushed again into the same Object,
+#       refused without KeyCredentialAdmin, then deleted on the device and
+#       revoked on the GDS (keycred-delete)
+#   7c. approval = manual: the request is still waiting when --poll-seconds
+#       ends; the command gdsadm prints collects it after the approval
+#   7d. a device that refuses UpdateCredential: gdsadm says what the state is
 #   8-10. certs revoke and apps unregister (the CRL is checked with openssl)
 #   11. gdsadm apps import of a CSV and a JSON file: per-record report,
 #       already registered records left alone, those that differ reported,
@@ -81,15 +85,18 @@ wait_log() { # wait_log <pid> <log> <what>
 printf 'secret\n' > "$W/admin.pw"
 printf 'viewer-secret\n' > "$W/viewer.pw"
 printf 'secadm-secret\n' > "$W/secadm.pw"
+printf 'ra-secret\n' > "$W/ra.pw"
 printf 'push-tracer-ca-passphrase\n' > "$W/ca.pw"
-chmod 600 "$W/admin.pw" "$W/viewer.pw" "$W/secadm.pw" "$W/ca.pw"
+chmod 600 "$W/admin.pw" "$W/viewer.pw" "$W/secadm.pw" "$W/ra.pw" "$W/ca.pw"
 CRED=$("$GDSADM" hash-password < "$W/admin.pw") || fail "gdsadm hash-password"
 VCRED=$("$GDSADM" hash-password < "$W/viewer.pw") || fail "gdsadm hash-password"
 SCRED=$("$GDSADM" hash-password < "$W/secadm.pw") || fail "gdsadm hash-password"
+RCRED=$("$GDSADM" hash-password < "$W/ra.pw") || fail "gdsadm hash-password"
 {
     echo "admin DiscoveryAdmin,CertificateAuthorityAdmin,KeyCredentialAdmin $CRED"
     echo "viewer - $VCRED"
     echo "secadm SecurityAdmin $SCRED"
+    echo "ra RegistrationAuthorityAdmin $RCRED"
 } > "$W/users"
 chmod 600 "$W/users"
 cat > "$W/opengds.conf" <<CONF
@@ -305,6 +312,14 @@ ID1=$(sed -n 's/^credential \(opengds-[0-9A-Fa-f]*\) pushed.*/\1/p' "$W/kc1.txt"
 [ -n "$ID1" ] || fail "no CredentialId in the report"
 [ "$(kc_ids)" = "$ID1" ] || fail "the GDS store does not hold exactly $ID1 for the device"
 expect "UpdateCredential: a secret of 43 bytes" "$W/device.log"
+# StartRequest named the certificate the device presents, and nothing after it
+python3 - "$W/data/opengds.db" "$NEWEST" <<'PY' || fail "StartRequest did not ask for encryption for the device's certificate"
+import sqlite3, sys
+con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+(key, policy), = con.execute("SELECT public_key, policy FROM kc_requests ORDER BY rowid DESC LIMIT 1")
+with open(sys.argv[2], "rb") as f:
+    sys.exit(not (key == f.read() and policy.endswith("#Aes256_Sha256_RsaPss")))
+PY
 # shellcheck disable=SC2046
 "$GDSADM" push keycred "$DEV_URI" --service mqtt $(conn admin "$W/admin.pw") \
     > "$W/kc2.txt" 2>&1 || { cat "$W/kc2.txt"; fail "second push keycred"; }
@@ -326,6 +341,64 @@ cat "$W/kc4.txt"
 expect "credential $ID2 deleted on" "$W/kc4.txt"
 expect "credential $ID2 revoked on the GDS" "$W/kc4.txt"
 [ -z "$(kc_ids)" ] || fail "the GDS store still holds a credential for the device"
+
+echo "=============== 7c. an approval that comes after --poll-seconds ==============="
+kc_requests() {
+    python3 - "$W/data/opengds.db" <<'PY'
+import sqlite3, sys
+con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+print(con.execute("SELECT count(*) FROM kc_requests").fetchone()[0])
+PY
+}
+restart_gds() { # restart_gds <approval> <log>
+    kill "$PID" && wait "$PID" 2>/dev/null
+    sed "s/^approval = .*/approval = $1/" "$W/opengds.conf" > "$W/opengds-$1.conf"
+    "$GDSD" --config "$W/opengds-$1.conf" > "$2" 2>&1 &
+    PID=$!
+    wait_log "$PID" "$2" opengdsd
+}
+restart_gds manual "$W/gds-manual.log"
+# shellcheck disable=SC2046
+if "$GDSADM" push keycred "$DEV_URI" --service mqtt --endpoint-url mqtts://127.0.0.1:1883 \
+    --poll-seconds 1 $(conn admin "$W/admin.pw") > "$W/kc5.txt" 2>&1; then
+    cat "$W/kc5.txt"; fail "a request nobody approved was delivered"
+fi
+cat "$W/kc5.txt"
+expect "failed at issue the credential: BadRequestNotComplete" "$W/kc5.txt"
+RID=$(sed -n 's/.*RequestId: ns=[0-9]*;g=\([0-9A-Fa-f-]*\)$/\1/p' "$W/kc5.txt")
+[ -n "$RID" ] || fail "no RequestId"
+RESUME=$(sed -n 's/^  \(.*--request-id .*\)$/\1/p' "$W/kc5.txt")
+[ -n "$RESUME" ] || fail "no command to go on with"
+ASKED=$(kc_requests)
+# still waiting: the same command again, with one --request-id
+sh -c "$RESUME" > "$W/kc6.txt" 2>&1 && { cat "$W/kc6.txt"; fail "not approved yet, but delivered"; }
+grep -qxF "  $RESUME" "$W/kc6.txt" || { cat "$W/kc6.txt"; fail "not the same command again"; }
+"$GDSADM" approvals approve --url "$GDS" --user ra --password-file "$W/ra.pw" \
+    --trust "$W/ca/ca.der" --crl "$W/ca/ca.crl" "$RID" > "$W/kc-approve.txt" 2>&1 \
+    || { cat "$W/kc-approve.txt"; fail "approvals approve"; }
+sh -c "$RESUME" > "$W/kc7.txt" 2>&1 || { cat "$W/kc7.txt"; fail "push keycred --request-id"; }
+cat "$W/kc7.txt"
+expect "pushed to .* (existing Object, .*#Aes256_Sha256_RsaPss)" "$W/kc7.txt"
+ID3=$(sed -n 's/^credential \(opengds-[0-9A-Fa-f]*\) pushed.*/\1/p' "$W/kc7.txt")
+[ -n "$ID3" ] && [ "$(kc_ids)" = "$ID3" ] || fail "the store does not hold the collected credential"
+[ "$(kc_requests)" = "$ASKED" ] || fail "--request-id made a new request"
+restart_gds auto "$W/gds-auto.log"
+
+echo "=============== 7d. a device that refuses the credential ==============="
+kill "$DPID" && wait "$DPID" 2>/dev/null
+"$DEV" --port "$DEV_PORT" --pki "$W/pki-dev" --trust "$W/ca/ca.der" --crl "$W/ca/ca.crl" \
+    --admin-cert "$ADM_CERT" --break kc-update-refuse > "$W/refusing-device.log" 2>&1 &
+DPID=$!
+wait_log "$DPID" "$W/refusing-device.log" "push_test_server --break kc-update-refuse"
+# shellcheck disable=SC2046
+if "$GDSADM" push keycred "$DEV_URI" --service mqtt $(conn admin "$W/admin.pw") \
+    > "$W/kc8.txt" 2>&1; then
+    cat "$W/kc8.txt"; fail "a credential the device refused was reported as delivered"
+fi
+cat "$W/kc8.txt"
+ID4=$(kc_ids)
+[ -n "$ID4" ] && [ "$ID4" != "$ID3" ] || fail "no new credential in the store"
+expect "The GDS has issued a new credential (id $ID4), but the device did not take it: UpdateCredential failed with BadInvalidArgument. Run the same command again" "$W/kc8.txt"
 
 echo "=============== 8. gdsadm certs revoke (no CertificateAuthorityAdmin: refused) ==============="
 # shellcheck disable=SC2046

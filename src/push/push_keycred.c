@@ -6,7 +6,9 @@
 #include <openssl/err.h>
 #include <openssl/x509.h>
 
+#include <limits.h>
 #include <string.h>
+#include <strings.h>
 
 #include "common/enc_secret.h"
 #include "common/limits.h"
@@ -26,6 +28,8 @@ const char *push_kc_step_name(push_kc_step s) {
     case PUSH_KC_STEP_ENCRYPT: return "encrypt the secret";
     case PUSH_KC_STEP_UPDATE: return "UpdateCredential";
     case PUSH_KC_STEP_DELETE: return "DeleteCredential";
+    case PUSH_KC_STEP_POLICY: return "choose the SecurityPolicy";
+    case PUSH_KC_STEP_ACCESS: return "check the right to call UpdateCredential";
     default: return "?";
     }
 }
@@ -48,6 +52,28 @@ static bool is_cert(const gds_buf *der) {
     return ok;
 }
 
+/* The first certificate of what the channel showed (a Server may send its CA
+ * certificates after it); empty if that is none. Borrows from der. */
+static gds_buf leaf_of(const gds_buf *der) {
+    gds_buf leaf = {0};
+    if(!der || !der->len || der->len > LONG_MAX)
+        return leaf;
+    const unsigned char *p = der->data;
+    X509 *x = d2i_X509(NULL, &p, (long)der->len);
+    if(x && (size_t)(p - der->data) <= GDS_MAX_CERT_SIZE) {
+        leaf.data = der->data;
+        leaf.len = (size_t)(p - der->data);
+    }
+    X509_free(x);
+    ERR_clear_error();
+    return leaf;
+}
+
+/* Can a secret be encrypted for cert with this policy? */
+static bool usable(const char *policy, const gds_buf *cert) {
+    return cert->len && gds_enc_secret_check(policy, strlen(policy), cert) == GDS_OK;
+}
+
 /* Step 1: the Object for the ResourceUri, made if missing */
 static gds_status object(UA_Client *c, const push_kc_job *job, UA_NodeId *obj,
                          push_kc_report *rep) {
@@ -64,20 +90,37 @@ static gds_status object(UA_Client *c, const push_kc_job *job, UA_NodeId *obj,
     return GDS_OK;
 }
 
-/* Steps 3 and 4: the secret as an RsaEncryptedSecret for the Server */
-static gds_status encrypt(UA_Client *c, const push_kc_job *job, const UA_NodeId *obj,
-                          const gds_buf *secret, gds_buf *blob, char thumb[GDS_SHA1_HEX],
-                          push_kc_report *rep) {
-    gds_buf key = {0};
+/* The key to encrypt for: GetEncryptingKey's answer, or the channel's
+ * certificate where the Object has no such Method (§8.6.5: Optional) */
+static gds_status encrypting_key(UA_Client *c, const UA_NodeId *obj, const char *preferred,
+                                 gds_buf *key, push_kc_report *rep) {
     UA_StatusCode r =
-        gdsc_kc_config_key(c, obj, rep->credentialId, REQUESTED_POLICY, &key, rep->policy);
-    if(r != UA_STATUSCODE_GOOD)
-        return failed(rep, PUSH_KC_STEP_KEY, r);
-    const gds_buf *cert = is_cert(&key) ? &key : job->serverCert;
-    gds_status s = GDS_EUNSUPPORTED;
+        gdsc_kc_config_key(c, obj, rep->credentialId, REQUESTED_POLICY, key, rep->policy);
+    if(r == UA_STATUSCODE_BADNOTFOUND) {
+        const char *p = preferred && preferred[0] ? preferred : REQUESTED_POLICY;
+        size_t n = strlen(p);
+        if(n < sizeof(rep->policy)) {
+            memcpy(rep->policy, p, n + 1);
+            r = UA_STATUSCODE_GOOD;
+        }
+    }
+    return r == UA_STATUSCODE_GOOD ? GDS_OK : failed(rep, PUSH_KC_STEP_KEY, r);
+}
+
+/* Steps 3 and 4: the secret as an RsaEncryptedSecret for the Server */
+static gds_status encrypt(UA_Client *c, const push_kc_job *job, const char *preferred,
+                          const UA_NodeId *obj, const gds_buf *secret, gds_buf *blob,
+                          char thumb[GDS_SHA1_HEX], push_kc_report *rep) {
+    gds_buf key = {0};
+    gds_status s = encrypting_key(c, obj, preferred, &key, rep);
+    if(s != GDS_OK)
+        return s;
+    gds_buf channel = leaf_of(job->serverCert);
+    const gds_buf *cert = is_cert(&key) ? &key : &channel;
+    UA_StatusCode r;
     if(!gds_enc_secret_policy_ok(rep->policy, strlen(rep->policy))) {
         r = UA_STATUSCODE_BADSECURITYPOLICYREJECTED; /* ECC or RSA-DH: not supported here */
-    } else if(!cert || !cert->len) {
+    } else if(!cert->len) {
         r = UA_STATUSCODE_BADCERTIFICATEINVALID;
     } else {
         s = gds_sha1_hex(cert, thumb);
@@ -87,6 +130,17 @@ static gds_status encrypt(UA_Client *c, const push_kc_job *job, const UA_NodeId 
     }
     gds_buf_free(&key);
     return r == UA_STATUSCODE_GOOD ? GDS_OK : failed(rep, PUSH_KC_STEP_ENCRYPT, r);
+}
+
+/* Step 5 */
+static gds_status update(UA_Client *c, const UA_NodeId *obj, const gds_buf *blob,
+                         const char *thumb, push_kc_report *rep) {
+    UA_StatusCode r =
+        gdsc_kc_config_update(c, obj, rep->credentialId, blob, thumb, rep->policy);
+    if(r != UA_STATUSCODE_GOOD)
+        return failed(rep, PUSH_KC_STEP_UPDATE, r);
+    rep->updated = true;
+    return GDS_OK;
 }
 
 gds_status push_keycred_run(UA_Client *c, const push_kc_job *job, push_kc_report *rep) {
@@ -104,15 +158,77 @@ gds_status push_keycred_run(UA_Client *c, const push_kc_job *job, push_kc_report
             (void)failed(rep, PUSH_KC_STEP_ISSUE, gds_status_to_ua(s));
     }
     if(s == GDS_OK)
-        s = encrypt(c, job, &obj, &secret, &blob, thumb, rep);
+        s = encrypt(c, job, NULL, &obj, &secret, &blob, thumb, rep);
     gds_buf_free_secret(&secret);
-    if(s == GDS_OK) {
-        UA_StatusCode r =
-            gdsc_kc_config_update(c, &obj, rep->credentialId, &blob, thumb, rep->policy);
-        s = r == UA_STATUSCODE_GOOD ? GDS_OK : failed(rep, PUSH_KC_STEP_UPDATE, r);
-        rep->updated = r == UA_STATUSCODE_GOOD;
-    }
+    if(s == GDS_OK)
+        s = update(c, &obj, &blob, thumb, rep);
     gds_buf_free(&blob);
+    UA_NodeId_clear(&obj);
+    return s;
+}
+
+/* Step 2: an answer other than FALSE lets the push go on, but a Method that
+ * is not there cannot be called */
+static gds_status may_update(UA_Client *c, const UA_NodeId *obj, push_kc_report *rep) {
+    bool may = false;
+    UA_StatusCode r = gdsc_kc_config_may_update(c, obj, &may);
+    if(r == UA_STATUSCODE_GOOD && !may)
+        r = UA_STATUSCODE_BADUSERACCESSDENIED;
+    else if(r != UA_STATUSCODE_BADNOTFOUND)
+        r = UA_STATUSCODE_GOOD;
+    return r == UA_STATUSCODE_GOOD ? GDS_OK : failed(rep, PUSH_KC_STEP_ACCESS, r);
+}
+
+/* Steps 3 and 4: what the service answered, to the Server */
+static gds_status deliver(UA_Client *c, const push_kc_job *job, const char *policy,
+                          const UA_NodeId *obj, const gdsc_kc_credential *cred,
+                          push_kc_report *rep, bool *otherCert) {
+    memcpy(rep->credentialId, cred->id, sizeof(rep->credentialId));
+    if(cred->policy[0]) { /* encrypted by the service: passed on unchanged */
+        gds_buf channel = leaf_of(job->serverCert);
+        char own[GDS_SHA1_HEX] = "";
+        *otherCert = channel.len && cred->thumbprint[0] &&
+                     gds_sha1_hex(&channel, own) == GDS_OK &&
+                     strcasecmp(own, cred->thumbprint) != 0;
+        memcpy(rep->policy, cred->policy, sizeof(rep->policy));
+        return update(c, obj, &cred->secret, cred->thumbprint, rep);
+    }
+    gds_buf blob = {0};
+    char thumb[GDS_SHA1_HEX] = "";
+    gds_status s = encrypt(c, job, policy, obj, &cred->secret, &blob, thumb, rep);
+    if(s == GDS_OK)
+        s = update(c, obj, &blob, thumb, rep);
+    gds_buf_free(&blob);
+    return s;
+}
+
+gds_status push_keycred_run_cert(UA_Client *c, const push_kc_job *job, const char *policy,
+                                 push_kc_request_fn request, push_kc_report *rep,
+                                 bool *otherCert) {
+    if(!rep || !otherCert)
+        return GDS_EINVAL;
+    memset(rep, 0, sizeof(*rep));
+    *otherCert = false;
+    if(!c || !job || !job->name || !job->resourceUri || !job->profileUri || !request)
+        return GDS_EINVAL;
+    gds_buf channel = leaf_of(job->serverCert);
+    if(policy && !policy[0] && usable(GDS_POLICY_AES256_RSAPSS, &channel))
+        return failed(rep, PUSH_KC_STEP_POLICY, UA_STATUSCODE_BADSECURITYPOLICYREJECTED);
+    UA_NodeId obj;
+    UA_NodeId_init(&obj);
+    gds_status s = object(c, job, &obj, rep);
+    if(s == GDS_OK)
+        s = may_update(c, &obj, rep);
+    gdsc_kc_credential cred;
+    memset(&cred, 0, sizeof(cred));
+    if(s == GDS_OK) {
+        const gds_buf *key = policy && policy[0] && usable(policy, &channel) ? &channel : NULL;
+        UA_StatusCode r = request(job->issueCtx, key, key ? policy : "", &cred);
+        s = r == UA_STATUSCODE_GOOD ? GDS_OK : failed(rep, PUSH_KC_STEP_ISSUE, r);
+    }
+    if(s == GDS_OK)
+        s = deliver(c, job, policy, &obj, &cred, rep, otherCert);
+    gdsc_kc_credential_clear(&cred);
     UA_NodeId_clear(&obj);
     return s;
 }

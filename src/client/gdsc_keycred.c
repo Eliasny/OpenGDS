@@ -12,6 +12,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "common/enc_secret.h"
 #include "common/limits.h"
 #include "common/ua_args.h"
 #include "common/banned.h"
@@ -160,15 +161,71 @@ UA_StatusCode gdsc_kc_service_find(UA_Client *c, UA_UInt16 ns, const char *name,
     return r;
 }
 
-static UA_StatusCode kc_start(UA_Client *c, const gdsc_kc_service *svc,
-                              const char *applicationUri, UA_NodeId *requestId) {
+void gdsc_kc_credential_clear(gdsc_kc_credential *c) {
+    gds_buf_free_secret(&c->secret);
+    memset(c, 0, sizeof(*c));
+}
+
+/* The SecurityPolicyUris entry to use. *present false: there is no such
+ * Property. */
+static UA_StatusCode listed_policy(UA_Client *c, const gdsc_kc_service *s,
+                                   const UA_String *wanted, char *policy, bool *present) {
+    UA_Variant v;
+    UA_StatusCode r = read_prop(c, &s->node, s->ns, "SecurityPolicyUris", &v);
+    *present = r != UA_STATUSCODE_BADNOTFOUND;
+    const void *arr = NULL;
+    size_t n = 0;
+    if(r == UA_STATUSCODE_GOOD)
+        r = gds_arg_array(&v, &UA_TYPES[UA_TYPES_STRING], GDS_MAX_ARRAY_FIELD, &arr, &n);
+    const UA_String *list = arr, *take = NULL;
+    for(size_t i = 0; r == UA_STATUSCODE_GOOD && i < n; i++) {
+        if(!gds_enc_secret_policy_ok((const char *)list[i].data, list[i].length))
+            continue;
+        bool is_wanted = wanted && UA_String_equal(&list[i], wanted);
+        if(!take || is_wanted)
+            take = &list[i];
+    }
+    if(r == UA_STATUSCODE_GOOD)
+        r = take ? copy_str(take, policy, GDSC_KC_URI_MAX + 1)
+                 : UA_STATUSCODE_BADSECURITYPOLICYREJECTED;
+    UA_Variant_clear(&v);
+    return r;
+}
+
+UA_StatusCode gdsc_kc_service_policy(UA_Client *c, const gdsc_kc_service *svc,
+                                     const UA_String *channelPolicy,
+                                     char policy[GDSC_KC_URI_MAX + 1]) {
+    policy[0] = '\0';
+    bool present = false;
+    UA_StatusCode r = listed_policy(c, svc, channelPolicy, policy, &present);
+    if(present)
+        return r;
+    /* OPC 10000-12 §8.5.4: "If not present, The Server shall support all of
+     * the SecurityPoliciesUris returned by GetEndpoints". Any of those may be
+     * asked for; the receiver has shown that it knows the channel's. */
+    UA_String own = UA_STRING(GDS_POLICY_AES256_RSAPSS);
+    const UA_String *p =
+        channelPolicy &&
+                gds_enc_secret_policy_ok((const char *)channelPolicy->data, channelPolicy->length)
+            ? channelPolicy
+            : &own;
+    return copy_str(p, policy, GDSC_KC_URI_MAX + 1);
+}
+
+UA_StatusCode gdsc_kc_start(UA_Client *c, const gdsc_kc_service *svc, const char *applicationUri,
+                            const gds_buf *publicKey, const char *policy, UA_NodeId *requestId) {
+    UA_NodeId_init(requestId);
     UA_String uri = UA_STRING((char *)(uintptr_t)applicationUri);
     UA_ByteString key = UA_BYTESTRING_NULL;
-    UA_String policy = UA_STRING_NULL;
+    if(publicKey) {
+        key.data = publicKey->data;
+        key.length = publicKey->len;
+    }
+    UA_String pol = policy && policy[0] ? UA_STRING((char *)(uintptr_t)policy) : UA_STRING_NULL;
     UA_Variant in[4];
     UA_Variant_setScalar(&in[0], &uri, &UA_TYPES[UA_TYPES_STRING]);
     UA_Variant_setScalar(&in[1], &key, &UA_TYPES[UA_TYPES_BYTESTRING]);
-    UA_Variant_setScalar(&in[2], &policy, &UA_TYPES[UA_TYPES_STRING]);
+    UA_Variant_setScalar(&in[2], &pol, &UA_TYPES[UA_TYPES_STRING]);
     UA_Variant_setArray(&in[3], NULL, 0, &UA_TYPES[UA_TYPES_NODEID]);
     UA_Variant *out = NULL;
     size_t outN = 0;
@@ -182,22 +239,41 @@ static UA_StatusCode kc_start(UA_Client *c, const gdsc_kc_service *svc,
     return r;
 }
 
-/* FinishRequest(requestId, FALSE) once */
+/* An output String that may be left out (empty Variant, null String) */
+static UA_StatusCode opt_str(const UA_Variant *v, char *dst, size_t dstLen) {
+    dst[0] = '\0';
+    if(UA_Variant_isEmpty(v))
+        return UA_STATUSCODE_GOOD;
+    const UA_String *s = NULL;
+    UA_StatusCode r = gds_arg_string(v, dstLen - 1, &s);
+    return r == UA_STATUSCODE_GOOD ? copy_str(s, dst, dstLen) : r;
+}
+
+/* FinishRequest(requestId, FALSE) once. thumb and policy NULL: only
+ * CredentialId and a plain secret are read. */
 static UA_StatusCode kc_finish(UA_Client *c, const gdsc_kc_service *svc,
-                               const UA_NodeId *requestId, char *credentialId, gds_buf *secret) {
+                               const UA_NodeId *requestId, char *credentialId, gds_buf *secret,
+                               char *thumb, char *policy) {
     UA_Boolean cancel = false;
     UA_Variant in[2];
     UA_Variant_setScalar(&in[0], (void *)(uintptr_t)requestId, &UA_TYPES[UA_TYPES_NODEID]);
     UA_Variant_setScalar(&in[1], &cancel, &UA_TYPES[UA_TYPES_BOOLEAN]);
     UA_Variant *out = NULL;
     size_t outN = 0;
-    UA_StatusCode r = call(c, &svc->node, svc->ns, "FinishRequest", 2, in, 2, &out, &outN);
+    UA_StatusCode r =
+        call(c, &svc->node, svc->ns, "FinishRequest", 2, in, policy ? 4 : 2, &out, &outN);
     const UA_String *id = NULL;
     const UA_ByteString *sec = NULL;
     if(r == UA_STATUSCODE_GOOD)
         r = gds_arg_string(&out[0], GDSC_KC_ID_MAX, &id);
+    if(r == UA_STATUSCODE_GOOD && thumb && policy) {
+        r = opt_str(&out[2], thumb, GDSC_KC_THUMB_MAX + 1);
+        if(r == UA_STATUSCODE_GOOD)
+            r = opt_str(&out[3], policy, GDSC_KC_URI_MAX + 1);
+    }
     if(r == UA_STATUSCODE_GOOD)
-        r = gds_arg_bytes(&out[1], GDSC_KC_SECRET_MAX, &sec);
+        r = gds_arg_bytes(&out[1], policy && policy[0] ? GDSC_KC_ENCRYPTED_MAX
+                                                       : GDSC_KC_SECRET_MAX, &sec);
     if(r == UA_STATUSCODE_GOOD && (id->length == 0 || sec->length == 0))
         r = UA_STATUSCODE_BADUNEXPECTEDERROR;
     if(r == UA_STATUSCODE_GOOD)
@@ -214,22 +290,45 @@ static UA_StatusCode kc_finish(UA_Client *c, const gdsc_kc_service *svc,
     return r;
 }
 
+bool gdsc_kc_not_yet(UA_StatusCode r) {
+    return r == UA_STATUSCODE_BADREQUESTNOTCOMPLETE || r == UA_STATUSCODE_BADNOTHINGTODO;
+}
+
+/* kc_finish until it has an answer or pollSeconds are over */
+static UA_StatusCode kc_poll(UA_Client *c, const gdsc_kc_service *svc,
+                             const UA_NodeId *requestId, unsigned pollSeconds,
+                             char *credentialId, gds_buf *secret, char *thumb, char *policy) {
+    const struct timespec step = {POLL_STEP_MS / 1000, (POLL_STEP_MS % 1000) * 1000000L};
+    UA_StatusCode r;
+    for(long waited = 0;; waited += POLL_STEP_MS) {
+        r = kc_finish(c, svc, requestId, credentialId, secret, thumb, policy);
+        if(!gdsc_kc_not_yet(r) || waited >= (long)pollSeconds * 1000L)
+            break;
+        nanosleep(&step, NULL); /* §8.5.6: not complete while waiting for approval */
+    }
+    return r;
+}
+
+UA_StatusCode gdsc_kc_finish(UA_Client *c, const gdsc_kc_service *svc,
+                             const UA_NodeId *requestId, unsigned pollSeconds,
+                             gdsc_kc_credential *out) {
+    memset(out, 0, sizeof(*out));
+    UA_StatusCode r = kc_poll(c, svc, requestId, pollSeconds, out->id, &out->secret,
+                              out->thumbprint, out->policy);
+    if(r != UA_STATUSCODE_GOOD)
+        gdsc_kc_credential_clear(out);
+    return r;
+}
+
 UA_StatusCode gdsc_kc_request(UA_Client *c, const gdsc_kc_service *svc,
                               const char *applicationUri, unsigned pollSeconds,
                               char credentialId[GDSC_KC_ID_MAX + 1], gds_buf *secret) {
     credentialId[0] = '\0';
     memset(secret, 0, sizeof(*secret));
     UA_NodeId req;
-    UA_StatusCode r = kc_start(c, svc, applicationUri, &req);
-    if(r != UA_STATUSCODE_GOOD)
-        return r;
-    const struct timespec step = {POLL_STEP_MS / 1000, (POLL_STEP_MS % 1000) * 1000000L};
-    for(long waited = 0;; waited += POLL_STEP_MS) {
-        r = kc_finish(c, svc, &req, credentialId, secret);
-        if(r != UA_STATUSCODE_BADREQUESTNOTCOMPLETE || waited >= (long)pollSeconds * 1000L)
-            break;
-        nanosleep(&step, NULL); /* §8.5.6: not complete while waiting for approval */
-    }
+    UA_StatusCode r = gdsc_kc_start(c, svc, applicationUri, NULL, NULL, &req);
+    if(r == UA_STATUSCODE_GOOD)
+        r = kc_poll(c, svc, &req, pollSeconds, credentialId, secret, NULL, NULL);
     UA_NodeId_clear(&req);
     return r;
 }
@@ -366,6 +465,19 @@ UA_StatusCode gdsc_kc_config_update(UA_Client *c, const UA_NodeId *obj, const ch
     size_t outN = 0;
     UA_StatusCode r = call(c, obj, 0, "UpdateCredential", 4, in, 0, &out, &outN);
     out_free(out, outN);
+    return r;
+}
+
+UA_StatusCode gdsc_kc_config_may_update(UA_Client *c, const UA_NodeId *obj, bool *may) {
+    *may = false;
+    UA_NodeId m;
+    UA_StatusCode r = child(c, obj, 0, "UpdateCredential", &m);
+    UA_Boolean x = false;
+    if(r == UA_STATUSCODE_GOOD)
+        r = UA_Client_readUserExecutableAttribute(c, m, &x);
+    if(r == UA_STATUSCODE_GOOD)
+        *may = x;
+    UA_NodeId_clear(&m);
     return r;
 }
 

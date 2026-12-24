@@ -125,7 +125,7 @@ KeyCredential push (§8.6), against `push_test_server` with a mutant per test:
 | UpdateCredential: RsaEncryptedSecret, SecurityPolicy, thumbprint, plaintext | 12 §8.6.7 | `SRV-KC-05` .. `SRV-KC-08` (pass) |
 | DeleteCredential | 12 §8.6.8 | `SRV-KC-09` (pass) |
 | ServiceStatus | 12 §8.6.5 | `SRV-KC-10` (pass, slow) |
-| OpenGDS as the administration component (§8.4): `gdsadm push keycred` and `keycred-delete` | 12 §8.4, §8.5.5 - §8.5.7, §8.6.3 - §8.6.8 | `integration_push_vs_opengdsd` step 7b |
+| OpenGDS as the administration component (§8.4): `gdsadm push keycred` and `keycred-delete` | 12 §8.4, §8.5.5 - §8.5.7, §8.6.3 - §8.6.8 | `integration_push_vs_opengdsd` steps 7b to 7d, `unit_push_keycred` |
 
 OpenGDS as the CertificateManager and Administration Component that pushes
 (`src/push/`, `gdsadm`):

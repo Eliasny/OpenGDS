@@ -8,10 +8,11 @@
  *   2. get the credential (CredentialId and secret) from the issue
  *      callback: gdsadm asks the GDS (StartRequest/FinishRequest, §8.5);
  *      the GDS keeps only a hash of the secret;
- *   3. GetEncryptingKey (§8.6.6) for an RSA SecurityPolicy;
+ *   3. GetEncryptingKey (§8.6.6, Optional) for an RSA SecurityPolicy;
  *   4. encrypt the secret for the Server's certificate as an
  *      RsaEncryptedSecret (OPC 10000-4 §7.40.2.4). The PublicKey of step 3
- *      is that certificate; when it is not one, the certificate the Server
+ *      is that certificate; when it is not one, or the Object has no
+ *      GetEncryptingKey, the certificate the Server
  *      presented on the channel is used (§8.4: "uses the GetEndpoints
  *      Service to read the Certificate"). A secret is never sent in plain
  *      text, although §8.6.7 would allow it inside the encrypted channel;
@@ -19,6 +20,18 @@
  * Steps 1 and 3 come before and after 2 so that the GDS issues a new
  * credential (which replaces the application's earlier one, §8.5.6) only
  * when the Server is reachable and lets the caller manage credentials.
+ *
+ * push_keycred_run_cert, the same when the credential service encrypts the
+ * secret itself (§8.4: "with a key only known to the intended recipient"),
+ * so that the administration component never has it in plain text:
+ *   1. as above;
+ *   2. read whether the user may execute UpdateCredential: FALSE stops
+ *      before anything is asked of the service;
+ *   3. StartRequest with the Server's certificate as PublicKey,
+ *      FinishRequest;
+ *   4. UpdateCredential with the secret, thumbprint and policy as received.
+ * Where the certificate is not RSA, or the service answers with a plain
+ * secret all the same, steps 3 and 4 of push_keycred_run do the encryption.
  *
  * push_keycred_delete: DeleteCredential (§8.6.8) on the Object for the
  * ResourceUri; its CredentialId is returned so the caller can Revoke it
@@ -49,8 +62,9 @@ typedef struct {
     size_t endpointUrlsN;
     push_kc_issue_fn issue;
     void *issueCtx;
-    /* the certificate the Server presented on this session's channel
-     * (DER), used when GetEncryptingKey returns no certificate; may be NULL */
+    /* the certificate the Server presented on this session's channel (DER,
+     * a chain may follow), used when GetEncryptingKey is missing or returns
+     * no certificate; may be NULL */
     const gds_buf *serverCert;
 } push_kc_job;
 
@@ -62,7 +76,9 @@ typedef enum {
     PUSH_KC_STEP_KEY,
     PUSH_KC_STEP_ENCRYPT,
     PUSH_KC_STEP_UPDATE,
-    PUSH_KC_STEP_DELETE
+    PUSH_KC_STEP_DELETE,
+    PUSH_KC_STEP_POLICY, /* no SecurityPolicy to have the secret encrypted with */
+    PUSH_KC_STEP_ACCESS  /* UpdateCredential is not the user's to call */
 } push_kc_step;
 
 typedef struct {
@@ -77,6 +93,21 @@ typedef struct {
 
 GDS_MUST_CHECK gds_status push_keycred_run(UA_Client *c, const push_kc_job *job,
                                            push_kc_report *rep);
+/* Has the credential service issue the credential (push_keycred_run_cert).
+ * publicKey is the one DER certificate to encrypt the secret for, with
+ * policy; NULL and "" ask for a plain secret. A request made earlier is only
+ * finished. *out is cleared by the caller. */
+typedef UA_StatusCode (*push_kc_request_fn)(void *ctx, const gds_buf *publicKey,
+                                            const char *policy, gdsc_kc_credential *out);
+
+/* job as for push_keycred_run, its issue unused: request gets job->issueCtx,
+ * job->serverCert is the channel's (a chain may follow the certificate).
+ * policy: what to have the secret encrypted with (gdsc_kc_service_policy),
+ * "" if there is none, NULL if the request is already made. *otherCert: the
+ * secret was encrypted for another certificate than job->serverCert. */
+GDS_MUST_CHECK gds_status push_keycred_run_cert(UA_Client *c, const push_kc_job *job,
+                                                const char *policy, push_kc_request_fn request,
+                                                push_kc_report *rep, bool *otherCert);
 GDS_MUST_CHECK gds_status push_keycred_delete(UA_Client *c, const char *resourceUri,
                                               push_kc_report *rep);
 const char *push_kc_step_name(push_kc_step s);

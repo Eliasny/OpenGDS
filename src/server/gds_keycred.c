@@ -48,7 +48,6 @@
 #define PBKDF2_ITER 101 /* mosquitto_passwd's default for "$7$" */
 #define PBKDF2_SALT 12
 #define PBKDF2_HASH 64
-#define MAX_REQUESTED_ROLES 32
 
 static const char *const kcPolicies[] = {GDS_POLICY_BASIC256SHA256, GDS_POLICY_AES128_RSAOAEP,
                                          GDS_POLICY_AES256_RSAPSS};
@@ -268,7 +267,9 @@ static UA_StatusCode start_args(size_t inputSize, const UA_Variant *input, const
     if(gds_arg_string(&input[0], GDS_MAX_APPLICATION_URI, uri) != UA_STATUSCODE_GOOD ||
        (*uri)->length == 0 || gds_arg_bytes(&input[1], GDS_MAX_CERT_SIZE, key) != UA_STATUSCODE_GOOD ||
        gds_arg_string(&input[2], GDS_MAX_KC_POLICY, policy) != UA_STATUSCODE_GOOD ||
-       gds_arg_array(&input[3], &UA_TYPES[UA_TYPES_NODEID], MAX_REQUESTED_ROLES, &roles,
+       /* RequestedRoles are ignored, however many (§8.5.5): the message size
+        * bounds them */
+       gds_arg_array(&input[3], &UA_TYPES[UA_TYPES_NODEID], SIZE_MAX, &roles,
                      &nRoles) != UA_STATUSCODE_GOOD)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     /* "If the SecurityPolicyUri is provided this field shall be provided",
