@@ -266,6 +266,7 @@ static void load_extra_key(AvmPlan *p, GKeyFile *k, const char *group, const cha
 
 static void load_extra(AvmPlan *p, GKeyFile *k, const char *group) {
     g_ptr_array_set_size(p->extra, 0); /* the loaded plan's own, not the last one's */
+    p->noTests = FALSE;
     char **keys = g_key_file_get_keys(k, group, NULL, NULL);
     for(char **key = keys; key && *key; key++)
         load_extra_key(p, k, group, *key);

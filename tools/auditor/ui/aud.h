@@ -91,6 +91,9 @@ void aud_plan_changed(Aud *a);                       /* profile/target/preset ch
 void aud_refresh(Aud *a);                            /* title, actions, status bar */
 void aud_start(Aud *a, const char *only);            /* Start (only: one test again, or NULL) */
 const char *aud_target_name(const Aud *a);           /* for headings: "PLC 7" or the URL */
+/* TRUE when the plan has no test chosen, which no file can say: then a
+ * message over parent says so. */
+gboolean aud_refuse_no_tests(const Aud *a, GtkWindow *parent, const char *title);
 /* The properties panel: title and the widget in it (NULL: empty). */
 void aud_props_show(Aud *a, const char *title, GtkWidget *content);
 /* "22.12.2026 10:39" in local time from an ISO 8601 UTC time; g_free it. */

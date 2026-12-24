@@ -256,7 +256,7 @@ static void read_chosen(Aud *a) {
     g_hash_table_remove_all(t->chosen);
     for(guint i = 0; a->tests && i < a->tests->len; i++) {
         AvmTest *x = g_ptr_array_index(a->tests, i);
-        if(avm_plan_chooses(&a->plan, x->id))
+        if(avm_test_chosen(&a->plan, x))
             g_hash_table_add(t->chosen, x->id);
     }
 }

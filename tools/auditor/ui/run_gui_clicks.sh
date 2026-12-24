@@ -35,4 +35,26 @@ until listening "$W/server.log"; do
     sleep 0.1
 done
 
+URL="opc.tcp://127.0.0.1:$PORT"
+# the plan the window starts with, and a plan file of its own
+plan() { # file, extra top-level lines, tests.only
+    printf 'profile = "server"\n%s\n[target]\nurl = "%s"\ntofu = true\n' "$2" "$URL" > "$1"
+    printf '[identity]\nwork = "%s"\nuser = "operator"\npassword_file = "%s"\n' \
+        "$W/auditor" "$W/user.pw" >> "$1"
+    printf '[tests]\nonly = "%s"\n' "$3" >> "$1"
+}
+mkdir -p "$XDG_CONFIG_HOME/gdsaudit"
+plan "$XDG_CONFIG_HOME/gdsaudit/last-plan.toml" '' SRV-TL
+plan "$W/line3.toml" 'name = "Line 3"' SRV-SEC
+
+# stored runs: what headless read-only runs leave
+for run in 20260101-000000-server 20260102-000000-server; do
+    d="$XDG_DATA_HOME/gdsaudit/runs/$run"
+    mkdir -p "$d"
+    "$B/gdsaudit" server --url "$URL" --tofu --work "$W/auditor" --user operator \
+        --user-password-file "$W/user.pw" --only SRV-SEC --events "$d/events.jsonl" > "$d/output.log" 2>&1
+    rc=$?
+    if [ $rc -ne 0 ] && [ $rc -ne 1 ] && [ $rc -ne 3 ]; then cat "$d/output.log"; exit 2; fi
+done
+
 "$XVFB" -a "$B/gdsaudit-gui" --clicks "$W"

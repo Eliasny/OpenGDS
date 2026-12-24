@@ -158,6 +158,10 @@ static gboolean put_form(ga_plan *g, const AvmPlan *p, GError **error) {
 }
 
 ga_plan *avm_plan_to_ga(const AvmPlan *p, GError **error) {
+    if(p->noTests) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "No test is chosen.");
+        return NULL;
+    }
     ga_plan *g = ga_plan_new(avm_profile_name(p->profile));
     gboolean ok = g && put_form(g, p, error);
     for(guint i = 0; ok && p->extra && i < p->extra->len; i++) {

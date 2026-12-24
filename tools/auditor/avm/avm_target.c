@@ -234,6 +234,10 @@ char **avm_targets_list(const char *path) {
 gboolean avm_target_save(const char *path, const char *name, const AvmPlan *p, GError **error) {
     if(!check_name(name, error))
         return FALSE;
+    if(p->noTests) { /* loaded again it would run every test */
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "No test is chosen.");
+        return FALSE;
+    }
     GKeyFile *k = load_file(path, FALSE, error);
     if(!k)
         return FALSE;

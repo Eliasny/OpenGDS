@@ -500,6 +500,10 @@ static void on_save_ok(GtkButton *b, gpointer data) {
         return;
     }
     page_target_read(a);
+    if(aud_refuse_no_tests(a, s->dlg, "The target was not saved")) {
+        g_free(name);
+        return;
+    }
     avm_plan_set(&a->plan.name, name);
     GError *e = NULL;
     if(avm_target_save(a->target->targetsPath, name, &a->plan, &e)) {

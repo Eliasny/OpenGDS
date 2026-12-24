@@ -689,11 +689,12 @@ static void start_now(Aud *a, const char *only) {
     GError *e = NULL;
     AvmPlan *p = &a->plan;
     char *keep = only ? g_strdup(avm_plan_only(p)) : NULL;
+    gboolean none = p->noTests;
     if(only)
         avm_plan_set_only(p, only);
     char **argv = avm_plan_argv(p, a->engine, AVM_EVENTS_FD, reportDir, &e);
     if(only)
-        avm_plan_set_only(p, keep);
+        avm_plan_set_only(p, none ? "" : keep);
     g_free(keep);
     AvmRun *run = NULL;
     if(argv) {
@@ -731,7 +732,7 @@ static void on_allowed(gboolean allowed, gpointer user) {
 }
 
 void aud_start(Aud *a, const char *only) {
-    if(aud_running(a))
+    if(aud_running(a) || (!only && a->plan.noTests))
         return;
     if(a->tab == AUD_TAB_TARGET)
         page_target_read(a);
@@ -741,12 +742,14 @@ void aud_start(Aud *a, const char *only) {
         g_free(problem);
         return;
     }
-    char *saved = avm_plan_default_path();
-    GError *e = NULL;
-    if(!avm_plan_save(&a->plan, saved, &e))
-        g_warning("cannot keep the plan in %s: %s", saved, e ? e->message : "");
-    g_clear_error(&e);
-    g_free(saved);
+    if(!a->plan.noTests) { /* "Test again": the file keeps what it had */
+        char *saved = avm_plan_default_path();
+        GError *e = NULL;
+        if(!avm_plan_save(&a->plan, saved, &e))
+            g_warning("cannot keep the plan in %s: %s", saved, e ? e->message : "");
+        g_clear_error(&e);
+        g_free(saved);
+    }
     if(a->plan.allowChanges && a->plan.profile != AVM_PROFILE_CLIENT) {
         char *thumb = avm_plan_thumbprint(&a->plan);
         pending_start *s = g_new0(pending_start, 1);
@@ -875,7 +878,17 @@ ACT(open_plan) {
     g_object_unref(d);
 }
 
+gboolean aud_refuse_no_tests(const Aud *a, GtkWindow *parent, const char *title) {
+    if(a->plan.noTests)
+        ogui_show_message(parent, title,
+                          "No test is chosen. Choose at least one test on the Tests tab, then "
+                          "save.");
+    return a->plan.noTests;
+}
+
 static void save_to(Aud *a, const char *path) {
+    if(aud_refuse_no_tests(a, a->win, "The plan was not saved"))
+        return;
     GError *e = NULL;
     if(avm_plan_save_file(&a->plan, path, &e)) {
         char *keep = g_strdup(path); /* path may be a->planFile (Save) */
@@ -912,6 +925,8 @@ ACT(save_plan_as) {
     Aud *a = data;
     if(a->tab == AUD_TAB_TARGET)
         page_target_read(a);
+    if(aud_refuse_no_tests(a, a->win, "The plan was not saved"))
+        return;
     GtkFileDialog *d = plan_dialog("Save the test plan");
     char *name = g_strdup_printf("%s.toml", a->plan.name && *a->plan.name ? a->plan.name : "plan");
     gtk_file_dialog_set_initial_name(d, name);

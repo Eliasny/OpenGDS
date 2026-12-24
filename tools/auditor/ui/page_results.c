@@ -88,7 +88,7 @@ static void prefill(Aud *a) {
     verdict_str(v, sizeof(v), -2);
     for(guint i = 0; i < a->tests->len; i++) {
         const AvmTest *x = g_ptr_array_index(a->tests, i);
-        if(!avm_plan_chooses(&a->plan, x->id))
+        if(!avm_test_chosen(&a->plan, x))
             continue;
         if(g_strcmp0(last, x->group) != 0) {
             OguiRow *g = group_row(x->group);

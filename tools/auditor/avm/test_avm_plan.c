@@ -357,6 +357,35 @@ static void test_plan_files(void) {
     g_free(dir);
 }
 
+/* A file cannot say "no test": without tests.only every test runs. */
+static void test_no_tests(void) {
+    char *dir = g_dir_make_tmp("avm-none-XXXXXX", NULL);
+    char *path = g_build_filename(dir, "plan.toml", NULL);
+    char *ini = g_build_filename(dir, "targets.ini", NULL);
+    AvmPlan p;
+    avm_plan_init(&p);
+    avm_plan_set(&p.workDir, "/w");
+    p.tofu = TRUE;
+    p.noTests = TRUE;
+    GError *e = NULL;
+    g_assert_false(avm_plan_save_file(&p, path, &e));
+    g_assert_error(e, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+    g_clear_error(&e);
+    g_assert_false(avm_target_save(ini, "PLC", &p, &e));
+    g_assert_error(e, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+    g_clear_error(&e);
+    g_assert_null(avm_plan_argv(&p, "/bin/gdsaudit", "", "", &e));
+    g_assert_error(e, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+    g_clear_error(&e);
+    g_assert_false(g_file_test(path, G_FILE_TEST_EXISTS));
+    g_assert_false(g_file_test(ini, G_FILE_TEST_EXISTS));
+    avm_plan_clear(&p);
+    g_rmdir(dir);
+    g_free(ini);
+    g_free(path);
+    g_free(dir);
+}
+
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/avm/plan/presets", test_presets);
@@ -365,5 +394,6 @@ int main(int argc, char **argv) {
     g_test_add_func("/avm/plan/client", test_client);
     g_test_add_func("/avm/plan/thumbprint", test_thumbprint);
     g_test_add_func("/avm/plan/files", test_plan_files);
+    g_test_add_func("/avm/plan/no-tests", test_no_tests);
     return g_test_run();
 }

@@ -8,6 +8,9 @@
  * SPDX-License-Identifier: MPL-2.0 */
 #include "clicks.h"
 
+#include <glib/gstdio.h>
+#include <string.h>
+
 #include "aud.h"
 #include "win_main.h"
 
@@ -23,6 +26,9 @@ static struct {
     const char *dir;
     int *result;
     guint step, ticks, failed;
+    guint warnings;  /* "cannot keep the plan" */
+    char *file;      /* a file's bytes before a step that must not write it */
+    const AvmRun *run;
 } c;
 
 static void check(gboolean ok, const char *what, int line) {
@@ -33,6 +39,133 @@ static void check(gboolean ok, const char *what, int line) {
 }
 
 #define CHECK(x) check((x) ? TRUE : FALSE, #x, __LINE__)
+
+/* ---- finding widgets ---- */
+
+/* The widget after w below root, depth first; NULL at the end. */
+static GtkWidget *next_widget(GtkWidget *root, GtkWidget *w) {
+    GtkWidget *n = gtk_widget_get_first_child(w);
+    while(!n && w != root) {
+        n = gtk_widget_get_next_sibling(w);
+        w = gtk_widget_get_parent(w);
+    }
+    return n;
+}
+
+/* The first label below root that holds text and is on screen. */
+static GtkWidget *find_label(GtkWidget *root, const char *text) {
+    for(GtkWidget *w = root; w; w = next_widget(root, w))
+        if(GTK_IS_LABEL(w) && gtk_widget_get_mapped(w) &&
+           strstr(gtk_label_get_text(GTK_LABEL(w)), text))
+            return w;
+    return NULL;
+}
+
+/* The button below root with this label. */
+static GtkWidget *find_button(GtkWidget *root, const char *label) {
+    for(GtkWidget *w = root; w; w = next_widget(root, w)) {
+        if(!GTK_IS_LABEL(w) || strcmp(gtk_label_get_text(GTK_LABEL(w)), label) != 0)
+            continue;
+        GtkWidget *b = gtk_widget_get_ancestor(w, GTK_TYPE_BUTTON);
+        if(b && gtk_widget_get_mapped(b))
+            return b;
+    }
+    return NULL;
+}
+
+static GtkWidget *find_entry(GtkWidget *root) {
+    for(GtkWidget *w = root; w; w = next_widget(root, w))
+        if(GTK_IS_ENTRY(w) && gtk_widget_get_mapped(w))
+            return w;
+    return NULL;
+}
+
+/* Another window than the main one, by its title. */
+static GtkWidget *dialog(const char *title) {
+    GListModel *tops = gtk_window_get_toplevels();
+    GtkWidget *found = NULL;
+    for(guint i = 0; i < g_list_model_get_n_items(tops) && !found; i++) {
+        GtkWindow *t = g_list_model_get_item(tops, i);
+        if(t != c.win && gtk_widget_get_mapped(GTK_WIDGET(t)) &&
+           !g_strcmp0(gtk_window_get_title(t), title))
+            found = GTK_WIDGET(t);
+        g_object_unref(t);
+    }
+    return found;
+}
+
+static gboolean any_dialog(void) {
+    GListModel *tops = gtk_window_get_toplevels();
+    gboolean found = FALSE;
+    for(guint i = 0; i < g_list_model_get_n_items(tops) && !found; i++) {
+        GtkWindow *t = g_list_model_get_item(tops, i);
+        found = t != c.win && gtk_widget_get_mapped(GTK_WIDGET(t));
+        g_object_unref(t);
+    }
+    return found;
+}
+
+/* A user's click: FALSE and nothing done when w cannot be reached. */
+static gboolean press(GtkWidget *w) {
+    if(!w || !gtk_widget_get_mapped(w) || !gtk_widget_is_sensitive(w))
+        return FALSE;
+    return gtk_widget_activate(w);
+}
+
+static void action(const char *name) {
+    g_action_group_activate_action(G_ACTION_GROUP(c.win), name, NULL);
+}
+
+static gboolean enabled(const char *name) {
+    return g_action_group_get_action_enabled(G_ACTION_GROUP(c.win), name);
+}
+
+/* The message the last step opened holds text; it is closed. */
+static void message(const char *title, const char *text, int line) {
+    GtkWidget *d = dialog(title);
+    check(d && find_label(d, text), text, line);
+    if(d)
+        gtk_window_destroy(GTK_WINDOW(d));
+}
+
+#define MESSAGE(title, text) message(title, text, __LINE__)
+
+/* ---- files ---- */
+
+/* <dir>/name; g_free it. */
+static char *file_of(const char *name) {
+    return g_build_filename(c.dir, name, NULL);
+}
+
+static char *config_file(const char *name) {
+    return g_build_filename(g_get_user_config_dir(), "gdsaudit", name, NULL);
+}
+
+/* The bytes of path as text, "" when there is none; g_free it. */
+static char *text_of_file(const char *path) {
+    char *data = NULL;
+    return g_file_get_contents(path, &data, NULL, NULL) ? data : g_strdup("");
+}
+
+static void open_plan(const char *name) {
+    char *path = file_of(name);
+    GError *e = NULL;
+    CHECK(win_main_open_plan(c.win, path, &e));
+    g_clear_error(&e);
+    g_free(path);
+}
+
+static void open_run(const char *name) {
+    char *path = g_build_filename(g_get_user_data_dir(), "gdsaudit", "runs", name, NULL);
+    GError *e = NULL;
+    CHECK(win_main_show_run(c.win, path, &e));
+    g_clear_error(&e);
+    g_free(path);
+}
+
+static gboolean run_ended(void) {
+    return c.a->run && !avm_run_is_running(c.a->run);
+}
 
 /* ---- steps ---- */
 
@@ -48,9 +181,141 @@ static gboolean every_tab(void) {
     return TRUE;
 }
 
+/* ---- "no test chosen" ---- */
+
+#define NONE_SENTENCE "No test is chosen. Choose at least one test on the Tests tab, then save."
+
+static gboolean none_open(void) {
+    open_plan("line3.toml");
+    aud_show_tab(c.a, AUD_TAB_TESTS);
+    return TRUE;
+}
+
+static gboolean none_press(void) {
+    CHECK(press(find_button(c.a->page[AUD_TAB_TESTS], "Choose none")));
+    return TRUE;
+}
+
+static gboolean none_save(void) {
+    CHECK(page_tests_chosen_count(c.a) == 0);
+    CHECK(!enabled("start"));
+    char *plan = file_of("line3.toml");
+    c.file = text_of_file(plan);
+    g_free(plan);
+    action("save-plan");
+    return TRUE;
+}
+
+static gboolean none_saved(void) {
+    char *plan = file_of("line3.toml");
+    char *now = text_of_file(plan);
+    CHECK(strcmp(now, c.file) == 0);
+    g_free(now);
+    g_free(plan);
+    MESSAGE("The plan was not saved", NONE_SENTENCE);
+    action("save-plan-as");
+    return TRUE;
+}
+
+static gboolean none_saved_as(void) {
+    MESSAGE("The plan was not saved", NONE_SENTENCE);
+    CHECK(!any_dialog()); /* no file dialog either */
+    aud_plan_changed(c.a); /* Save target, Use this endpoint, a loaded target */
+    CHECK(c.a->plan.noTests && page_tests_chosen_count(c.a) == 0);
+    action("save-target");
+    return TRUE;
+}
+
+static gboolean none_target_name(void) {
+    GtkWidget *d = dialog("Save target");
+    CHECK(d != NULL);
+    GtkWidget *name = d ? find_entry(d) : NULL;
+    if(name)
+        gtk_editable_set_text(GTK_EDITABLE(name), "Nothing");
+    CHECK(d && press(find_button(d, "Save target")));
+    return TRUE;
+}
+
+static gboolean none_target(void) {
+    MESSAGE("The target was not saved", NONE_SENTENCE);
+    GtkWidget *d = dialog("Save target");
+    if(d)
+        gtk_window_destroy(GTK_WINDOW(d));
+    char *ini = config_file("targets.ini");
+    char *now = text_of_file(ini);
+    CHECK(!strstr(now, "[Nothing]"));
+    g_free(now);
+    g_free(ini);
+    open_run("20260101-000000-server");
+    return TRUE;
+}
+
+static gboolean none_select(void) {
+    if(!run_ended())
+        return FALSE;
+    win_main_select_test(c.win, "SRV-SEC-01");
+    return TRUE;
+}
+
+static gboolean none_again(void) {
+    char *last = config_file("last-plan.toml");
+    g_free(c.file);
+    c.file = text_of_file(last);
+    g_free(last);
+    c.warnings = 0;
+    CHECK(press(find_button(c.a->propsBox, "Test again")));
+    return TRUE;
+}
+
+static gboolean none_ran(void) {
+    if(!run_ended() || c.a->replaying)
+        return FALSE;
+    CHECK(avm_run_results(c.a->run)->n == 1); /* the one test ran */
+    char *last = config_file("last-plan.toml");
+    char *now = text_of_file(last);
+    CHECK(strcmp(now, c.file) == 0);
+    CHECK(c.warnings == 0);
+    g_free(now);
+    g_free(last);
+    aud_show_tab(c.a, AUD_TAB_RUN);
+    return TRUE;
+}
+
+static gboolean none_after(void) {
+    /* the Run tab lists what ran, no test that waits for its turn */
+    CHECK(!find_label(c.a->page[AUD_TAB_RUN], "Waiting"));
+    aud_plan_changed(c.a);
+    CHECK(c.a->plan.noTests && page_tests_chosen_count(c.a) == 0);
+    c.run = c.a->run;
+    aud_start(c.a, NULL);
+    CHECK(c.a->run == c.run && !any_dialog() && c.warnings == 0);
+    aud_show_tab(c.a, AUD_TAB_TESTS);
+    return TRUE;
+}
+
+static gboolean none_all(void) {
+    CHECK(press(find_button(c.a->page[AUD_TAB_TESTS], "Choose all shown")));
+    return TRUE;
+}
+
+static gboolean none_all_saved(void) {
+    CHECK(!c.a->plan.noTests && enabled("start"));
+    action("save-plan");
+    CHECK(!any_dialog());
+    return TRUE;
+}
+
 static const step_fn steps[] = {
     every_tab,
+    none_open, none_press, none_save, none_saved, none_saved_as, none_target_name, none_target,
+    none_select, none_again, none_ran, none_after, none_all, none_all_saved,
 };
+
+static void on_log(const gchar *domain, GLogLevelFlags level, const gchar *text, gpointer data) {
+    if(strstr(text, "cannot keep the plan"))
+        c.warnings++;
+    g_log_default_handler(domain, level, text, data);
+}
 
 static gboolean tick(gpointer data) {
     (void)data;
@@ -66,6 +331,7 @@ static gboolean tick(gpointer data) {
         c.failed++;
     }
     g_print("clicks: %u of %zu steps, %u checks failed\n", c.step, G_N_ELEMENTS(steps), c.failed);
+    g_clear_pointer(&c.file, g_free);
     *c.result = c.failed ? 1 : 0;
     gtk_window_destroy(c.win);
     return G_SOURCE_REMOVE;
@@ -76,5 +342,6 @@ void clicks_start(GtkWindow *win, const char *dir, int *result) {
     c.win = win;
     c.dir = dir;
     c.result = result;
+    g_log_set_default_handler(on_log, NULL);
     g_timeout_add(TICK_MS, tick, NULL);
 }

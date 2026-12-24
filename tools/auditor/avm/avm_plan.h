@@ -57,6 +57,7 @@ typedef struct {
      * for (AvmPlanExtra*), kept so a loaded plan runs and saves unchanged */
     char *name;
     GPtrArray *extra;
+    gboolean noTests; /* no test is chosen; tests.only is absent then. Never written to any file */
 } AvmPlan;
 
 typedef struct {
@@ -88,7 +89,8 @@ char **avm_plan_argv(const AvmPlan *p, const char *engine, const char *events,
  * the plan `gdsaudit run` runs. avm_plan_argv is built from the same plan,
  * so a plan saved here runs headless with the same command line.
  * to_ga gives absolute paths (relative ones are taken from the current
- * folder); NULL and *error if a value is refused. from_ga replaces the form;
+ * folder); NULL and *error if a value is refused or no test is chosen (a
+ * file cannot say that: without tests.only every test runs). from_ga replaces the form;
  * relative paths in g are joined to baseDir. The report and events paths
  * and hooks.prompts belong to each UI run and are not taken. */
 ga_plan *avm_plan_to_ga(const AvmPlan *p, GError **error);
