@@ -544,8 +544,8 @@ typedef struct {
  * log (gds_audit_raise): SourceNode the dialog and SourceName
  * "Method/Respond" or "Method/Respond2" (§5.10.2), MethodId and
  * InputArguments (OPC 10000-5 §6.4.27; the Comment is the second
- * argument) and SelectedResponse. Nothing for a result that
- * gds_audit_result() leaves out. Call it while the dialog exists. */
+ * argument) and SelectedResponse. The caller decides which calls have a
+ * record. Call it while the dialog exists. */
 void gds_respond_audit(gds_server *s, const gds_respond_record *rec);
 /* After UA_Server_delete. */
 void gds_dialogs_free(gds_server *s);

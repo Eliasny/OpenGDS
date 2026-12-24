@@ -189,8 +189,6 @@ bool gds_comment_ok(const UA_LocalizedText *comment) {
 }
 
 void gds_respond_audit(gds_server *s, const gds_respond_record *rec) {
-    if(!gds_audit_result(rec->result))
-        return;
     bool ok = rec->result == UA_STATUSCODE_GOOD;
     UA_NodeId method = rec->respond2 ? UA_NS0ID(DIALOGCONDITIONTYPE_RESPOND2)
                                      : UA_NS0ID(DIALOGCONDITIONTYPE_RESPOND);
@@ -399,7 +397,8 @@ static UA_StatusCode respond(gds_server *s, const UA_NodeId *objectId, const voi
     rec.message = msg;
     rec.visibleTo = visible;
     rec.visibleToSize = 2;
-    gds_respond_audit(s, &rec);
+    if(gds_audit_result(r))
+        gds_respond_audit(s, &rec);
     if(r == UA_STATUSCODE_GOOD) {
         /* committed: a failure from here on leaves a stale view, not a
          * wrong decision; the request's state is what FinishRequest reads */

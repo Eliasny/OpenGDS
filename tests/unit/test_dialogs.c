@@ -55,6 +55,10 @@ static int cbCalls;
 static bool cbOffServerThread = true;
 static char cbUser[64], cbComment[64];
 
+static const UA_StatusCode REFUSALS[] = {UA_STATUSCODE_BADINVALIDSTATE,
+                                         UA_STATUSCODE_BADUSERACCESSDENIED,
+                                         UA_STATUSCODE_BADSECURITYMODEINSUFFICIENT};
+
 static UA_StatusCode on_respond(void *ctx, const gds_caller *caller, const UA_NodeId *dialogId,
                                 int32_t selected, const UA_LocalizedText *comment) {
     (void)ctx, (void)dialogId;
@@ -68,7 +72,14 @@ static UA_StatusCode on_respond(void *ctx, const gds_caller *caller, const UA_No
         (void)snprintf(cbComment, sizeof(cbComment), "%.*s", (int)comment->text.length,
                        (const char *)comment->text.data);
     pthread_mutex_unlock(&cbLock);
-    /* "Later" is refused by the plugin itself */
+    /* "Later" is refused by the plugin itself, with the Comment's code if
+     * it names one: also a code that the core's own checks do not record */
+    if(selected == 1 && comment)
+        for(size_t i = 0; i < sizeof(REFUSALS) / sizeof(REFUSALS[0]); i++) {
+            UA_String name = UA_STRING((char *)(uintptr_t)UA_StatusCode_name(REFUSALS[i]));
+            if(UA_String_equal(&comment->text, &name))
+                return REFUSALS[i];
+        }
     return selected == 1 ? UA_STATUSCODE_BADDIALOGRESPONSEINVALID : UA_STATUSCODE_GOOD;
 }
 
@@ -466,11 +477,14 @@ static void test_respond(UA_Client *admin, UA_Client *plain, const UA_NodeId *hi
     /* the plugin refuses "Later": the dialog stays */
     CHECK_EQ_INT(respond(admin, hidden, 1, NULL), UA_STATUSCODE_BADDIALOGRESPONSEINVALID);
     CHECK_EQ_INT(cb_calls(), 1);
+    for(size_t i = 0; i < sizeof(REFUSALS) / sizeof(REFUSALS[0]); i++)
+        CHECK_EQ_INT(respond(admin, hidden, 1, UA_StatusCode_name(REFUSALS[i])), REFUSALS[i]);
+    CHECK_EQ_INT(cb_calls(), 4);
     CHECK(read_bool(admin, hidden, "DialogState", "Id"));
     CHECK(wait_both(admin, 0, plain, 0));
     /* accepted */
     CHECK_EQ_INT(respond(admin, hidden, 0, "registering"), UA_STATUSCODE_GOOD);
-    CHECK_EQ_INT(cb_calls(), 2);
+    CHECK_EQ_INT(cb_calls(), 5);
     pthread_mutex_lock(&cbLock);
     CHECK(strcmp(cbUser, "admin") == 0 && strcmp(cbComment, "registering") == 0);
     CHECK(cbOffServerThread);
@@ -480,7 +494,7 @@ static void test_respond(UA_Client *admin, UA_Client *plain, const UA_NodeId *hi
     CHECK(!read_bool(admin, hidden, "DialogState", "Id"));
     CHECK(!read_bool(admin, hidden, "Retain", NULL));
     CHECK_EQ_INT(respond(admin, hidden, 0, NULL), UA_STATUSCODE_BADDIALOGNOTACTIVE);
-    CHECK_EQ_INT(cb_calls(), 2);
+    CHECK_EQ_INT(cb_calls(), 5);
 }
 
 /* An alarm with visibleTo (gds_alarm_def since A19). */
@@ -545,11 +559,11 @@ static void test_clients(gds_server *s, UA_Client *admin, UA_Client *plain) {
 
     seen_reset();
     test_respond(admin, plain, &hidden);
-    /* five answers of the SecurityAdmin, none of them for the other */
-    wait_answers(admin, plain, 5);
-    CHECK_EQ_INT(answers_of(&seenAdmin), 5);
+    /* eight answers of the SecurityAdmin, none of them for the other */
+    wait_answers(admin, plain, 8);
+    CHECK_EQ_INT(answers_of(&seenAdmin), 8);
     CHECK_EQ_INT(answers_of(&seenPlain), 0);
-    check_records(s, 5);
+    check_records(s, 8);
 
     /* a dialog without visibleTo: everyone gets the answer's record */
     seen_reset();

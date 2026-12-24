@@ -141,6 +141,7 @@ typedef struct {
     UA_LocalizedText comment;
     bool hasComment, respond2;
     bool named; /* user is a signed-in user: the record's ClientUserId */
+    bool ran;   /* fn was called: its answer is audited, whatever it is */
     char user[sizeof(((gds_session *)0)->user)];
     gds_dialog_fn fn;
     void *fnCtx;
@@ -183,6 +184,7 @@ static void job_audit(gds_server *s, const respond_job *j, UA_StatusCode result)
 static UA_StatusCode job_run(void *p, const gds_caller *caller, size_t nIn, const UA_Variant *in) {
     (void)nIn, (void)in;
     respond_job *j = p;
+    j->ran = true;
     UA_StatusCode r =
         j->fn(j->fnCtx, caller, &j->id, j->resp, j->hasComment ? &j->comment : NULL);
     return UA_StatusCode_isBad(r) ? r : UA_STATUSCODE_GOOD;
@@ -206,8 +208,10 @@ static UA_StatusCode job_done(gds_server *s, void *p, UA_StatusCode status, UA_V
     }
     pthread_mutex_unlock(&s->dialogLock);
     /* the record first, as for the approval dialogs; from the job's
-     * copies, so also when the plugin has removed the dialog already */
-    job_audit(s, j, status);
+     * copies, so also when the plugin has removed the dialog already.
+     * gds_audit_result() is for the core's own refusals, not for fn's */
+    if(j->ran || gds_audit_result(status))
+        job_audit(s, j, status);
     if(close) {
         UA_StatusCode r = close_fields(s, &j->id, &source, j->resp,
                                        j->hasComment ? &j->comment : NULL, j->user);
