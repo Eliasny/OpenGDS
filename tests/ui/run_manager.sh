@@ -211,6 +211,18 @@ for USER_NAME in registrar approver operator; do
     works "user-$USER_NAME.log" audit "audit-export=0 audit-pause=1"
 done
 USER_NAME=admin
+# the two waiting requests are told to RegistrationAuthorityAdmin and
+# SecurityAdmin; for the others no number is shown, not 0
+for u in approver registrar operator; do
+    case $u in
+    approver)
+        grep "^status: " "$W/user-$u.log" | grep -qF "2 requests waiting" \
+            || fail "user-$u.log: the status bar does not show the 2 waiting requests" ;;
+    *)
+        ! grep "^status: " "$W/user-$u.log" | grep -qF "waiting" \
+            || fail "user-$u.log: the status bar shows a number of waiting requests" ;;
+    esac
+done
 # press1 is selected, and it has a certificate
 named user-registrar.log "registrar (DiscoveryAdmin, CertificateAuthorityAdmin)"
 works user-registrar.log apps "app-register=1 app-edit=1 app-unregister=1 app-view-cert=1 app-revoke=1"

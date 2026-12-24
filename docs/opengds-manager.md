@@ -75,6 +75,14 @@ Approve and Reject.
 | Roles | RoleSet and Identities | through Users |
 | Audit log | HistoryRead of the Server Object's events (OPC 10000-11 §6.5.3), then live audit events | nothing |
 
+The GDS sends the dialogs of waiting requests only to
+RegistrationAuthorityAdmin and SecurityAdmin. For another user the tree and
+the status bar show no number of waiting requests, and the page says who is
+shown them. A user who gets one of the two Roles while the window is open
+sees the waiting requests after a Refresh; a Condition that the Events panel
+has listed already is not listed again. When reading what the user may do
+failed, the page says so and to choose Refresh.
+
 ### Certificate request
 
 For a waiting request the page compares what the device sent (the CSR's

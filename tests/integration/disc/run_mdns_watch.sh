@@ -11,7 +11,9 @@
 #      (approval = manual) shows as its DialogCondition, live
 #   5. gdsadm watch (text) started later: ConditionRefresh shows the
 #      waiting request (OPC 10000-9 §5.5.7); approving it ends the wait
-#   6. gdsadm watch with a wrong password fails (exit 1)
+#   6. a running gdsadm watch --json shows the answer and the comment of
+#      gdsadm approvals reject (AuditConditionRespondEventType)
+#   7. gdsadm watch with a wrong password fails (exit 1)
 # Usage: run_mdns_watch.sh <build-dir> <work-dir>
 # SPDX-License-Identifier: MPL-2.0
 set -u
@@ -164,7 +166,47 @@ RID=$("$GDSADM" approvals list --store "$W/data/opengds.db" | grep "urn:opengds:
 wait "$PC" || { cat "$W/pull.log"; fail "pull after approval"; }
 expect "PULL WORKFLOW COMPLETE" "$W/pull.log"
 
-echo "=============== 6. gdsadm watch refuses a wrong password ==============="
+echo "=============== 6. gdsadm watch: the answer to a request ==============="
+"$PULL" --gds "$URL" --pki "$W/pki2" --trust "$W/ca/ca.der" --crl "$W/ca/ca.crl" \
+    --user registrar --password-file "$W/admin.pw" --app-uri "urn:opengds:mdns-watch:other" \
+    --poll-seconds 60 > "$W/pull2.log" 2>&1 &
+PC=$!
+BG="$PC"
+i=0
+until RID=$("$GDSADM" approvals list --store "$W/data/opengds.db" |
+    grep "urn:opengds:mdns-watch:other" | cut -f1) && [ -n "$RID" ]; do
+    i=$((i + 1))
+    kill -0 "$PC" 2>/dev/null || { cat "$W/pull2.log"; fail "the second request ended early"; }
+    [ $i -gt 300 ] && fail "the second request did not wait within 30 s"
+    sleep 0.1
+done
+# three events: the waiting dialog, the answer's audit event, the dialog closed
+# shellcheck disable=SC2086
+"$GDSADM" watch $WATCH --user approver --json --count 3 --seconds 60 \
+    > "$W/watch-reject.json" 2> "$W/watch-reject.log" &
+WP=$!
+BG="$PC $WP"
+i=0
+until grep -q '"eventType":"DialogConditionType"' "$W/watch-reject.json"; do
+    i=$((i + 1))
+    kill -0 "$WP" 2>/dev/null || { cat "$W/watch-reject.log"; fail "gdsadm watch ended early"; }
+    [ $i -gt 300 ] && fail "gdsadm watch did not show the dialog in 30 s"
+    sleep 0.1
+done
+# shellcheck disable=SC2086
+"$GDSADM" approvals reject --url "$URL" --password-file "$W/admin.pw" --trust "$W/ca/ca.der" \
+    --crl "$W/ca/ca.crl" --user approver --comment "unknown device" "$RID" \
+    > "$W/reject.log" 2>&1 || { cat "$W/reject.log"; fail "reject"; }
+wait "$WP" || fail "gdsadm watch exited with an error"
+cat "$W/watch-reject.json"
+grep '"eventType":"AuditConditionRespondEventType"' "$W/watch-reject.json" > "$W/answer.json" \
+    || fail "no audit event of the answer"
+expect '"selectedResponse":1' "$W/answer.json"
+expect '"comment":"unknown device"' "$W/answer.json"
+wait "$PC" # it ends without a certificate
+BG=""
+
+echo "=============== 7. gdsadm watch refuses a wrong password ==============="
 "$GDSADM" watch --url "$URL" --password-file "$W/wrong.pw" --trust "$W/ca/ca.der" \
     --user approver --seconds 5 > /dev/null 2> "$W/watch-wrong.txt" && fail "watched with a wrong password"
 expect "connecting to" "$W/watch-wrong.txt"

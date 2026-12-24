@@ -4,7 +4,7 @@ The three open62541 v1.5.10 gaps listed in `00-project-context.md`, plus a
 fourth found by the week 1 approvals spike, a fifth (already fixed on
 master, missing on 1.5) found by the Auditor client profile, and a sixth
 (also fixed on master only) found by the UASM spec tests, each with a minimal patch, tests, and draft issue and pull request text.
-Later gaps are in the table below; patches 0009 to 0013 (24 Dec 2026) are
+Later gaps are in the table below; patches 0009 to 0014 (24 Dec 2026) are
 carried on v1.5.11 and have no master version yet. **Elias posts them
 to open62541 himself** (decided 2026-11-06); nothing has been posted by Claude.
 The first PR needs him to sign the open62541 Contributor License Agreement (the
@@ -42,6 +42,7 @@ v1.5.10 (`93c3bdfc9`), on Ubuntu 24.04, GCC 13, OpenSSL 3.0.13.
 | [13. An empty Variant is refused as a null Method argument](13-null-method-arguments.md) | Not yet searched upstream. OPC 10000-6 §5.1.9: applications shall not rely on the difference. | [v1.5.11 0012](patches/v1.5.11/0012-null-method-arguments.patch) | Carried: a client that sends null arguments as empty Variants gets its Methods called. Can go when a release takes them. |
 | [14. updateCertificate takes RsaSha256 only](14-update-certificate-types.md) | Not yet searched upstream. | [v1.5.11 0010](patches/v1.5.11/0010-update-certificate-configured-types.patch) | Carried: the certificates of ECC policies can be exchanged at runtime. Can go when a release takes every configured type. |
 | [15. Issuer certificates with one subject name](15-issuers-with-one-name.md) | Not yet searched upstream. OPC 10000-4 §6.1.3 (Table 100, "Trust List Check" and "Revocation Check"). | [v1.5.11 0013](patches/v1.5.11/0013-issuers-with-one-name.patch) | Carried: with several CAs of one subject name, a certificate gets the result of the CA that signed it. Can go when a release does that. |
+| [16. Browse lists nodes the session may not browse](16-browse-targets.md) | Not yet searched upstream. OPC 10000-3 §8.55: the Browse permission. | [v1.5.11 0014](patches/v1.5.11/0014-access-control-browse-targets.patch) | Carried: the dialogs of waiting approval requests are not listed to sessions that may not see them. |
 
 ## Results
 

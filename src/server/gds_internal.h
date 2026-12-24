@@ -525,6 +525,42 @@ UA_StatusCode gds_dialog_respond(gds_server *s, const UA_NodeId *sessionId, void
                                  const UA_NodeId *objectId, UA_Int32 response,
                                  const UA_LocalizedText *comment, bool respond2,
                                  UA_Variant *output);
+/* A Respond2 Comment that a dialog and the audit log can hold: NULL (none),
+ * or at most 1,024 bytes of text and 64 of LocaleId. Anything else is
+ * Bad_InvalidArgument (OPC 10000-9 §5.6.4). */
+bool gds_comment_ok(const UA_LocalizedText *comment);
+#define GDS_MAX_COMMENT 1024       /* bytes; Part 9 §5.6.4: Bad_InvalidArgument beyond */
+#define GDS_MAX_COMMENT_LOCALE 64  /* bytes of its LocaleId, as for names (gds_validate.c) */
+/* A Comment as an audit record holds it: `c` itself when gds_comment_ok.
+ * Else (a refused call) a copy in `buf`, its text and its LocaleId each cut
+ * to the limit and followed by " [cut: N bytes]", N the bytes left out, so
+ * that no comment makes the record too large for the store. */
+#define GDS_CUT_MARK 40 /* room for that mark */
+typedef struct {
+    UA_LocalizedText value;
+    char text[GDS_MAX_COMMENT + GDS_CUT_MARK];
+    char locale[GDS_MAX_COMMENT_LOCALE + GDS_CUT_MARK];
+} gds_cut_comment;
+const UA_LocalizedText *gds_audit_comment(const UA_LocalizedText *c, gds_cut_comment *buf);
+/* One Respond or Respond2 call on a dialog, for its audit record. */
+typedef struct {
+    const UA_NodeId *dialog;         /* the ConditionId */
+    bool respond2;
+    UA_Int32 response;               /* SelectedResponse as sent */
+    const UA_LocalizedText *comment; /* Respond2's Comment as sent; NULL for Respond */
+    const char *user;                /* ClientUserId; NULL if anonymous */
+    UA_StatusCode result;            /* of the call */
+    const char *message;             /* for Good; a Bad result is named instead */
+    const UA_NodeId *visibleTo;      /* the Roles that receive the event */
+    size_t visibleToSize;
+} gds_respond_record;
+/* AuditConditionRespondEventType (OPC 10000-9 §5.10.5) through the audit
+ * log (gds_audit_raise): SourceNode the dialog and SourceName
+ * "Method/Respond" or "Method/Respond2" (§5.10.2), MethodId and
+ * InputArguments (OPC 10000-5 §6.4.27; the Comment is the second
+ * argument) and SelectedResponse. The caller decides which calls have a
+ * record. Call it while the dialog exists. */
+void gds_respond_audit(gds_server *s, const gds_respond_record *rec);
 /* After UA_Server_delete. */
 void gds_dialogs_free(gds_server *s);
 /* A TwoStateVariable field: its text and its Id. */
