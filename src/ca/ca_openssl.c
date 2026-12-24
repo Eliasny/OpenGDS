@@ -173,18 +173,6 @@ static gds_status new_ca_key(const gds_ca_config *cfg, gds_ca_issuer issuer, EVP
     return *out ? GDS_OK : GDS_ECRYPTO;
 }
 
-/* Does the key fit the issuer (a CA key file swapped for another kind)? */
-static bool key_fits(EVP_PKEY *k, gds_ca_issuer issuer) {
-    if(issuer == GDS_CA_ISSUER_RSA)
-        return EVP_PKEY_is_a(k, "RSA");
-    char group[32] = {0};
-    size_t len = 0;
-    if(!EVP_PKEY_is_a(k, "EC") ||
-       EVP_PKEY_get_group_name(k, group, sizeof(group), &len) != 1)
-        return false;
-    return strcmp(group, issuer == GDS_CA_ISSUER_P256 ? "prime256v1" : "secp384r1") == 0;
-}
-
 /* *newCert: ca.der was missing and is new. */
 static gds_status load_or_create(ossl_ca *c, const gds_ca_config *cfg, const char *dir,
                                  const char *cn, bool *newCert) {
@@ -202,8 +190,8 @@ static gds_status load_or_create(ossl_ca *c, const gds_ca_config *cfg, const cha
         return GDS_ESTATE;
     if(haveKey) {
         r = load_key(keyPath, cfg->keyPassphrase, &c->key);
-        if(r == GDS_OK && !key_fits(c->key, c->issuer))
-            r = GDS_ESTATE;
+        if(r == GDS_OK && !cax_key_fits(c->key, c->issuer))
+            r = GDS_ESTATE; /* the key file was swapped for another kind */
     } else {
         r = new_ca_key(cfg, c->issuer, &c->key);
         if(r == GDS_OK)
@@ -224,48 +212,6 @@ static gds_status load_or_create(ossl_ca *c, const gds_ca_config *cfg, const cha
 }
 
 /* ---- signing ---- */
-
-/* Parse and check a CSR: exact DER, valid self-signature (proof of
- * possession), key matching the requested CertificateType. */
-/* The CSR key fits the issuer: RSA 2048..4096 for the RSA types (12
- * §7.8.4.9), the curve for the ECC types (§7.8.4.11, §7.8.4.12). */
-static bool csr_key_fits(EVP_PKEY *pk, gds_ca_issuer issuer) {
-    if(issuer != GDS_CA_ISSUER_RSA)
-        return key_fits(pk, issuer);
-    int bits = EVP_PKEY_get_bits(pk);
-    return EVP_PKEY_is_a(pk, "RSA") && bits >= 2048 && bits <= 4096;
-}
-
-/* On GDS_OK the caller owns *reqOut and *pkOut. */
-static gds_status check_csr(const gds_buf *csrDer, gds_ca_issuer issuer, X509_REQ **reqOut,
-                            EVP_PKEY **pkOut) {
-    *reqOut = NULL;
-    *pkOut = NULL;
-    if(csrDer->len == 0 || csrDer->len > GDS_MAX_CSR_SIZE)
-        return csrDer->len ? GDS_ETOOBIG : GDS_EINVAL;
-    const unsigned char *p = csrDer->data;
-    X509_REQ *req = d2i_X509_REQ(NULL, &p, (long)csrDer->len);
-    if(!req)
-        return GDS_EINVAL;
-    gds_status r = GDS_EINVAL;
-    EVP_PKEY *pk = NULL;
-    if(p != csrDer->data + csrDer->len)
-        goto done; /* trailing bytes */
-    pk = X509_REQ_get_pubkey(req);
-    if(!pk || X509_REQ_verify(req, pk) != 1)
-        goto done;
-    if(csr_key_fits(pk, issuer))
-        r = GDS_OK;
-done:
-    if(r != GDS_OK) {
-        EVP_PKEY_free(pk);
-        X509_REQ_free(req);
-    } else {
-        *pkOut = pk;
-        *reqOut = req;
-    }
-    return r;
-}
 
 static int64_t cert_not_after(X509 *x) {
     int days = 0, secs = 0;
@@ -339,7 +285,7 @@ static gds_status issuer_sign_csr(ossl_ca *c, const gds_ca_subject *subj, const 
                                   gds_ca_issued *out) {
     EVP_PKEY *pk = NULL;
     X509_REQ *req = NULL;
-    gds_status r = check_csr(csrDer, c->issuer, &req, &pk);
+    gds_status r = cax_check_csr(csrDer, c->issuer, &req, &pk);
     if(r != GDS_OK)
         return r;
     X509 *x = NULL;

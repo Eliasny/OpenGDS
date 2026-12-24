@@ -21,6 +21,7 @@
 #include "check.h"
 #include "common/buf.h"
 #include "common/ids.h"
+#include "csr.h"
 #include "gds_internal.h"
 #include "gds_server.h"
 #include "store.h"
@@ -51,20 +52,18 @@ static UA_CallMethodResult call(gds_server *s, UA_UInt32 method, UA_Variant *in,
                    UA_NODEID_NUMERIC(s->ns, method), in, n);
 }
 
-static gds_status make_csr(gds_buf *out) {
-    EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)2048);
-    X509_REQ *req = X509_REQ_new();
-    gds_status r = GDS_ECRYPTO;
-    if(key && req && X509_REQ_set_pubkey(req, key) == 1 &&
-       X509_REQ_sign(req, key, EVP_sha256()) > 0) {
-        int len = i2d_X509_REQ(req, NULL);
-        out->data = len > 0 ? malloc((size_t)len) : NULL;
-        unsigned char *p = out->data;
-        out->len = len > 0 ? (size_t)len : 0;
-        r = (out->data && i2d_X509_REQ(req, &p) == len) ? GDS_OK : GDS_ECRYPTO;
+/* A request of the registered application appId. */
+static gds_status make_csr(gds_server *s, const UA_NodeId *appId, gds_buf *out) {
+    UA_ApplicationRecordDataType rec;
+    char uri[256];
+    gds_status r = GDS_ENOTFOUND;
+    if(gds_load_app(s, &appId->identifier.guid, &rec) == UA_STATUSCODE_GOOD &&
+       rec.applicationUri.length < sizeof(uri)) {
+        memcpy(uri, rec.applicationUri.data, rec.applicationUri.length);
+        uri[rec.applicationUri.length] = '\0';
+        r = csr_rsa(uri, out);
     }
-    X509_REQ_free(req);
-    EVP_PKEY_free(key);
+    UA_ApplicationRecordDataType_clear(&rec);
     return r;
 }
 
@@ -94,7 +93,7 @@ static bool register_app(gds_server *s, const char *uri, UA_NodeId *appId) {
 static UA_StatusCode start_as(gds_server *s, gds_session *as, const UA_NodeId *appId,
                               UA_NodeId *reqId) {
     gds_buf csr = {0};
-    if(make_csr(&csr) != GDS_OK)
+    if(make_csr(s, appId, &csr) != GDS_OK)
         return UA_STATUSCODE_BADINTERNALERROR;
     UA_NodeId group = UA_NODEID_NUMERIC(s->ns, UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
     UA_NodeId type = UA_NS0ID(RSASHA256APPLICATIONCERTIFICATETYPE);
@@ -122,11 +121,14 @@ static UA_StatusCode start(gds_server *s, const UA_NodeId *appId, UA_NodeId *req
     return start_as(s, &admin, appId, reqId);
 }
 
-static UA_StatusCode finish(gds_server *s, const UA_NodeId *appId, const UA_NodeId *reqId) {
+static UA_StatusCode finish_as(gds_server *s, gds_session *as, const UA_NodeId *appId,
+                               const UA_NodeId *reqId) {
     UA_Variant in[2];
     UA_Variant_setScalar(&in[0], (void *)(uintptr_t)appId, &UA_TYPES[UA_TYPES_NODEID]);
     UA_Variant_setScalar(&in[1], (void *)(uintptr_t)reqId, &UA_TYPES[UA_TYPES_NODEID]);
-    UA_CallMethodResult res = call(s, UA_GDSID_DIRECTORY_FINISHREQUEST, in, 2);
+    UA_CallMethodResult res = call_on(s, as, UA_NODEID_NUMERIC(s->ns, UA_GDSID_DIRECTORY),
+                                      UA_NODEID_NUMERIC(s->ns, UA_GDSID_DIRECTORY_FINISHREQUEST),
+                                      in, 2);
     UA_StatusCode r = res.statusCode;
     if(r == UA_STATUSCODE_GOOD &&
        !(res.outputArgumentsSize >= 1 &&
@@ -137,15 +139,24 @@ static UA_StatusCode finish(gds_server *s, const UA_NodeId *appId, const UA_Node
     return r;
 }
 
+static UA_StatusCode finish(gds_server *s, const UA_NodeId *appId, const UA_NodeId *reqId) {
+    return finish_as(s, &admin, appId, reqId);
+}
+
 /* FinishRequest until it stops answering Bad_NothingToDo (the worker signs). */
-static UA_StatusCode finish_wait(gds_server *s, const UA_NodeId *appId, const UA_NodeId *reqId) {
+static UA_StatusCode finish_wait_as(gds_server *s, gds_session *as, const UA_NodeId *appId,
+                                    const UA_NodeId *reqId) {
     UA_StatusCode r = UA_STATUSCODE_BADNOTHINGTODO;
     for(int i = 0; i < 500 && r == UA_STATUSCODE_BADNOTHINGTODO; i++) {
-        r = finish(s, appId, reqId);
+        r = finish_as(s, as, appId, reqId);
         if(r == UA_STATUSCODE_BADNOTHINGTODO)
             usleep(20000);
     }
     return r;
+}
+
+static UA_StatusCode finish_wait(gds_server *s, const UA_NodeId *appId, const UA_NodeId *reqId) {
+    return finish_wait_as(s, &admin, appId, reqId);
 }
 
 static UA_NodeId dialog_of(const UA_NodeId *reqId) {
@@ -422,7 +433,7 @@ static void test_renewals(gds_server *s, gds_store *st, const UA_NodeId *appId) 
     if(holder_of_latest(st, appId, &holder) &&
        CHECK_EQ_INT(start_as(s, &holder, appId, &r1), UA_STATUSCODE_GOOD)) {
         CHECK(!dialog_exists(s, &r1));
-        CHECK_EQ_INT(finish_wait(s, appId, &r1), UA_STATUSCODE_GOOD);
+        CHECK_EQ_INT(finish_wait_as(s, &holder, appId, &r1), UA_STATUSCODE_GOOD);
     }
     /* the certificate just replaced no longer renews */
     older = holder;

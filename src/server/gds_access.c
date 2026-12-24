@@ -762,6 +762,14 @@ bool gds_session_holds_cert(const void *sessionContext, const gds_buf *der) {
            memcmp(s->clientCert.data, der->data, der->len) == 0 && gds_app_cert_ok(&s->appCert);
 }
 
+bool gds_session_cert_hash(const void *sessionContext, uint8_t out[GDS_X509_THUMBPRINT]) {
+    const gds_session *s = sessionContext;
+    unsigned int n = 0;
+    return s && s->clientCert.length > 0 &&
+           EVP_Digest(s->clientCert.data, s->clientCert.length, out, &n, EVP_sha256(), NULL) == 1 &&
+           n == GDS_X509_THUMBPRINT;
+}
+
 bool gds_identity_password(const gds_users *users, const UA_String *name,
                            const UA_ByteString *pw, gds_session *who) {
     who->token = GDS_TOKEN_USERNAME;

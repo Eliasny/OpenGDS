@@ -405,8 +405,11 @@ GDS_MUST_CHECK gds_status gds_server_add_role(struct gds_server *s, const char *
  * AuditEventType fields of OPC 10000-5 §6.4.3: ActionTimeStamp (now),
  * Status, ServerId (the GDS's ApplicationUri) and ClientUserId (the
  * caller's user name; empty when anonymous or without a caller); fields
- * adds the type's own fields by BrowseName. Values are copied. Safe from
- * any thread; the plugin worker that runs a method callback may call it. */
+ * adds the type's own fields by BrowseName. Values are copied. An event
+ * too large for the log (64 KiB encoded) keeps a note in place of the
+ * largest values of its InputArguments field ("[shortened: ByteString,
+ * 70000 bytes]"). Safe from any thread; the plugin worker that runs a
+ * method callback may call it. */
 #define GDS_MAX_AUDIT_FIELDS 32
 
 typedef struct {
@@ -433,6 +436,7 @@ typedef struct {
 
 /* *seq (may be NULL) gets the event's place in the audit log. GDS_EINVAL
  * for a type that is not an AuditEventType, a bad field or no visibleTo;
+ * GDS_ETOOBIG when it is too large without its InputArguments;
  * GDS_EUNSUPPORTED when the store backend has no audit log. */
 GDS_MUST_CHECK gds_status gds_server_raise_audit_event(struct gds_server *s,
                                                        const gds_caller *caller,
@@ -636,13 +640,16 @@ GDS_MUST_CHECK gds_status gds_server_set_issuance_allowed(struct gds_server *s,
  * policy is not asked), signed by the signing worker through the signer
  * with its checks and issuance journal, and delivered. groupId and typeId
  * may be NULL or null NodeIds: the DefaultApplicationGroup and its
- * RsaSha256ApplicationCertificateType. As soon as the request is stored it
- * writes a CertificateRequestedAuditEventType event with Status TRUE, and
+ * RsaSha256ApplicationCertificateType. The names in the CSR are not
+ * looked at: the certificate gets the record's, and that the CSR comes
+ * from this application is for the embedder to know. As soon as the
+ * request is stored it writes a CertificateRequestedAuditEventType event with Status TRUE, and
  * a second one with Status FALSE when the signer or a hold refuses the
  * request while this call still waits (§7.9.12); then a
  * CertificateDeliveredAuditEventType event if the certificate was
- * delivered (§7.9.13). A refusal that comes after GDS_EREMOTE writes no
- * event: the request is then Failed in the store. A request that a hold
+ * delivered (§7.9.13). A refusal that comes after GDS_EREMOTE has its
+ * event with Status FALSE too, written by the signing worker without an
+ * actor; the request is then Failed in the store. A request that a hold
  * set before the call refuses is not stored and has the one event with
  * Status FALSE. A commit the store refused (GDS_ENOTLEADER) is not
  * recorded: no event when the request could not be stored, and no
@@ -704,9 +711,9 @@ GDS_MUST_CHECK gds_status gds_server_set_application_rights_hook(struct gds_serv
  * for a request that passed every check and that its own approval policy
  * (gds_server_config.approval) would leave Pending, so the hook can only
  * add approvals. With true the request is approved on arrival and signed
- * as usual, and a CertificateRequestedAuditEventType records that the
- * embedder approved it; with false it waits for an administrator as
- * before. It runs on a plugin worker, the call completing
+ * as usual, and the Message of the call's CertificateRequestedAuditEventType
+ * says that the embedder approved it; with false it waits for an
+ * administrator as before. It runs on a plugin worker, the call completing
  * asynchronously; it must not block for long. Set it before
  * gds_server_run; GDS_ESTATE after.
  * While a hook is set, an application cannot add names to its own record

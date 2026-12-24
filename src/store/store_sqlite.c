@@ -377,9 +377,10 @@ static gds_status sq_req_insert(void *ctx_, const gds_request *q) {
     sqlite3_stmt *st = NULL;
     int rc = sqlite3_prepare_v2(s->db,
                                 "INSERT INTO requests(id, app_id, group_id, cert_type, state, csr, "
-                                "cert, error, created, updated) "
-                                "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+                                "cert, error, created, updated, caller) "
+                                "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)",
                                 -1, &st, NULL);
+    gds_buf caller = {(uint8_t *)(uintptr_t)q->caller, q->hasCaller ? GDS_REQ_CALLER : 0};
     if(rc == SQLITE_OK)
         rc = bind_guid(st, 1, &q->id);
     if(rc == SQLITE_OK)
@@ -398,6 +399,8 @@ static gds_status sq_req_insert(void *ctx_, const gds_request *q) {
         rc = sqlite3_bind_int64(st, 8, q->error);
     if(rc == SQLITE_OK)
         rc = sqlite3_bind_int64(st, 9, now_s());
+    if(rc == SQLITE_OK)
+        rc = bind_buf(st, 10, &caller);
     if(rc == SQLITE_OK && (rc = sqlite3_step(st)) == SQLITE_DONE)
         rc = SQLITE_OK;
     gds_status r = rc == SQLITE_OK ? GDS_OK : db_err(s, "insert request", rc);
@@ -405,7 +408,7 @@ static gds_status sq_req_insert(void *ctx_, const gds_request *q) {
     return r;
 }
 
-#define REQ_COLUMNS "id, app_id, group_id, cert_type, state, csr, cert, error"
+#define REQ_COLUMNS "id, app_id, group_id, cert_type, state, csr, cert, error, caller"
 
 static gds_status read_request(sqlite3_stmt *st, gds_request *out) {
     memset(out, 0, sizeof(*out));
@@ -413,13 +416,18 @@ static gds_status read_request(sqlite3_stmt *st, gds_request *out) {
         return GDS_EINVAL;
     sqlite3_int64 g = sqlite3_column_int64(st, 2), t = sqlite3_column_int64(st, 3);
     int state = sqlite3_column_int(st, 4);
+    const void *caller = sqlite3_column_blob(st, 8);
+    int callerLen = sqlite3_column_bytes(st, 8);
     if(g < 0 || g > UINT32_MAX || t < 0 || t > UINT32_MAX || state < GDS_REQ_RECEIVED ||
-       state > GDS_REQ_PENDING)
+       state > GDS_REQ_PENDING || (callerLen != 0 && (!caller || callerLen != GDS_REQ_CALLER)))
         return GDS_EINVAL;
     out->groupId = (uint32_t)g;
     out->certType = (uint32_t)t;
     out->state = (gds_req_state)state;
     out->error = (UA_StatusCode)sqlite3_column_int64(st, 7);
+    out->hasCaller = callerLen != 0;
+    if(out->hasCaller)
+        memcpy(out->caller, caller, GDS_REQ_CALLER);
     gds_status r = column_buf(st, 5, GDS_MAX_CSR_SIZE, &out->csr);
     if(r == GDS_OK)
         r = column_buf(st, 6, GDS_MAX_CERT_SIZE, &out->cert);
@@ -643,6 +651,35 @@ static gds_status sq_cert_latest(void *ctx_, const UA_Guid *appId, uint32_t grou
         *notAfter = sqlite3_column_int64(st, 1);
     } else {
         r = rc == SQLITE_DONE ? GDS_ENOTFOUND : db_err(s, "latest certificate", rc);
+    }
+    sqlite3_finalize(st);
+    return r;
+}
+
+static gds_status sq_cert_newest(void *ctx_, const UA_Guid *appId, uint32_t groupId,
+                                 uint32_t certType, int64_t *notAfter, bool *revoked) {
+    sq_store *s = ctx_;
+    sqlite3_stmt *st = NULL;
+    int rc = sqlite3_prepare_v2(s->db,
+                                "SELECT not_after, revoked FROM certificates WHERE app_id = ?1 AND "
+                                "group_id = ?2 AND cert_type = ?3 "
+                                "ORDER BY not_before DESC, rowid DESC LIMIT 1",
+                                -1, &st, NULL);
+    if(rc == SQLITE_OK)
+        rc = bind_guid(st, 1, appId);
+    if(rc == SQLITE_OK)
+        rc = sqlite3_bind_int64(st, 2, groupId);
+    if(rc == SQLITE_OK)
+        rc = sqlite3_bind_int64(st, 3, certType);
+    gds_status r;
+    if(rc != SQLITE_OK) {
+        r = db_err(s, "newest certificate", rc);
+    } else if((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        *notAfter = sqlite3_column_int64(st, 0);
+        *revoked = sqlite3_column_int64(st, 1) != 0;
+        r = GDS_OK;
+    } else {
+        r = rc == SQLITE_DONE ? GDS_ENOTFOUND : db_err(s, "newest certificate", rc);
     }
     sqlite3_finalize(st);
     return r;
@@ -1663,6 +1700,7 @@ const gds_store_backend gds_store_sqlite_backend = {
     .user_put = sq_user_put,
     .user_delete = sq_user_delete,
     .user_scan = sq_user_scan,
+    .cert_newest = sq_cert_newest,
 };
 
 gds_status gds_store_sqlite_open(const char *path, bool readonly, void **ctx) {

@@ -12,6 +12,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "ca.h"
 #include "common/buf.h"
 #include "common/compiler.h"
 
@@ -58,6 +59,18 @@ UA_String cax_forward_url(const UA_String *url);
  * (common/url_host.h), which libgdsclient uses as well. */
 GDS_MUST_CHECK gds_status cax_url_host(const UA_String *url, char *host, size_t hostLen,
                                        bool *isIp);
+/* Does the key have the issuer's algorithm: RSA, or the issuer's curve? */
+bool cax_key_fits(EVP_PKEY *k, gds_ca_issuer issuer);
+/* The one judgement of a CSR for a certificate of this issuer: the CA makes
+ * it before it signs, opengdsd when the request arrives. The CSR is exact
+ * DER, its key fits the CertificateType and its self-signature verifies
+ * (proof of possession). GDS_EUNSUPPORTED: the key's algorithm, curve or
+ * size or the signature's algorithm is not one the CA takes (OPC 10000-12
+ * §7.9.3 Bad_NotSupported); GDS_ETOOBIG: longer than GDS_MAX_CSR_SIZE;
+ * GDS_EINVAL: anything else is wrong with it. On GDS_OK the caller owns
+ * *req and *pk. */
+GDS_MUST_CHECK gds_status cax_check_csr(const gds_buf *der, gds_ca_issuer issuer, X509_REQ **req,
+                                        EVP_PKEY **pk);
 /* x's subjectPublicKeyInfo: the request's, copied as it is when it is in
  * the one encoding X509_set_pubkey(pk) would write (rsaEncryption with
  * NULL parameters and a DER RSAPublicKey, RFC 3279 §2.3.1; id-ecPublicKey
