@@ -222,6 +222,11 @@ static void show_users_note(users_page *up) {
     gtk_stack_set_visible_child_name(GTK_STACK(up->usersStack), note ? "note" : "table");
 }
 
+/* The Roles page whose search has no hit; rows: what its table holds. */
+static gboolean no_role_matches(const users_page *up, GListStore *rows) {
+    return up->roles && up->find && *up->find && g_list_model_get_n_items(G_LIST_MODEL(rows)) == 0;
+}
+
 static void fill(OgmPage *p) {
     users_page *up = P(p);
     const ogm_access_job *d = up->data;
@@ -292,8 +297,7 @@ static void fill(OgmPage *p) {
     if(rkeep)
         ogui_table_select(up->rolesTable, rkeep);
     g_free(rkeep);
-    if(up->roles && !note && up->find && *up->find &&
-       g_list_model_get_n_items(G_LIST_MODEL(rst)) == 0)
+    if(!note && no_role_matches(up, rst))
         note = "No role matches.";
     gtk_label_set_text(GTK_LABEL(up->note), note ? note : "");
     gtk_stack_set_visible_child_name(GTK_STACK(up->stack), note ? "note" : "lists");

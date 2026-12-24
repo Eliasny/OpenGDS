@@ -335,6 +335,17 @@ static const char *empty_text(OgmManager *m) {
                                    "or a SecurityAdmin.";
 }
 
+/* What stands in place of the details and their buttons, NULL: show them. */
+static const char *instead_of_detail(OgmManager *m, const ogm_pending *q) {
+    if(!q)
+        return empty_text(m);
+    /* GetCertificateRequest is not this session's to call */
+    if(!q->detail && !(m->may & OGM_MAY_READ_REQUEST))
+        return m->rightsRead ? "Only a RegistrationAuthorityAdmin can read and decide requests."
+                             : rights_unread;
+    return NULL;
+}
+
 static void show_detail(OgmPage *p) {
     req_page *rp = P(p);
     OgmManager *m = p->m;
@@ -343,19 +354,14 @@ static void show_detail(OgmPage *p) {
     update_actions(p);
     GListStore *st = ogui_table_store(rp->cmp);
     g_list_store_remove_all(st);
-    const ogm_request_job *d = q ? q->detail : NULL;
-    const char *nothing = NULL; /* said in place of the details and their buttons */
-    if(!q)
-        nothing = empty_text(m);
-    else if(!d && !(m->may & OGM_MAY_READ_REQUEST)) /* GetCertificateRequest is not its to call */
-        nothing = m->rightsRead ? "Only a RegistrationAuthorityAdmin can read and decide requests."
-                                : rights_unread;
+    const char *nothing = instead_of_detail(m, q);
     if(nothing) {
         gtk_label_set_text(GTK_LABEL(rp->empty), nothing);
         gtk_stack_set_visible_child_name(GTK_STACK(rp->stack), "empty");
         return;
     }
     gtk_stack_set_visible_child_name(GTK_STACK(rp->stack), "detail");
+    const ogm_request_job *d = q->detail;
     char *name = d && d->hasRec ? rec_name(&d->rec) : NULL;
     char *head = g_strdup_printf("Request from %s", name ? name : "an application");
     gtk_label_set_text(GTK_LABEL(rp->header), head);

@@ -156,20 +156,30 @@ static GBytes *pem_of(GBytes *der) {
     return g_string_free_to_bytes(pem);
 }
 
+static void export_free(export_ctx *c) {
+    g_clear_weak_pointer(&c->win);
+    g_bytes_unref(c->der);
+    g_free(c);
+}
+
+/* What goes into the file: PEM for a name that asks for it, else DER. */
+static GBytes *export_bytes(GFile *f, GBytes *der) {
+    char *name = g_file_get_basename(f);
+    GBytes *out = name && g_str_has_suffix(name, ".pem") ? pem_of(der) : g_bytes_ref(der);
+    g_free(name);
+    return out;
+}
+
 static void on_saved(GObject *src, GAsyncResult *res, gpointer data) {
     export_ctx *c = data;
     GFile *f = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(src), res, NULL);
     if(f) {
-        char *name = g_file_get_basename(f);
-        GBytes *out = name && g_str_has_suffix(name, ".pem") ? pem_of(c->der) : g_bytes_ref(c->der);
+        GBytes *out = export_bytes(f, c->der);
         (void)ogui_save_bytes(f, out, c->win); /* it has told the user */
         g_bytes_unref(out);
-        g_free(name);
         g_object_unref(f);
     }
-    g_clear_weak_pointer(&c->win);
-    g_bytes_unref(c->der);
-    g_free(c);
+    export_free(c);
 }
 
 static void on_export(GtkButton *b, gpointer data) {
