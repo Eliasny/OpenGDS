@@ -42,6 +42,8 @@ typedef struct {
     UA_StatusCode find;   /* FindApplications: this result */
     bool cutFind;         /* FindApplications: the connection breaks before the answer */
     bool badFind;         /* FindApplications: Good, with a String for the records */
+    bool otherUri;        /* FindApplications: the ApplicationUri in another letter case */
+    UA_StatusCode findBits; /* FindApplications: the records, with this status, not Bad */
 } gds_faults;
 
 /* The calls since the last fault_gds_set */

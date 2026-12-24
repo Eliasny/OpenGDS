@@ -426,7 +426,9 @@ int gdsadm_apps_register(int argc, char **argv) {
         rec.discoveryUrls = a.urlN ? urls : NULL;
         rec.discoveryUrlsSize = a.urlN;
         UA_NodeId id;
-        UA_StatusCode r = gdsc_register_new(gdsc_session_client(gds), ns, &rec, &id, NULL);
+        bool findFailed = false;
+        UA_StatusCode r = gdsc_register_new(gdsc_session_client(gds), ns, &rec, &id, NULL,
+                                            &findFailed);
         if(r == UA_STATUSCODE_GOOD) {
             UA_String s = UA_STRING_NULL;
             if(UA_NodeId_print(&id, &s) == UA_STATUSCODE_GOOD)
@@ -436,7 +438,7 @@ int gdsadm_apps_register(int argc, char **argv) {
             report_many(a.uri);
             rc = 1;
         } else {
-            rc = report("RegisterApplication", r);
+            rc = report(findFailed ? "FindApplications" : "RegisterApplication", r);
         }
         UA_NodeId_clear(&id);
     }
@@ -452,8 +454,9 @@ typedef struct {
 } import_counts;
 
 /* The fields of record_differs */
-static const char *const fieldNames[] = {"ApplicationType", "ApplicationNames", "ProductUri",
-                                         "DiscoveryUrls", "ServerCapabilities"};
+static const char *const fieldNames[] = {"ApplicationUri", "ApplicationType",
+                                         "ApplicationNames", "ProductUri", "DiscoveryUrls",
+                                         "ServerCapabilities"};
 #define FIELDS (sizeof(fieldNames) / sizeof(fieldNames[0]))
 
 static unsigned record_differs(const UA_ApplicationRecordDataType *gds,
@@ -505,7 +508,7 @@ static void import_one(UA_Client *gds, UA_UInt16 ns, const gdsadm_import *im, si
     }
     UA_NodeId id;
     UA_ApplicationRecordDataType found;
-    r = gdsc_register_new(gds, ns, rec, &id, &found);
+    r = gdsc_register_new(gds, ns, rec, &id, &found, NULL);
     if(r == UA_STATUSCODE_GOOD) {
         UA_String s = UA_STRING_NULL;
         (void)UA_NodeId_print(&id, &s);
@@ -1097,6 +1100,8 @@ static bool strings_in(const UA_String *a, size_t na, const UA_String *b, size_t
  * DiscoveryAdmin". */
 static void print_differences(const UA_ApplicationRecordDataType *rec,
                               const UA_ApplicationRecordDataType *dev) {
+    if(!UA_String_equal(&rec->applicationUri, &dev->applicationUri))
+        print_difference("ApplicationUri", &rec->applicationUri, 1, &dev->applicationUri, 1);
     if(rec->applicationType != dev->applicationType) {
         UA_String g = UA_STRING((char *)(uintptr_t)gdsadm_app_type_name(rec->applicationType));
         UA_String d = UA_STRING((char *)(uintptr_t)gdsadm_app_type_name(dev->applicationType));
@@ -1138,6 +1143,7 @@ static unsigned record_differs(const UA_ApplicationRecordDataType *gds,
                                     &gds->applicationNames[k].text);
     }
     const bool differs[FIELDS] = {
+        !UA_String_equal(&gds->applicationUri, &file->applicationUri),
         gds->applicationType != file->applicationType,
         !named,
         file->productUri.length && !UA_String_equal(&gds->productUri, &file->productUri),
@@ -1187,7 +1193,8 @@ static gds_status register_device(sign_ctx *sc, const UA_ApplicationRecordDataTy
     UA_Client *gds = gdsc_session_client(sc->gds);
     UA_NodeId_clear(&sc->appId);
     UA_ApplicationRecordDataType rec;
-    UA_StatusCode r = gdsc_register_new(gds, sc->ns, dev, &sc->appId, &rec);
+    bool findFailed = false;
+    UA_StatusCode r = gdsc_register_new(gds, sc->ns, dev, &sc->appId, &rec, &findFailed);
     gds_status s = GDS_EREMOTE;
     if(r == UA_STATUSCODE_GOOD) {
         printf("registered %s\n", uri);
@@ -1195,7 +1202,7 @@ static gds_status register_device(sign_ctx *sc, const UA_ApplicationRecordDataTy
     } else if(r == UA_STATUSCODE_BADTOOMANYMATCHES) {
         report_many(uri);
     } else if(!registered_already(r)) {
-        report("RegisterApplication", r);
+        report(findFailed ? "FindApplications" : "RegisterApplication", r);
     } else if(!record_shown(&rec)) {
         fprintf(stderr, "gdsadm: %s: the GDS has a record of it but does not show it\n", uri);
     } else {
@@ -1217,9 +1224,9 @@ static gds_status enroll_via_gds(void *ctx, const UA_ApplicationDescription *ad,
     (void)serverCert; /* the session checked it against the pre-authorized one */
     const enroll_ctx *ec = ctx;
     sign_ctx *sc = ec->sc;
-    if(ad->applicationUri.length == 0 || ad->applicationUri.length >= GDS_MAX_APPLICATION_URI)
+    if(ad->applicationUri.length == 0 || ad->applicationUri.length > GDS_MAX_APPLICATION_URI)
         return GDS_EINVAL;
-    char uri[GDS_MAX_APPLICATION_URI];
+    char uri[GDS_MAX_APPLICATION_URI + 1];
     memcpy(uri, ad->applicationUri.data, ad->applicationUri.length);
     uri[ad->applicationUri.length] = '\0';
     UA_String u = UA_STRING((char *)(uintptr_t)url);
@@ -1270,7 +1277,7 @@ int gdsadm_push_setup(int argc, char **argv) {
     adm_args a;
     if(!parse_args(argc, argv, 3, &a, true) || !a.serverUri || !a.serverCertFile ||
        !a.serverUrl == !a.reversePort || !a.setupUser != !a.setupPasswordFile ||
-       a.deviceUser || a.devicePasswordFile || strlen(a.serverUri) >= GDS_MAX_APPLICATION_URI)
+       a.deviceUser || a.devicePasswordFile || strlen(a.serverUri) > GDS_MAX_APPLICATION_URI)
         return setup_usage();
     adm_files f;
     memset(&f, 0, sizeof(f));

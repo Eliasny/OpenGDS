@@ -12,6 +12,7 @@
 #include <open62541/plugin/create_certificate.h>
 #include <open62541/plugin/log_stdout.h>
 #include <open62541/server.h>
+#include <open62541/types_gds_generated.h>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -211,7 +212,13 @@ static UA_StatusCode find_applications(METHOD_PARAMS) {
         UA_Variant_setArray(&output[0], UA_EMPTY_ARRAY_SENTINEL, 0, type);
         return UA_STATUSCODE_GOOD;
     }
-    return f.twoRecords ? twice(&output[0]) : r;
+    if(f.otherUri && output[0].arrayLength > 0) {
+        UA_ApplicationRecordDataType *rec = output[0].data;
+        rec->applicationUri.data[0] ^= 0x20; /* the scheme's first letter */
+    }
+    if(f.twoRecords)
+        return twice(&output[0]);
+    return f.findBits != UA_STATUSCODE_GOOD ? f.findBits : r;
 }
 
 static UA_StatusCode register_application(METHOD_PARAMS) {

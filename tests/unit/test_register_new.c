@@ -66,6 +66,7 @@ typedef struct {
     UA_StatusCode status;
     UA_NodeId id;
     UA_ApplicationRecordDataType found;
+    bool findFailed;
     gds_calls calls;
 } answer;
 
@@ -92,7 +93,7 @@ static answer register_new(UA_String uri, gds_faults faults, bool want) {
         rec.applicationNamesSize = 1;
         fault_gds_set(faults);
         a.status = gdsc_register_new(gdsc_session_client(s), ns, &rec, &a.id,
-                                     want ? &a.found : NULL);
+                                     want ? &a.found : NULL, &a.findFailed);
         a.calls = fault_gds_calls();
         fault_gds_set((gds_faults){0});
     }
@@ -132,6 +133,23 @@ static void case_new_and_known(void) {
     answer a = register_new(UA_STRING(KNOWN), (gds_faults){0}, true);
     CHECK_EQ_INT(a.status, UA_STATUSCODE_BADENTRYEXISTS);
     CHECK(UA_NodeId_equal(&a.found.applicationId, &first.id) && UA_NodeId_isNull(&a.id));
+    CHECK_EQ_INT(a.calls.find, 1);
+    CHECK_EQ_INT(a.calls.reg, 0);
+    CHECK(!a.findFailed);
+    answer_clear(&a);
+
+    printf("the records with a status that is not Bad\n");
+    a = register_new(UA_STRING(KNOWN),
+                     (gds_faults){.findBits = UA_STATUSCODE_UNCERTAINSUBNORMAL}, true);
+    CHECK_EQ_INT(a.status, UA_STATUSCODE_BADENTRYEXISTS);
+    CHECK(UA_NodeId_equal(&a.found.applicationId, &first.id) && !a.findFailed);
+    CHECK_EQ_INT(a.calls.reg, 0);
+    answer_clear(&a);
+
+    printf("a record with another ApplicationUri\n");
+    a = register_new(UA_STRING(KNOWN), (gds_faults){.otherUri = true}, true);
+    CHECK_EQ_INT(a.status, UA_STATUSCODE_BADENTRYEXISTS);
+    CHECK(is_empty(&a) && !a.findFailed);
     CHECK_EQ_INT(a.calls.find, 1);
     CHECK_EQ_INT(a.calls.reg, 0);
     answer_clear(&a);
@@ -186,10 +204,12 @@ static void case_find_refused(void) {
     CHECK_EQ_INT(a.status, UA_STATUSCODE_GOOD);
     CHECK_EQ_INT(a.calls.find, 1);
     CHECK_EQ_INT(a.calls.reg, 1);
+    CHECK(!a.findFailed);
     answer_clear(&a);
 }
 
-/* No usable answer to FindApplications: nothing is registered */
+/* No usable answer to FindApplications, or an error that does not say the GDS
+ * withholds it: nothing is registered */
 static void case_no_answer(void) {
     static const struct {
         const char *what, *uri;
@@ -197,11 +217,14 @@ static void case_no_answer(void) {
     } cases[] = {
         {"the answer is lost", "urn:opengds:test:lost", {.cutFind = true}},
         {"an answer that is no list", "urn:opengds:test:no-list", {.badFind = true}},
+        {"FindApplications fails", "urn:opengds:test:find-failed",
+         {.find = UA_STATUSCODE_BADINTERNALERROR}},
     };
     for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         printf("%s\n", cases[i].what);
         answer a = register_new(UA_STRING((char *)(uintptr_t)cases[i].uri), cases[i].faults, true);
         CHECK(a.status != UA_STATUSCODE_GOOD && UA_NodeId_isNull(&a.id) && is_empty(&a));
+        CHECK(a.findFailed);
         CHECK_EQ_INT(a.calls.find, 1);
         CHECK_EQ_INT(a.calls.reg, 0);
         CHECK_EQ_INT(records(cases[i].uri), 0);

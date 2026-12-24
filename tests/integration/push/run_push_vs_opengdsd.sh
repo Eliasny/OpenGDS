@@ -405,6 +405,12 @@ expect "BadUserAccessDenied" "$W/import3.txt"
     $(conn viewer "$W/viewer.pw") > "$W/register-viewer.txt" 2>&1 && \
     { cat "$W/register-viewer.txt"; fail "a second registration succeeded"; }
 expect "RegisterApplication: BadEntryExists" "$W/register-viewer.txt"
+# the line names the call that failed, here before anything was registered
+# shellcheck disable=SC2046
+"$GDSADM" apps register --uri "no uri" --name X --type Client \
+    $(conn admin "$W/admin.pw") > "$W/register-nouri.txt" 2>&1 && \
+    { cat "$W/register-nouri.txt"; fail "a registration without a URI succeeded"; }
+expect "FindApplications: BadInvalidArgument" "$W/register-nouri.txt"
 "$GDSADM" apps list --store "$W/data/opengds.db" > "$W/apps.txt" || fail "apps list"
 for u in press hmi scada; do
     grep -q "urn:opengds:test:import:$u" "$W/apps.txt" || { cat "$W/apps.txt"; fail "import:$u not in the store"; }
