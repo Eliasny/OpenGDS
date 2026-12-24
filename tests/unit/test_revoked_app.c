@@ -695,8 +695,6 @@ static void test_half_done(fixture *f, const char *uri) {
 
 /* ---- expiry ---- */
 
-#define LIFE_S 6 /* long enough to connect and call on a busy computer */
-
 static bool add_ext(X509 *x, X509 *ca, int nid, const char *value) {
     X509V3_CTX v;
     X509V3_set_ctx(&v, ca, x, NULL, NULL, 0);
@@ -708,7 +706,7 @@ static bool add_ext(X509 *x, X509 *ca, int nid, const char *value) {
 
 /* An application certificate of the RSA CA that ends at *end, a few seconds
  * from now. The CA itself issues none that short. */
-static bool short_lived(fixture *f, const char *uri, pair *out, time_t *end) {
+static bool short_lived(fixture *f, const char *uri, int life_s, pair *out, time_t *end) {
     gds_buf caDer = {0};
     if(gds_ca_get_ca_cert(f->front->real, &caDer) != GDS_OK)
         return false;
@@ -719,7 +717,7 @@ static bool short_lived(fixture *f, const char *uri, pair *out, time_t *end) {
     char san[300];
     (void)snprintf(san, sizeof(san), "URI:%s,DNS:localhost", uri);
     time_t now = time(NULL);
-    *end = now + LIFE_S;
+    *end = now + life_s;
     bool ok = ca && key && x && X509_set_version(x, X509_VERSION_3) == 1 &&
               ASN1_INTEGER_set_int64(X509_get_serialNumber(x), 0x5eed0001) == 1 &&
               ASN1_TIME_set(X509_getm_notBefore(x), now - 60) &&
@@ -746,22 +744,40 @@ static bool short_lived(fixture *f, const char *uri, pair *out, time_t *end) {
     return ok;
 }
 
-/* The certificate runs out while the session is open. */
+/* The certificate runs out while the session is open (OPC 10000-4 §6.1.7).
+ * The calls made while it is still valid must finish before it expires; on a
+ * busy machine a short lifetime can run out during the connect, so we retry
+ * with a longer one and judge only a run that still had time to see the valid
+ * state (own_rights and operate_executable call CHECK themselves). */
 static void test_expired(fixture *f, const char *uri) {
+    static const int lives[] = {6, 20, 60};
     UA_NodeId app = UA_NODEID_NULL;
-    pair one = {0};
-    time_t end = 0;
-    if(register_app(f, uri, &app) && CHECK(short_lived(f, uri, &one, &end))) {
-        UA_Client *c = connect_as(f, &one, uri, NULL);
-        CHECK(own_rights(f, c, &app, uri));
-        CHECK(operate_executable(f, c, true));
-        while(time(NULL) <= end)
-            (void)usleep(100000);
-        CHECK(no_rights(f, c, &app));
-        CHECK(operate_executable(f, c, false));
-        drop(c);
+    if(register_app(f, uri, &app)) {
+        for(size_t i = 0; i < GDS_ARRAY_SIZE(lives); i++) {
+            pair one = {0};
+            time_t end = 0;
+            if(!CHECK(short_lived(f, uri, lives[i], &one, &end))) {
+                pair_clear(&one);
+                break;
+            }
+            UA_Client *c = connect_as(f, &one, uri, NULL);
+            /* at least 3 s left to run the valid-state calls, or try longer */
+            if(time(NULL) + 3 > end && i + 1 < GDS_ARRAY_SIZE(lives)) {
+                drop(c);
+                pair_clear(&one);
+                continue;
+            }
+            CHECK(own_rights(f, c, &app, uri));
+            CHECK(operate_executable(f, c, true));
+            while(time(NULL) <= end)
+                (void)usleep(100000);
+            CHECK(no_rights(f, c, &app));
+            CHECK(operate_executable(f, c, false));
+            drop(c);
+            pair_clear(&one);
+            break;
+        }
     }
-    pair_clear(&one);
     UA_NodeId_clear(&app);
 }
 
