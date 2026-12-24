@@ -18,6 +18,7 @@
 
 #include "check.h"
 #include "demo_certs.h"
+#include "ogui_alarm.h"
 #include "ogui_cert.h"
 #include "ogui_text.h"
 #include "ogui_trustdiff.h"
@@ -341,6 +342,12 @@ static void test_text(void) {
     CHECK(ogui_priority_from_severity(600) == 3 && ogui_priority_from_severity(500) == 3);
     CHECK(ogui_priority_from_severity(401) == 3 && ogui_priority_from_severity(400) == 0);
     CHECK(ogui_priority_from_severity(1) == 0);
+    /* audit events of both namings get no marker */
+    CHECK(ogui_event_is_audit("AuditSecurityEventType"));
+    CHECK(ogui_event_is_audit("CertificateRevokedAuditEventType"));
+    CHECK(!ogui_event_is_audit("CertificateExpirationAlarmType") && !ogui_event_is_audit(NULL));
+    OguiEvent revoked = {.eventType = "CertificateRevokedAuditEventType", .severity = 500};
+    CHECK_EQ_INT(ogui_event_priority(&revoked), 0);
 }
 
 int main(void) {

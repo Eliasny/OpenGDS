@@ -31,12 +31,6 @@ static audit_page *P(OgmPage *p) {
     return p->priv;
 }
 
-/* AuditEventType and its subtypes by name: "Audit..." (OPC 10000-5) or
- * "...AuditEventType" (OPC 10000-12, e.g. CertificateDeliveredAuditEventType) */
-static gboolean is_audit(const char *type) {
-    return type && strstr(type, "Audit") != NULL;
-}
-
 /* "AuditCertificateRevokedEventType" -> "CertificateRevoked",
  * "CertificateDeliveredAuditEventType" -> "CertificateDelivered" */
 static char *event_short(const char *type) {
@@ -275,7 +269,7 @@ static void reload(OgmPage *p) {
 
 static void event(OgmPage *p, const OguiEvent *e) {
     audit_page *ap = P(p);
-    if(e->refresh || !is_audit(e->eventType))
+    if(e->refresh || !ogui_event_is_audit(e->eventType))
         return;
     ogm_audit_record *a = g_new0(ogm_audit_record, 1);
     a->time = e->time;
