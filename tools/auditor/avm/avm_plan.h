@@ -124,7 +124,8 @@ gboolean avm_plan_load_file(AvmPlan *p, const char *path, GError **error);
 
 /* The form between sessions: the plan file avm_plan_default_path (paths,
  * never passwords). load reads the older last-plan.ini when there is no
- * plan file yet, and returns FALSE if neither can be read. */
+ * plan file yet, and returns FALSE if neither can be read. It keeps the
+ * plan's name only from a file that save wrote. */
 gboolean avm_plan_save(const AvmPlan *p, const char *path, GError **error);
 gboolean avm_plan_load(AvmPlan *p, const char *path, GError **error);
 /* The same fields in one group of a key file (saved targets keep one plan
