@@ -107,12 +107,7 @@ void avm_plan_set_profile(AvmPlan *p, AvmProfile profile) {
     avm_plan_set_only(p, NULL);
     avm_plan_set(&p->name, "");
     avm_plan_apply_preset(p, AVM_PRESET_QUICK);
-    /* both name tests of the old profile */
-    for(guint i = p->extra->len; i > 0; i--) {
-        const AvmPlanExtra *x = g_ptr_array_index(p->extra, i - 1);
-        if(!strcmp(x->key, "tests.expect") || !strcmp(x->key, "tests.stop_after"))
-            g_ptr_array_remove_index(p->extra, i - 1);
-    }
+    g_ptr_array_set_size(p->extra, 0); /* what the form has no field for */
 }
 
 static gboolean set(const char *s) {

@@ -76,8 +76,8 @@ void avm_plan_apply_preset(AvmPlan *p, AvmPreset preset);
  * is shown as the quick check, because the other presets allow changes. */
 void avm_plan_agree_preset(AvmPlan *p);
 /* Another kind of target: a new plan. Nothing of the old one's test choice,
- * name or permission to change the target carries over. No effect for the
- * same profile. */
+ * name, permission to change the target or keys without a form field carries
+ * over. No effect for the same profile. */
 void avm_plan_set_profile(AvmPlan *p, AvmProfile profile);
 /* Replace one string field (takes a copy). */
 void avm_plan_set(char **field, const char *value);

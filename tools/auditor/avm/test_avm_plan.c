@@ -399,6 +399,8 @@ static void test_profile(void) {
     static const char *const kept[][2] = {{"tests.only", "SRV-TL"},
                                           {"tests.expect", "/w/expect.csv"},
                                           {"tests.stop_after", "SRV-TL-02"},
+                                          {"tests.cycle_period", "60"},
+                                          {"target.listen_any", "true"},
                                           {"tests.request_timeout", "45"}};
     for(size_t i = 0; i < G_N_ELEMENTS(kept); i++) {
         char **v = g_new0(char *, 2);
@@ -406,7 +408,7 @@ static void test_profile(void) {
         avm_plan_extra_set(&p, kept[i][0], v);
     }
     avm_plan_set_profile(&p, AVM_PROFILE_SERVER); /* the same: nothing changes */
-    g_assert_true(p.preset == AVM_PRESET_FULL && p.allowChanges && p.extra->len == 4);
+    g_assert_true(p.preset == AVM_PRESET_FULL && p.allowChanges && p.extra->len == G_N_ELEMENTS(kept));
     eq_str(p.name, "PLC 7");
 
     avm_plan_set_profile(&p, AVM_PROFILE_GDS);
@@ -419,7 +421,7 @@ static void test_profile(void) {
     char *s = plan_part(&p);
     eq_str(s, "gds --url opc.tcp://plc:4840 --trust /a/ca.der --work /w");
     g_free(s);
-    g_assert_true(p.extra->len == 1); /* what names no test stays */
+    g_assert_true(p.extra->len == 0); /* nothing of the old plan comes back */
     p.noTests = TRUE;
     avm_plan_set_profile(&p, AVM_PROFILE_CLIENT);
     g_assert_false(p.noTests);
