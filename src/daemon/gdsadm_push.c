@@ -64,10 +64,10 @@
  *   gdsadm apps import FILE [--dry-run] [CONNECTION]
  *       one RegisterApplication per record of a CSV or JSON file
  *       (gdsadm_import.h), with a report line per record. A record whose
- *       ApplicationUri is registered already (Bad_EntryExists, §6.5.6;
- *       opengdsd answers Bad_AlreadyExists) is reported and left as it is, so
- *       an import can be run again. --dry-run checks the file only and needs
- *       no CONNECTION.
+ *       ApplicationUri is registered already (Bad_EntryExists, §6.5.6; also
+ *       Bad_AlreadyExists, as earlier opengdsd answers) is reported and left
+ *       as it is, so an import can be run again. --dry-run checks the file
+ *       only and needs no CONNECTION.
  *
  *   gdsadm apps unregister URI CONNECTION
  *       UnregisterApplication (§6.5.8) as DiscoveryAdmin; the GDS revokes the
@@ -303,7 +303,8 @@ static int open_gds(const adm_args *a, adm_files *f, gdsc_session **gds, UA_UInt
 }
 
 /* RegisterApplication found a record with this ApplicationUri:
- * Bad_EntryExists (12 §6.5.6). opengdsd answers Bad_AlreadyExists. */
+ * Bad_EntryExists (12 §6.5.6); earlier opengdsd versions answer
+ * Bad_AlreadyExists. */
 static bool registered_already(UA_StatusCode r) {
     return r == UA_STATUSCODE_BADENTRYEXISTS || r == UA_STATUSCODE_BADALREADYEXISTS;
 }
@@ -400,8 +401,8 @@ static void import_one(UA_Client *gds, UA_UInt16 ns, const gdsadm_import *im, si
     print_uri(rec);
     UA_StatusCode r = gds_validate_record(rec);
     if(r != UA_STATUSCODE_GOOD) {
-        printf("\tinvalid (a required field is missing, too long, or a Server without "
-               "DiscoveryUrls)\n");
+        printf("\tinvalid (a required field is missing, or a field is not allowed: see the "
+               "record rules of OPC 10000-12 §6.5.5)\n");
         n->failed++;
         return;
     }

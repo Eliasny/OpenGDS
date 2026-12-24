@@ -357,6 +357,9 @@ GDS_MUST_CHECK UA_StatusCode gds_in_guid(const gds_server *s, size_t inputSize,
 GDS_MUST_CHECK UA_StatusCode gds_in_record(size_t inputSize, const UA_Variant *input, size_t i,
                                            const UA_ApplicationRecordDataType **out);
 
+/* An ApplicationUri a record may have, and FindApplications may ask for
+ * (gds_validate.c). */
+bool gds_uri_ok(const UA_String *uri);
 /* Record checks for Register/UpdateApplication (gds_validate.c). */
 GDS_MUST_CHECK UA_StatusCode gds_validate_record(const UA_ApplicationRecordDataType *rec);
 

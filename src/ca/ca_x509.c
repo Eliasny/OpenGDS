@@ -201,6 +201,31 @@ static gds_status push_hosts(GENERAL_NAMES *gens, const UA_ApplicationRecordData
     return GDS_OK;
 }
 
+UA_String cax_forward_url(const UA_String *url) {
+    UA_String u = *url;
+    if(u.length > 4 && strncasecmp((const char *)u.data, "rcp+", 4) == 0) {
+        u.data += 4;
+        u.length -= 4;
+    }
+    return u;
+}
+
+/* The hosts of the record's DiscoveryUrls, behind "rcp+" where it is one for
+ * reverse connections. */
+static gds_status push_record_hosts(GENERAL_NAMES *gens,
+                                    const UA_ApplicationRecordDataType *rec) {
+    UA_String urls[GDS_MAX_ARRAY_FIELD];
+    size_t n = rec->discoveryUrlsSize;
+    if(n > GDS_MAX_ARRAY_FIELD)
+        return GDS_ETOOBIG;
+    for(size_t i = 0; i < n; i++)
+        urls[i] = cax_forward_url(&rec->discoveryUrls[i]);
+    UA_ApplicationRecordDataType hosts = *rec; /* borrows everything */
+    hosts.discoveryUrls = urls;
+    hosts.discoveryUrlsSize = n;
+    return push_hosts(gens, &hosts);
+}
+
 gds_status cax_add_san(X509 *x, const UA_ApplicationRecordDataType *rec) {
     if(rec->applicationUri.length == 0 || rec->applicationUri.length > GDS_MAX_APPLICATION_URI)
         return GDS_EINVAL;
@@ -209,7 +234,7 @@ gds_status cax_add_san(X509 *x, const UA_ApplicationRecordDataType *rec) {
         return GDS_ENOMEM;
     gds_status r = push_ia5(gens, GEN_URI, rec->applicationUri.data, rec->applicationUri.length);
     if(r == GDS_OK)
-        r = push_hosts(gens, rec);
+        r = push_record_hosts(gens, rec);
     if(r == GDS_OK && X509_add1_ext_i2d(x, NID_subject_alt_name, gens, 0, X509V3_ADD_REPLACE) != 1)
         r = GDS_ECRYPTO;
     GENERAL_NAMES_free(gens);

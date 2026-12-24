@@ -9,6 +9,7 @@
 # (unit_approvals serves no client and lets the system choose its port.)
 # A new test takes 1000 ports that are not in this list:
 #    8000 unit_library_patches
+#   10000 unit_directory_records
 #   11000 ui_trust_list (tests/ui)     12000 unit_pull_agent
 #   13000 unit_user_executable
 #   14000 unit_embed             22000 unit_dca_rights
@@ -73,6 +74,12 @@ add_test(NAME unit_directory_query COMMAND test_directory_query
 add_executable(test_renew test_renew.c)
 target_link_libraries(test_renew PRIVATE gds_daemon)
 add_test(NAME unit_renew COMMAND test_renew "${CMAKE_CURRENT_BINARY_DIR}/renew-run")
+# the records of the Directory and who may change them, over the wire
+add_executable(test_directory_records test_directory_records.c)
+target_link_libraries(test_directory_records PRIVATE gds_server gds_client)
+add_test(NAME unit_directory_records COMMAND test_directory_records
+         "${CMAKE_CURRENT_BINARY_DIR}/directory-records-run")
+set_tests_properties(unit_directory_records PROPERTIES TIMEOUT 120)
 add_executable(test_daemon_config test_daemon_config.c)
 target_link_libraries(test_daemon_config PRIVATE gds_daemon)
 add_test(NAME unit_daemon_config COMMAND test_daemon_config)

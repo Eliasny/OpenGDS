@@ -28,7 +28,8 @@ static GDS_METHOD(find_applications) {
         return UA_STATUSCODE_BADARGUMENTSMISSING;
     const UA_String *uri = NULL;
     UA_StatusCode r = gds_arg_string(&input[0], GDS_MAX_APPLICATION_URI, &uri);
-    if(r != UA_STATUSCODE_GOOD)
+    /* "too long or not a valid URI" (§6.5.4) */
+    if(r != UA_STATUSCODE_GOOD || !gds_uri_ok(uri))
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     UA_ApplicationRecordDataType *found = NULL;
     size_t n = 0;
@@ -70,6 +71,12 @@ static void audit_registration(gds_server *s, void *sessionContext, UA_UInt32 me
         fprintf(stderr, "opengds: audit of a registration change: %s\n", gds_status_name(a));
 }
 
+/* "If the ApplicationUri already exists the Method returns Bad_EntryExists"
+ * (§6.5.6) */
+static UA_StatusCode app_status(gds_status st) {
+    return st == GDS_EEXISTS ? UA_STATUSCODE_BADENTRYEXISTS : gds_status_to_ua(st);
+}
+
 static UA_StatusCode register_impl(gds_server *s, void *sessionContext, size_t inputSize,
                                    const UA_Variant *input, UA_Variant *output) {
     if(gds_refuse_on_standby(s) != UA_STATUSCODE_GOOD)
@@ -89,7 +96,7 @@ static UA_StatusCode register_impl(gds_server *s, void *sessionContext, size_t i
     gds_status st = gds_store_app_insert(s->store, &id, rec);
     gds_unlock(s);
     if(st != GDS_OK)
-        return gds_status_to_ua(st); /* duplicate ApplicationUri: Bad_AlreadyExists (G4) */
+        return app_status(st);
     UA_NodeId nid = UA_NODEID_GUID(s->ns, id);
     return UA_Variant_setScalarCopy(&output[0], &nid, &UA_TYPES[UA_TYPES_NODEID]);
 }
@@ -102,17 +109,28 @@ static UA_StatusCode update_impl(gds_server *s, void *sessionContext, size_t inp
         return UA_STATUSCODE_BADUSERACCESSDENIED;
     const UA_ApplicationRecordDataType *rec = NULL;
     UA_StatusCode r = gds_in_record(inputSize, input, 0, &rec);
-    if(r == UA_STATUSCODE_GOOD)
-        r = gds_validate_record(rec);
     if(r != UA_STATUSCODE_GOOD)
         return r;
     if(rec->applicationId.identifierType != UA_NODEIDTYPE_GUID ||
        rec->applicationId.namespaceIndex != s->ns)
         return UA_STATUSCODE_BADNOTFOUND;
+    UA_ApplicationRecordDataType stored;
+    UA_ApplicationRecordDataType_init(&stored);
+    r = gds_load_app(s, &rec->applicationId.identifier.guid, &stored);
+    /* "the ApplicationUri cannot be changed" (§6.5.7), whatever the new one
+     * is */
+    if(r == UA_STATUSCODE_GOOD &&
+       !UA_String_equal(&stored.applicationUri, &rec->applicationUri))
+        r = UA_STATUSCODE_BADWRITENOTSUPPORTED;
+    UA_ApplicationRecordDataType_clear(&stored);
+    if(r == UA_STATUSCODE_GOOD)
+        r = gds_validate_record(rec);
+    if(r != UA_STATUSCODE_GOOD)
+        return r;
     gds_lock(s);
     gds_status st = gds_store_app_update(s->store, &rec->applicationId.identifier.guid, rec);
     gds_unlock(s);
-    return gds_status_to_ua(st);
+    return app_status(st);
 }
 
 static UA_StatusCode unregister_impl(gds_server *s, void *sessionContext, size_t inputSize,
