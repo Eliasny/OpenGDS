@@ -38,7 +38,10 @@ Ctrl+Q quits (`docs/ui-base.md`, "Keyboard shortcuts").
 Each button follows the method it calls: the program reads the
 UserExecutable attribute of that method (OPC 10000-3 §5.7.1) after signing
 in and again on Refresh, and greys out a button whose method the session may
-not call. A Role given or taken away while the window is open therefore
+not call. A form stays open until the server has accepted it, so a refused
+entry can be corrected, and it closes when the connection ends.
+
+A Role given or taken away while the window is open therefore
 shows after a Refresh.
 
 In brackets after the user name stand only the administrator Roles that
@@ -60,8 +63,8 @@ Approve and Reject.
 | Page | Reads | Changes |
 |------|-------|---------|
 | Applications | QueryApplications (paged), GetCertificates per application | RegisterApplication, UpdateApplication, UnregisterApplication (type the name to confirm), RevokeCertificate (cannot be undone) |
-| Certificate requests | the waiting requests' DialogConditions (ConditionRefresh), `Approvals.GetCertificateRequest` for the CSR, GetApplication | Respond2 with OK (approve) or Cancel (reject), with a comment that goes to the audit log |
-| Trust list | the group's TrustList (Open/Read/Close) | AddCertificate, RemoveCertificate, a CRL by Write + CloseAndUpdate |
+| Certificate requests | the waiting requests' DialogConditions (ConditionRefresh), `Approvals.GetCertificateRequest` for the CSR, GetApplication | Respond2 with OK (approve) or Cancel (reject), with the request's comment, which goes to the audit log |
+| Trust list | the group's TrustList (Open/Read/Close) | AddCertificate, RemoveCertificate; a CA certificate or a CRL by Write + CloseAndUpdate |
 | Users | UserManagement.Users, the Identities of every Role | AddUser, ModifyUser (password, disable), RemoveUser, AddIdentity/RemoveIdentity |
 | Roles | RoleSet and Identities | through Users |
 | Audit log | HistoryRead of the Server Object's events (OPC 10000-11 §6.5.3), then live audit events | nothing |
@@ -74,14 +77,30 @@ The certificate is always issued with the names of the registration
 (decision G5), so a difference is shown as information, not as a failure.
 The key must suit the certificate type of the group, and the CSR's
 signature must prove the key. **Approve** is the default button; **Reject**
-asks to confirm.
+asks to confirm. The comment belongs to the selected request: each request
+keeps its own, and Reject sends it too and shows it in the question.
 
 ### Trust list
 
-Certificates are grouped as trusted or issuers only. Each certificate
-authority shows whether its revocation list is there and current. Adding a
-certificate asks whether it is trusted or only an issuer. A revocation list
-is written into the list next to its issuer.
+Certificates are grouped as trusted or issuers only.
+
+- A certificate that is no CA can be added as trusted, with AddCertificate
+  (OPC 10000-12 §7.8.2.6), which needs the right to call it.
+- A CA certificate can be added as trusted or as issuer only. AddCertificate
+  takes no CA, so the program reads the list, adds the certificate and
+  writes that part of it back (Write and CloseAndUpdate, §7.8.2.5). This
+  needs the right to call CloseAndUpdate.
+- A revocation list is added the same way, after its CA's certificate: it
+  goes into the part of the list whose CA signed it. A full list replaces
+  that CA's older full lists; an older one is not added. A delta CRL or a
+  partition is added beside the others and replaces none.
+- The server manages the revocation lists of its own certificate
+  authorities: a list under one of their names is not taken, and the program
+  says so.
+
+The **Revocation list** column shows, for a CA, the newest full list it
+signed ("Current" or "Out of date", with "empty" or the number of entries),
+"Partial" if it has only deltas or partitions, and "Missing" if it has none.
 
 ### Audit log
 
@@ -117,6 +136,11 @@ and "must change password" of users, and whether the audit log's hash
 chain is intact (`gdsctl verify-audit` on the server's host).
 
 ## Tests
+
+`integration_ui_pages` (`tests/ui/run_ogm_pages.sh`) drives the forms, the
+trust list, the search field, Pause, the comment of a request and a form
+that loses its server, against a real `opengdsd` (display needed; port
+4865). With `OGM_SHOTS=dir` it writes pictures of the forms and messages.
 
 `integration_ui_manager` (`tests/ui/run_manager.sh`) runs a real
 `opengdsd`, imports a small plant, gives four applications certificates,
