@@ -53,7 +53,7 @@ user names, test prefixes, the trigger's arguments) are passed as written.
 | `version` | Optional; must be `1` |
 | `profile` | Required, before any table: `"server"`, `"client"` or `"gds"` |
 | `name` | Optional text for people (the UI shows it) |
-| `preset` | Optional UI preset: `"quick"`, `"full"` or `"certification"`. Headless runs keep it but do not use it |
+| `preset` | Optional UI preset: `"quick"`, `"full"` or `"certification"`. Headless runs keep it but do not use it. A server or gds plan without `tests.allow_changes = true` is `quick` in the UI |
 
 ### Keys and the options they give
 
@@ -91,6 +91,9 @@ user names, test prefixes, the trigger's arguments) are passed as written.
 | `hooks.prompts` | path | `--prompts` | `--prompts` | `--prompts` |
 | `report.dir` | path | `--report` | `--report` | `--report` |
 | `report.events` | path | `--events` | `--events` | `--events` |
+
+An absent `tests.only` means every test, so a file cannot say that no test is
+chosen: the UI does not save a plan or a target then.
 
 `hooks.prompts` holds the operator's answers (`<n> done|skip|fail [note]` per line), so a run with operator steps repeats with the same answers headless and in the UI. A bool `false` gives no option. The options and their meaning are in
 the usage `gdsaudit` prints without arguments, `gdsaudit client --help` and `tools/auditor/README.md`.

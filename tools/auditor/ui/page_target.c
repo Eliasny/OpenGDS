@@ -260,6 +260,8 @@ static void on_profile(GtkCheckButton *b, gpointer data) {
     forget_target(a);
     page_target_read(a);
     aud_plan_changed(a);
+    if(a->tab == AUD_TAB_TARGET)
+        show_certificate(a);
 }
 
 static void on_field(GtkEditable *e, gpointer data) {

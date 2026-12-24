@@ -29,6 +29,7 @@ static struct {
     guint warnings;  /* "cannot keep the plan" */
     char *file;      /* a file's bytes before a step that must not write it */
     const AvmRun *run;
+    char *url; /* the saved target's */
 } c;
 
 static void check(gboolean ok, const char *what, int line) {
@@ -370,12 +371,301 @@ static gboolean running_ended(void) {
     return run_ended();
 }
 
+/* ---- what follows the choice, the target and its name ---- */
+
+/* A label below root that says exactly text, on screen. */
+static gboolean says(GtkWidget *root, const char *text) {
+    for(GtkWidget *w = root; w; w = next_widget(root, w))
+        if(GTK_IS_LABEL(w) && gtk_widget_get_mapped(w) &&
+           !strcmp(gtk_label_get_text(GTK_LABEL(w)), text))
+            return TRUE;
+    return FALSE;
+}
+
+/* "3 of 60" in the properties: the plan's "Tests chosen" */
+static gboolean says_chosen(guint n) {
+    char *s = g_strdup_printf("%u of %u", n, c.a->tests->len);
+    gboolean ok = says(c.a->propsBox, s);
+    g_free(s);
+    return ok;
+}
+
+/* The widget below root that has this data: an ogui table or tree. */
+static GtkWidget *find_data(GtkWidget *root, const char *key) {
+    for(GtkWidget *w = root; w; w = next_widget(root, w))
+        if(g_object_get_data(G_OBJECT(w), key))
+            return w;
+    return NULL;
+}
+
+/* The check box of the n-th test row on screen, and its test's id. */
+static GtkWidget *test_box(guint n, const char **id) {
+    GtkWidget *root = c.a->page[AUD_TAB_TESTS];
+    for(GtkWidget *w = root; w; w = next_widget(root, w)) {
+        OguiRow *r = GTK_IS_CHECK_BUTTON(w) ? g_object_get_data(G_OBJECT(w), "aud-row") : NULL;
+        if(!r || ogui_row_get_group(r) || !gtk_widget_get_mapped(w) || n-- > 0)
+            continue;
+        if(id)
+            *id = ogui_row_get_id(r);
+        return w;
+    }
+    return NULL;
+}
+
+static GtkWidget *targets(void) {
+    return find_data(c.a->navTargets, "ogui-nav");
+}
+
+static gboolean marked(const char *id) {
+    return !g_strcmp0(ogui_nav_selected(targets()), id);
+}
+
+/* A click on a tree item: nothing happens when it is marked already. */
+static void pick(const char *id) {
+    CHECK(ogui_nav_select(targets(), id));
+}
+
+static gboolean file_name_is(const char *want) {
+    char *got = aud_plan_file_name(c.a);
+    gboolean ok = !strcmp(got, want);
+    g_free(got);
+    return ok;
+}
+
+/* The Target tab's entry with this placeholder. */
+static GtkEditable *field(const char *placeholder) {
+    GtkWidget *root = c.a->page[AUD_TAB_TARGET];
+    for(GtkWidget *w = root; w; w = next_widget(root, w))
+        if(GTK_IS_ENTRY(w) &&
+           !g_strcmp0(gtk_entry_get_placeholder_text(GTK_ENTRY(w)), placeholder))
+            return GTK_EDITABLE(w);
+    return NULL;
+}
+
+static void type_address(const char *url) {
+    GtkEditable *e = field("opc.tcp://host:4840");
+    CHECK(e != NULL);
+    if(e)
+        gtk_editable_set_text(e, url);
+}
+
+static gboolean plan_open(void) {
+    open_plan("line3.toml");
+    aud_show_tab(c.a, AUD_TAB_TARGET);
+    return TRUE;
+}
+
+static gboolean plan_tests(void) {
+    CHECK(marked("saved"));
+    aud_show_tab(c.a, AUD_TAB_TESTS);
+    return TRUE;
+}
+
+/* A plan file's name stays through the tabs and a save. */
+static gboolean plan_saved(void) {
+    action("save-plan");
+    CHECK(!any_dialog());
+    char *plan = file_of("line3.toml");
+    char *text = text_of_file(plan);
+    CHECK(strstr(text, "name = \"Line 3\"") != NULL);
+    CHECK(file_name_is("Line 3.toml"));
+    g_free(text);
+    g_free(plan);
+    CHECK(press(find_button(c.a->page[AUD_TAB_TESTS], "Choose none")));
+    return TRUE;
+}
+
+static gboolean panel_none(void) {
+    CHECK(says_chosen(0));
+    CHECK(says(c.a->propsBox, "No"));
+    CHECK(press(card(AUD_TAB_TESTS, "Full run")));
+    return TRUE;
+}
+
+static gboolean panel_preset(void) {
+    CHECK(says(c.a->propsBox, "Yes") && says(c.a->propsBox, "Full run"));
+    CHECK(press(test_box(0, NULL)));
+    return TRUE;
+}
+
+static gboolean panel_one(void) {
+    CHECK(says_chosen(1));
+    const char *id = NULL;
+    CHECK(test_box(1, &id) != NULL);
+    CHECK(id && ogui_table_select(find_data(c.a->page[AUD_TAB_TESTS], "ogui-table"), id));
+    return TRUE;
+}
+
+static gboolean panel_test(void) {
+    CHECK(says(c.a->propsBox, "Test id"));
+    CHECK(press(test_box(1, NULL)));
+    CHECK(press(test_box(2, NULL)));
+    return TRUE;
+}
+
+static gboolean panel_stays(void) {
+    CHECK(says(c.a->propsBox, "Test id")); /* the test's, not the plan's */
+    CHECK(page_tests_chosen_count(c.a) == 3);
+    aud_show_tab(c.a, AUD_TAB_TARGET);
+    return TRUE;
+}
+
+static gboolean kind_card(void) {
+    CHECK(c.a->planFile != NULL);
+    CHECK(find_label(c.a->propsBox, "Trusted on first use") != NULL);
+    CHECK(press(card(AUD_TAB_TARGET, "An application that uses a GDS")));
+    return TRUE;
+}
+
+static gboolean kind_new_plan(void) {
+    const AvmPlan *p = &c.a->plan;
+    CHECK(p->profile == AVM_PROFILE_CLIENT && p->preset == AVM_PRESET_QUICK && !p->allowChanges);
+    CHECK(!*p->name && !avm_plan_only(p) && !p->noTests);
+    CHECK(c.a->tests && page_tests_chosen_count(c.a) == c.a->tests->len && enabled("start"));
+    CHECK(!c.a->planFile && strstr(gtk_window_get_title(c.win), "New test"));
+    CHECK(file_name_is("plan.toml"));
+    CHECK(find_label(c.a->propsBox, "has no device certificate to pin") != NULL);
+    pick("t:Push box");
+    return TRUE;
+}
+
+static gboolean name_loaded(void) {
+    CHECK(file_name_is("Push box.toml") && !strcmp(aud_target_name(c.a), "Push box"));
+    c.url = g_strdup(c.a->plan.url);
+    type_address("opc.tcp://127.0.0.1:1");
+    CHECK(marked("saved") && !c.a->targetName && file_name_is("plan.toml"));
+    pick("t:Push box");
+    return TRUE;
+}
+
+static gboolean name_again(void) {
+    CHECK(!strcmp(c.a->plan.url, c.url) && marked("t:Push box"));
+    pick("t:Bench client");
+    return TRUE;
+}
+
+static gboolean port_loaded(void) {
+    GtkWidget *root = c.a->page[AUD_TAB_TARGET], *port = NULL;
+    for(GtkWidget *w = root; w && !port; w = next_widget(root, w))
+        if(GTK_IS_SPIN_BUTTON(w) && gtk_widget_get_mapped(w))
+            port = w;
+    CHECK(port != NULL && c.a->plan.listenPort == 4999);
+    if(port)
+        gtk_spin_button_set_value(GTK_SPIN_BUTTON(port), 5001);
+    CHECK(marked("saved") && !c.a->targetName);
+    pick("t:Bench client");
+    return TRUE;
+}
+
+static gboolean port_again(void) {
+    CHECK(c.a->plan.listenPort == 4999);
+    pick("t:Push box");
+    action("save-target");
+    return TRUE;
+}
+
+static gboolean save_as_new(void) {
+    GtkWidget *d = dialog("Save target");
+    GtkWidget *name = d ? find_entry(d) : NULL;
+    CHECK(name && !strcmp(gtk_editable_get_text(GTK_EDITABLE(name)), "Push box"));
+    if(name)
+        gtk_editable_set_text(GTK_EDITABLE(name), "Push box 2");
+    CHECK(d && press(find_button(d, "Save target")));
+    return TRUE;
+}
+
+static gboolean saved_new(void) {
+    CHECK(!any_dialog() && marked("t:Push box 2"));
+    CHECK(file_name_is("Push box 2.toml") && !*c.a->plan.name);
+    GtkWidget *root = c.a->navTargets, *del = NULL;
+    for(GtkWidget *w = root; w && !del; w = next_widget(root, w))
+        if(GTK_IS_BUTTON(w) && !g_strcmp0(gtk_widget_get_tooltip_text(w),
+                                          "Delete the selected saved target"))
+            del = w;
+    CHECK(press(del));
+    return TRUE;
+}
+
+static gboolean delete_it(void) {
+    GtkWidget *d = dialog("Delete");
+    CHECK(d && press(find_button(d, "Delete")));
+    return TRUE;
+}
+
+static gboolean deleted(void) {
+    CHECK(!c.a->targetName && marked("saved"));
+    pick("t:Push box");
+    return TRUE;
+}
+
+static gboolean find_endpoints(void) {
+    CHECK(press(find_button(c.a->page[AUD_TAB_TARGET], "Find endpoints")));
+    return TRUE;
+}
+
+static gboolean use_endpoint(void) {
+    return press(find_button(c.a->page[AUD_TAB_TARGET], "Use this endpoint"));
+}
+
+static gboolean endpoint_used(void) {
+    CHECK(!c.a->targetName && marked("saved"));
+    pick("t:Push box");
+    return TRUE;
+}
+
+static gboolean plan_over_target(void) {
+    CHECK(file_name_is("Push box.toml"));
+    open_plan("line3.toml");
+    CHECK(file_name_is("Line 3.toml") && marked("saved"));
+    action("save-target");
+    return TRUE;
+}
+
+static gboolean no_prefill(void) {
+    GtkWidget *d = dialog("Save target");
+    GtkWidget *name = d ? find_entry(d) : NULL;
+    CHECK(name && !*gtk_editable_get_text(GTK_EDITABLE(name)));
+    if(d)
+        gtk_window_destroy(GTK_WINDOW(d));
+    pick("t:Push box");
+    open_run("20260101-000000-server");
+    return TRUE;
+}
+
+/* The Results headline starts with who. */
+static gboolean headline_of(const char *who) {
+    GtkWidget *root = c.a->page[AUD_TAB_RESULTS];
+    for(GtkWidget *w = root; w; w = next_widget(root, w))
+        if(gtk_widget_has_css_class(w, "aud-headline-title"))
+            return g_str_has_prefix(gtk_label_get_text(GTK_LABEL(w)), who);
+    return FALSE;
+}
+
+static gboolean head_target(void) {
+    if(!run_ended())
+        return FALSE;
+    CHECK(headline_of("Push box"));
+    open_plan("line3.toml");
+    aud_show_tab(c.a, AUD_TAB_TARGET);
+    aud_show_tab(c.a, AUD_TAB_RESULTS);
+    CHECK(headline_of("Line 3"));
+    aud_show_tab(c.a, AUD_TAB_TARGET);
+    type_address("opc.tcp://127.0.0.1:1");
+    aud_show_tab(c.a, AUD_TAB_RESULTS);
+    CHECK(headline_of(c.url)); /* the run's address */
+    return TRUE;
+}
+
 static const step_fn steps[] = {
     every_tab,
     none_open, none_press, none_save, none_saved, none_saved_as, none_target_name, none_target,
     none_select, none_again, none_ran, none_after, none_all, none_all_saved,
     running_start, running_allow, running_pause, running_paused, running_card, running_resumed,
     running_stop, running_ended,
+    plan_open, plan_tests, plan_saved, panel_none, panel_preset, panel_one, panel_test, panel_stays,
+    kind_card, kind_new_plan, name_loaded, name_again, port_loaded, port_again, save_as_new,
+    saved_new, delete_it, deleted, find_endpoints, use_endpoint, endpoint_used, plan_over_target,
+    no_prefill, head_target,
 };
 
 static void on_log(const gchar *domain, GLogLevelFlags level, const gchar *text, gpointer data) {
@@ -399,6 +689,7 @@ static gboolean tick(gpointer data) {
     }
     g_print("clicks: %u of %zu steps, %u checks failed\n", c.step, G_N_ELEMENTS(steps), c.failed);
     g_clear_pointer(&c.file, g_free);
+    g_clear_pointer(&c.url, g_free);
     *c.result = c.failed ? 1 : 0;
     gtk_window_destroy(c.win);
     return G_SOURCE_REMOVE;

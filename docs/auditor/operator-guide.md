@@ -236,7 +236,8 @@ gdsaudit run plans/plc.toml
 ```
 
 The desktop UI (`gdsaudit-gui`) runs the same engine, so it gives the same
-verdicts. Read-only is its default; allowing changes asks for a confirmation
+verdicts. Read-only is its default, and a change of the kind of target starts
+a new read-only plan; allowing changes asks for a confirmation
 naming the device, its address and the pinned certificate's thumbprint. Its
 tabs follow the work: Target (what is tested and how the Auditor reaches it),
 Tests (a preset: quick read-only check, full run, or preparation for

@@ -22,6 +22,7 @@ struct AudTests {
     GHashTable *chosen; /* test ids (borrowed from a->tests) */
     char *group;        /* the group shown, or NULL for all */
     char *find;         /* the search text, or NULL */
+    gboolean planProps; /* the properties show the plan, not one test */
     gboolean syncing;
 };
 
@@ -180,6 +181,33 @@ static void on_nav(GtkWidget *nav, const char *id, gpointer data) {
         fill_table(a);
 }
 
+static void show_plan_props(Aud *a) {
+    AudTests *t = a->testsPage;
+    GtkWidget *props = ogui_props_new();
+    ogui_props_group(props, "Plan");
+    ogui_props_row(props, "Preset", avm_preset_label(a->plan.preset), OGUI_PROP_TEXT);
+    char *n = g_strdup_printf("%u of %u", g_hash_table_size(t->chosen),
+                              a->tests ? a->tests->len : 0);
+    ogui_props_row(props, "Tests chosen", n, OGUI_PROP_TEXT);
+    g_free(n);
+    ogui_props_row(props, "Changes allowed", a->plan.allowChanges ? "Yes" : "No", OGUI_PROP_TEXT);
+    ogui_props_row(props, "Specification", "OPC 10000-12, v1.05.07", OGUI_PROP_DIM);
+    ogui_props_note(props, avm_preset_description(a->plan.preset));
+    if(a->planFile) {
+        ogui_props_group(props, "Plan file");
+        ogui_props_row(props, "File", a->planFile, OGUI_PROP_MONO | OGUI_PROP_WRAP);
+        ogui_props_note(props, "The same run without the window: gdsaudit run PLAN.toml");
+    }
+    aud_props_show(a, "Test plan", props);
+    t->planProps = TRUE;
+}
+
+/* The plan's properties follow the choice; a test's stay. */
+static void update_plan_props(Aud *a) {
+    if(a->testsPage->planProps && a->tab == AUD_TAB_TESTS)
+        show_plan_props(a);
+}
+
 /* ---- choosing ---- */
 
 static void write_only(Aud *a) {
@@ -189,6 +217,7 @@ static void write_only(Aud *a) {
     g_free(only);
     page_tests_update_tree(a);
     aud_refresh(a);
+    update_plan_props(a);
 }
 
 static void on_toggle(OguiRow *r, gboolean on, gpointer data) {
@@ -247,8 +276,7 @@ static void on_preset(GtkCheckButton *b, gpointer data) {
             avm_plan_apply_preset(&a->plan, (AvmPreset)i);
     fill_table(a);
     aud_refresh(a);
-    if(a->tab == AUD_TAB_TESTS)
-        page_tests_selected(a);
+    update_plan_props(a);
 }
 
 static void read_chosen(Aud *a) {
@@ -281,25 +309,9 @@ void page_tests_reload(Aud *a) {
 }
 
 void page_tests_selected(Aud *a) {
-    AudTests *t = a->testsPage;
     fill_tree(a);
     fill_table(a);
-    GtkWidget *props = ogui_props_new();
-    ogui_props_group(props, "Plan");
-    ogui_props_row(props, "Preset", avm_preset_label(a->plan.preset), OGUI_PROP_TEXT);
-    char *n = g_strdup_printf("%u of %u", g_hash_table_size(t->chosen),
-                              a->tests ? a->tests->len : 0);
-    ogui_props_row(props, "Tests chosen", n, OGUI_PROP_TEXT);
-    g_free(n);
-    ogui_props_row(props, "Changes allowed", a->plan.allowChanges ? "Yes" : "No", OGUI_PROP_TEXT);
-    ogui_props_row(props, "Specification", "OPC 10000-12, v1.05.07", OGUI_PROP_DIM);
-    ogui_props_note(props, avm_preset_description(a->plan.preset));
-    if(a->planFile) {
-        ogui_props_group(props, "Plan file");
-        ogui_props_row(props, "File", a->planFile, OGUI_PROP_MONO | OGUI_PROP_WRAP);
-        ogui_props_note(props, "The same run without the window: gdsaudit run PLAN.toml");
-    }
-    aud_props_show(a, "Test plan", props);
+    show_plan_props(a);
 }
 
 static void on_row(GtkWidget *table, OguiRow *r, gpointer data) {
@@ -324,6 +336,7 @@ static void on_row(GtkWidget *table, OguiRow *r, gpointer data) {
         if(x->operator)
             ogui_props_note(props, "Needs a person or a hook, for example to restart the device.");
         aud_props_show(a, "Test", props);
+        a->testsPage->planProps = FALSE;
         return;
     }
 }

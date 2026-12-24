@@ -49,6 +49,12 @@ plan "$W/line3.toml" 'name = "Line 3"' SRV-SEC
 plan "$W/full.toml" 'preset = "full"' SRV
 echo 'allow_changes = true' >> "$W/full.toml"
 
+# saved targets, one for a device and one for a client
+printf '[Push box]\nprofile=server\nurl=%s\ntofu=true\nwork=%s\n\n' "$URL" "$W/auditor" \
+    > "$XDG_CONFIG_HOME/gdsaudit/targets.ini"
+printf '[Bench client]\nprofile=client\nlisten_port=4999\nwork=%s\n' "$W/auditor" \
+    >> "$XDG_CONFIG_HOME/gdsaudit/targets.ini"
+
 # stored runs: what headless read-only runs leave
 for run in 20260101-000000-server 20260102-000000-server; do
     d="$XDG_DATA_HOME/gdsaudit/runs/$run"
