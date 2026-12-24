@@ -628,13 +628,15 @@ GDS_MUST_CHECK gds_status gds_server_set_issuance_allowed(struct gds_server *s,
  * RsaSha256ApplicationCertificateType. As soon as the request is stored it
  * writes a CertificateRequestedAuditEventType event with Status TRUE, and
  * a second one with Status FALSE when the signer or a hold refuses the
- * request afterwards (§7.9.12); then a CertificateDeliveredAuditEventType
- * event if the certificate was delivered (§7.9.13). A request that a hold
+ * request while this call still waits (§7.9.12); then a
+ * CertificateDeliveredAuditEventType event if the certificate was
+ * delivered (§7.9.13). A refusal that comes after GDS_EREMOTE writes no
+ * event: the request is then Failed in the store. A request that a hold
  * set before the call refuses is not stored and has the one event with
- * Status FALSE. A commit the store
- * refused (GDS_ENOTLEADER) is not recorded: no event when the request could
- * not be stored, and no CertificateDelivered when it could not be marked
- * delivered. Returns the certificate and the issuer chain
+ * Status FALSE. A commit the store refused (GDS_ENOTLEADER) is not
+ * recorded: no event when the request could not be stored, and no
+ * CertificateDelivered when it could not be marked delivered. Returns the
+ * certificate and the issuer chain
  * (*issuers: an array of *nIssuers, free with UA_Array_delete).
  * GDS_EINVAL: a malformed CSR or an unknown group or type; GDS_ENOTFOUND:
  * no such application; GDS_EDENIED: issuance is held, or the signer
