@@ -260,6 +260,10 @@ bool gds_session_is_app(const void *sessionContext, const UA_String *application
  * the GDS CA issued, has not revoked and that has not expired: the caller
  * holds its private key. */
 bool gds_session_holds_cert(const void *sessionContext, const gds_buf *der);
+/* SHA-256 of the certificate of the session's secure channel (any issuer).
+ * A request keeps it, so that only the same certificate finishes the
+ * request (OPC 10000-12 §7.9.5, §8.5.6). False: no certificate. */
+bool gds_session_cert_hash(const void *sessionContext, uint8_t out[GDS_X509_THUMBPRINT]);
 
 /* The node context (its address) of the dialog of a waiting approval request
  * and of every node below it (gds_approvals.c): only a session with

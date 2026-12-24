@@ -22,6 +22,7 @@
 #include "check.h"
 #include "common/buf.h"
 #include "common/ids.h"
+#include "csr.h"
 #include "gds_internal.h"
 #include "gds_plugin.h"
 #include "gds_server.h"
@@ -35,6 +36,8 @@
 
 static gds_session admin;
 
+/* A request that names no ApplicationUri: gds_server_sign_request does not
+ * look at its names, StartSigningRequest does. */
 static gds_status make_csr(UA_ByteString *out) {
     EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)2048);
     X509_REQ *req = X509_REQ_new();
@@ -178,10 +181,11 @@ static gds_status sign(gds_server *s, const UA_NodeId *appId, UA_ByteString *cer
 }
 
 /* StartSigningRequest as a CertificateAuthorityAdmin session */
-static UA_StatusCode start_signing(gds_server *s, const UA_NodeId *appId) {
-    UA_ByteString csr;
-    if(make_csr(&csr) != GDS_OK)
+static UA_StatusCode start_signing(gds_server *s, const UA_NodeId *appId, const char *uri) {
+    gds_buf b = {0};
+    if(csr_rsa(uri, &b) != GDS_OK)
         return UA_STATUSCODE_BADINTERNALERROR;
+    UA_ByteString csr = {b.len, b.data};
     UA_NodeId group = UA_NODEID_NULL, type = UA_NODEID_NULL;
     UA_Variant in[4];
     UA_Variant_setScalar(&in[0], (void *)(uintptr_t)appId, &UA_TYPES[UA_TYPES_NODEID]);
@@ -197,7 +201,7 @@ static UA_StatusCode start_signing(gds_server *s, const UA_NodeId *appId) {
     UA_CallMethodResult res = UA_Server_call(gds_server_ua(s), &req);
     UA_StatusCode r = res.statusCode;
     UA_CallMethodResult_clear(&res);
-    UA_ByteString_clear(&csr);
+    gds_buf_free(&b);
     return r;
 }
 
@@ -207,7 +211,8 @@ static void test_sign(gds_server *s, const UA_NodeId *appId) {
     CHECK(gds_server_set_issuance_allowed(s, appId, false) == GDS_OK); /* twice is fine */
     UA_ByteString cert = UA_BYTESTRING_NULL;
     CHECK(sign(s, appId, &cert) == GDS_EDENIED);
-    CHECK_EQ_INT(start_signing(s, appId), UA_STATUSCODE_BADREQUESTNOTALLOWED);
+    CHECK_EQ_INT(start_signing(s, appId, DEVICE_URI), UA_STATUSCODE_BADREQUESTNOTALLOWED);
+    CHECK_EQ_INT(start_signing(s, appId, DEVICE_URI ":x"), UA_STATUSCODE_BADCERTIFICATEURIINVALID);
 
     /* released: signed through the worker and the CA, delivered */
     CHECK(gds_server_set_issuance_allowed(s, appId, true) == GDS_OK);

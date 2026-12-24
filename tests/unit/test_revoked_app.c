@@ -48,6 +48,7 @@
 #include "client_timeout.h"
 #include "common/buf.h"
 #include "common/ids.h"
+#include "csr.h"
 #include "gds_internal.h"
 #include "gds_jwt.h"
 #include "gds_plugin.h"
@@ -236,22 +237,22 @@ static bool to_bytes(const unsigned char *d, int len, UA_ByteString *out) {
 }
 
 /* A new RSA key and a CSR for it, both DER. */
-static bool make_csr(UA_ByteString *keyDer, UA_ByteString *csr) {
+/* A request of the application uri for a new key. */
+static bool make_csr(const char *uri, UA_ByteString *keyDer, UA_ByteString *csr) {
     EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)2048);
-    X509_REQ *req = X509_REQ_new();
-    unsigned char *k = NULL, *c = NULL;
-    bool ok = key && req && X509_REQ_set_pubkey(req, key) == 1 &&
-              X509_REQ_sign(req, key, EVP_sha256()) > 0;
-    int kl = ok ? i2d_PrivateKey(key, &k) : -1, cl = ok ? i2d_X509_REQ(req, &c) : -1;
-    ok = to_bytes(k, kl, keyDer) && to_bytes(c, cl, csr);
+    char san[512];
+    int n = snprintf(san, sizeof(san), "URI:%s", uri);
+    gds_buf der = {0};
+    bool ok = key && n > 0 && (size_t)n < sizeof(san) && csr_make(key, san, &der) == GDS_OK;
+    unsigned char *k = NULL;
+    int kl = ok ? i2d_PrivateKey(key, &k) : -1;
+    ok = ok && to_bytes(k, kl, keyDer) && to_bytes(der.data, (int)der.len, csr);
     if(k)
         OPENSSL_clear_free(k, (size_t)(kl > 0 ? kl : 0));
-    OPENSSL_free(c);
-    X509_REQ_free(req);
+    gds_buf_free(&der);
     EVP_PKEY_free(key);
     return ok;
 }
-
 /* With user, as the CertificateAuthorityAdmin; without, as the application
  * alone. */
 static UA_Client *connect_as(fixture *f, const pair *app, const char *appUri, const char *user) {
@@ -350,11 +351,11 @@ static UA_StatusCode start_signing(fixture *f, UA_Client *c, const UA_NodeId *ap
     return directory(f, c, UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST, 4, in, request);
 }
 
-static bool issue(fixture *f, const UA_NodeId *app, pair *out) {
+static bool issue(fixture *f, const char *uri, const UA_NodeId *app, pair *out) {
     UA_ByteString csr = UA_BYTESTRING_NULL;
     UA_Variant request, cert;
     UA_Variant_init(&request);
-    bool ok = CHECK(make_csr(&out->key, &csr)) &&
+    bool ok = CHECK(make_csr(uri, &out->key, &csr)) &&
               CHECK_EQ_INT(start_signing(f, f->admin, app, &csr, &request), UA_STATUSCODE_GOOD) &&
               CHECK(UA_Variant_hasScalarType(&request, &UA_TYPES[UA_TYPES_NODEID]));
     UA_StatusCode r = UA_STATUSCODE_BADNOTHINGTODO;
@@ -497,11 +498,12 @@ static bool plugin_told(fixture *f, UA_Client *c, const char *want) {
 
 /* Each call answers `want`: Good for the application itself, otherwise what
  * a client that is no application gets. */
-static bool each_answers(fixture *f, UA_Client *c, const UA_NodeId *app, UA_StatusCode want) {
+static bool each_answers(fixture *f, UA_Client *c, const UA_NodeId *app,
+                         const UA_ByteString *csr, UA_StatusCode want) {
     if(!CHECK(c != NULL))
         return false;
     bool ok = CHECK_EQ_INT(get_application(f, c, app), want);
-    ok = CHECK_EQ_INT(start_signing(f, c, app, &f->csr, NULL), want) && ok;
+    ok = CHECK_EQ_INT(start_signing(f, c, app, csr, NULL), want) && ok;
     ok = CHECK_EQ_INT(start_token(f, c), want) && ok;
     return CHECK_EQ_INT(plugin_call(f, c, ID_OPERATE, NULL), want) && ok; /* the rule's Role */
 }
@@ -519,11 +521,18 @@ static bool operate_executable(fixture *f, UA_Client *c, bool want) {
 static bool own_rights(fixture *f, UA_Client *c, const UA_NodeId *app, const char *uri) {
     char told[300];
     (void)snprintf(told, sizeof(told), "%s+self", uri);
-    return each_answers(f, c, app, UA_STATUSCODE_GOOD) && plugin_told(f, c, told);
+    /* the application's own request names it (OPC 10000-12 §7.9.3) */
+    UA_ByteString key = UA_BYTESTRING_NULL, csr = UA_BYTESTRING_NULL;
+    bool ok = CHECK(make_csr(uri, &key, &csr)) &&
+              each_answers(f, c, app, &csr, UA_STATUSCODE_GOOD) && plugin_told(f, c, told);
+    UA_ByteString_clear(&key);
+    UA_ByteString_clear(&csr);
+    return ok;
 }
 
 static bool no_rights(fixture *f, UA_Client *c, const UA_NodeId *app) {
-    return each_answers(f, c, app, UA_STATUSCODE_BADUSERACCESSDENIED) && plugin_told(f, c, "");
+    return each_answers(f, c, app, &f->csr, UA_STATUSCODE_BADUSERACCESSDENIED) &&
+           plugin_told(f, c, "");
 }
 
 /* Waits for GetApplication to answer `want`: what another node or the CA
@@ -548,7 +557,7 @@ static void test_stranger(fixture *f, const UA_NodeId *app) {
 static void test_revoked(fixture *f, const char *uri) {
     UA_NodeId app = UA_NODEID_NULL;
     pair one = {0}, two = {0};
-    if(register_app(f, uri, &app) && issue(f, &app, &one) && issue(f, &app, &two)) {
+    if(register_app(f, uri, &app) && issue(f, uri, &app, &one) && issue(f, uri, &app, &two)) {
         test_stranger(f, &app);
         UA_Client *c1 = connect_as(f, &one, uri, NULL), *c2 = connect_as(f, &two, uri, NULL);
         CHECK(own_rights(f, c1, &app, uri));
@@ -576,7 +585,7 @@ static void test_revoked(fixture *f, const char *uri) {
 static void test_unregistered(fixture *f, const char *uri) {
     UA_NodeId first = UA_NODEID_NULL, second = UA_NODEID_NULL;
     pair old = {0}, neu = {0};
-    if(register_app(f, uri, &first) && issue(f, &first, &old)) {
+    if(register_app(f, uri, &first) && issue(f, uri, &first, &old)) {
         UA_Client *c = connect_as(f, &old, uri, NULL);
         CHECK(own_rights(f, c, &first, uri));
         CHECK_EQ_INT(unregister(f, &first), UA_STATUSCODE_GOOD);
@@ -585,7 +594,7 @@ static void test_unregistered(fixture *f, const char *uri) {
             UA_Client *again = connect_as(f, &old, uri, NULL);
             CHECK(no_rights(f, again, &second));
             drop(again);
-            if(issue(f, &second, &neu)) {
+            if(issue(f, uri, &second, &neu)) {
                 UA_Client *n = connect_as(f, &neu, uri, NULL);
                 CHECK(own_rights(f, n, &second, uri));
                 drop(n);
@@ -615,7 +624,7 @@ static bool serial_of(const UA_ByteString *cert, gds_buf *out) {
 static void test_other_node(fixture *f, const char *uri) {
     UA_NodeId app = UA_NODEID_NULL;
     pair one = {0}, two = {0};
-    if(register_app(f, uri, &app) && issue(f, &app, &one) && issue(f, &app, &two)) {
+    if(register_app(f, uri, &app) && issue(f, uri, &app, &one) && issue(f, uri, &app, &two)) {
         UA_Client *c1 = connect_as(f, &one, uri, NULL), *c2 = connect_as(f, &two, uri, NULL);
         CHECK(own_rights(f, c1, &app, uri));
         CHECK(own_rights(f, c2, &app, uri));
@@ -642,9 +651,9 @@ static void test_other_node(fixture *f, const char *uri) {
 static void test_crl_states(fixture *f, const char *uri) {
     UA_NodeId gone = UA_NODEID_NULL, app = UA_NODEID_NULL;
     pair old = {0}, neu = {0};
-    if(register_app(f, uri, &gone) && issue(f, &gone, &old) &&
+    if(register_app(f, uri, &gone) && issue(f, uri, &gone, &old) &&
        CHECK_EQ_INT(unregister(f, &gone), UA_STATUSCODE_GOOD) && register_app(f, uri, &app) &&
-       issue(f, &app, &neu)) {
+       issue(f, uri, &app, &neu)) {
         UA_Client *c = connect_as(f, &neu, uri, NULL), *r = connect_as(f, &old, uri, NULL);
         CHECK(own_rights(f, c, &app, uri));
         /* past its nextUpdate it still says who is revoked and who is not */
@@ -678,7 +687,7 @@ static void test_crl_states(fixture *f, const char *uri) {
 static void test_half_done(fixture *f, const char *uri) {
     UA_NodeId app = UA_NODEID_NULL;
     pair one = {0}, two = {0};
-    if(register_app(f, uri, &app) && issue(f, &app, &one) && issue(f, &app, &two) &&
+    if(register_app(f, uri, &app) && issue(f, uri, &app, &one) && issue(f, uri, &app, &two) &&
        CHECK_EQ_INT(trust(f, &one), UA_STATUSCODE_GOOD)) {
         __atomic_store_n(&f->front->modeOnceRevoked, CRL_GONE, __ATOMIC_RELEASE);
         CHECK_EQ_INT(revoke_cert(f, &app, &one), UA_STATUSCODE_GOOD);
@@ -923,7 +932,7 @@ int main(int argc, char **argv) {
        CHECK(make_cert("CN=OpenGDS revoked test", "URI:" TEST_URI, &f.own)) &&
        CHECK(make_cert("CN=OpenGDS tokens", "URI:" TEST_URI "/AuthorizationService", &f.svc)) &&
        CHECK(make_cert("CN=Stranger", "URI:" TEST_URI ":stranger", &f.stranger)) &&
-       CHECK(make_csr(&key, &f.csr)))
+       CHECK(make_csr(TEST_URI, &key, &f.csr)))
         test_served(&f, argv[1]);
     UA_ByteString_clear(&key);
     UA_ByteString_clear(&f.csr);

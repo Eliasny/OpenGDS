@@ -144,15 +144,6 @@ static bool may(const void *sessionContext, const UA_Guid *appId, const UA_Strin
            (ss && ss->managedGranted && UA_Guid_equal(&ss->managedApp, appId));
 }
 
-static bool caller_hash(const void *sessionContext, uint8_t out[GDS_KC_CALLER]) {
-    const gds_session *ss = sessionContext;
-    unsigned int n = 0;
-    return ss && ss->clientCert.length > 0 &&
-           EVP_Digest(ss->clientCert.data, ss->clientCert.length, out, &n, EVP_sha256(), NULL) ==
-               1 &&
-           n == GDS_KC_CALLER;
-}
-
 #define DEFER_IF_DENIED(fn, r, app)                                                          \
     do {                                                                                     \
         if((r) == UA_STATUSCODE_BADUSERACCESSDENIED)                                         \
@@ -330,7 +321,7 @@ static GDS_METHOD(start_impl) {
     q.publicKey.len = key->length;
     if(policy->length)
         memcpy(q.policy, policy->data, policy->length);
-    q.hasCaller = caller_hash(sessionContext, q.caller);
+    q.hasCaller = gds_session_cert_hash(sessionContext, q.caller);
     gds_status st = initial_state(s, sessionContext, &app, uri, k->name, &q.state);
     if(st == GDS_OK) {
         gds_lock(s);
@@ -783,7 +774,8 @@ static bool finish_allowed(gds_server *s, const void *sessionContext, const gds_
     UA_String_clear(&uri);
     uint8_t caller[GDS_KC_CALLER];
     if(allowed && q->hasCaller &&
-       (!caller_hash(sessionContext, caller) || memcmp(caller, q->caller, GDS_KC_CALLER) != 0))
+       (!gds_session_cert_hash(sessionContext, caller) ||
+        memcmp(caller, q->caller, GDS_KC_CALLER) != 0))
         allowed = false;
     return allowed;
 }

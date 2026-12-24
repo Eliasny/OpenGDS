@@ -22,6 +22,8 @@
 #define GDS_MAX_STRING            ((size_t)4096)
 #define GDS_MAX_APPLICATION_URI   ((size_t)1024)
 #define GDS_MAX_ARRAY_FIELD       ((size_t)32)
+/* One domain name (RFC 1035 §3.1: 255 octets encoded, 253 characters) */
+#define GDS_MAX_DOMAIN_NAME       ((size_t)253)
 #define GDS_MAX_QUERY_RECORDS     ((size_t)1000)
 #define GDS_MAX_TL_HANDLES        ((size_t)4)
 #define GDS_MAX_PENDING_PER_APP   ((size_t)4)

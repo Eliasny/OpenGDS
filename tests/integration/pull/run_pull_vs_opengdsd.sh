@@ -2,6 +2,8 @@
 # T1 pull tracer: opengdsd with opengds-signer, end to end on localhost.
 #   1. gdsaudit gds: every T0 spec test, verdicts pinned in expected/opengds.csv
 #   2. pull_test_client: register, sign, FinishRequest, trust list
+#   2b. test_cert_rules: the codes for certificate requests (12 §7.9), from two
+#      channels with different client certificates
 #   3. restart opengdsd: records, certificates and the GDS's own certificate
 #      persist; the client finds itself registered and up to date
 #   4. gdsadm reads the store while opengdsd runs
@@ -32,6 +34,7 @@ GDSADM="$B/src/daemon/gdsadm"
 GDSCTL="$B/src/gdsctl/gdsctl"
 AUDIT="$B/tools/auditor/gdsaudit"
 PULL="$B/tools/auditor/pull_test_client"
+RULES="$B/tests/integration/pull/test_cert_rules"
 
 rm -rf "$W"
 mkdir -p "$W"
@@ -101,6 +104,10 @@ echo "=============== 2. pull_test_client -> opengdsd ==============="
     > "$W/pull1.log" 2>&1 || { cat "$W/pull1.log"; fail "first pull run"; }
 expect "PULL WORKFLOW COMPLETE" "$W/pull1.log"
 OWN1=$(sha256sum "$W/data/own/cert.der" | cut -d' ' -f1)
+
+echo "=============== 2b. certificate requests: codes, and the same client certificate ==============="
+"$RULES" "opc.tcp://127.0.0.1:$PORT" "$W/ca/ca.der" "$W/ca/ca.crl" registrar "$W/registrar.pw" \
+    || fail "the rules for certificate requests"
 
 echo "=============== 3. restart: state persists ==============="
 stop_gds

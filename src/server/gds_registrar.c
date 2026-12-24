@@ -64,7 +64,8 @@ gds_status gds_method_audit(gds_server *s, const char *actor, UA_UInt32 type, UA
     ev.abi_major = GDS_PLUGIN_ABI_MAJOR;
     ev.abi_minor = GDS_PLUGIN_ABI_MINOR;
     ev.struct_size = sizeof(ev);
-    ev.eventType = UA_NODEID_NUMERIC(s->ns, type);
+    ev.eventType = type ? UA_NODEID_NUMERIC(s->ns, type)
+                        : UA_NODEID_NUMERIC(0, UA_NS0ID_AUDITUPDATEMETHODEVENTTYPE);
     ev.severity = SEVERITY_CHANGE;
     ev.message = msg;
     ev.status = ok;
@@ -214,20 +215,33 @@ static void sleep_ms(uint32_t ms) {
     (void)nanosleep(&ts, NULL);
 }
 
-/* Waits until the worker has left the request Received. */
-static gds_status wait_signed(gds_server *s, const UA_Guid *id, uint32_t timeoutMs,
+static void remove_waiter(gds_server *s, const gds_sign_waiter *w) {
+    gds_sign_waiter **p = &s->signWaiters;
+    while(*p && *p != w)
+        p = &(*p)->next;
+    if(*p)
+        *p = w->next;
+}
+
+/* Waits until the worker has left the request Received. w leaves the list
+ * under the lock of the last look at the request, so the worker and this
+ * caller agree on who records a refusal. */
+static gds_status wait_signed(gds_server *s, const gds_sign_waiter *w, uint32_t timeoutMs,
                               gds_request *q) {
     for(uint32_t waited = 0;; waited += POLL_MS) {
         gds_request_clear(q);
         memset(q, 0, sizeof(*q));
         gds_lock(s);
-        gds_status st = gds_store_req_get(s->store, id, q);
+        gds_status st = gds_store_req_get(s->store, &w->id, q);
+        bool waiting = st == GDS_OK && q->state == GDS_REQ_RECEIVED && waited < timeoutMs;
+        if(!waiting)
+            remove_waiter(s, w);
         gds_unlock(s);
         if(st != GDS_OK)
             return st;
         if(q->state != GDS_REQ_RECEIVED)
             return GDS_OK;
-        if(waited >= timeoutMs)
+        if(!waiting)
             return GDS_EREMOTE;
         gds_worker_kick(s);
         sleep_ms(POLL_MS);
@@ -258,6 +272,12 @@ typedef struct {
     bool held; /* refused because issuance to the application is held */
 } sign_input;
 
+/* The ApplicationUri in the CSR is not compared with the record's here:
+ * §7.9.3 sets that for a Client's StartSigningRequest. The embedder
+ * approves this request itself, and every name in the certificate comes
+ * from the record (decision G5). The push engine passes the CSR a Server
+ * made in CreateSigningRequest (§7.10.10), over a session it opened with
+ * the record's ApplicationUri as the ServerUri. */
 static gds_status sign_checks(gds_server *s, const char *actor, const UA_NodeId *appId,
                               const UA_NodeId *groupId, const UA_NodeId *typeId,
                               const UA_ByteString *csr, sign_input *in) {
@@ -335,7 +355,8 @@ gds_status gds_server_sign_request(gds_server *s, const char *actor, const UA_No
     q.groupId = UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP;
     q.certType = in.type;
     q.state = GDS_REQ_RECEIVED; /* approved: the embedder is the approver */
-    q.csr.data = csr->data;     /* borrowed for the insert */
+    /* no q.caller: no Client asked, and nobody fetches it with FinishRequest */
+    q.csr.data = csr->data; /* borrowed for the insert */
     q.csr.len = csr->length;
     UA_Variant args[4];
     UA_NodeId group = UA_NODEID_NUMERIC(s->ns, q.groupId), type = UA_NODEID_NUMERIC(0, q.certType);
@@ -347,8 +368,15 @@ gds_status gds_server_sign_request(gds_server *s, const char *actor, const UA_No
         audit_requested(s, actor, q.certType, args, false);
         return st;
     }
+    gds_sign_waiter w = {.id = q.id};
     gds_lock(s);
     st = gds_store_req_insert(s->store, &q);
+    if(st == GDS_OK) { /* before the worker can see the request */
+        w.next = s->signWaiters;
+        /* wait_signed takes it out again, below */
+        /* cppcheck-suppress autoVariables */
+        s->signWaiters = &w;
+    }
     gds_unlock(s);
     if(st != GDS_OK) {
         if(st != GDS_ENOTLEADER) /* a refused commit leaves no record */
@@ -361,7 +389,7 @@ gds_status gds_server_sign_request(gds_server *s, const char *actor, const UA_No
     gds_worker_kick(s);
     gds_request done;
     memset(&done, 0, sizeof(done));
-    st = wait_signed(s, &q.id, timeoutMs, &done);
+    st = wait_signed(s, &w, timeoutMs, &done);
     /* Failed: the signer or a hold refused it */
     bool rejected = st == GDS_OK && done.state != GDS_REQ_ISSUED;
     if(rejected) {

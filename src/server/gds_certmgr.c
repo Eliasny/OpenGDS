@@ -9,12 +9,13 @@
  * policy (gds_policy.c) approves a request on arrival or leaves it Pending
  * with a dialog for an administrator (gds_approvals.c); FinishRequest
  * answers Bad_NothingToDo until it is signed and Bad_RequestNotAllowed
- * once it is rejected (§7.9.6).
+ * once the administrator or the signer refused it (§7.9.5).
  * Access: CertificateAuthorityAdmin, or the application itself (its client
  * certificate carries the record's ApplicationUri, §7.2).
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/nodeids.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
 #include <errno.h>
 #include <limits.h>
@@ -22,6 +23,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "ca_x509.h"
 #include "common/ids.h"
 #include "common/limits.h"
 #include "common/renew.h"
@@ -42,13 +44,12 @@
     } while(0)
 
 /* The application must exist, and the caller must be a CA admin or it. */
-static UA_StatusCode check_app(gds_server *s, void *sessionContext, const UA_Guid *appId,
-                               unsigned extraRoles) {
+static UA_StatusCode check_app(gds_server *s, void *sessionContext, const UA_Guid *appId) {
     UA_ApplicationRecordDataType rec;
     UA_StatusCode r = gds_load_app(s, appId, &rec);
     const gds_session *ss = sessionContext;
     if(r == UA_STATUSCODE_GOOD &&
-       !gds_session_has(sessionContext, GDS_ROLE_CERTIFICATE_AUTHORITY_ADMIN | extraRoles) &&
+       !gds_session_has(sessionContext, GDS_ROLE_CERTIFICATE_AUTHORITY_ADMIN) &&
        !gds_session_is_app(sessionContext, &rec.applicationUri) &&
        !(ss && ss->managedGranted && UA_Guid_equal(&ss->managedApp, appId)))
         r = UA_STATUSCODE_BADUSERACCESSDENIED; /* the embedder's hook may still allow it (A14) */
@@ -144,19 +145,58 @@ static UA_StatusCode set_group_types(gds_server *s) {
         v);
 }
 
-/* DER CSR whose self-signature verifies (proof of possession). The signer
- * checks it again with the key rules of the certificate type. */
-static bool csr_ok(const UA_ByteString *csr) {
-    const unsigned char *p = csr->data;
-    X509_REQ *req = csr->length ? d2i_X509_REQ(NULL, &p, (long)csr->length) : NULL;
-    EVP_PKEY *pk = req && p == csr->data + csr->length ? X509_REQ_get_pubkey(req) : NULL;
-    bool ok = pk && X509_REQ_verify(req, pk) == 1;
-    EVP_PKEY_free(pk);
-    X509_REQ_free(req);
-    return ok;
+/* ---- StartSigningRequest ---- */
+
+/* §7.9.3: "The ApplicationUri shall be specified in the CSR" and be the
+ * record's: the subjectAltName of its extension request holds exactly one
+ * URI, the same bytes. Only this is taken from it: the certificate's names
+ * come from the record (decision G5). */
+static bool csr_names_app(X509_REQ *req, const UA_String *uri) {
+    STACK_OF(X509_EXTENSION) *exts = X509_REQ_get_extensions(req);
+    /* NULL also when there are two subjectAltNames */
+    GENERAL_NAMES *names = exts ? X509V3_get_d2i(exts, NID_subject_alt_name, NULL, NULL) : NULL;
+    size_t uris = 0;
+    bool same = false;
+    for(int i = 0; names && i < sk_GENERAL_NAME_num(names); i++) {
+        const GENERAL_NAME *g = sk_GENERAL_NAME_value(names, i);
+        if(g->type != GEN_URI)
+            continue;
+        const ASN1_IA5STRING *u = g->d.uniformResourceIdentifier;
+        uris++;
+        same = u->length > 0 && (size_t)u->length == uri->length &&
+               memcmp(u->data, uri->data, uri->length) == 0;
+    }
+    GENERAL_NAMES_free(names);
+    sk_X509_EXTENSION_pop_free(exts, X509_EXTENSION_free);
+    return uris == 1 && same;
 }
 
-/* ---- StartSigningRequest ---- */
+/* The CertificateRequest, judged when it arrives: what the signer refuses
+ * (cax_check_csr, the same function) is refused here, before anyone has to
+ * approve it. Bad_InvalidArgument: no valid PKCS #10 request;
+ * Bad_NotSupported: its key does not fit the CertificateType;
+ * Bad_CertificateUriInvalid: its ApplicationUri is not the record's. */
+static UA_StatusCode csr_arg(gds_server *s, const UA_Variant *v, const UA_Guid *appId,
+                             UA_UInt32 type, const UA_ByteString **csr) {
+    gds_ca_issuer issuer;
+    if(gds_arg_bytes(v, GDS_MAX_CSR_SIZE, csr) != UA_STATUSCODE_GOOD ||
+       !gds_ca_issuer_of(type, &issuer))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    gds_buf der = {(*csr)->data, (*csr)->length};
+    X509_REQ *req = NULL;
+    EVP_PKEY *key = NULL;
+    gds_status st = cax_check_csr(&der, issuer, &req, &key);
+    EVP_PKEY_free(key);
+    if(st != GDS_OK)
+        return gds_status_to_ua(st);
+    UA_ApplicationRecordDataType rec;
+    UA_StatusCode r = gds_load_app(s, appId, &rec);
+    if(r == UA_STATUSCODE_GOOD && !csr_names_app(req, &rec.applicationUri))
+        r = UA_STATUSCODE_BADCERTIFICATEURIINVALID;
+    UA_ApplicationRecordDataType_clear(&rec);
+    X509_REQ_free(req);
+    return r;
+}
 
 /* StartSigningRequest's arguments and checks (§7.9.3). */
 static UA_StatusCode signing_args(gds_server *s, void *sessionContext, size_t inputSize,
@@ -164,17 +204,15 @@ static UA_StatusCode signing_args(gds_server *s, void *sessionContext, size_t in
                                   UA_UInt32 *type, const UA_ByteString **csr) {
     UA_StatusCode r = gds_in_guid(s, inputSize, input, 0, appId);
     if(r == UA_STATUSCODE_GOOD)
-        r = check_app(s, sessionContext, appId, 0);
+        r = check_app(s, sessionContext, appId);
     if(r == UA_STATUSCODE_GOOD)
         r = group_arg(s, inputSize, input, 1, group);
     if(r == UA_STATUSCODE_GOOD)
         r = type_arg(s, inputSize, input, 2, type);
     if(r == UA_STATUSCODE_GOOD && inputSize < 4)
         r = UA_STATUSCODE_BADARGUMENTSMISSING;
-    if(r == UA_STATUSCODE_GOOD && gds_arg_bytes(&input[3], GDS_MAX_CSR_SIZE, csr) != UA_STATUSCODE_GOOD)
-        r = UA_STATUSCODE_BADINVALIDARGUMENT;
-    if(r == UA_STATUSCODE_GOOD && !csr_ok(*csr))
-        r = UA_STATUSCODE_BADINVALIDARGUMENT;
+    if(r == UA_STATUSCODE_GOOD)
+        r = csr_arg(s, &input[3], appId, *type, csr);
     if(r == UA_STATUSCODE_GOOD && gds_issuance_held(s, appId))
         r = UA_STATUSCODE_BADREQUESTNOTALLOWED; /* held by the embedder (A13) */
     return r;
@@ -200,16 +238,13 @@ typedef struct {
 /* A22: a request the policy leaves Pending goes to the embedder's approval
  * hook once (on a worker; Good_CompletesAsynchronously, then the method
  * runs again); its yes makes the request Received. */
-static UA_StatusCode approval_hook(gds_server *s, const method_call *mc, gds_request *q,
-                                   bool *byHook) {
+static UA_StatusCode approval_hook(gds_server *s, const method_call *mc, gds_request *q) {
     const gds_session *ss = mc->sessionContext;
     if(q->state != GDS_REQ_PENDING || !s->approve || !ss)
         return UA_STATUSCODE_GOOD;
     if(ss->approvalAsked) {
-        if(ss->approvalGranted && UA_Guid_equal(&ss->approvalApp, &q->appId)) {
+        if(ss->approvalGranted && UA_Guid_equal(&ss->approvalApp, &q->appId))
             q->state = GDS_REQ_RECEIVED;
-            *byHook = true;
-        }
         return UA_STATUSCODE_GOOD;
     }
     UA_StatusCode r = gds_embed_defer_approval(s, mc->fn, mc->sessionId, mc->sessionContext,
@@ -221,39 +256,24 @@ static UA_StatusCode approval_hook(gds_server *s, const method_call *mc, gds_req
     return UA_STATUSCODE_GOOD; /* no worker: it waits for an administrator */
 }
 
-/* The embedder approved it: recorded with the embedder as the approver.
- * A key pair request has no CSR, and its password is never audited. */
-static void audit_hook_approval(gds_server *s, const gds_request *q) {
-    bool keyPair = q->csr.len == 0;
-    UA_NodeId app = UA_NODEID_GUID(s->ns, q->appId);
-    UA_NodeId group = UA_NODEID_NUMERIC(s->ns, q->groupId), type = UA_NODEID_NUMERIC(0, q->certType);
-    UA_ByteString csr = {q->csr.len, (UA_Byte *)(uintptr_t)q->csr.data};
-    UA_Variant args[4];
-    UA_Variant_setScalar(&args[0], &app, &UA_TYPES[UA_TYPES_NODEID]);
-    UA_Variant_setScalar(&args[1], &group, &UA_TYPES[UA_TYPES_NODEID]);
-    UA_Variant_setScalar(&args[2], &type, &UA_TYPES[UA_TYPES_NODEID]);
-    UA_Variant_setScalar(&args[3], &csr, &UA_TYPES[UA_TYPES_BYTESTRING]);
-    gds_status a = gds_cert_audit(
-        s, "embedder", UA_GDSID_CERTIFICATEREQUESTEDAUDITEVENTTYPE,
-        keyPair ? UA_GDSID_DIRECTORY_STARTNEWKEYPAIRREQUEST : UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST,
-        q->certType, args, keyPair ? 3 : 4, true,
-        "approved on arrival by the embedder's approval hook");
-    if(a != GDS_OK)
-        fprintf(stderr, "opengds: audit of an approval: %s\n", gds_status_name(a));
-}
-
 /* Store a request (approved or Pending) and raise its dialog or kick the
  * worker. Shared by StartSigningRequest and StartNewKeyPairRequest. */
 static UA_StatusCode submit_request(gds_server *s, const method_call *mc, gds_request *q);
 
 /* CertificateRequestedAuditEventType (§7.9.12) for a StartSigningRequest
- * or StartNewKeyPairRequest: accepted (Status TRUE) or refused. The
+ * or StartNewKeyPairRequest: accepted (Status TRUE) or refused; one event
+ * for the call, which also says if the embedder's hook approved it. The
  * InputArguments are the first nArgs inputs: never the key password. */
 static void audit_requested(gds_server *s, void *sessionContext, UA_UInt32 method,
                             size_t inputSize, const UA_Variant *input, size_t nArgs,
                             UA_StatusCode r) {
     if(!gds_audit_result(r))
         return;
+    const gds_session *ss = sessionContext;
+    bool byHook = ss && ss->approvalAsked && ss->approvalGranted;
+    const char *msg = r != UA_STATUSCODE_GOOD ? UA_StatusCode_name(r)
+                      : byHook ? "request accepted, approved by the embedder's approval hook"
+                               : "request accepted";
     UA_UInt32 type = 0; /* the type asked for as given; 0 (null) if none can be named */
     if(inputSize > 2 && UA_Variant_hasScalarType(&input[2], &UA_TYPES[UA_TYPES_NODEID])) {
         const UA_NodeId *t = input[2].data;
@@ -265,8 +285,7 @@ static void audit_requested(gds_server *s, void *sessionContext, UA_UInt32 metho
     gds_status a = gds_cert_audit(s, gds_session_actor(sessionContext),
                                   UA_GDSID_CERTIFICATEREQUESTEDAUDITEVENTTYPE, method, type, input,
                                   inputSize < nArgs ? inputSize : nArgs, r == UA_STATUSCODE_GOOD,
-                                  r == UA_STATUSCODE_GOOD ? "request accepted"
-                                                          : UA_StatusCode_name(r));
+                                  msg);
     if(a != GDS_OK && a != GDS_EUNSUPPORTED)
         fprintf(stderr, "opengds: audit of a certificate request: %s\n", gds_status_name(a));
 }
@@ -294,6 +313,7 @@ static GDS_METHOD(start_signing_impl) {
     q.certType = type;
     q.csr.data = csr->data; /* borrowed for the insert */
     q.csr.len = csr->length;
+    q.hasCaller = gds_session_cert_hash(sessionContext, q.caller);
     const method_call mc = METHOD_CALL(start_signing_request);
     r = submit_request(s, &mc, &q);
     if(r != UA_STATUSCODE_GOOD)
@@ -315,8 +335,7 @@ static UA_StatusCode submit_request(gds_server *s, const method_call *mc, gds_re
     gds_status st = gds_policy_initial_state(s, mc->sessionContext, q, &q->state);
     if(st != GDS_OK)
         return gds_status_to_ua(st);
-    bool byHook = false;
-    UA_StatusCode r = approval_hook(s, mc, q, &byHook);
+    UA_StatusCode r = approval_hook(s, mc, q);
     if(r != UA_STATUSCODE_GOOD)
         return r; /* asynchronous: asked on a worker, the method runs again */
     if(q->state == GDS_REQ_PENDING && s->pendingApprovals >= GDS_MAX_PENDING_APPROVALS)
@@ -327,8 +346,6 @@ static UA_StatusCode submit_request(gds_server *s, const method_call *mc, gds_re
     if(st != GDS_OK)
         return gds_status_to_ua(st);
     if(q->state != GDS_REQ_PENDING) {
-        if(byHook)
-            audit_hook_approval(s, q);
         gds_worker_kick(s);
         return UA_STATUSCODE_GOOD;
     }
@@ -368,7 +385,8 @@ static UA_StatusCode key_format_arg(const UA_Variant *v, gds_ca_key_format *f) {
 }
 
 /* SubjectName and DomainNames: checked for shape, then ignored; the record
- * decides both (§7.9.4 allows the GDS to ignore them; decision G5). */
+ * decides both (§7.9.4 allows the GDS to ignore them; decision G5). A
+ * longer entry than a DNS name can have is no domain name. */
 static UA_StatusCode name_args(const UA_Variant *input) {
     const UA_String *subject = NULL;
     const void *names = NULL;
@@ -377,6 +395,10 @@ static UA_StatusCode name_args(const UA_Variant *input) {
        gds_arg_array(&input[4], &UA_TYPES[UA_TYPES_STRING], GDS_MAX_ARRAY_FIELD, &names, &n) !=
            UA_STATUSCODE_GOOD)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
+    const UA_String *domain = names;
+    for(size_t i = 0; i < n; i++)
+        if(domain[i].length > GDS_MAX_DOMAIN_NAME)
+            return UA_STATUSCODE_BADINVALIDARGUMENT;
     return UA_STATUSCODE_GOOD;
 }
 
@@ -388,7 +410,7 @@ static UA_StatusCode keypair_args(gds_server *s, void *sessionContext, size_t in
         return UA_STATUSCODE_BADSECURITYMODEINSUFFICIENT; /* the password and key cross */
     UA_StatusCode r = gds_in_guid(s, inputSize, input, 0, &q->appId);
     if(r == UA_STATUSCODE_GOOD)
-        r = check_app(s, sessionContext, &q->appId, 0);
+        r = check_app(s, sessionContext, &q->appId);
     if(r == UA_STATUSCODE_GOOD)
         r = group_arg(s, inputSize, input, 1, &q->groupId);
     if(r == UA_STATUSCODE_GOOD)
@@ -424,6 +446,7 @@ static GDS_METHOD(start_new_key_pair_impl) {
         return r;
     if(gds_guid_random(&q.id) != GDS_OK)
         return UA_STATUSCODE_BADINTERNALERROR;
+    q.hasCaller = gds_session_cert_hash(sessionContext, q.caller);
     gds_status st = gds_kp_add(s, &q.id, f, password);
     if(st == GDS_ETOOBIG)
         return UA_STATUSCODE_BADSERVERTOOBUSY;
@@ -480,6 +503,45 @@ static UA_StatusCode finish_outputs(gds_server *s, const gds_request *q, const g
     return r;
 }
 
+/* §7.9.5: "the Client Certificate shall be the same as the one used to call
+ * StartSigningRequest or StartNewKeyPairRequest". Not checked for a request
+ * without a caller: stored before migration 007, made in process by an
+ * embedder, or kept in a store backend that has no room for it. */
+static bool same_caller(const void *sessionContext, const gds_request *q) {
+    uint8_t cert[GDS_REQ_CALLER];
+    return !q->hasCaller || (gds_session_cert_hash(sessionContext, cert) &&
+                             memcmp(cert, q->caller, sizeof(cert)) == 0);
+}
+
+/* The request and its result: Good with the certificate in q and a
+ * generated key in key, and the request is Delivered from now on. A
+ * certificate may be fetched again (a client that lost the answer); a key
+ * pair is handed over once, then its request is not valid any more and the
+ * client starts a new one (§7.9.5). */
+static UA_StatusCode take_result(gds_server *s, const void *sessionContext, const UA_Guid *appId,
+                                 const UA_Guid *reqId, gds_request *q, gds_buf *key) {
+    gds_lock(s);
+    gds_status st = gds_store_req_get(s->store, reqId, q);
+    if(st == GDS_OK && !UA_Guid_equal(&q->appId, appId))
+        st = GDS_ENOTFOUND; /* another application's request */
+    if(st == GDS_OK && !same_caller(sessionContext, q))
+        st = GDS_EDENIED;
+    if(st == GDS_OK && q->state == GDS_REQ_DELIVERED && q->csr.len == 0)
+        st = GDS_ENOTFOUND;
+    if(st == GDS_OK && q->state == GDS_REQ_ISSUED)
+        st = deliver(s, q, key);
+    gds_unlock(s);
+    if(st == GDS_ENOTFOUND)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    if(st != GDS_OK)
+        return gds_status_to_ua(st);
+    if(q->state == GDS_REQ_RECEIVED || q->state == GDS_REQ_PENDING)
+        return UA_STATUSCODE_BADNOTHINGTODO; /* not approved or not signed yet: poll again */
+    if(q->state == GDS_REQ_FAILED)
+        return UA_STATUSCODE_BADREQUESTNOTALLOWED; /* the administrator or the signer refused it */
+    return UA_STATUSCODE_GOOD;
+}
+
 /* CertificateDeliveredAuditEventType (§7.9.13): the certificate went out. */
 static void audit_delivered(gds_server *s, void *sessionContext, UA_UInt32 certType,
                             size_t inputSize, const UA_Variant *input) {
@@ -499,33 +561,20 @@ static GDS_METHOD(finish_request) {
     UA_Guid appId, reqId;
     UA_StatusCode r = gds_in_guid(s, inputSize, input, 0, &appId);
     if(r == UA_STATUSCODE_GOOD)
-        r = check_app(s, sessionContext, &appId, 0);
+        r = check_app(s, sessionContext, &appId);
     DEFER_IF_DENIED(finish_request, r, appId);
-    if(r == UA_STATUSCODE_GOOD)
-        r = gds_in_guid(s, inputSize, input, 1, &reqId);
+    if(r != UA_STATUSCODE_GOOD)
+        return r; /* Bad_NotFound: no such application */
+    r = gds_in_guid(s, inputSize, input, 1, &reqId);
     if(r == UA_STATUSCODE_BADNOTFOUND)
-        r = UA_STATUSCODE_BADINVALIDARGUMENT; /* §7.9.5: unknown requestId */
+        r = UA_STATUSCODE_BADINVALIDARGUMENT; /* §7.9.5: no RequestId of this GDS */
     if(r != UA_STATUSCODE_GOOD)
         return r;
     gds_request q;
     memset(&q, 0, sizeof(q));
     gds_buf key = {0};
-    gds_lock(s);
-    gds_status st = gds_store_req_get(s->store, &reqId, &q);
-    if(st == GDS_OK && !UA_Guid_equal(&q.appId, &appId))
-        st = GDS_ENOTFOUND; /* another application's request */
-    if(st == GDS_OK && q.state == GDS_REQ_ISSUED)
-        st = deliver(s, &q, &key);
-    gds_unlock(s);
-    if(st == GDS_ENOTFOUND)
-        r = UA_STATUSCODE_BADINVALIDARGUMENT;
-    else if(st != GDS_OK)
-        r = gds_status_to_ua(st);
-    else if(q.state == GDS_REQ_RECEIVED || q.state == GDS_REQ_PENDING)
-        r = UA_STATUSCODE_BADNOTHINGTODO; /* not approved or not signed yet: poll again */
-    else if(q.state == GDS_REQ_FAILED)
-        r = q.error ? q.error : UA_STATUSCODE_BADREQUESTNOTALLOWED;
-    else
+    r = take_result(s, sessionContext, &appId, &reqId, &q, &key);
+    if(r == UA_STATUSCODE_GOOD)
         r = finish_outputs(s, &q, &key, output);
     if(r == UA_STATUSCODE_GOOD)
         audit_delivered(s, sessionContext, q.certType, inputSize, input);
@@ -542,7 +591,7 @@ static GDS_METHOD(get_certificate_groups) {
     UA_Guid appId;
     UA_StatusCode r = gds_in_guid(s, inputSize, input, 0, &appId);
     if(r == UA_STATUSCODE_GOOD)
-        r = check_app(s, sessionContext, &appId, GDS_ROLE_DISCOVERY_ADMIN);
+        r = check_app(s, sessionContext, &appId);
     DEFER_IF_DENIED(get_certificate_groups, r, appId);
     if(r != UA_STATUSCODE_GOOD)
         return r;
@@ -558,7 +607,7 @@ static GDS_METHOD(get_trust_list) {
     UA_UInt32 group = 0;
     UA_StatusCode r = gds_in_guid(s, inputSize, input, 0, &appId);
     if(r == UA_STATUSCODE_GOOD)
-        r = check_app(s, sessionContext, &appId, 0);
+        r = check_app(s, sessionContext, &appId);
     DEFER_IF_DENIED(get_trust_list, r, appId);
     if(r == UA_STATUSCODE_GOOD)
         r = group_arg(s, inputSize, input, 1, &group);
@@ -586,33 +635,73 @@ static bool renewal_due(const gds_server *s, const gds_buf *der, int64_t notAfte
     return due;
 }
 
-/* UpdateRequired: no certificate of this group and type yet, or the newest
- * one is due. */
+/* Another CertificateGroup of this GDS: an Object of the CertificateGroups
+ * folder (§7.9.2) or an embedder's own group (gds_server_add_trust_list).
+ * No application belongs to it; the DefaultApplicationGroup is the only
+ * one GetCertificateGroups names. */
+static bool other_group(gds_server *s, const UA_NodeId *g) {
+    UA_NodeId def =
+        UA_NODEID_NUMERIC(s->ns, UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
+    if(UA_NodeId_isNull(g) || UA_NodeId_equal(g, &def))
+        return false;
+    if(gds_ptl_is_group(s, g))
+        return true;
+    UA_NodeId groupType = UA_NODEID_NUMERIC(0, UA_NS0ID_CERTIFICATEGROUPTYPE);
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = UA_NODEID_NUMERIC(s->ns, UA_GDSID_DIRECTORY_CERTIFICATEGROUPS);
+    bd.browseDirection = UA_BROWSEDIRECTION_FORWARD;
+    bd.referenceTypeId = UA_NODEID_NUMERIC(0, UA_NS0ID_HIERARCHICALREFERENCES);
+    bd.includeSubtypes = true;
+    bd.nodeClassMask = UA_NODECLASS_OBJECT;
+    bd.resultMask = UA_BROWSERESULTMASK_TYPEDEFINITION;
+    UA_BrowseResult br = UA_Server_browse(s->ua, 0, &bd);
+    bool found = false;
+    for(size_t i = 0; br.statusCode == UA_STATUSCODE_GOOD && i < br.referencesSize && !found; i++)
+        found = UA_NodeId_equal(&br.references[i].nodeId.nodeId, g) &&
+                UA_NodeId_equal(&br.references[i].typeDefinition.nodeId, &groupType);
+    UA_BrowseResult_clear(&br);
+    return found;
+}
+
+/* UpdateRequired: the application is not in the group (§7.9.10), it has no
+ * certificate of the group and type yet, or the newest one was revoked or
+ * is due for renewal. */
 static GDS_METHOD(get_certificate_status) {
     GDS_METHOD_UNUSED;
     gds_server *s = gds_ctx(methodContext);
     UA_Guid appId;
     UA_UInt32 group = 0, type = 0;
+    const UA_NodeId *g = NULL;
     UA_StatusCode r = gds_in_guid(s, inputSize, input, 0, &appId);
     if(r == UA_STATUSCODE_GOOD)
-        r = check_app(s, sessionContext, &appId, 0);
+        r = check_app(s, sessionContext, &appId);
     DEFER_IF_DENIED(get_certificate_status, r, appId);
     if(r == UA_STATUSCODE_GOOD)
-        r = group_arg(s, inputSize, input, 1, &group);
+        r = gds_in_nodeid(inputSize, input, 1, &g);
+    if(r != UA_STATUSCODE_GOOD)
+        return r;
+    UA_Boolean update = true;
+    if(other_group(s, g))
+        return UA_Variant_setScalarCopy(&output[0], &update, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    r = group_arg(s, inputSize, input, 1, &group);
     if(r == UA_STATUSCODE_GOOD)
         r = type_arg(s, inputSize, input, 2, &type);
     if(r != UA_STATUSCODE_GOOD)
         return r;
     gds_buf der = {0};
     int64_t notAfter = 0;
+    bool revoked = false;
     gds_lock(s);
-    gds_status st = gds_store_cert_latest(s->store, &appId, group, type, &der, &notAfter);
+    gds_status st = gds_store_cert_newest(s->store, &appId, group, type, &notAfter, &revoked);
+    if(st == GDS_OK && !revoked) /* then it is the one cert_latest gives */
+        st = gds_store_cert_latest(s->store, &appId, group, type, &der, &notAfter);
     gds_unlock(s);
     if(st != GDS_OK && st != GDS_ENOTFOUND) {
         gds_buf_free(&der);
         return gds_status_to_ua(st);
     }
-    UA_Boolean update = st == GDS_ENOTFOUND || renewal_due(s, &der, notAfter);
+    update = st == GDS_ENOTFOUND || revoked || renewal_due(s, &der, notAfter);
     gds_buf_free(&der);
     return UA_Variant_setScalarCopy(&output[0], &update, &UA_TYPES[UA_TYPES_BOOLEAN]);
 }
@@ -642,7 +731,7 @@ static GDS_METHOD(get_certificates) {
     UA_UInt32 group = 0;
     UA_StatusCode r = gds_in_guid(s, inputSize, input, 0, &appId);
     if(r == UA_STATUSCODE_GOOD)
-        r = check_app(s, sessionContext, &appId, 0);
+        r = check_app(s, sessionContext, &appId);
     DEFER_IF_DENIED(get_certificates, r, appId);
     if(r == UA_STATUSCODE_GOOD)
         r = group_arg(s, inputSize, input, 1, &group);
@@ -858,13 +947,52 @@ static gds_status store_issued(gds_server *s, const gds_request *q, const gds_ca
     return w;
 }
 
-/* Record a refusal. A key pair request whose secrets are gone (a restart,
- * a switchover) fails with Bad_RequestNotAllowed and the client starts
- * again (§7.9.5). Under storeLock. */
+/* Record a refusal; FinishRequest then answers Bad_RequestNotAllowed, also
+ * for a key pair request whose secrets are gone (a restart, a switchover),
+ * and the client starts again (§7.9.5). Under storeLock. */
 static gds_status store_failed(gds_server *s, const gds_request *q, UA_StatusCode code) {
     if(q->csr.len == 0)
         gds_kp_drop(s, &q->id);
     return gds_store_req_set_state(s->store, &q->id, GDS_REQ_FAILED, NULL, code);
+}
+
+/* Does a gds_server_sign_request wait for this request? Under storeLock. */
+static bool awaited(const gds_server *s, const UA_Guid *id) {
+    for(const gds_sign_waiter *w = s->signWaiters; w; w = w->next)
+        if(UA_Guid_equal(&w->id, id))
+            return true;
+    return false;
+}
+
+/* CertificateRequestedAuditEventType with Status FALSE: "a new certificate
+ * request has been accepted or rejected" (§7.9.12). The Method call that
+ * accepted this one has its event; the signer, an issuance hold or a lost
+ * key password rejected it now, so there is no user to name. A key pair
+ * request has no CSR, and its password is never audited. */
+static void audit_rejected(gds_server *s, const gds_request *q, bool held, gds_status why) {
+    bool keyPair = q->csr.len == 0;
+    char msg[128];
+    int n = snprintf(msg, sizeof(msg), "rejected: %s",
+                     held ? "certificates for this application are held back"
+                     : keyPair && why == GDS_ENOTFOUND
+                         ? "the key format and password were lost in a restart"
+                         : gds_status_name(why));
+    if(n < 0 || (size_t)n >= sizeof(msg))
+        msg[0] = '\0';
+    UA_NodeId app = UA_NODEID_GUID(s->ns, q->appId);
+    UA_NodeId group = UA_NODEID_NUMERIC(s->ns, q->groupId), type = UA_NODEID_NUMERIC(0, q->certType);
+    UA_ByteString csr = {q->csr.len, q->csr.data};
+    UA_Variant args[4];
+    UA_Variant_setScalar(&args[0], &app, &UA_TYPES[UA_TYPES_NODEID]);
+    UA_Variant_setScalar(&args[1], &group, &UA_TYPES[UA_TYPES_NODEID]);
+    UA_Variant_setScalar(&args[2], &type, &UA_TYPES[UA_TYPES_NODEID]);
+    UA_Variant_setScalar(&args[3], &csr, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    gds_status a = gds_cert_audit(
+        s, NULL, UA_GDSID_CERTIFICATEREQUESTEDAUDITEVENTTYPE,
+        keyPair ? UA_GDSID_DIRECTORY_STARTNEWKEYPAIRREQUEST : UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST,
+        q->certType, args, keyPair ? 3 : 4, false, msg);
+    if(a != GDS_OK)
+        fprintf(stderr, "opengds: audit of a rejected request: %s\n", gds_status_name(a));
 }
 
 /* Sign the oldest Received request. Returns true if there may be more. */
@@ -891,17 +1019,20 @@ static bool process_one(gds_server *s) {
     UA_StatusCode code = gds_status_to_ua(r);
     if(held || (r == GDS_ENOTFOUND && q.csr.len == 0))
         code = UA_STATUSCODE_BADREQUESTNOTALLOWED;
-    bool more = true;
+    bool more = true, rejected = false;
     gds_lock(s);
     if(r == GDS_OK) {
         more = store_issued(s, &q, &issued, &key) == GDS_OK;
     } else if(!held && transient(r)) {
         fprintf(stderr, "opengds: CA unavailable (%s), retrying later\n", gds_status_name(r));
         more = false; /* keep the request Received */
-    } else if(store_failed(s, &q, code) != GDS_OK) {
-        more = false;
+    } else {
+        more = store_failed(s, &q, code) == GDS_OK;
+        rejected = more && !awaited(s, &q.id);
     }
     gds_unlock(s);
+    if(rejected)
+        audit_rejected(s, &q, held, r);
     gds_buf_free_secret(&key);
     gds_ca_issued_clear(&issued);
     UA_ApplicationRecordDataType_clear(&rec);

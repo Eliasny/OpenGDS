@@ -31,6 +31,7 @@
 #include "client_timeout.h"
 #include "common/buf.h"
 #include "common/ids.h"
+#include "csr.h"
 #include "gds_internal.h"
 #include "gds_server.h"
 #include "store.h"
@@ -305,27 +306,10 @@ static UA_StatusCode respond(UA_Client *c, const UA_NodeId *d, UA_Int32 resp, co
     return call(c, *d, UA_NODEID_NUMERIC(0, m), in, comment ? 2 : 1, NULL);
 }
 
-static gds_status make_csr(gds_buf *out) {
-    EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)2048);
-    X509_REQ *req = X509_REQ_new();
-    gds_status r = GDS_ECRYPTO;
-    if(key && req && X509_REQ_set_pubkey(req, key) == 1 &&
-       X509_REQ_sign(req, key, EVP_sha256()) > 0) {
-        int len = i2d_X509_REQ(req, NULL);
-        out->data = len > 0 ? malloc((size_t)len) : NULL;
-        unsigned char *p = out->data;
-        out->len = len > 0 ? (size_t)len : 0;
-        r = (out->data && i2d_X509_REQ(req, &p) == len) ? GDS_OK : GDS_ECRYPTO;
-    }
-    X509_REQ_free(req);
-    EVP_PKEY_free(key);
-    return r;
-}
-
 /* StartSigningRequest; *dialog is the NodeId of the request's dialog. */
 static UA_StatusCode start(UA_Client *c, UA_UInt16 ns, const UA_Guid *app, UA_NodeId *dialog) {
     gds_buf csr = {0};
-    if(make_csr(&csr) != GDS_OK)
+    if(csr_rsa(APP_URI, &csr) != GDS_OK)
         return UA_STATUSCODE_BADINTERNALERROR;
     UA_NodeId appId = UA_NODEID_GUID(ns, *app);
     UA_NodeId group = UA_NODEID_NUMERIC(
