@@ -658,7 +658,7 @@ static void test_refused(fixture *f, UA_ByteString *revoked, UA_ByteString *good
     UA_ByteString both[2] = {*good, *revoked};
     CHECK_EQ_INT(add_to(f, &m, revoked), UA_STATUSCODE_BADCERTIFICATEREVOKED);
     CHECK_EQ_INT(write_to(f, &m, both, 2), UA_STATUSCODE_BADCERTIFICATEREVOKED);
-    CHECK(trust_certificate(f, revoked) == GDS_EIO); /* as any refused certificate */
+    CHECK(trust_certificate(f, revoked) == GDS_EINVAL); /* not a usable one */
     CHECK(!trusts(f, false, revoked) && trusts(f, false, good));
     CHECK_EQ_INT(last_update(f), t);
     CHECK(trust_certificate(f, good) == GDS_OK);

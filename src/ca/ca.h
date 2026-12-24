@@ -165,6 +165,9 @@ GDS_MUST_CHECK gds_status gds_ca_openssl_open(const gds_ca_config *cfg, gds_ca *
 /* Wrap any backend (plugins, ca_ipc). Takes ownership of ctx. */
 GDS_MUST_CHECK gds_status gds_ca_wrap(const gds_ca_backend *backend, void *ctx, gds_ca **out);
 void gds_ca_close(gds_ca *ca);
+/* The ctx of a CA that was wrapped with this destroy function, else NULL:
+ * for a backend's own questions about its CA. */
+void *gds_ca_ctx(const gds_ca *ca, void (*destroy)(void *ctx));
 
 /* Calls pre_sign, then sign_csr. */
 GDS_MUST_CHECK gds_status gds_ca_sign_csr(gds_ca *ca, const gds_ca_subject *subj,

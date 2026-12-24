@@ -199,6 +199,8 @@ static gds_status is_revoked(gds_server *s, gds_ca_issuer issuer, const gds_buf 
 bool gds_app_cert_ok(const gds_app_cert *c) {
     if(!c->gds)
         return true;
+    if(c->notAfter == 0 || UA_DateTime_now() > c->notAfter)
+        return false;
     gds_buf serial = {(uint8_t *)(uintptr_t)c->serial, c->serialLen};
     bool revoked = false;
     gds_status st = is_revoked(c->gds, GDS_CA_ISSUER_RSA, &serial, &revoked);

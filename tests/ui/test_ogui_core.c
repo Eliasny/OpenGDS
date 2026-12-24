@@ -47,23 +47,40 @@ static void test_cert(demo_certs *d) {
     CHECK(strcmp(c.serial, "4F 1A 9C") == 0);
     CHECK(!c.isCa && !c.selfSigned && c.digitalSignature && c.keyEncipherment && !c.keyCertSign);
     CHECK(strlen(c.sha1) == 20 * 3 - 1 && strlen(c.sha256) == 32 * 3 - 1);
+}
 
-    /* validity: made 102 days ago for 365 days */
+/* validity: made 102 days ago for 365 days */
+static void test_validity(demo_certs *d) {
+    size_t len;
+    const unsigned char *der = data(d->plc1, &len);
+    ogui_cert_info c;
+    if(!CHECK(ogui_cert_parse(der, len, &c)))
+        return;
     char t[64];
     time_t now = time(NULL);
     ogui_validity_text(&c, now, 30, t, sizeof(t));
     CHECK(strcmp(t, "Valid") == 0);
-    ogui_validity_text(&c, c.notAfter - 6 * 86400 - 100, 30, t, sizeof(t));
+    ogui_validity_text(&c, c.notAfter - (time_t)6 * 86400 - 100, 30, t, sizeof(t));
     CHECK(strcmp(t, "Expires in 6 days") == 0);
-    ogui_validity_text(&c, c.notAfter + 3 * 86400 + 100, 30, t, sizeof(t));
+    ogui_validity_text(&c, c.notAfter + (time_t)3 * 86400 + 100, 30, t, sizeof(t));
     CHECK(strcmp(t, "Expired 3 days ago") == 0);
     ogui_validity_text(&c, c.notBefore - 10, 30, t, sizeof(t));
     CHECK(strcmp(t, "Not valid yet") == 0);
+}
+
+/* the CA, the same certificate as PEM, and what is no certificate */
+static void test_other_certs(demo_certs *d) {
+    size_t len;
+    const unsigned char *der = data(d->plc1, &len);
+    ogui_cert_info c;
+    if(!CHECK(ogui_cert_parse(der, len, &c)))
+        return;
 
     /* the CA: self-signed authority */
-    const unsigned char *ca = data(d->plantCa, &len);
+    size_t caLen;
+    const unsigned char *ca = data(d->plantCa, &caLen);
     ogui_cert_info a;
-    CHECK(ogui_cert_parse(ca, len, &a));
+    CHECK(ogui_cert_parse(ca, caLen, &a));
     CHECK(a.isCa && a.selfSigned && a.keyCertSign && a.crlSign);
 
     /* PEM of the same certificate */
@@ -243,20 +260,11 @@ static ogui_blob *blobs(GPtrArray *a) {
     return b;
 }
 
-static void test_diff(demo_certs *d) {
-    ogui_trust_list a, b;
-    ogui_blob *pa[4], *pb[4];
-    demo_certs_list(d, FALSE, &a, pa);
-    demo_certs_list(d, TRUE, &b, pb);
-    ogui_trust_diff diff;
-    CHECK(ogui_trust_diff_compute(&a, &b, &diff));
-    /* GDS: Plant RSA, Plant P-256, Vendor CA, laptop; CRLs RSA#2, P-256, Vendor; issuer root.
-     * Device: the same CAs, an old laptop; CRLs RSA#1, P-256, Vendor; issuer root. */
-    CHECK(diff.n == 9);
-    CHECK(diff.same == 6 && diff.onlyA == 1 && diff.onlyB == 1 && diff.changed == 1);
+/* What differs between the GDS's list and the device's */
+static void check_rows(const ogui_trust_diff *diff) {
     size_t newer = 0, onlyA = 0, onlyB = 0;
-    for(size_t i = 0; i < diff.n; i++) {
-        const ogui_diff_row *r = &diff.rows[i];
+    for(size_t i = 0; i < diff->n; i++) {
+        const ogui_diff_row *r = &diff->rows[i];
         if(r->state == OGUI_DIFF_A_NEWER) {
             newer++;
             CHECK(r->isCrl && r->crl.crlNumber == 2 && r->crlB.crlNumber == 1);
@@ -271,6 +279,32 @@ static void test_diff(demo_certs *d) {
         }
     }
     CHECK(newer == 1 && onlyA == 1 && onlyB == 1);
+}
+
+/* a certificate trusted at one side and issuer-only at the other */
+static void test_moved(demo_certs *d) {
+    ogui_blob *ca = blobs(d->gds[0]);
+    ogui_trust_list t1 = {ca, 1, NULL, 0, NULL, 0, NULL, 0};
+    ogui_trust_list t2 = {NULL, 0, NULL, 0, ca, 1, NULL, 0};
+    ogui_trust_diff diff;
+    CHECK(ogui_trust_diff_compute(&t1, &t2, &diff));
+    CHECK(diff.n == 1 && diff.rows[0].state == OGUI_DIFF_MOVED && diff.changed == 1);
+    ogui_trust_diff_clear(&diff);
+    g_free(ca);
+}
+
+static void test_diff(demo_certs *d) {
+    ogui_trust_list a, b;
+    ogui_blob *pa[4], *pb[4];
+    demo_certs_list(d, FALSE, &a, pa);
+    demo_certs_list(d, TRUE, &b, pb);
+    ogui_trust_diff diff;
+    CHECK(ogui_trust_diff_compute(&a, &b, &diff));
+    /* GDS: Plant RSA, Plant P-256, Vendor CA, laptop; CRLs RSA#2, P-256, Vendor; issuer root.
+     * Device: the same CAs, an old laptop; CRLs RSA#1, P-256, Vendor; issuer root. */
+    CHECK(diff.n == 9);
+    CHECK(diff.same == 6 && diff.onlyA == 1 && diff.onlyB == 1 && diff.changed == 1);
+    check_rows(&diff);
     /* order: trusted certificates, trusted CRLs, then issuers */
     CHECK(!diff.rows[0].isCrl && diff.rows[0].part == OGUI_TL_TRUSTED);
     CHECK(diff.rows[diff.n - 1].part == OGUI_TL_ISSUER);
@@ -290,15 +324,6 @@ static void test_diff(demo_certs *d) {
     CHECK(ogui_trust_diff_compute(&empty, &b, &diff));
     CHECK(diff.n == 8 && diff.onlyB == 8);
     ogui_trust_diff_clear(&diff);
-
-    /* a certificate trusted at one side and issuer-only at the other */
-    ogui_blob *ca = blobs(d->gds[0]);
-    ogui_trust_list t1 = {ca, 1, NULL, 0, NULL, 0, NULL, 0};
-    ogui_trust_list t2 = {NULL, 0, NULL, 0, ca, 1, NULL, 0};
-    CHECK(ogui_trust_diff_compute(&t1, &t2, &diff));
-    CHECK(diff.n == 1 && diff.rows[0].state == OGUI_DIFF_MOVED && diff.changed == 1);
-    ogui_trust_diff_clear(&diff);
-    g_free(ca);
     for(int i = 0; i < 4; i++) {
         g_free(pa[i]);
         g_free(pb[i]);
@@ -326,6 +351,9 @@ static void test_text(void) {
         CHECK(t.name && strcmp(t.name, ua) == 0);
         CHECK(t.what && *t.what && t.todo);
     }
+}
+
+static void test_lines(void) {
     /* info bits are ignored */
     CHECK(strcmp(ogui_status_describe(0x801F0400u).name, "BadUserAccessDenied") == 0);
     ogui_status_text unknown = ogui_status_describe(0x80FF0000u);
@@ -356,10 +384,14 @@ static void test_audit_types(void) {
 int main(void) {
     demo_certs *d = demo_certs_new();
     test_cert(d);
+    test_validity(d);
+    test_other_certs(d);
     test_crl(d);
     test_diff(d);
+    test_moved(d);
     test_authority();
     test_text();
+    test_lines();
     test_audit_types();
     demo_certs_free(d);
     return CHECK_DONE();

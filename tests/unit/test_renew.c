@@ -1,13 +1,17 @@
 /* OpenGDS unit test: when a certificate is due for renewal (common/renew.h),
- * and that the GDS's own certificate is renewed at start by that rule.
+ * and that the GDS's own certificate is renewed at start by that rule, and
+ * what opengdsd says when the signer does not answer in time.
  * SPDX-License-Identifier: MPL-2.0 */
 #include <openssl/evp.h>
 #include <openssl/x509.h>
 
+#include <fcntl.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include "ca.h"
+#include "ca_ipc.h"
 #include "check.h"
 #include "common/buf.h"
 #include "common/renew.h"
@@ -117,6 +121,57 @@ static void test_own_cert(const char *dir, gds_store *st, gds_ca *ca) {
     start_with(&p, st, ca, certPath, keyPath, -306 * DAY, 59 * DAY, true);
 }
 
+/* The start with a signer that is a socket and nothing behind it: *said is
+ * what goes to stderr. ends: the signer has ended; else it is just silent. */
+static void start_without_signer(const char *dir, gds_store *st, bool ends, gds_buf *said) {
+    char data[1024], err[1024];
+    int sv[2] = {-1, -1};
+    gds_ca *ca = NULL;
+    if(!CHECK(gds_path(data, sizeof(data), "%s/no-signer-%d", dir, (int)ends) == GDS_OK) ||
+       !CHECK(gds_path(err, sizeof(err), "%s/stderr", dir) == GDS_OK) ||
+       !CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) == 0) ||
+       !CHECK(gds_ca_ipc_open(sv[0], 1000, &ca) == GDS_OK))
+        return;
+    if(ends) {
+        (void)close(sv[1]);
+        sv[1] = -1;
+    }
+    gdsd_own_params p = {data, "urn:opengds:test:renew", "OpenGDS renew test",
+                         "urn:opengds:test", "localhost", 4840, 0};
+    gds_buf cert = {0}, key = {0};
+    char path[1100];
+    CHECK(gds_path(path, sizeof(path), "%s/own/cert.der", data) == GDS_OK);
+    (void)unlink(path);
+    int fd = open(err, O_WRONLY | O_CREAT | O_TRUNC, 0600), was = dup(2);
+    CHECK(fd >= 0 && was >= 0 && dup2(fd, 2) == 2);
+    gds_status r = gdsd_start_own_cert(&p, st, ca, 1000, &cert, &key);
+    CHECK(dup2(was, 2) == 2);
+    CHECK_EQ_INT(r, GDS_EREMOTE);
+    (void)close(was);
+    (void)close(fd);
+    CHECK(gds_file_read(err, 65536, said) == GDS_OK &&
+          gds_buf_append(said, "", 1, 65537) == GDS_OK);
+    gds_buf_free(&cert);
+    gds_buf_free_secret(&key);
+    gds_ca_close(ca);
+    if(sv[1] >= 0)
+        (void)close(sv[1]);
+}
+
+static void test_no_signer(const char *dir, gds_store *st) {
+    static const char *const late = "opengdsd: the signer did not answer within 1 s. At the "
+                                    "first start it makes the keys of the CA";
+    gds_buf said = {0};
+    start_without_signer(dir, st, false, &said);
+    CHECK(said.data && strstr((const char *)said.data, late));
+    CHECK(said.data && !strstr((const char *)said.data, "own certificate: "));
+    gds_buf_free(&said);
+    start_without_signer(dir, st, true, &said);
+    CHECK(said.data && !strstr((const char *)said.data, late));
+    CHECK(said.data && strstr((const char *)said.data, "opengdsd: own certificate: "));
+    gds_buf_free(&said);
+}
+
 int main(int argc, char **argv) {
     if(argc != 2) {
         fprintf(stderr, "usage: %s <dir>\n", argv[0]);
@@ -139,6 +194,8 @@ int main(int argc, char **argv) {
     gds_store *st = NULL;
     if(CHECK(gds_ca_openssl_open(&cc, &ca) == GDS_OK) && CHECK(gds_store_open(db, &st) == GDS_OK))
         test_own_cert(argv[1], st, ca);
+    if(st)
+        test_no_signer(argv[1], st);
     gds_store_close(st);
     gds_ca_close(ca);
     return CHECK_DONE();

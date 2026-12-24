@@ -23,6 +23,7 @@ typedef struct {
     int timeoutMs;
     pthread_mutex_t lock;
     bool owed; /* a request went out and its reply was not read yet */
+    bool timedOut; /* the last request: the wait for a reply ran out */
     uint8_t *rx;
 } ipc_ca;
 
@@ -32,8 +33,10 @@ static gds_status recv_reply(ipc_ca *c, size_t *len) {
     do {
         pr = poll(&p, 1, c->timeoutMs);
     } while(pr < 0 && errno == EINTR);
-    if(pr == 0)
+    if(pr == 0) {
+        c->timedOut = true;
         return GDS_EREMOTE; /* signer did not answer in time */
+    }
     if(pr < 0)
         return GDS_EIO;
     ssize_t n = recv(c->fd, c->rx, GDS_SIGP_MAX_MSG, MSG_TRUNC);
@@ -52,6 +55,7 @@ static gds_status recv_reply(ipc_ca *c, size_t *len) {
  * to this one, and every later answer would be off by one. Until it comes the
  * signer is busy, and nothing more is sent to it. */
 static gds_status round_trip(ipc_ca *c, const gds_buf *req, size_t *len) {
+    c->timedOut = false;
     if(c->owed) {
         gds_status late = recv_reply(c, len);
         OPENSSL_cleanse(c->rx, *len); /* it may carry a private key */
@@ -209,6 +213,16 @@ static const gds_ca_backend ipc_backend = {
     .token_sign = ipc_token_sign,
     .export_keys = ipc_export_keys,
 };
+
+bool gds_ca_ipc_timed_out(const gds_ca *ca) {
+    ipc_ca *c = gds_ca_ctx(ca, ipc_destroy);
+    if(!c)
+        return false;
+    pthread_mutex_lock(&c->lock);
+    bool timedOut = c->timedOut;
+    pthread_mutex_unlock(&c->lock);
+    return timedOut;
+}
 
 gds_status gds_ca_ipc_open(int fd, int timeoutMs, gds_ca **out) {
     *out = NULL;

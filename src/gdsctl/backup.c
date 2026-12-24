@@ -77,10 +77,20 @@ static gds_status in_the_way(const char *path) {
     return GDS_EEXISTS;
 }
 
-/* r, with the path and the reason (errno) on stderr. */
-static gds_status failed(const char *path, gds_status r) {
-    fprintf(stderr, "gdsctl: %s: %s\n", path, strerror(errno));
+/* r, with the path and the reason on stderr. */
+static gds_status why(const char *path, const char *reason, gds_status r) {
+    fprintf(stderr, "gdsctl: %s: %s\n", path, reason);
     return r;
+}
+
+/* The same, with the reason that errno gives. */
+static gds_status failed(const char *path, gds_status r) {
+    return why(path, strerror(errno), r);
+}
+
+/* A path that has no room for what is added to it. */
+static gds_status too_long(const char *path) {
+    return why(path, strerror(ENAMETOOLONG), GDS_ETOOBIG);
 }
 
 /* A dangling link counts as something. */
@@ -99,9 +109,8 @@ static gds_status no_store_at(const char *path) {
     gds_status r = nothing_at(path);
     for(size_t i = 0; r == GDS_OK && i < GDS_ARRAY_SIZE(sideFiles); i++) {
         char p[GDS_MAX_PATH];
-        r = gds_path(p, sizeof(p), "%s%s", path, sideFiles[i]);
-        if(r == GDS_OK)
-            r = nothing_at(p);
+        r = gds_path(p, sizeof(p), "%s%s", path, sideFiles[i]) == GDS_OK ? nothing_at(p)
+                                                                        : too_long(path);
     }
     return r;
 }
@@ -197,6 +206,8 @@ static gds_status derive(const gds_buf *pass, const uint8_t *salt, unsigned log2
 
 typedef struct {
     int fd;
+    const char *to;   /* the path of fd */
+    bool writeFailed; /* said already */
     EVP_CIPHER_CTX *ctx;
     uint8_t out[CHUNK + 32];
 } sealer;
@@ -206,9 +217,13 @@ static bool seal(sealer *s, const void *p, size_t n) {
     while(n > 0) {
         size_t k = n < CHUNK ? n : CHUNK;
         int outLen = 0;
-        if(EVP_EncryptUpdate(s->ctx, s->out, &outLen, b, (int)k) != 1 ||
-           !write_all(s->fd, s->out, (size_t)outLen))
+        if(EVP_EncryptUpdate(s->ctx, s->out, &outLen, b, (int)k) != 1)
             return false;
+        if(!write_all(s->fd, s->out, (size_t)outLen)) {
+            s->writeFailed = true;
+            (void)failed(s->to, GDS_EIO);
+            return false;
+        }
         b += k;
         n -= k;
     }
@@ -279,6 +294,15 @@ static gds_status seal_fd(sealer *s, uint8_t type, const char *name, int fd, boo
  * out are resolved first, so an archive can go below a linked directory. A
  * store there is refused, as the store code refuses it. */
 static gds_status snapshot(const char *storePath, const char *out, int fd) {
+    /* what SQLite would only call "unable to open database file", or copy
+     * as an empty store */
+    struct stat sb;
+    if(stat(storePath, &sb) != 0 || access(storePath, R_OK) != 0)
+        return failed(storePath, GDS_ENOTFOUND);
+    if(S_ISDIR(sb.st_mode))
+        return why(storePath, strerror(EISDIR), GDS_EINVAL);
+    if(sb.st_size == 0)
+        return why(storePath, "is empty, not a store", GDS_EINVAL);
     sqlite3 *src = NULL, *dst = NULL;
     char *name = realpath(out, NULL);
     int rc = name && is_file(name, fd) ? SQLITE_OK : SQLITE_CANTOPEN;
@@ -297,14 +321,15 @@ static gds_status snapshot(const char *storePath, const char *out, int fd) {
     if(rc == SQLITE_OK)
         rc = sqlite3_exec(dst, "PRAGMA journal_mode=DELETE;", NULL, NULL, NULL);
     if(rc != SQLITE_OK)
-        fprintf(stderr, "gdsctl: store snapshot: %s\n",
-                dst ? sqlite3_errmsg(dst) : sqlite3_errstr(rc));
+        fprintf(stderr, "gdsctl: %s: store snapshot: %s\n", storePath,
+                dst   ? sqlite3_errmsg(dst)
+                : src ? sqlite3_errmsg(src)
+                      : sqlite3_errstr(rc));
     sqlite3_close(dst);
     sqlite3_close(src);
     free(name);
     if(rc != SQLITE_OK)
         return GDS_EIO;
-    struct stat sb;
     if(fstat(fd, &sb) == 0 && sb.st_size > 0)
         return GDS_OK;
     fprintf(stderr, "gdsctl: store snapshot: %s was replaced while it was written\n", out);
@@ -312,13 +337,18 @@ static gds_status snapshot(const char *storePath, const char *out, int fd) {
 }
 
 /* The copy of the store in the new file path, open as *fd. SQLite needs the
- * name while it writes. Then the name goes: the copy is not encrypted, and
- * without a name it is gone when this process ends, however it ends. */
-static gds_status copy_store(const char *storePath, const char *path, int *fd) {
+ * name while it writes and to open it. Then the name goes: the copy is not
+ * encrypted, and without a name it is gone when this process ends, however it
+ * ends. *copy reads it as a store, after the name has gone too; when it
+ * cannot be opened, *opened says why. */
+static gds_status copy_store(const char *storePath, const char *path, int *fd, gds_store **copy,
+                             gds_status *opened) {
     gds_status r = create_new(path, O_RDWR, fd);
     if(r != GDS_OK)
         return r;
     r = snapshot(storePath, path, *fd);
+    if(r == GDS_OK)
+        *opened = gds_store_open_readonly(path, copy);
     if(unlink(path) != 0 && r == GDS_OK)
         r = failed(path, GDS_EIO);
     return r;
@@ -363,6 +393,13 @@ static void complain(const char *caDir, const char *sub, const char *name, const
     char s[MAX_NAME + 1], n[MAX_NAME + 1];
     fprintf(stderr, "gdsctl: %s/%s%s%s %s\n", caDir, sub ? shown(sub, s) : "", sub ? "/" : "",
             shown(name, n), what);
+}
+
+/* The same for an entry that cannot be opened; errno says why. */
+static void not_opened(const char *caDir, const char *sub, const char *name) {
+    char what[160];
+    (void)snprintf(what, sizeof(what), "cannot be opened: %s", strerror(errno));
+    complain(caDir, sub, name, what);
 }
 
 /* Opens one entry of the directory dir. No link is followed, a FIFO is not
@@ -429,9 +466,10 @@ static gds_status list_sub(DIR *d, const char *caDir, const char *sub, ca_list *
             (void)close(fd);
             r = GDS_EINVAL;
         }
-        if(r != GDS_OK)
-            complain(caDir, sub, name,
-                     r == GDS_EINVAL ? "is not a regular file" : "cannot be opened");
+        if(r == GDS_EINVAL)
+            complain(caDir, sub, name, "is not a regular file");
+        else if(r != GDS_OK)
+            not_opened(caDir, sub, name);
         else
             r = list_add(l, caDir, sub, name, fd);
     }
@@ -448,9 +486,10 @@ static gds_status list_top(DIR *d, const char *caDir, ca_list *l) {
         r = open_entry(dirfd(d), name, &fd, &isDir);
         if(r == GDS_ENOTFOUND) {
             r = GDS_OK;
+        } else if(r == GDS_EINVAL) {
+            complain(caDir, NULL, name, "is not a regular file or a directory");
         } else if(r != GDS_OK) {
-            complain(caDir, NULL, name, r == GDS_EINVAL ? "is not a regular file or a directory"
-                                                        : "cannot be opened");
+            not_opened(caDir, NULL, name);
         } else if(!isDir) {
             r = list_add(l, caDir, NULL, name, fd);
         } else {
@@ -478,7 +517,8 @@ static gds_status list_ca(const char *caDir, ca_list *l) {
     return r;
 }
 
-static gds_status seal_body(sealer *s, int snap, const char *caDir) {
+/* *journal: the archive has the signer's issuance journal. */
+static gds_status seal_body(sealer *s, int snap, const char *caDir, bool *journal) {
     gds_status r = seal_fd(s, T_STORE, STORE_NAME, snap, false);
     ca_list l;
     if(r == GDS_OK)
@@ -490,7 +530,13 @@ static gds_status seal_body(sealer *s, int snap, const char *caDir) {
         if(i > 0 && strcmp(name, l.f[i - 1].name) == 0)
             continue; /* listed twice: replaced while the directory was read */
         /* the journal is the one the signer keeps in the CA directory itself */
-        r = seal_fd(s, T_CA, name, l.f[i].fd, strcmp(name, GDS_JOURNAL_FILE) == 0);
+        bool isJournal = strcmp(name, GDS_JOURNAL_FILE) == 0;
+        *journal = *journal || isJournal;
+        r = seal_fd(s, T_CA, name, l.f[i].fd, isJournal);
+        if(r != GDS_OK && !s->writeFailed)
+            complain(caDir, NULL, name,
+                     r == GDS_EINVAL ? "has no line end in its last 4096 bytes"
+                                     : "cannot be read, or got shorter while it was read");
     }
     list_free(&l);
     uint8_t end = T_END;
@@ -514,22 +560,24 @@ static gds_status cipher_init(EVP_CIPHER_CTX *ctx, bool enc, const uint8_t *key,
 
 /* Header, entries and tag into the new file out. */
 static gds_status write_archive(int out, const uint8_t *header, const uint8_t *key, int snap,
-                                const char *caDir) {
+                                const char *caDir, bool *journal, const char *partial) {
     sealer s;
     s.fd = out;
+    s.to = partial;
+    s.writeFailed = false;
     s.ctx = EVP_CIPHER_CTX_new();
     gds_status r = s.ctx ? cipher_init(s.ctx, true, key, header) : GDS_ENOMEM;
     if(r == GDS_OK && !write_all(out, header, HEADER_LEN))
-        r = GDS_EIO;
+        r = failed(partial, GDS_EIO);
     if(r == GDS_OK)
-        r = seal_body(&s, snap, caDir);
+        r = seal_body(&s, snap, caDir, journal);
     uint8_t tag[TAG_LEN];
     int outLen = 0;
     if(r == GDS_OK && (EVP_EncryptFinal_ex(s.ctx, s.out, &outLen) != 1 || outLen != 0 ||
                        EVP_CIPHER_CTX_ctrl(s.ctx, EVP_CTRL_GCM_GET_TAG, TAG_LEN, tag) != 1))
         r = GDS_ECRYPTO;
     if(r == GDS_OK && (!write_all(out, tag, TAG_LEN) || fsync(out) != 0))
-        r = GDS_EIO;
+        r = failed(partial, GDS_EIO);
     EVP_CIPHER_CTX_free(s.ctx);
     return r;
 }
@@ -537,7 +585,7 @@ static gds_status write_archive(int out, const uint8_t *header, const uint8_t *k
 /* The archive into the new file out: a new header, the key for it from the
  * passphrase, then the store copy snap and the CA directory. */
 static gds_status fill_archive(const char *caDir, int snap, int out, const gds_buf *passphrase,
-                               unsigned log2N) {
+                               unsigned log2N, bool *journal, const char *partial) {
     uint8_t header[HEADER_LEN], key[KEY_LEN];
     memcpy(header, magic, MAGIC_LEN);
     header[MAGIC_LEN] = KDF_SCRYPT;
@@ -549,9 +597,42 @@ static gds_status fill_archive(const char *caDir, int snap, int out, const gds_b
     if(r == GDS_OK)
         r = derive(passphrase, salt, log2N, SCRYPT_R, SCRYPT_P, key);
     if(r == GDS_OK)
-        r = write_archive(out, header, key, snap, caDir);
+        r = write_archive(out, header, key, snap, caDir, journal, partial);
     OPENSSL_cleanse(key, sizeof(key));
     return r;
+}
+
+static void count_unjournalled(void *ctx, const gds_va_finding *f) {
+    if(f->kind == GDS_VA_NOT_JOURNALLED)
+        (*(int64_t *)ctx)++;
+}
+
+/* The restore's check on what went into the archive: the store's copy and
+ * the journal, which has only grown since. A warning, not an error: with
+ * several signers for one store, each CA directory has its own journal. */
+static void warn_unrestorable(gds_store *copy, gds_status opened, const char *caDir,
+                              bool journal) {
+    char path[GDS_MAX_PATH];
+    const char *journals[1] = {path};
+    int64_t missing = 0;
+    gds_va_summary sum;
+    gds_status r = opened;
+    if(r == GDS_OK && journal)
+        r = gds_path(path, sizeof(path), "%s/%s", caDir, GDS_JOURNAL_FILE);
+    if(r == GDS_OK)
+        r = gds_verify_audit(copy, journals, journal ? 1 : 0, count_unjournalled, &missing, &sum);
+    if(r != GDS_OK)
+        fprintf(stderr, "gdsctl: backup: warning: the archive could not be checked for a "
+                        "restore: %s\n", gds_status_name(r));
+    else if(missing > 0 && journal)
+        fprintf(stderr,
+                "gdsctl: backup: warning: %lld certificate%s in no issuance journal of this CA "
+                "directory; gdsctl restore will refuse this archive unless you give the journals "
+                "of the signers that made them (--journal)\n",
+                (long long)missing, missing == 1 ? " is" : "s are");
+    else if(missing > 0)
+        fprintf(stderr, "gdsctl: backup: warning: there is no issuance journal: the CA ran inside "
+                        "opengdsd without a signer, and this archive cannot be restored\n");
 }
 
 gds_status gds_backup_create(const char *storePath, const char *caDir, const char *archive,
@@ -561,23 +642,28 @@ gds_status gds_backup_create(const char *storePath, const char *caDir, const cha
         return GDS_EINVAL;
     char partial[GDS_MAX_PATH], snapPath[GDS_MAX_PATH];
     int snap = -1, out = -1;
-    gds_status r = gds_path(partial, sizeof(partial), "%s.partial", archive);
-    if(r == GDS_OK)
-        r = gds_path(snapPath, sizeof(snapPath), "%s.store", archive);
-    if(r == GDS_OK)
-        r = nothing_at(archive);
+    gds_store *copy = NULL;
+    gds_status opened = GDS_OK;
+    bool journal = false;
+    if(gds_path(partial, sizeof(partial), "%s.partial", archive) != GDS_OK ||
+       gds_path(snapPath, sizeof(snapPath), "%s.store", archive) != GDS_OK)
+        return too_long(archive);
+    gds_status r = nothing_at(archive);
     if(r == GDS_OK)
         r = create_new(partial, O_WRONLY, &out);
     if(r == GDS_OK)
-        r = copy_store(storePath, snapPath, &snap);
+        r = copy_store(storePath, snapPath, &snap, &copy, &opened);
     if(r == GDS_OK)
-        r = fill_archive(caDir, snap, out, passphrase, log2N);
+        r = fill_archive(caDir, snap, out, passphrase, log2N, &journal, partial);
     if(out >= 0 && close(out) != 0 && r == GDS_OK)
-        r = GDS_EIO;
+        r = failed(partial, GDS_EIO);
     if(r == GDS_OK && rename(partial, archive) != 0)
-        r = GDS_EIO;
-    if(r == GDS_OK)
+        r = failed(archive, GDS_EIO);
+    if(r == GDS_OK) {
         sync_parent(archive);
+        warn_unrestorable(copy, opened, caDir, journal);
+    }
+    gds_store_close(copy);
     /* only what was made here is removed */
     if(r != GDS_OK && out >= 0)
         (void)unlink(partial);
@@ -603,20 +689,23 @@ static gds_status read_header(int in, uint8_t *header, uint8_t *tag, uint64_t *b
 }
 
 static gds_status decrypt_body(EVP_CIPHER_CTX *ctx, int in, int out, uint64_t body,
-                               uint8_t *tag) {
+                               uint8_t *tag, const char *archive, const char *plain) {
     uint8_t *buf = malloc(2 * CHUNK + 32);
     gds_status r = buf ? GDS_OK : GDS_ENOMEM;
     int outLen = 0;
     for(uint64_t left = body; r == GDS_OK && left > 0;) {
         size_t k = left < CHUNK ? (size_t)left : CHUNK;
-        if(!read_all(in, buf, k) || EVP_DecryptUpdate(ctx, buf + CHUNK, &outLen, buf, (int)k) != 1 ||
-           !write_all(out, buf + CHUNK, (size_t)outLen))
-            r = GDS_EIO;
+        if(!read_all(in, buf, k))
+            r = why(archive, "cannot be read", GDS_EIO);
+        else if(EVP_DecryptUpdate(ctx, buf + CHUNK, &outLen, buf, (int)k) != 1)
+            r = GDS_ECRYPTO;
+        else if(!write_all(out, buf + CHUNK, (size_t)outLen))
+            r = failed(plain, GDS_EIO);
         left -= k;
     }
     if(r == GDS_OK && (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, TAG_LEN, tag) != 1 ||
                        EVP_DecryptFinal_ex(ctx, buf, &outLen) != 1))
-        r = GDS_ECRYPTO; /* wrong passphrase, or the archive was changed */
+        r = why(archive, "wrong passphrase, or the archive was changed", GDS_ECRYPTO);
     free(buf);
     return r;
 }
@@ -634,9 +723,16 @@ static gds_status open_archive(const char *archive, const gds_buf *pass, const c
     uint8_t header[HEADER_LEN] = {0}, tag[TAG_LEN], key[KEY_LEN];
     uint64_t body = 0;
     gds_status r = read_header(in, header, tag, &body);
-    if(r == GDS_OK)
+    if(r == GDS_EINVAL)
+        (void)why(archive, "is not an archive that gdsctl backup made", r);
+    else if(r != GDS_OK)
+        (void)why(archive, "cannot be read", r);
+    if(r == GDS_OK) {
         r = derive(pass, header + MAGIC_LEN + 4, header[MAGIC_LEN + 1], header[MAGIC_LEN + 2],
                    header[MAGIC_LEN + 3], key);
+        if(r != GDS_OK)
+            (void)why(archive, "no key can be made with its scrypt parameters", r);
+    }
     EVP_CIPHER_CTX *ctx = r == GDS_OK ? EVP_CIPHER_CTX_new() : NULL;
     if(r == GDS_OK)
         r = ctx ? cipher_init(ctx, false, key, header) : GDS_ENOMEM;
@@ -644,9 +740,9 @@ static gds_status open_archive(const char *archive, const gds_buf *pass, const c
     if(r == GDS_OK)
         r = create_new(plain, O_RDWR, out);
     if(r == GDS_OK && unlink(plain) != 0)
-        r = GDS_EIO;
+        r = failed(plain, GDS_EIO);
     if(r == GDS_OK)
-        r = decrypt_body(ctx, in, *out, body, tag);
+        r = decrypt_body(ctx, in, *out, body, tag, archive, plain);
     EVP_CIPHER_CTX_free(ctx);
     (void)close(in);
     if(r != GDS_OK && *out >= 0) {
@@ -812,10 +908,11 @@ static gds_status staging_init(staging *s, const char *storePath, const char *ca
     gds_status r = gds_path(s->plain, sizeof(s->plain), "%s.restoring-plain", storePath);
     if(r == GDS_OK)
         r = gds_path(s->store, sizeof(s->store), "%s.restoring", storePath);
-    if(r == GDS_OK)
-        r = gds_path(s->ca, sizeof(s->ca), "%s.restoring", caDir);
-    if(r == GDS_OK)
-        r = nothing_at(s->plain);
+    if(r != GDS_OK)
+        return too_long(storePath);
+    if(gds_path(s->ca, sizeof(s->ca), "%s.restoring", caDir) != GDS_OK)
+        return too_long(caDir);
+    r = nothing_at(s->plain);
     if(r == GDS_OK)
         r = no_store_at(s->store);
     return r == GDS_OK ? nothing_at(s->ca) : r;
@@ -832,6 +929,7 @@ static gds_status staging_make(staging *s) {
         return errno == EEXIST ? in_the_way(s->ca) : failed(s->ca, GDS_EIO);
     s->caFd = open(s->ca, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if(s->caFd < 0) {
+        (void)failed(s->ca, GDS_EIO);
         (void)rmdir(s->ca);
         return GDS_EIO;
     }
@@ -901,6 +999,12 @@ static gds_status stage(staging *s, const char *archive, const gds_buf *pass, bo
         return r == GDS_OK ? GDS_EIO : r;
     }
     r = unpack(f, s->storeFd, s->caFd, journal, entries);
+    if(r == GDS_EINVAL)
+        (void)why(archive, "holds what gdsctl backup does not write", r);
+    else if(r == GDS_ETOOBIG)
+        (void)why(archive, "holds more files than gdsctl restores", r);
+    else if(r != GDS_OK) /* a disk that is full, for one */
+        (void)failed(s->ca, r);
     (void)fclose(f);
     return r;
 }
@@ -919,6 +1023,34 @@ static void count(void *ctx, const gds_va_finding *f) {
         v->report(v->ctx, f);
 }
 
+/* The schema version of the store at path, 0 when it cannot be read. */
+static int schema_of(const char *path) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    int v = 0;
+    if(sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW, NULL) ==
+           SQLITE_OK &&
+       sqlite3_prepare_v2(db, "PRAGMA user_version", -1, &st, NULL) == SQLITE_OK &&
+       sqlite3_step(st) == SQLITE_ROW)
+        v = sqlite3_column_int(st, 0);
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    return v;
+}
+
+/* The journals the caller names can be read: the check would only say "not
+ * found" or "I/O error". */
+static gds_status journals_readable(const char *const *journals, size_t n) {
+    for(size_t i = 0; i < n; i++) {
+        struct stat sb;
+        if(stat(journals[i], &sb) != 0 || access(journals[i], R_OK) != 0)
+            return failed(journals[i], GDS_ENOTFOUND);
+        if(S_ISDIR(sb.st_mode))
+            return why(journals[i], strerror(EISDIR), GDS_EINVAL);
+    }
+    return GDS_OK;
+}
+
 static gds_status check(const char *stStore, const char *stCa, bool journal,
                         const char *const *journals, size_t nJournals, gds_va_report report,
                         void *ctx, gds_restore_summary *sum) {
@@ -930,13 +1062,14 @@ static gds_status check(const char *stStore, const char *stCa, bool journal,
         all[i] = journals[i];
     size_t n = nJournals;
     if(journal) {
-        gds_status r = gds_path(restored, sizeof(restored), "%s/%s", stCa, GDS_JOURNAL_FILE);
-        if(r != GDS_OK)
-            return r;
+        if(gds_path(restored, sizeof(restored), "%s/%s", stCa, GDS_JOURNAL_FILE) != GDS_OK)
+            return too_long(stCa);
         all[n++] = restored;
     }
     gds_store *st = NULL;
     gds_status r = gds_store_open_readonly(stStore, &st);
+    if(r == GDS_ESTATE) /* a reader does not bring a schema up (store.h) */
+        sum->schema = schema_of(stStore);
     if(r != GDS_OK)
         return r;
     va_filter v = {report, ctx, 0};
@@ -958,8 +1091,9 @@ static gds_status put_in_place(const staging *s, const char *storePath, const ch
     if(r != GDS_OK)
         return r;
     if(rename(s->store, storePath) != 0)
-        return GDS_EIO;
+        return failed(storePath, GDS_EIO);
     if(rename(s->ca, caDir) != 0) {
+        (void)failed(caDir, GDS_EIO);
         (void)rename(storePath, s->store); /* all or nothing */
         return GDS_EIO;
     }
@@ -977,6 +1111,8 @@ gds_status gds_backup_restore(const char *archive, const gds_buf *passphrase,
         return GDS_EINVAL;
     staging s;
     gds_status r = no_targets_at(storePath, caDir);
+    if(r == GDS_OK)
+        r = journals_readable(journals, nJournals);
     if(r == GDS_OK)
         r = staging_init(&s, storePath, caDir);
     if(r != GDS_OK)

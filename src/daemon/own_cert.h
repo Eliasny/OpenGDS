@@ -22,4 +22,10 @@ typedef struct {
 GDS_MUST_CHECK gds_status gdsd_own_cert(const gdsd_own_params *p, gds_store *st, gds_ca *ca,
                                         gds_buf *cert, gds_buf *key);
 
+/* gdsd_own_cert as opengdsd starts it, with the line on stderr for a
+ * failure. signerTimeoutMs: what the CA's connection to the signer waits. */
+GDS_MUST_CHECK gds_status gdsd_start_own_cert(const gdsd_own_params *p, gds_store *st,
+                                              gds_ca *ca, int signerTimeoutMs, gds_buf *cert,
+                                              gds_buf *key);
+
 #endif

@@ -15,6 +15,11 @@
  * an empty sub-directory. A file that is gone when its turn comes was
  * temporary (the CA writes <file>.tmp and renames it).
  *
+ * Once the archive is written, backup runs the restore's check on the copy
+ * of the store and the journal, and warns on stderr when certificates are in
+ * no journal: a restore of this archive needs more journals, or cannot be
+ * done (a CA that ran without a signer has none).
+ *
  * Archive: "OGDSBAK1", scrypt parameters (log2 N, r, p), a 16-byte salt and
  * a 12-byte nonce, then the AES-256-GCM ciphertext of the entries and the
  * 16-byte tag; the header is the GCM additional data. The key is scrypt of
@@ -62,12 +67,14 @@ typedef struct {
     int64_t entries;   /* files restored */
     gds_va_summary va; /* the verify-audit result */
     int64_t blocking;  /* findings other than "signed, not committed" */
+    int schema;        /* of the archive's store, when this gdsctl cannot read it; else 0 */
 } gds_restore_summary;
 
 /* journals: the other nodes' journals; the restored journal, when the
  * archive has one, is checked after them, so a finding's journal index
  * nJournals names it. GDS_OK: restored and in place. GDS_ESTATE: the check found blocking
- * findings (reported through report); nothing was put in place.
+ * findings (reported through report), or the store has another schema version
+ * (sum->schema); nothing was put in place.
  * GDS_ECRYPTO: wrong passphrase or a damaged archive. GDS_EEXISTS: a
  * target exists, or a file beside the store, or what an interrupted restore
  * left (<store>.restoring, <ca-dir>.restoring); the path is on stderr. */

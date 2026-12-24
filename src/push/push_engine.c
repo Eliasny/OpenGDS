@@ -440,6 +440,15 @@ static bool list_cb(void *ctx, const UA_NodeId *id, const char *uri, const char 
     return true;
 }
 
+/* Nothing is known of the Server, and its first look spreads over the
+ * jitter */
+static push_state state_new(const push_engine *e, UA_DateTime now) {
+    push_state st;
+    memset(&st, 0, sizeof(st));
+    st.notBefore = now + push_jitter(&e->timing, rnd64());
+    return st;
+}
+
 /* A new target, NULL when out of memory */
 static target *add_target(push_engine *e, const UA_NodeId *id, UA_DateTime now) {
     if(e->n == e->cap) {
@@ -455,8 +464,7 @@ static target *add_target(push_engine *e, const UA_NodeId *id, UA_DateTime now) 
         free(t);
         return NULL;
     }
-    /* the first look at each Server spreads over the jitter */
-    t->st.notBefore = now + push_jitter(&e->timing, rnd64());
+    t->st = state_new(e, now);
     e->targets[e->n++] = t;
     return t;
 }
@@ -472,8 +480,12 @@ static void merge(push_engine *e, listing *l, UA_DateTime now) {
         if(!t)
             continue;
         if(!t->running) {
-            if(strcmp(t->endpoint, x->endpoint) != 0)
-                t->st.known = false; /* another endpoint: look again */
+            /* another endpoint is another device: what was sent, the
+             * back-off and the last answer were the old one's */
+            if(t->endpoint[0] && strcmp(t->endpoint, x->endpoint) != 0) {
+                t->st = state_new(e, now);
+                t->lastResult = UA_STATUSCODE_GOOD;
+            }
             memcpy(t->uri, x->uri, sizeof(t->uri));
             memcpy(t->endpoint, x->endpoint, sizeof(t->endpoint));
         }

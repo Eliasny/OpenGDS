@@ -197,7 +197,7 @@ UA_StatusCode gdsc_start_signing_request(UA_Client *c, UA_UInt16 ns, const UA_No
                                              &answered);
 }
 
-/* FinishRequest outputs (§7.9.6): certificate, privateKey, issuerCertificates */
+/* FinishRequest outputs (§7.9.5): certificate, privateKey, issuerCertificates */
 static UA_StatusCode take_issued(const UA_Variant *out, gds_buf *certOut, gds_buf *issuersOut,
                                  size_t *issuersN) {
     const UA_ByteString *cert = NULL, *key = NULL;
@@ -277,7 +277,7 @@ UA_StatusCode gdsc_sign_csr(UA_Client *c, UA_UInt16 ns, const UA_NodeId *appId,
         r = gdsc_finish_request(c, ns, appId, &reqId, certOut, issuersOut, issuersN);
         if(r != UA_STATUSCODE_BADNOTHINGTODO || waited >= pollSeconds)
             break;
-        nanosleep(&step, NULL); /* §7.9.6: Bad_NothingToDo while not yet signed */
+        nanosleep(&step, NULL); /* §7.9.5: Bad_NothingToDo while not yet signed */
     }
     UA_NodeId_clear(&reqId);
     return r;

@@ -186,7 +186,7 @@ A session with the CertificateAuthorityAdmin role calls RevokeCertificate (OPC 1
 
 The store marks the certificate revoked first. Then `opengds-signer` puts its serial on a new CRL (CRL number + 1), and only if the store marks that serial revoked, so `opengdsd` cannot revoke a certificate on its own. Revoking again succeeds and changes nothing, so a call that failed at the signer can simply be repeated. A revoked certificate stays on the CRL; GetCertificateStatus then answers that an update is required.
 
-**At the GDS** a revoked certificate gives its application no rights from then on, also in a session that is already open: no ApplicationSelfAdmin (§6.2, §7.2), no AccessTokenRequestor (§9.2) and no Role from an Application rule. The session stays open, and is treated like that of an application that connects with a self-signed certificate. A certificate counts as revoked when the store marks it so or when its serial is on the CA's current CRL, even if that CRL is past its nextUpdate. If the store or the signer cannot answer, the application gets no rights either, and opengdsd logs that. A revocation made on another node of the same store and CA is noticed within about a second.
+**At the GDS** a revoked certificate gives its application no rights from then on, also in a session that is already open: no ApplicationSelfAdmin (§6.2, §7.2), no AccessTokenRequestor (§9.2) and no Role from an Application rule. The session stays open, and is treated like that of an application that connects with a self-signed certificate. An expired application certificate loses the same, also in a session that is already open. A certificate counts as revoked when the store marks it so or when its serial is on the CA's current CRL, even if that CRL is past its nextUpdate. If the store or the signer cannot answer, the application gets no rights either, and opengdsd logs that. A revocation made on another node of the same store and CA is noticed within about a second.
 
 **In the trust lists** the certificate is removed wherever it was an entry, and the new CRL takes the place of the old one (§7.9.6). This covers the application trust list and the trust lists of plugins, and it moves their `LastUpdateTime`, so an application that downloads the list only when that time has changed (§7.6) gets the new CRL at its next check. If this part fails, the caller is still told Good, because the certificate is revoked; the log names the failure, and the next revocation, start or switchover makes up for it.
 
@@ -377,7 +377,7 @@ It does not hold:
 - **`opengds.conf` and the users file.** Keep copies of them.
 - **`data_dir/own/`**, the GDS's own certificate and key. A restore does not need them: `opengdsd` gets a new certificate from the restored CA when it starts.
 
-The archive of a GDS that runs without a signer (neither `signer` nor `signer_socket` set, for development only), or once did, cannot be restored. The CA inside `opengdsd` keeps no issuance journal, so `gdsctl restore` finds the certificates from that time in no journal and stops with exit code 1.
+The archive of a GDS that runs without a signer (neither `signer` nor `signer_socket` set, for development only), or once did, cannot be restored. The CA inside `opengdsd` keeps no issuance journal, so `gdsctl restore` finds the certificates from that time in no journal and stops with exit code 1. `gdsctl backup` runs that check on what it has written and warns when certificates are in no journal of the CA directory; the archive is written all the same, with exit code 0.
 
 ### Restoring
 
@@ -418,7 +418,7 @@ Before it puts anything in place, `gdsctl restore` authenticates the archive and
 | 1 | | the check failed, nothing restored |
 | 2 | error, no archive | error, nothing restored |
 
-- Restore with the OpenGDS version that made the backup, and upgrade afterwards. A store with another schema version is refused with exit code 1.
+- Restore with the OpenGDS version that made the backup, and upgrade afterwards. A store with another schema version is refused with exit code 2.
 - A backup or restore that was cut off, by a power failure for example, can leave files: `opengds.ogdsbak.partial` (and `opengds.ogdsbak.store`, not encrypted, if the store was being copied), or `opengds.db.restoring`, `ca.restoring` and a restored `opengds.db` without a CA directory. The next run stops with exit code 2 and names what is in the way. Delete it and run again.
 - What happened after the backup is not in it. Applications registered since then have to register again. Certificates issued since then stay valid, but the GDS does not know them and cannot revoke them. Certificates revoked since then stay revoked through the newest CRLs. The store does not know that, and GetCertificateStatus goes by the store: revoke the ones issued before the backup once more.
 
