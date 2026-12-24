@@ -9,8 +9,8 @@
  *          [--suppress-hostname-invalid] [--comment TEXT] REQUEST_ID
  *
  * Over OPC UA, as a standard Administration Component (gdsadm_push.c):
- *   gdsadm apps register ...                RegisterApplication on the GDS
- *   gdsadm apps import FILE ...             RegisterApplication per CSV/JSON record
+ *   gdsadm apps register ...                register an application on the GDS
+ *   gdsadm apps import FILE ...             register each CSV/JSON record
  *   gdsadm apps unregister URI ...          UnregisterApplication (revokes its certificates)
  *   gdsadm certs revoke URI ...             RevokeCertificate
  *   gdsadm push now URI ...                 push trust list + certificate to a device

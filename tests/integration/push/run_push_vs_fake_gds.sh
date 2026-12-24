@@ -1,9 +1,12 @@
 #!/bin/sh
-# gdsadm with a GDS that is not opengdsd: the Auditor's fake GDS answers a
-# second registration with Bad_EntryExists, as OPC 10000-12 §6.5.6 says.
+# gdsadm with a GDS that is not opengdsd: the Auditor's fake GDS. gdsadm finds
+# the record that is there with FindApplications (OPC 10000-12 §6.4 Table 3);
+# the Bad_EntryExists of RegisterApplication (§6.5.6) is tested by
+# unit_register_new.
 #   1. gdsadm gets its certificate from that GDS (pull_test_client)
 #   2. gdsadm apps import twice: the second run finds every record registered
-#      already and succeeds
+#      already and succeeds; then with another name for one of them, which is
+#      reported as different
 #   3. gdsadm push setup of a device that the GDS has another record of: the
 #      record is used, and each field that differs from what the device says
 #      about itself is printed (§6.4 Table 3), long values cut and control
@@ -75,7 +78,14 @@ expect "2 registered, 0 already registered, 0 failed" "$W/import1.txt"
     || { cat "$W/import2.txt"; fail "the same import again"; }
 cat "$W/import2.txt"
 expect "0 registered, 2 already registered, 0 failed" "$W/import2.txt"
-# the code this GDS gives, which apps register only reports
+sed 's/,Press,/,Other press,/' "$W/import.csv" > "$W/renamed.csv"
+# shellcheck disable=SC2086
+"$GDSADM" apps import "$W/renamed.csv" $CONN > "$W/import3.txt" 2>&1 \
+    && { cat "$W/import3.txt"; fail "an import with a record that differs succeeded"; }
+cat "$W/import3.txt"
+expect "^2	urn:opengds:test:import:press	differs	ApplicationNames$" "$W/import3.txt"
+expect "0 registered, 1 already registered, 0 failed, 1 different" "$W/import3.txt"
+# a record that is there is not registered again
 # shellcheck disable=SC2086
 "$GDSADM" apps register --uri urn:opengds:test:import:hmi --name HMI --type Client $CONN \
     > "$W/register1.txt" 2>&1 && { cat "$W/register1.txt"; fail "a second registration succeeded"; }

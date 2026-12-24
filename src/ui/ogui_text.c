@@ -99,6 +99,8 @@ static const entry table[] = {
                    "This server version does not support it."}},
     {0x81150000u, {"BadAlreadyExists", "It exists already.", "Refresh the view."}},
     {0x809F0000u, {"BadEntryExists", "It exists already.", "Refresh the view."}},
+    {0x806D0000u, {"BadTooManyMatches", "More than one entry matches.",
+                   "A DiscoveryAdmin has to look at the records."}},
     {0x80CD0000u, {"BadDialogNotActive", "Someone has already answered this.",
                    "Refresh the view to see the answer."}},
     {0x80CF0000u, {"BadConditionBranchAlreadyAcked", "The alarm was already acknowledged.", ""}},
