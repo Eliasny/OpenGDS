@@ -451,7 +451,7 @@ static void check_cut(UA_Client *ra, const UA_NodeId *d) {
 
 /* ---- the address space ---- */
 
-#define MAX_NODES 64
+#define MAX_NODES 128
 
 typedef struct {
     size_t n;
@@ -590,6 +590,52 @@ static void check_nodes(const UA_NodeId *dialog, size_t waiting) {
         check_listed(c, dialog, sees);
     }
     node_list_clear(&l);
+}
+
+/* Every node of a dialog's tree, but the type's own Methods (namespace 0),
+ * has a GUID NodeId. */
+static void check_ids(const UA_NodeId *dialog) {
+    static node_list l;
+    CHECK_EQ_INT(browse(W[0].c, dialog, &l), UA_STATUSCODE_GOOD);
+    for(size_t i = 0; i < l.n; i++) {
+        if(l.id[i].namespaceIndex == 0)
+            continue;
+        CHECK_EQ_INT(l.id[i].namespaceIndex, 1);
+        CHECK_EQ_INT(l.id[i].identifierType, UA_NODEIDTYPE_GUID);
+        if(l.cls[i] != UA_NODECLASS_METHOD)
+            CHECK_EQ_INT(browse(W[0].c, &l.id[i], &l), UA_STATUSCODE_GOOD);
+    }
+    CHECK(l.n > 20);
+    node_list_clear(&l);
+}
+
+/* An anonymous session that tries the numbers the library would give to a
+ * dialog's nodes learns of none that it may not read. */
+#define SCAN_FIRST 50000u
+#define SCAN_STEP 1024u
+#define SCAN_STEPS 8u
+static void check_scan(void) {
+    static UA_ReadValueId ids[SCAN_STEP];
+    size_t answered = 0, denied = 0;
+    for(UA_UInt32 step = 0; step < SCAN_STEPS; step++) {
+        for(UA_UInt32 i = 0; i < SCAN_STEP; i++) {
+            UA_ReadValueId_init(&ids[i]);
+            ids[i].nodeId = UA_NODEID_NUMERIC(1, SCAN_FIRST + step * SCAN_STEP + i);
+            ids[i].attributeId = UA_ATTRIBUTEID_BROWSENAME;
+        }
+        UA_ReadRequest req;
+        UA_ReadRequest_init(&req);
+        req.nodesToRead = ids;
+        req.nodesToReadSize = SCAN_STEP;
+        UA_ReadResponse res = UA_Client_Service_read(W[4].c, req);
+        for(size_t i = 0; i < res.resultsSize; i++)
+            denied += res.results[i].hasStatus &&
+                      res.results[i].status == UA_STATUSCODE_BADUSERACCESSDENIED;
+        answered += res.resultsSize;
+        UA_ReadResponse_clear(&res);
+    }
+    CHECK_EQ_INT(answered, SCAN_STEPS * SCAN_STEP);
+    CHECK_EQ_INT(denied, 0);
 }
 
 /* Nothing waits: Approvals is as before for everybody. */
@@ -747,6 +793,10 @@ static void test_answers(UA_Client *ca, UA_UInt16 ns, const UA_Guid *app,
         return;
     check_dialog(&b, false);
     check_nodes(&a, 3);
+    check_ids(kcDialog);
+    check_ids(&a);
+    check_ids(&b);
+    check_scan();
 
     /* a call the session may not make leaves no record */
     seen_reset();
