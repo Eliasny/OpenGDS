@@ -23,6 +23,7 @@
 #include "backup.h"
 #include "common/no_prompt.h"
 #include "common/safeint.h"
+#include "migrate.h"
 #include "push_targets.h"
 #include "verify_audit.h"
 #include "common/banned.h"
@@ -182,6 +183,13 @@ static int restore(const options *o) {
     r = gds_backup_restore(o->archive, &pass, o->store, o->caDir, o->journals, o->nJournals,
                            report, (void *)(uintptr_t)o, &sum);
     gds_buf_free_secret(&pass);
+    if(r == GDS_ESTATE && sum.schema) {
+        fprintf(stderr,
+                "gdsctl: restore: the store in the archive has schema version %d, this gdsctl "
+                "reads version %d: use the gdsctl of the OpenGDS version that made the archive\n",
+                sum.schema, gds_migrate_latest());
+        return 2;
+    }
     if(r == GDS_ESTATE) {
         printf("findings: %lld blocking; nothing restored\n", (long long)sum.blocking);
         return 1;

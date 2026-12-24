@@ -418,7 +418,7 @@ Before it puts anything in place, `gdsctl restore` authenticates the archive and
 | 1 | | the check failed, nothing restored |
 | 2 | error, no archive | error, nothing restored |
 
-- Restore with the OpenGDS version that made the backup, and upgrade afterwards. A store with another schema version is refused with exit code 1.
+- Restore with the OpenGDS version that made the backup, and upgrade afterwards. A store with another schema version is refused with exit code 2.
 - A backup or restore that was cut off, by a power failure for example, can leave files: `opengds.ogdsbak.partial` (and `opengds.ogdsbak.store`, not encrypted, if the store was being copied), or `opengds.db.restoring`, `ca.restoring` and a restored `opengds.db` without a CA directory. The next run stops with exit code 2 and names what is in the way. Delete it and run again.
 - What happened after the backup is not in it. Applications registered since then have to register again. Certificates issued since then stay valid, but the GDS does not know them and cannot revoke them. Certificates revoked since then stay revoked through the newest CRLs. The store does not know that, and GetCertificateStatus goes by the store: revoke the ones issued before the backup once more.
 

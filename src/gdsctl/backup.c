@@ -919,6 +919,21 @@ static void count(void *ctx, const gds_va_finding *f) {
         v->report(v->ctx, f);
 }
 
+/* The schema version of the store at path, 0 when it cannot be read. */
+static int schema_of(const char *path) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    int v = 0;
+    if(sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW, NULL) ==
+           SQLITE_OK &&
+       sqlite3_prepare_v2(db, "PRAGMA user_version", -1, &st, NULL) == SQLITE_OK &&
+       sqlite3_step(st) == SQLITE_ROW)
+        v = sqlite3_column_int(st, 0);
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    return v;
+}
+
 static gds_status check(const char *stStore, const char *stCa, bool journal,
                         const char *const *journals, size_t nJournals, gds_va_report report,
                         void *ctx, gds_restore_summary *sum) {
@@ -937,6 +952,8 @@ static gds_status check(const char *stStore, const char *stCa, bool journal,
     }
     gds_store *st = NULL;
     gds_status r = gds_store_open_readonly(stStore, &st);
+    if(r == GDS_ESTATE) /* a reader does not bring a schema up (store.h) */
+        sum->schema = schema_of(stStore);
     if(r != GDS_OK)
         return r;
     va_filter v = {report, ctx, 0};

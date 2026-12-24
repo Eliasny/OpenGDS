@@ -11,6 +11,7 @@
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <openssl/x509v3.h>
+#include <sqlite3.h>
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -29,6 +30,7 @@
 #include "common/buf.h"
 #include "common/ids.h"
 #include "journal.h"
+#include "migrate.h"
 #include "store.h"
 #include "common/banned.h"
 
@@ -1034,6 +1036,51 @@ static void test_gdsctl(const paths *p) {
     (void)unlink(err);
 }
 
+static bool set_schema(const char *db, int version) {
+    sqlite3 *h = NULL;
+    char sql[64];
+    (void)snprintf(sql, sizeof(sql), "PRAGMA user_version = %d", version);
+    bool ok = sqlite3_open(db, &h) == SQLITE_OK &&
+              sqlite3_exec(h, sql, NULL, NULL, NULL) == SQLITE_OK;
+    return sqlite3_close(h) == SQLITE_OK && ok;
+}
+
+/* A store of another schema version is not a finding: gdsctl names both
+ * versions and leaves with exit code 2. */
+static void test_other_schema(const paths *p) {
+    path archive, pf, db, ca, err;
+    join(archive, p->dest, "/schema.ogdsbak");
+    join(pf, p->dest, "/pass");
+    join(db, p->dest, "/s.db");
+    join(ca, p->dest, "/s-ca");
+    join(err, p->dest, "/stderr");
+    put_file(pf, passBytes, sizeof(passBytes) - 1);
+    int now = gds_migrate_latest();
+    if(CHECK(set_schema(p->db, now - 1)) &&
+       CHECK(gds_backup_create(p->db, p->ca, archive, &pass, COST) == GDS_OK)) {
+        gds_restore_summary sum;
+        CHECK(gds_backup_restore(archive, &pass, db, ca, NULL, 0, NULL, NULL, &sum) ==
+              GDS_ESTATE);
+        CHECK_EQ_INT(sum.schema, now - 1);
+        CHECK_EQ_INT(sum.blocking, 0);
+        char *argv[] = {ARG(p->gdsctl), ARG("restore"), ARG("--archive"), ARG(archive),
+                        ARG("--passphrase-file"), ARG(pf), ARG("--store"), ARG(db),
+                        ARG("--ca-dir"), ARG(ca), NULL};
+        CHECK_EQ_INT(run_to(argv, err), 2);
+        char want[200];
+        (void)snprintf(want, sizeof(want),
+                       "schema version %d, this gdsctl reads version %d: use the gdsctl of the "
+                       "OpenGDS version that made the archive",
+                       now - 1, now);
+        CHECK(says(err, "gdsctl: restore: the store in the archive has ", want));
+        nothing_left(db, ca);
+    }
+    CHECK(set_schema(p->db, now));
+    (void)unlink(archive);
+    (void)unlink(pf);
+    (void)unlink(err);
+}
+
 /* gdsctl stops with exit code 2 and says which path is not there. */
 static void not_there(char *const argv[], const char *errTo, const char *missing) {
     CHECK_EQ_INT(run_to(argv, errTo), 2);
@@ -1463,6 +1510,7 @@ int main(int argc, char **argv) {
         test_blocking(&p, st, &app);
         test_gdsctl(&p);
         test_not_there(&p, archive);
+        test_other_schema(&p);
     }
     gds_store_close(st);
     (void)unlink(archive);
