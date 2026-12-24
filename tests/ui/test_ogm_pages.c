@@ -1377,6 +1377,22 @@ static void test_role_given(void) {
     sign_in("admin");
 }
 
+/* SecurityAdmin alone is told of the requests too: the server reports them,
+ * and a Refresh leaves the list as it is. */
+static void test_secadmin(void) {
+    printf("=== requests and a user with SecurityAdmin only\n");
+    sign_out();
+    sign_in("secadmin");
+    CHECK(wait_for(two_requests));
+    CHECK(ogm_knows_requests(T.m));
+    ogm_manager_refresh(T.m);
+    (void)settle();
+    CHECK_EQ_INT(g_hash_table_size(T.m->pending), 2);
+    CHECK(ogm_knows_requests(T.m));
+    sign_out();
+    sign_in("admin");
+}
+
 /* ---- the program ---- */
 
 static void nothing(GSimpleAction *a, GVariant *v, gpointer data) {
@@ -1413,6 +1429,8 @@ static void on_activate(GtkApplication *app, gpointer data) {
     const gboolean ready = CHECK(wait_for(two_requests));
     if(ready) {
         test_role_given();
+        CHECK(wait_for(two_requests));
+        test_secadmin();
         CHECK(wait_for(two_requests));
         test_forms();
         close_extras();
