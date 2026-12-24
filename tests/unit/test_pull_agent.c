@@ -1,7 +1,7 @@
 /* OpenGDS unit test: the pull agent (src/client/gdsc_pull_agent.c) and its
  * reader of the TrustList against a GDS that misbehaves (fault_gds.h). OPC
- * 10000-12 v1.05.07 §7.6 Table 21, §7.9.5, §7.9.8, §7.8.2.1; OPC 10000-20
- * §4.2.4.
+ * 10000-12 v1.05.07 §6.4 Table 3, §7.6 Table 21, §7.9.5, §7.9.8, §7.8.2.1;
+ * OPC 10000-4 §6.1.3 Table 100; OPC 10000-20 §4.2.4.
  *
  * Every run starts from what the persist callback stored, as after a restart
  * of the application.
@@ -10,6 +10,7 @@
 #include <open62541/plugin/create_certificate.h>
 #include <open62541/plugin/log_stdout.h>
 #include <openssl/evp.h>
+#include <openssl/pem.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
@@ -506,19 +507,23 @@ static void case_pending_new_request(void) {
 }
 
 /* A GDS without GetCertificates and without IssuerCertificates, and no chain
- * for the certificate, be it that the TrustList has no CA or that it cannot be
- * read: one request, not one in every run */
+ * for the certificate. A TrustList without the CA: the certificate is refused,
+ * one request in a run. One that cannot be read: the request waits, and there
+ * is no second. */
 static void case_no_request_loop(void) {
     printf("no request in every run\n");
     static const struct {
         const char *uri;
         gds_faults f;
+        int starts; /* in three runs */
     } t[] = {{"urn:opengds:test:no-loop-empty",
               {.getCertificates = UA_STATUSCODE_BADMETHODINVALID, .noIssuers = true,
-               .emptyList = true}},
+               .emptyList = true},
+              3},
              {"urn:opengds:test:no-loop-unread",
               {.getCertificates = UA_STATUSCODE_BADMETHODINVALID, .noIssuers = true,
-               .readTooMuch = true}}};
+               .readTooMuch = true},
+              1}};
     for(size_t i = 0; i < GDS_ARRAY_SIZE(t); i++) {
         app a;
         gdsc_pull_result res;
@@ -530,14 +535,15 @@ static void case_no_request_loop(void) {
             (void)run(&a, &res);
             starts += fault_gds_calls().start;
         }
-        CHECK_EQ_INT(starts, 1);
+        CHECK_EQ_INT(starts, t[i].starts);
         CHECK_EQ_INT(a.disk.issuersN, 0);
         gdsc_pull_state_clear(&a.disk);
     }
 }
 
 /* A certificate without IssuerCertificates, and the TrustList cannot be read in
- * that run: a later one completes the chain and stores it */
+ * that run: nothing vouches for it, and the next run asks for it again. A state
+ * that holds an issued certificate without its chain gets it in a later run. */
 static void case_chain_later(void) {
     printf("the chain in a later run\n");
     app a;
@@ -547,7 +553,12 @@ static void case_chain_later(void) {
     fault_gds_set((gds_faults){.noIssuers = true, .readTooMuch = true});
     CHECK_EQ_INT(run(&a, &res), UA_STATUSCODE_BADUNEXPECTEDERROR);
     CHECK_EQ_INT(res.failedStep, GDSC_PULL_STEP_TRUSTLIST);
-    CHECK(res.certificateIssued && a.disk.issuersN == 0);
+    CHECK(!res.certificateIssued && res.pending && has_request(&a));
+    if(good_run(&a, (gds_faults){0}, &res))
+        CHECK(res.certificateIssued && has_issued_certificate(&a) && has_no_request(&a));
+    for(size_t i = 0; i < a.disk.issuersN; i++)
+        gds_buf_free(&a.disk.issuers[i]);
+    a.disk.issuersN = 0;
     if(good_run(&a, (gds_faults){0}, &res))
         CHECK(!res.certificateIssued && has_issued_certificate(&a) && a.persisted == 1);
     gdsc_pull_state_clear(&a.disk);
@@ -657,7 +668,7 @@ static void case_no_chain(void) {
     gds_buf own = {0};
     CHECK(copy_buf(&a.disk.cert, &own));
     fault_gds_set((gds_faults){.forgetFinished = true, .emptyList = true});
-    CHECK_EQ_INT(run(&a, &res), UA_STATUSCODE_BADINVALIDARGUMENT);
+    CHECK_EQ_INT(run(&a, &res), UA_STATUSCODE_BADCERTIFICATEUNTRUSTED);
     CHECK(!res.certificateIssued && has_no_request(&a) && same(&a.disk.cert, &own));
     if(good_run(&a, (gds_faults){0}, &res)) {
         CHECK(res.certificateIssued && has_issued_certificate(&a));
@@ -1010,6 +1021,368 @@ static void case_csr(void) {
     }
 }
 
+/* ---- answers of FinishRequest that the GDS would not give ---- */
+
+typedef enum {
+    FORGE_OTHER_KEY,
+    FORGE_OTHER_URI,
+    FORGE_EXPIRED,
+    FORGE_TOMORROW,
+    FORGE_IN_10_MINUTES,
+    FORGE_IN_2_MINUTES, /* a clock that is a little behind */
+    /* from here on another CA than the GDS's issues */
+    FORGE_OTHER_CA,     /* a CA that no list holds, sent as the issuer */
+    FORGE_INTERMEDIATE, /* issued by a CA under the GDS's; both are sent */
+    FORGE_INTERMEDIATE_ONLY,
+    FORGE_WRONG_ORDER,
+    FORGE_NOT_A_CA, /* the intermediate is no CA certificate */
+    FORGE_LISTED_INTERMEDIATE /* as INTERMEDIATE_ONLY, the CA kept */
+} forgery;
+
+static forgery forging; /* set before the run */
+/* The intermediate CA of FORGE_LISTED_INTERMEDIATE: the same in every answer */
+static EVP_PKEY *keptKey;
+static X509 *keptCa;
+
+static bool add_ext(X509 *x, int nid, const char *value) {
+    X509_EXTENSION *e = X509V3_EXT_conf_nid(NULL, NULL, nid, value);
+    const bool ok = e && X509_add_ext(x, e, -1) == 1;
+    X509_EXTENSION_free(e);
+    return ok;
+}
+
+static void drop_ext(X509 *x, int nid) {
+    const int i = X509_get_ext_by_NID(x, nid, -1);
+    if(i >= 0)
+        X509_EXTENSION_free(X509_delete_ext(x, i));
+}
+
+/* A certificate over the key, signed by `by`; NULL signer: self-signed */
+static X509 *make_ca(const char *cn, EVP_PKEY *key, X509 *signer, EVP_PKEY *by, bool isCa) {
+    X509 *x = X509_new();
+    X509_NAME *n = X509_NAME_new();
+    const bool ok =
+        x && n &&
+        X509_NAME_add_entry_by_txt(n, "CN", MBSTRING_UTF8, (const unsigned char *)cn, -1, -1,
+                                   0) == 1 &&
+        X509_set_version(x, X509_VERSION_3) == 1 &&
+        ASN1_INTEGER_set(X509_get_serialNumber(x), 7) == 1 && X509_set_subject_name(x, n) == 1 &&
+        X509_set_issuer_name(x, signer ? X509_get_subject_name(signer) : n) == 1 &&
+        X509_gmtime_adj(X509_getm_notBefore(x), -3600) &&
+        X509_gmtime_adj(X509_getm_notAfter(x), 86400) && X509_set_pubkey(x, key) == 1 &&
+        add_ext(x, NID_basic_constraints, isCa ? "critical,CA:TRUE" : "critical,CA:FALSE") &&
+        X509_sign(x, by, EVP_sha256()) > 0;
+    X509_NAME_free(n);
+    if(!ok) {
+        X509_free(x);
+        x = NULL;
+    }
+    return x;
+}
+
+static UA_StatusCode der_of(X509 *x, UA_ByteString *out) {
+    unsigned char *d = NULL;
+    const int n = i2d_X509(x, &d);
+    UA_StatusCode r = n > 0 ? UA_ByteString_allocBuffer(out, (size_t)n)
+                            : UA_STATUSCODE_BADINTERNALERROR;
+    if(r == UA_STATUSCODE_GOOD)
+        memcpy(out->data, d, (size_t)n);
+    OPENSSL_free(d);
+    return r;
+}
+
+/* The issuers of the answer: these, in this order */
+static UA_StatusCode set_issuers(UA_Variant *output, X509 *first, X509 *second) {
+    UA_ByteString list[2] = {{0, NULL}, {0, NULL}};
+    size_t n = 1;
+    UA_StatusCode r = der_of(first, &list[0]);
+    if(r == UA_STATUSCODE_GOOD && second) {
+        r = der_of(second, &list[1]);
+        n = 2;
+    }
+    if(r == UA_STATUSCODE_GOOD) {
+        UA_Variant_clear(&output[2]);
+        r = UA_Variant_setArrayCopy(&output[2], list, n, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    }
+    UA_ByteString_clear(&list[0]);
+    UA_ByteString_clear(&list[1]);
+    return r;
+}
+
+static EVP_PKEY *load_ca_key(void) {
+    const char *pass = NULL;
+    const char *path = fault_gds_ca_key(&pass);
+    FILE *file = fopen(path, "r");
+    EVP_PKEY *key = file ? PEM_read_PrivateKey(file, NULL, NULL, (void *)(uintptr_t)pass) : NULL;
+    if(file)
+        (void)fclose(file);
+    return key;
+}
+
+/* One thing wrong with the certificate itself (or nearly so) */
+static bool forge_field(X509 *x, EVP_PKEY *otherKey) {
+    switch(forging) {
+    case FORGE_OTHER_KEY:
+        return X509_set_pubkey(x, otherKey) == 1;
+    case FORGE_OTHER_URI:
+        drop_ext(x, NID_subject_alt_name);
+        return add_ext(x, NID_subject_alt_name, "URI:urn:opengds:test:somebody-else");
+    case FORGE_EXPIRED:
+        return X509_gmtime_adj(X509_getm_notBefore(x), -172800) &&
+               X509_gmtime_adj(X509_getm_notAfter(x), -86400);
+    case FORGE_TOMORROW:
+        return X509_gmtime_adj(X509_getm_notBefore(x), 86400) &&
+               X509_gmtime_adj(X509_getm_notAfter(x), 172800);
+    case FORGE_IN_10_MINUTES:
+        return X509_gmtime_adj(X509_getm_notBefore(x), 600) != NULL;
+    case FORGE_IN_2_MINUTES:
+        return X509_gmtime_adj(X509_getm_notBefore(x), 120) != NULL;
+    case FORGE_OTHER_CA:
+    case FORGE_INTERMEDIATE:
+    case FORGE_INTERMEDIATE_ONLY:
+    case FORGE_WRONG_ORDER:
+    case FORGE_NOT_A_CA:
+    case FORGE_LISTED_INTERMEDIATE:
+    default:
+        return false;
+    }
+}
+
+/* The CA that issues the certificate instead of the GDS's, and its key in
+ * *key (one the caller owns); NULL on failure */
+static X509 *forge_ca(X509 *ca, EVP_PKEY *caKey, EVP_PKEY **key) {
+    const bool kept = forging == FORGE_LISTED_INTERMEDIATE;
+    if(kept && keptCa) {
+        EVP_PKEY_free(*key);
+        *key = EVP_PKEY_up_ref(keptKey) == 1 ? keptKey : NULL;
+        return *key && X509_up_ref(keptCa) == 1 ? keptCa : NULL;
+    }
+    const bool beside = forging == FORGE_OTHER_CA;
+    X509 *x = make_ca("Test CA below or beside", *key, beside ? NULL : ca, beside ? *key : caKey,
+                      forging != FORGE_NOT_A_CA);
+    if(kept && x && X509_up_ref(x) == 1) {
+        keptCa = x;
+        keptKey = EVP_PKEY_up_ref(*key) == 1 ? *key : NULL;
+    }
+    return x;
+}
+
+/* What goes with a certificate of that CA */
+static UA_StatusCode forge_issuers(UA_Variant *output, X509 *other, X509 *ca) {
+    if(forging == FORGE_WRONG_ORDER)
+        return set_issuers(output, ca, other);
+    if(forging == FORGE_INTERMEDIATE || forging == FORGE_NOT_A_CA)
+        return set_issuers(output, other, ca);
+    return set_issuers(output, other, NULL);
+}
+
+/* The GDS's certificate for the request, changed as `forging` says */
+static UA_StatusCode forge(UA_Variant *output) {
+    EVP_PKEY *caKey = load_ca_key();
+    const unsigned char *p = fault_gds_ca()->data;
+    X509 *ca = d2i_X509(NULL, &p, (long)fault_gds_ca()->len);
+    const UA_ByteString *issued = output[0].data;
+    p = issued->data;
+    X509 *x = d2i_X509(NULL, &p, (long)issued->length);
+    EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)2048);
+    X509 *other = NULL;
+    EVP_PKEY *by = caKey;
+    bool ok = caKey && ca && x && key;
+    if(ok && forging >= FORGE_OTHER_CA) {
+        other = forge_ca(ca, caKey, &key);
+        ok = other && X509_set_issuer_name(x, X509_get_subject_name(other)) == 1;
+        if(ok)
+            drop_ext(x, NID_authority_key_identifier);
+        by = key;
+    } else if(ok) {
+        ok = forge_field(x, key);
+    }
+    ok = ok && X509_sign(x, by, EVP_sha256()) > 0;
+    UA_ByteString cert = UA_BYTESTRING_NULL;
+    UA_StatusCode r = ok ? der_of(x, &cert) : UA_STATUSCODE_BADINTERNALERROR;
+    if(r == UA_STATUSCODE_GOOD) {
+        UA_Variant_clear(&output[0]);
+        r = UA_Variant_setScalarCopy(&output[0], &cert, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    }
+    if(r == UA_STATUSCODE_GOOD && other)
+        r = forge_issuers(output, other, ca);
+    UA_ByteString_clear(&cert);
+    X509_free(other);
+    X509_free(x);
+    X509_free(ca);
+    EVP_PKEY_free(key);
+    EVP_PKEY_free(caKey);
+    return r;
+}
+
+/* A renewal with a certificate that the application cannot use: the old one
+ * and its key stay, the request is over, one was made in the run, and the next
+ * run asks again */
+static void case_unusable(void) {
+    static const struct {
+        forgery how;
+        UA_StatusCode code;
+        const char *uri;
+    } t[] = {
+        {FORGE_OTHER_KEY, UA_STATUSCODE_BADCERTIFICATEINVALID, "urn:opengds:test:forged-key"},
+        {FORGE_OTHER_URI, UA_STATUSCODE_BADCERTIFICATEURIINVALID, "urn:opengds:test:other-uri"},
+        {FORGE_EXPIRED, UA_STATUSCODE_BADCERTIFICATETIMEINVALID, "urn:opengds:test:expired"},
+        {FORGE_TOMORROW, UA_STATUSCODE_BADCERTIFICATETIMEINVALID, "urn:opengds:test:tomorrow"},
+        {FORGE_IN_10_MINUTES, UA_STATUSCODE_BADCERTIFICATETIMEINVALID, "urn:opengds:test:ten"},
+        {FORGE_OTHER_CA, UA_STATUSCODE_BADCERTIFICATEUNTRUSTED, "urn:opengds:test:other-ca"},
+        {FORGE_WRONG_ORDER, UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE,
+         "urn:opengds:test:wrong-order"},
+        {FORGE_NOT_A_CA, UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE,
+         "urn:opengds:test:not-a-ca"}};
+    for(size_t i = 0; i < GDS_ARRAY_SIZE(t); i++) {
+        printf("an unusable certificate: %s\n", t[i].uri);
+        app a;
+        gdsc_pull_result res;
+        gds_buf cert = {0}, key = {0};
+        if(!app_new(&a, t[i].uri, UA_APPLICATIONTYPE_CLIENT))
+            return;
+        CHECK(good_run(&a, (gds_faults){0}, &res) && res.certificateIssued);
+        CHECK(copy_buf(&a.disk.cert, &cert) && copy_buf(&a.disk.key, &key));
+        forging = t[i].how;
+        fault_gds_set((gds_faults){.updateRequired = true, .answer = forge});
+        CHECK_EQ_INT(run(&a, &res), t[i].code);
+        CHECK_EQ_INT(res.failedStep, GDSC_PULL_STEP_SIGN);
+        CHECK(!res.certificateIssued && !res.pending && has_no_request(&a));
+        CHECK(same(&a.disk.cert, &cert) && same(&a.disk.key, &key));
+        CHECK_EQ_INT(fault_gds_calls().start, 1);
+        if(good_run(&a, (gds_faults){.updateRequired = true}, &res))
+            CHECK(res.certificateIssued && !same(&a.disk.cert, &cert));
+        gds_buf_free(&cert);
+        gds_buf_free_secret(&key);
+        gdsc_pull_state_clear(&a.disk);
+    }
+}
+
+/* What is usable is taken: a notBefore a little ahead of our clock, and a
+ * chain over an intermediate CA, with or without the CA of the TrustList */
+static void case_usable(void) {
+    static const struct {
+        forgery how;
+        size_t issuers;
+        const char *uri;
+    } t[] = {{FORGE_IN_2_MINUTES, 1, "urn:opengds:test:two"},
+             {FORGE_INTERMEDIATE, 2, "urn:opengds:test:intermediate"},
+             {FORGE_INTERMEDIATE_ONLY, 1, "urn:opengds:test:intermediate-only"}};
+    for(size_t i = 0; i < GDS_ARRAY_SIZE(t); i++) {
+        printf("a usable certificate: %s\n", t[i].uri);
+        app a;
+        gdsc_pull_result res;
+        if(!app_new(&a, t[i].uri, UA_APPLICATIONTYPE_CLIENT))
+            return;
+        forging = t[i].how;
+        if(good_run(&a, (gds_faults){.answer = forge}, &res)) {
+            CHECK(res.certificateIssued && has_no_request(&a));
+            CHECK_EQ_INT(a.disk.issuersN, t[i].issuers);
+        }
+        gdsc_pull_state_clear(&a.disk);
+    }
+}
+
+/* The CA of the TrustList may be one below a root that is not in it */
+static void case_listed_intermediate(void) {
+    printf("an intermediate CA in the TrustList, and not its root\n");
+    app a;
+    gdsc_pull_result res;
+    if(!app_new(&a, "urn:opengds:test:listed-intermediate", UA_APPLICATIONTYPE_CLIENT))
+        return;
+    /* the first answer makes the intermediate; no list vouches for it, so the
+     * request waits */
+    forging = FORGE_LISTED_INTERMEDIATE;
+    fault_gds_set((gds_faults){.answer = forge, .readTooMuch = true});
+    CHECK(run(&a, &res) != UA_STATUSCODE_GOOD && res.pending);
+    UA_ByteString intermediate = UA_BYTESTRING_NULL, list = UA_BYTESTRING_NULL;
+    UA_TrustListDataType t;
+    UA_TrustListDataType_init(&t);
+    t.specifiedLists = UA_TRUSTLISTMASKS_TRUSTEDCERTIFICATES;
+    t.trustedCertificates = &intermediate;
+    t.trustedCertificatesSize = 1;
+    if(CHECK(keptCa && der_of(keptCa, &intermediate) == UA_STATUSCODE_GOOD) &&
+       CHECK_EQ_INT(UA_encodeBinary(&t, &UA_TYPES[UA_TYPES_TRUSTLISTDATATYPE], &list, NULL),
+                    UA_STATUSCODE_GOOD) &&
+       good_run(&a, (gds_faults){.answer = forge, .list = &list}, &res))
+        CHECK(res.certificateIssued && a.disk.issuersN == 1);
+    UA_ByteString_clear(&list);
+    UA_ByteString_clear(&intermediate);
+    X509_free(keptCa);
+    EVP_PKEY_free(keptKey);
+    gdsc_pull_state_clear(&a.disk);
+}
+
+/* The TrustList of the run cannot be read: the stored one says whether the
+ * certificate is taken */
+static void case_list_unread(void) {
+    printf("a new certificate, and a TrustList that cannot be read\n");
+    app a;
+    gdsc_pull_result res;
+    if(!app_new(&a, "urn:opengds:test:list-unread", UA_APPLICATIONTYPE_CLIENT))
+        return;
+    CHECK(good_run(&a, (gds_faults){0}, &res) && res.certificateIssued);
+    gds_buf old = {0};
+    CHECK(copy_buf(&a.disk.cert, &old));
+    fault_gds_set((gds_faults){.updateRequired = true, .readTooMuch = true});
+    CHECK_EQ_INT(run(&a, &res), UA_STATUSCODE_BADUNEXPECTEDERROR);
+    CHECK_EQ_INT(res.failedStep, GDSC_PULL_STEP_TRUSTLIST);
+    CHECK(res.certificateIssued && !res.pending && !same(&a.disk.cert, &old));
+    CHECK_EQ_INT(fault_gds_calls().open, 1);
+    /* one it does not vouch for waits */
+    gds_buf_free(&old);
+    CHECK(copy_buf(&a.disk.cert, &old));
+    forging = FORGE_OTHER_CA;
+    fault_gds_set((gds_faults){.updateRequired = true, .readTooMuch = true, .answer = forge});
+    CHECK_EQ_INT(run(&a, &res), UA_STATUSCODE_BADUNEXPECTEDERROR);
+    CHECK_EQ_INT(res.failedStep, GDSC_PULL_STEP_TRUSTLIST);
+    CHECK(!res.certificateIssued && res.pending && has_request(&a) && same(&a.disk.cert, &old));
+    gds_buf_free(&old);
+    gdsc_pull_state_clear(&a.disk);
+}
+
+/* "If the array size is one and the record does not match the expected
+ * application record, the registration must be verified with a DiscoveryAdmin"
+ * (§6.4 Table 3): the agent says so and goes on; the record stays */
+static void case_record_differs(void) {
+    printf("a record that is not the one the agent would register\n");
+    app a;
+    gdsc_pull_result res;
+    if(!app_new(&a, "urn:opengds:test:differs", UA_APPLICATIONTYPE_SERVER))
+        return;
+    CHECK(good_run(&a, (gds_faults){0}, &res) && res.registered && res.recordDiffers == 0);
+    CHECK(good_run(&a, (gds_faults){0}, &res) && res.recordDiffers == 0);
+    UA_String swapped[2] = {a.urls[1], a.urls[0]};
+    a.rec.discoveryUrls = swapped;
+    CHECK(good_run(&a, (gds_faults){0}, &res) && res.recordDiffers == 0);
+    a.rec.discoveryUrlsSize = 1;
+    CHECK(good_run(&a, (gds_faults){0}, &res));
+    CHECK_EQ_INT(res.recordDiffers, GDSC_RECORD_DISCOVERY_URLS);
+    a.rec.discoveryUrlsSize = 2;
+    a.rec.applicationType = UA_APPLICATIONTYPE_CLIENTANDSERVER;
+    a.name = UA_LOCALIZEDTEXT("en", "Another name");
+    a.rec.productUri = UA_STRING("urn:opengds:test:another-product");
+    UA_String capability = UA_STRING_STATIC("LDS");
+    a.rec.serverCapabilities = &capability;
+    a.rec.serverCapabilitiesSize = 1;
+    for(int i = 0; i < 2; i++) { /* the record is not written over */
+        CHECK(good_run(&a, (gds_faults){0}, &res) && !res.registered);
+        CHECK_EQ_INT(res.recordDiffers,
+                     GDSC_RECORD_APPLICATION_TYPE | GDSC_RECORD_APPLICATION_NAMES |
+                         GDSC_RECORD_PRODUCT_URI | GDSC_RECORD_SERVER_CAPABILITIES);
+    }
+    /* another application's record is not ours to use */
+    fault_gds_set((gds_faults){.otherUri = true});
+    CHECK_EQ_INT(run(&a, &res), UA_STATUSCODE_BADUNEXPECTEDERROR);
+    CHECK_EQ_INT(res.failedStep, GDSC_PULL_STEP_REGISTER);
+    CHECK(!res.registered && a.persisted == 0);
+    CHECK_EQ_INT(fault_gds_calls().reg, 0);
+    fault_gds_set((gds_faults){.twoRecords = true});
+    CHECK_EQ_INT(run(&a, &res), UA_STATUSCODE_BADDUPLICATEREFERENCENOTALLOWED);
+    CHECK_EQ_INT(fault_gds_calls().reg, 0);
+    gdsc_pull_state_clear(&a.disk);
+}
+
 int main(int argc, char **argv) {
     if(argc < 2) {
         fprintf(stderr, "usage: %s <dir>\n", argv[0]);
@@ -1042,6 +1415,11 @@ int main(int argc, char **argv) {
         case_long_name();
         case_run_ends();
         case_update_required();
+        case_unusable();
+        case_usable();
+        case_list_unread();
+        case_listed_intermediate();
+        case_record_differs();
         char company[GDS_MAX_PATH];
         if(CHECK(gds_path(company, sizeof(company), "%s/company-ca", argv[1]) == GDS_OK))
             case_company_certificate(company);

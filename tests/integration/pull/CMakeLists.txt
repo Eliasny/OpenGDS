@@ -8,6 +8,8 @@ set_tests_properties(integration_pull_vs_opengdsd PROPERTIES TIMEOUT 300 RUN_SER
 # The pull agent (examples/pull_agent, built with OPENGDS_BUILD_TESTS) under
 # the Auditor's client profile
 if(TARGET pull_agent)
+    add_executable(pull_probe pull_probe.c)
+    target_link_libraries(pull_probe PRIVATE gds_client)
     add_test(NAME client_profile_vs_pull_agent
              COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_client_profile_agent.sh" "${PROJECT_BINARY_DIR}"
                      "${CMAKE_CURRENT_BINARY_DIR}/agent-run"
