@@ -12,6 +12,10 @@
  * that identity only: several people can use one program, and the one who
  * has an account must not reset the count of his guesses at another's.
  *
+ * open62541 refuses some tokens before it asks the access control plugin;
+ * gds_access.c counts those from the server's notifications and needs the
+ * channel's certificate, which is kept here.
+ *
  * Any certificate opens a SecureChannel (gds_server.c), so a new one for
  * every guess would get around the count. Unknown certificates
  * (gds_access_cert_known says which) therefore also share one count: after
@@ -51,7 +55,16 @@ typedef struct {
     UA_DateTime until; /* locked until then */
 } entry;
 
+typedef struct {
+    uint64_t opened; /* the order of opening; 0: free */
+    uint32_t id;
+    UA_ByteString cert;
+} channel;
+
 struct gds_lockout {
+    /* the server thread only, so not under the lock */
+    channel channels[GDS_MAX_CHANNELS];
+    uint64_t lastOpened;
     pthread_mutex_t lock; /* leaf */
     gds_clock_fn now;     /* monotonic */
     entry known[GDS_MAX_LOCKOUTS], unknown[GDS_MAX_LOCKOUTS];
@@ -77,6 +90,8 @@ gds_lockout *gds_lockout_new(void) {
 void gds_lockout_free(gds_lockout *l) {
     if(!l)
         return;
+    for(size_t i = 0; i < GDS_MAX_CHANNELS; i++)
+        UA_ByteString_clear(&l->channels[i].cert);
     pthread_mutex_destroy(&l->lock);
     free(l);
 }
@@ -85,6 +100,39 @@ void gds_lockout_set_clock(gds_lockout *l, gds_clock_fn now) {
     pthread_mutex_lock(&l->lock);
     l->now = now;
     pthread_mutex_unlock(&l->lock);
+}
+
+/* ---- the channels' certificates ---- */
+
+void gds_lockout_channel_closed(gds_lockout *l, uint32_t id) {
+    for(size_t i = 0; i < GDS_MAX_CHANNELS; i++) {
+        channel *c = &l->channels[i];
+        if(c->opened && c->id == id) {
+            UA_ByteString_clear(&c->cert);
+            c->opened = 0;
+        }
+    }
+}
+
+void gds_lockout_channel_opened(gds_lockout *l, uint32_t id, const UA_ByteString *cert) {
+    channel *c = &l->channels[0];
+    for(size_t i = 1; i < GDS_MAX_CHANNELS && c->opened; i++)
+        if(l->channels[i].opened < c->opened)
+            c = &l->channels[i];
+    UA_ByteString_clear(&c->cert);
+    c->opened = 0;
+    /* out of memory: as a channel that is not in the table */
+    if(cert->length == 0 || UA_ByteString_copy(cert, &c->cert) != UA_STATUSCODE_GOOD)
+        return;
+    c->id = id;
+    c->opened = ++l->lastOpened;
+}
+
+const UA_ByteString *gds_lockout_channel_cert(const gds_lockout *l, uint32_t id) {
+    for(size_t i = 0; i < GDS_MAX_CHANNELS; i++)
+        if(l->channels[i].opened && l->channels[i].id == id)
+            return &l->channels[i].cert;
+    return NULL;
 }
 
 /* ---- a table; lock held ---- */

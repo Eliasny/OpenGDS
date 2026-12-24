@@ -1,8 +1,10 @@
 /* OpenGDS unit test: failed identity checks (gds_lockout.c, OPC 10000-4
  * §7.40.2.1, §5.7.3.1). The tables and the shared count of unknown
  * certificates on their own, then ActivateSession and ChangePassword of real
- * clients over SignAndEncrypt. The clock is the test's own, and the passwords the server
- * hashes are counted (--wrap in CMakeLists.txt).
+ * clients over SignAndEncrypt, with the tokens that open62541 refuses
+ * itself. The clock is the test's own, the passwords the server hashes are
+ * counted and a client's encrypted password can be spoilt (--wrap in
+ * CMakeLists.txt).
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/client_config_default.h>
 #include <open62541/client_highlevel.h>
@@ -48,8 +50,9 @@ typedef struct {
 typedef struct {
     gds_store *store;
     gds_ca *ca;
-    /* app again: a renewed certificate, and the first one in other bytes */
-    pair own, app, renewed, rewritten, app2, trusted, user, nobody, stranger[STRANGERS];
+    /* app again: a renewed certificate, and the first one in other bytes.
+     * outsider: a user certificate that the user trust list refuses. */
+    pair own, app, renewed, rewritten, app2, trusted, user, nobody, outsider, stranger[STRANGERS];
     char url[64];
 } fixture;
 
@@ -82,6 +85,25 @@ int __wrap_PKCS5_PBKDF2_HMAC(const char *pass, int passlen, const unsigned char 
 
 static int hashed(void) {
     return __atomic_load_n(&hashes, __ATOMIC_SEQ_CST);
+}
+
+/* ---- a password that does not decrypt ---- */
+
+#define SPOILT "a-password-no-server-can-read"
+
+int __real_EVP_PKEY_encrypt(EVP_PKEY_CTX *ctx, unsigned char *out, size_t *outlen,
+                            const unsigned char *in, size_t inlen);
+int __wrap_EVP_PKEY_encrypt(EVP_PKEY_CTX *ctx, unsigned char *out, size_t *outlen,
+                            const unsigned char *in, size_t inlen);
+int __wrap_EVP_PKEY_encrypt(EVP_PKEY_CTX *ctx, unsigned char *out, size_t *outlen,
+                            const unsigned char *in, size_t inlen) {
+    int r = __real_EVP_PKEY_encrypt(ctx, out, outlen, in, inlen);
+    /* the secret of a UserName token: length, password, nonce (OPC 10000-4
+     * §7.40.2.2) */
+    const size_t n = sizeof(SPOILT) - 1;
+    if(r == 1 && out && inlen >= 4 + n && memcmp(in + 4, SPOILT, n) == 0)
+        out[0] ^= 1;
+    return r;
 }
 
 /* ---- the module on its own ---- */
@@ -225,6 +247,32 @@ static void test_table(void) {
     CHECK(!locked(l, 0));
     for(int i = 1; i <= GDS_MAX_LOCKOUTS; i++)
         CHECK(locked(l, i));
+    gds_lockout_free(l);
+}
+
+static const UA_ByteString *channel_cert(gds_lockout *l, uint32_t id) {
+    return gds_lockout_channel_cert(l, id);
+}
+
+/* The channels' certificates: a closed one is forgotten, and of a full table
+ * the one opened first goes. */
+static void test_channels(void) {
+    gds_lockout *l = new_table();
+    if(!l)
+        return;
+    uint8_t b[4] = {1, 2, 3, 4};
+    UA_ByteString cert = {sizeof(b), b}, none = {0, NULL};
+    for(uint32_t i = 1; i <= GDS_MAX_CHANNELS; i++)
+        gds_lockout_channel_opened(l, i, &cert);
+    CHECK(channel_cert(l, 1) && UA_ByteString_equal(channel_cert(l, 1), &cert));
+    gds_lockout_channel_closed(l, 2);
+    CHECK(!channel_cert(l, 2));
+    gds_lockout_channel_opened(l, 5000, &cert); /* into the free place */
+    CHECK(channel_cert(l, 1) && channel_cert(l, 5000));
+    gds_lockout_channel_opened(l, 5001, &cert);
+    CHECK(!channel_cert(l, 1) && channel_cert(l, 3) && channel_cert(l, 5001));
+    gds_lockout_channel_opened(l, 5002, &none); /* nothing to count under */
+    CHECK(!channel_cert(l, 5002));
     gds_lockout_free(l);
 }
 
@@ -477,6 +525,84 @@ static void test_two_users(fixture *f) {
     advance(300);
 }
 
+/* ---- what open62541 refuses before it asks OpenGDS ---- */
+
+static void untrusted_cert(fixture *f, const pair *app) {
+    CHECK_EQ_INT(sign_in(f, app, NULL, &f->outsider), UA_STATUSCODE_BADIDENTITYTOKENREJECTED);
+}
+
+static void undecryptable(fixture *f, const pair *app) {
+    CHECK_EQ_INT(sign_in(f, app, SPOILT, NULL), UA_STATUSCODE_BADIDENTITYTOKENINVALID);
+}
+
+/* the certificate of a user, the signature made with another key */
+static void wrong_signature(fixture *f, const pair *app) {
+    pair mixed = f->user;
+    mixed.key = f->nobody.key;
+    CHECK_EQ_INT(sign_in(f, app, NULL, &mixed), UA_STATUSCODE_BADUSERSIGNATUREINVALID);
+}
+
+typedef void (*refused_fn)(fixture *, const pair *);
+
+/* Five such failures lock a client out as five wrong passwords do, and a
+ * success forgets none of them. */
+static void five_lock(fixture *f, refused_fn refused) {
+    int before = hashed();
+    for(int i = 0; i < 4; i++)
+        refused(f, &f->app);
+    CHECK_EQ_INT(hashed(), before); /* opengdsd was not asked */
+    CHECK_EQ_INT(RIGHT(&f->app), UA_STATUSCODE_GOOD);
+    refused(f, &f->app);
+    REFUSED_UNSEEN(&f->app);
+    refused(f, &f->app); /* the library still looks at it */
+    CHECK_EQ_INT(RIGHT(&f->app2), UA_STATUSCODE_GOOD);
+    advance(300); /* that one did not extend it */
+    CHECK_EQ_INT(RIGHT(&f->app), UA_STATUSCODE_GOOD);
+}
+
+/* They age out, and those of unknown certificates share their count. */
+static void test_refused_rules(fixture *f, refused_fn refused) {
+    for(int i = 0; i < 4; i++)
+        refused(f, &f->app);
+    advance(300);
+    refused(f, &f->app);
+    CHECK_EQ_INT(RIGHT(&f->app), UA_STATUSCODE_GOOD);
+    advance(300);
+
+    for(int i = 0; i < 4; i++)
+        refused(f, &f->stranger[i]);
+    CHECK_EQ_INT(RIGHT(&f->stranger[5]), UA_STATUSCODE_GOOD);
+    refused(f, &f->stranger[4]);
+    REFUSED_UNSEEN(&f->stranger[5]);
+    CHECK_EQ_INT(RIGHT(&f->app), UA_STATUSCODE_GOOD);
+    advance(300);
+}
+
+/* A new Session, then an attempt to activate it as another user. The client
+ * drops the Session after a refusal, so each attempt has its own. */
+static void change_identity(fixture *f) {
+    UA_Client *c = new_client(f, &f->app);
+    if(CHECK(c && UA_Client_connectUsername(c, f->url, "pw", PASSWORD) == UA_STATUSCODE_GOOD &&
+             UA_ClientConfig_setAuthenticationUsername(UA_Client_getConfig(c), "bee", PASSWORD) ==
+                 UA_STATUSCODE_GOOD)) {
+        int before = hashed();
+        CHECK_EQ_INT(UA_Client_activateCurrentSession(c),
+                     UA_STATUSCODE_BADIDENTITYCHANGENOTSUPPORTED);
+        CHECK_EQ_INT(hashed(), before);
+    }
+    drop(c);
+}
+
+/* Such attempts count too, whatever succeeds in between. */
+static void test_identity_change(fixture *f) {
+    for(int i = 0; i < 4; i++)
+        change_identity(f);
+    CHECK_EQ_INT(RIGHT(&f->app), UA_STATUSCODE_GOOD);
+    change_identity(f);
+    REFUSED_UNSEEN(&f->app);
+    advance(300);
+}
+
 /* ---- ChangePassword (OPC 10000-18 §5.2.8) ---- */
 
 #define FIRST_PW  "Changing-password-1"
@@ -619,6 +745,11 @@ static void serve(fixture *f, gds_server *s, UA_UInt16 port) {
         test_per_certificate(f);
         test_application(f);
         test_two_users(f);
+        five_lock(f, untrusted_cert);
+        five_lock(f, undecryptable);
+        five_lock(f, wrong_signature);
+        test_refused_rules(f, untrusted_cert);
+        test_identity_change(f);
         test_change_password(f);
         test_unknown(f);
     }
@@ -700,7 +831,7 @@ static bool certificates(fixture *f) {
               registered(f, "app", &f->app, &app) && issue_for(f, &app, &f->renewed) &&
               rewrite(&f->app, &f->rewritten) && registered(f, "app2", &f->app2, &app2) &&
               self_signed("trusted", &f->trusted) && self_signed("user", &f->user) &&
-              self_signed("nobody", &f->nobody);
+              self_signed("nobody", &f->nobody) && self_signed("outsider", &f->outsider);
     if(ok)
         memcpy(f->renewed.uri, f->app.uri, sizeof(f->renewed.uri));
     for(size_t i = 0; i < STRANGERS && ok; i++)
@@ -718,6 +849,7 @@ int main(int argc, char **argv) {
     fakeNow = UA_DateTime_nowMonotonic();
     test_counts();
     test_table();
+    test_channels();
     char db[1024], caDir[1024];
     CHECK(gds_mkdirs(argv[1], 0700) == GDS_OK);
     CHECK(gds_path(db, sizeof(db), "%s/store.db", argv[1]) == GDS_OK);
@@ -735,7 +867,7 @@ int main(int argc, char **argv) {
        CHECK(gds_store_open(db, &f.store) == GDS_OK) && CHECK(certificates(&f)))
         test_served(&f, argv[1]);
     pair *all[] = {&f.own,     &f.app,  &f.renewed, &f.rewritten, &f.app2,
-                   &f.trusted, &f.user, &f.nobody};
+                   &f.trusted, &f.user, &f.nobody, &f.outsider};
     for(size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++)
         pair_clear(all[i]);
     for(size_t i = 0; i < STRANGERS; i++)
