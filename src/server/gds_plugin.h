@@ -943,7 +943,7 @@ GDS_MUST_CHECK gds_status gds_server_push_targets(struct gds_server *s, gds_push
  * ClientUserId, and moves LastUpdateTime, so the push engine pushes the
  * list again. Runs on the server thread and waits up to timeoutMs: call it
  * from any other thread while the server runs. GDS_ENOTLEADER on a
- * STANDBY node; GDS_EINVAL: not a usable certificate, one revoked by one of
+ * STANDBY node, or when the store refused the commit; GDS_EINVAL: not a usable certificate, one revoked by one of
  * the GDS's CAs included; GDS_EIO: refused for another reason; GDS_ESTATE:
  * the list is open for writing; GDS_EREMOTE: no answer within timeoutMs. */
 GDS_MUST_CHECK gds_status gds_server_trust_certificate(struct gds_server *s, const char *actor,

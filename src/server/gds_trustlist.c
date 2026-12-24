@@ -1029,6 +1029,7 @@ typedef struct {
     UA_ByteString cert;
     char actor[MAX_ACTOR];
     UA_StatusCode result;
+    bool refused; /* the store refused the commit */
     bool done;
     int refs;
     pthread_mutex_t lock;
@@ -1052,10 +1053,10 @@ static void trust_cb(UA_Server *ua, void *data) {
     trust_job *j = data;
     gds_server *s = j->s;
     UA_StatusCode r = UA_STATUSCODE_BADSHUTDOWN;
+    bool refused = false;
     /* A request that timed out stays queued; UA_Server_delete runs it after
      * it has freed the namespaces, so it must neither change nor audit */
     if(!__atomic_load_n(&s->stopping, __ATOMIC_ACQUIRE)) {
-        bool refused = false;
         r = gds_refuse_on_standby(s);
         if(r == UA_STATUSCODE_GOOD)
             r = is_open(true) ? UA_STATUSCODE_BADINVALIDSTATE
@@ -1069,6 +1070,7 @@ static void trust_cb(UA_Server *ua, void *data) {
     }
     pthread_mutex_lock(&j->lock);
     j->result = r;
+    j->refused = refused;
     j->done = true;
     pthread_cond_signal(&j->cond);
     pthread_mutex_unlock(&j->lock);
@@ -1121,11 +1123,13 @@ gds_status gds_server_trust_certificate(gds_server *s, const char *actor,
     }
     bool done = j->done;
     UA_StatusCode r = j->result;
+    bool refused = j->refused;
     pthread_mutex_unlock(&j->lock);
     trust_job_release(j);
     if(!done)
         return GDS_EREMOTE;
-    if(r == UA_STATUSCODE_BADINVALIDSTATE && gds_server_role(s) == GDS_NODE_STANDBY)
+    if(refused ||
+       (r == UA_STATUSCODE_BADINVALIDSTATE && gds_server_role(s) == GDS_NODE_STANDBY))
         return GDS_ENOTLEADER;
     return trust_status(r);
 }

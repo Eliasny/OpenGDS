@@ -836,7 +836,7 @@ static void audit_trust_certificate(gds_server *s, refusing *rf, const UA_ByteSt
     if(CHECK(pthread_create(&t, NULL, iterate, &l) == 0)) {
         int rows = audit_log(rf).rows, no0 = refused(rf);
         set_flag(&rf->refuse, true);
-        CHECK(gds_server_trust_certificate(s, ACTOR, der, 30000) != GDS_OK);
+        CHECK_EQ_INT(gds_server_trust_certificate(s, ACTOR, der, 30000), GDS_ENOTLEADER);
         set_flag(&rf->refuse, false);
         CHECK(refused(rf) > no0);
         CHECK_EQ_INT(audit_log(rf).rows, rows);
