@@ -1420,6 +1420,13 @@ static void test_secadmin(void) {
     (void)settle();
     CHECK_EQ_INT(g_hash_table_size(T.m->pending), 2);
     CHECK(ogm_knows_requests(T.m));
+    /* a second ConditionRefresh with both known: neither dropped nor doubled */
+    T.reported = 0;
+    ogui_session_condition_refresh(T.session);
+    CHECK(wait_for(both_reported));
+    run_for(200);
+    CHECK_EQ_INT(g_hash_table_size(T.m->pending), 2);
+    CHECK_EQ_INT(listed_requests(), 2);
     sign_out();
     sign_in("admin");
 }
