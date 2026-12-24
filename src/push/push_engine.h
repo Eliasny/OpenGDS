@@ -74,7 +74,9 @@ void push_engine_stop(push_engine *e);
 /* Tick now (tests, SIGHUP). */
 void push_engine_kick(push_engine *e);
 
-/* What the engine knows about one target (tests, logs). */
+/* What the engine knows about one target (tests, logs). A new endpoint
+ * starts it again, except the counts: those are of the target, over every
+ * endpoint it had since the engine started. */
 typedef struct {
     bool known;              /* a job looked at the Server */
     bool certOurs;

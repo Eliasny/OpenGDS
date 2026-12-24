@@ -5,7 +5,7 @@
  *
  * Usage: test_push_engine <push_test_server> <work-dir> <port>
  * (port: the device; port + 1: the GDS; port + 2: nobody; port + 3: a device
- * in the application setup state)
+ * in the application setup state; port + 4: the device the target moves to)
  *
  * Besides its own CA the GDS trust list holds the Auditor's test CA
  * (trusted), an intermediate CA of it and an unrelated CA (both only in
@@ -40,6 +40,11 @@
  *                  nothing is pushed
  *   standby        a STANDBY node runs no jobs; back to primary, the engine
  *                  looks at the device again and finds nothing to push
+ *   moved          the target gets the endpoint of another device, which
+ *                  trusts the GDS CA only: the list the first one holds is
+ *                  pushed to it
+ *   moved-reset    the dead target gets another endpoint, disabled: no
+ *                  failures and no last result of the old one are left
  *   setup-state    a device whose self-signed certificate the GDS trusts,
  *                  but which is in the application setup state (Annex G.2):
  *                  the job fails and nothing is pushed
@@ -105,9 +110,9 @@ static bool result(const char *name, bool ok, const char *detail) {
 
 static struct {
     const char *work;
-    char devUrl[64], gdsUrl[64], setupUrl[64];
+    char devUrl[64], gdsUrl[64], setupUrl[64], movedUrl[64];
     UA_UInt16 gdsPort;
-    pid_t device, setupDevice;
+    pid_t device, setupDevice, movedDevice;
     testca_t testca, subca, outca; /* trusted; its intermediate; unrelated */
     gds_store *store;
     gds_ca *ca;
@@ -118,7 +123,7 @@ static struct {
     UA_Boolean running; /* written by the server thread's stop callback */
     push_engine *engine;
     gds_buf gdsCert, gdsKey, caDer, crlDer, testcaDer, testcaCrl, devSelf, setupSelf;
-    gds_buf subDer, subCrl, outDer, outCrl;
+    gds_buf subDer, subCrl, outDer, outCrl, movedSelf;
     /* the scheduler slot */
     unsigned long nextCalls, doneCalls;
 } F;
@@ -242,11 +247,11 @@ static bool wait_device(const char *name, const char *url, gds_buf *self) {
     return false;
 }
 
-/* A session to the device as the GDS, trusting `trust` */
-static gdsc_session *open_device(const gds_buf *trust, size_t trustN) {
+/* A session to the device at url as the GDS, trusting `trust` */
+static gdsc_session *open_at(const char *url, const gds_buf *trust, size_t trustN) {
     gdsc_session_cfg c;
     memset(&c, 0, sizeof(c));
-    c.endpointUrl = F.devUrl;
+    c.endpointUrl = url;
     c.serverUri = SERVER_URI;
     c.cert = &F.gdsCert;
     c.key = &F.gdsKey;
@@ -261,6 +266,10 @@ static gdsc_session *open_device(const gds_buf *trust, size_t trustN) {
     if(r != UA_STATUSCODE_GOOD)
         fprintf(stderr, "device session: %s\n", UA_StatusCode_name(r));
     return s;
+}
+
+static gdsc_session *open_device(const gds_buf *trust, size_t trustN) {
+    return open_at(F.devUrl, trust, trustN);
 }
 
 static gds_status sign_by(void *ctx, const gds_buf *csr, gds_buf *out, gds_buf *iss,
@@ -301,8 +310,8 @@ static bool push_cert_of(testca_t *ca, const gds_buf *now) {
     return ok;
 }
 
-static bool device_trusts(const UA_ByteString *cert) {
-    gdsc_session *dev = open_device(&F.caDer, 1);
+static bool trusted_at(const char *url, const UA_ByteString *cert) {
+    gdsc_session *dev = open_at(url, &F.caDer, 1);
     if(!dev)
         return false;
     UA_TrustListDataType tl;
@@ -315,6 +324,10 @@ static bool device_trusts(const UA_ByteString *cert) {
     }
     gdsc_session_close(dev);
     return found;
+}
+
+static bool device_trusts(const UA_ByteString *cert) {
+    return trusted_at(F.devUrl, cert);
 }
 
 static bool gds_trusts(const UA_ByteString *cert) {
@@ -678,7 +691,46 @@ static bool has_result(void) {
 
 static bool target(const char *uri, const char *url);
 
-/* The target moves to a second device, in setup. Its self-signed certificate
+static unsigned long long certPushesWanted;
+
+static bool moved_pushed(void) {
+    push_target_status s = status_of(SERVER_URI);
+    return s.certificatePushes >= certPushesWanted && s.lastResult == UA_STATUSCODE_GOOD;
+}
+
+/* The first device holds the current list; the second one, which the target
+ * moves to, does not */
+static void case_moved(const char *bin, long port) {
+    bool ok = start_device(bin, port, "moved", false, &F.movedDevice) == GDS_OK &&
+              wait_device("moved", F.movedUrl, &F.movedSelf);
+    const UA_ByteString self = {F.movedSelf.len, F.movedSelf.data};
+    tlPushesWanted = status_of(SERVER_URI).trustListPushes + 1;
+    ok = ok && gds_server_trust_certificate(F.server, "test", &self, 10000) == GDS_OK &&
+         wait_for(tl_pushed, WAIT_S);
+    certPushesWanted = status_of(SERVER_URI).certificatePushes + 1;
+    ok = ok && target(SERVER_URI, F.movedUrl) && wait_for(moved_pushed, WAIT_S);
+    const UA_ByteString testca = {F.testcaDer.len, F.testcaDer.data};
+    result("moved", ok && trusted_at(F.movedUrl, &testca),
+           UA_StatusCode_name(status_of(SERVER_URI).lastResult));
+}
+
+static bool dead_forgotten(void) {
+    push_target_status s = status_of(DEAD_URI);
+    return s.failures == 0 && s.lastResult == UA_STATUSCODE_GOOD && !s.known;
+}
+
+/* A disabled target runs no job, so what is left of the old endpoint stays
+ * to be seen */
+static void case_moved_reset(void) {
+    char url[64];
+    (void)snprintf(url, sizeof(url), "opc.tcp://127.0.0.1:%u/moved", (unsigned)F.gdsPort + 1u);
+    push_target_status before = status_of(DEAD_URI);
+    bool ok = before.failures > 0 && before.lastResult != UA_STATUSCODE_GOOD &&
+              put_target(DEAD_URI, url, false) && wait_for(dead_forgotten, WAIT_S);
+    result("moved-reset", ok && status_of(DEAD_URI).jobs >= before.jobs, NULL);
+}
+
+/* The target moves to a device in setup. Its self-signed certificate
  * is refused until the GDS trusts it: a trusted certificate need not be a CA */
 static void case_setup_state(const char *bin, long port) {
     bool ok = start_device(bin, port, "setup", true, &F.setupDevice) == GDS_OK &&
@@ -893,8 +945,8 @@ static void teardown(void) {
         (void)pthread_join(F.serverThread, NULL);
     }
     gds_server_delete(F.server);
-    const pid_t devices[2] = {F.device, F.setupDevice};
-    for(size_t i = 0; i < 2; i++) {
+    const pid_t devices[3] = {F.device, F.setupDevice, F.movedDevice};
+    for(size_t i = 0; i < 3; i++) {
         if(devices[i] > 0) {
             kill(devices[i], SIGTERM);
             waitpid(devices[i], NULL, 0);
@@ -917,6 +969,7 @@ static void teardown(void) {
     gds_buf_free(&F.outCrl);
     gds_buf_free(&F.devSelf);
     gds_buf_free(&F.setupSelf);
+    gds_buf_free(&F.movedSelf);
 }
 
 int main(int argc, char **argv) {
@@ -929,12 +982,13 @@ int main(int argc, char **argv) {
     tzset();
     F.work = argv[2];
     long port = 0;
-    if(!gds_parse_long(argv[3], 1, 65532, &port))
+    if(!gds_parse_long(argv[3], 1, 65531, &port))
         return 2;
     F.gdsPort = (UA_UInt16)(port + 1);
     (void)snprintf(F.devUrl, sizeof(F.devUrl), "opc.tcp://localhost:%ld", port);
     (void)snprintf(F.gdsUrl, sizeof(F.gdsUrl), "opc.tcp://127.0.0.1:%u", (unsigned)F.gdsPort);
     (void)snprintf(F.setupUrl, sizeof(F.setupUrl), "opc.tcp://localhost:%ld", port + 3);
+    (void)snprintf(F.movedUrl, sizeof(F.movedUrl), "opc.tcp://localhost:%ld", port + 4);
     if(setup(argv[1], port)) {
         case_issuer_only();
         case_renew_foreign();
@@ -944,6 +998,8 @@ int main(int argc, char **argv) {
         case_rejected_issuer_only();
         case_backoff();
         case_standby();
+        case_moved(argv[1], port + 4);
+        case_moved_reset();
         case_setup_state(argv[1], port + 3);
         result("slot", __atomic_load_n(&F.nextCalls, __ATOMIC_RELAXED) > 0 &&
                            __atomic_load_n(&F.doneCalls, __ATOMIC_RELAXED) > 0,
