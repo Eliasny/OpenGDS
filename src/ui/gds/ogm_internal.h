@@ -59,6 +59,7 @@ struct _OgmManager {
     /* OGM_MAY_*: what the server lets this session call. 0 until the
      * server answered, after a disconnect and when it did not answer. */
     guint32 may;
+    gboolean rightsRead; /* may is the server's answer, not a failed read's 0 */
     char *serverName;
     GPtrArray *pages;           /* OgmPage */
     OgmPage *current;

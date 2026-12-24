@@ -137,7 +137,8 @@ UA_StatusCode ogm_job_server(UA_Client *c, gpointer data) {
        UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_STRING]))
         j->serverName = ua_strdup(v.data);
     UA_Variant_clear(&v);
-    if(read_rights(c, j->ns, &j->roles) != UA_STATUSCODE_GOOD)
+    j->rightsRead = read_rights(c, j->ns, &j->roles) == UA_STATUSCODE_GOOD;
+    if(!j->rightsRead)
         j->roles = 0; /* nothing proven: no button until a Refresh answers */
     return UA_STATUSCODE_GOOD;
 }

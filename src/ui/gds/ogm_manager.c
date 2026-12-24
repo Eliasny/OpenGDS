@@ -274,6 +274,7 @@ static void on_rights(OgmManager *m, UA_StatusCode status, gpointer job, gpointe
     gboolean told = told_requests(m->may);
     /* no answer proves nothing: no button until the next one */
     m->may = status == UA_STATUSCODE_GOOD ? j->may : 0;
+    m->rightsRead = status == UA_STATUSCODE_GOOD;
     /* A Role taken away or given (OPC 10000-18 §4.4.1): the list is no
      * longer current, or the dialogs that wait were never sent */
     if(status == UA_STATUSCODE_GOOD && !told_requests(m->may)) {
@@ -672,11 +673,13 @@ static void on_server(OgmManager *m, UA_StatusCode status, gpointer job, gpointe
     ogm_server_job *j = job;
     if(status != UA_STATUSCODE_GOOD) {
         m->may = 0;
+        m->rightsRead = FALSE;
         ogm_error(m, "Reading the server", status);
         return;
     }
     m->ns = j->ns;
     m->may = j->roles;
+    m->rightsRead = j->rightsRead;
     g_free(m->serverName);
     const char *name = ogui_session_server_name(m->session);
     m->serverName = g_strdup(name && *name ? name : j->serverName);

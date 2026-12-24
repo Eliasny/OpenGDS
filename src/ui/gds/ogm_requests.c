@@ -323,6 +323,8 @@ static const char *empty_text(OgmManager *m) {
         return "Not connected.";
     if(g_hash_table_size(m->pending))
         return "Select a request.";
+    if(!m->rightsRead) /* who is told of them is not known either */
+        return "Reading what this user may do failed. Choose Refresh.";
     return ogm_knows_requests(m) ? "No certificate request is waiting for approval."
                                  : "Waiting requests are shown to a RegistrationAuthorityAdmin "
                                    "or a SecurityAdmin.";

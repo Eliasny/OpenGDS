@@ -1313,6 +1313,37 @@ static void test_waiting(void) {
     close_extras();
 }
 
+/* ---- the rights that could not be read ---- */
+
+/* The session ends before the job that reads the rights runs. */
+static void lose_rights_read(OguiJobFunc job, gpointer data, gpointer unused) {
+    observe(job, data, unused);
+    if(job == ogm_job_rights)
+        ogui_session_disconnect(T.session);
+}
+
+static gboolean says_read_failed(void) {
+    return shows(main_window(), "Reading what this user may do failed. Choose Refresh.");
+}
+
+static void test_rights_unread(void) {
+    printf("=== the rights could not be read\n");
+    const char *others = "Waiting requests are shown to a RegistrationAuthorityAdmin or a "
+                         "SecurityAdmin.";
+    sign_out();
+    sign_in("operator");
+    open_page("requests");
+    CHECK(shows(main_window(), others) && !says_read_failed());
+    ogm_set_job_observer(T.m, lose_rights_read, NULL);
+    ogm_manager_refresh(T.m);
+    CHECK(wait_for(settled));
+    ogm_set_job_observer(T.m, observe, NULL);
+    CHECK(says_read_failed() && !shows(main_window(), others));
+    close_extras();
+    sign_out();
+    sign_in("admin");
+}
+
 /* ---- a Role given to an open session ---- */
 
 static gboolean no_requests(void) {
@@ -1431,6 +1462,8 @@ static void on_activate(GtkApplication *app, gpointer data) {
         test_role_given();
         CHECK(wait_for(two_requests));
         test_secadmin();
+        CHECK(wait_for(two_requests));
+        test_rights_unread();
         CHECK(wait_for(two_requests));
         test_forms();
         close_extras();
