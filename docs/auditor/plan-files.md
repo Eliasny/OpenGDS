@@ -53,7 +53,7 @@ user names, test prefixes, the trigger's arguments) are passed as written.
 | `version` | Optional; must be `1` |
 | `profile` | Required, before any table: `"server"`, `"client"` or `"gds"` |
 | `name` | Optional text for people (the UI shows it) |
-| `preset` | Optional UI preset: `"quick"`, `"full"` or `"certification"`. Headless runs keep it but do not use it. A server or gds plan without `tests.allow_changes = true` is `quick` in the UI |
+| `preset` | Optional UI preset: `"quick"`, `"full"` or `"certification"`. Headless runs keep it but do not use it. In the UI a server or gds plan without `tests.allow_changes = true` is `quick`, and one with it is never `quick`: it is shown as `full` |
 
 ### Keys and the options they give
 

@@ -477,13 +477,31 @@ static void test_preset_of_file(void) {
     load_text(&p, path,
               "profile = \"gds\"\npreset = \"certification\"\n[tests]\nallow_changes = true\n");
     g_assert_true(p.preset == AVM_PRESET_CERT && p.allowChanges);
+    /* and with the permission the preset is never Quick, which says read-only */
+    static const char *const profiles[] = {"server", "gds"};
+    for(size_t i = 0; i < G_N_ELEMENTS(profiles); i++) {
+        char *text = g_strdup_printf("profile = \"%s\"\npreset = \"quick\"\n[tests]\n"
+                                     "allow_changes = true\n", profiles[i]);
+        load_text(&p, path, text);
+        g_free(text);
+        g_assert_true(p.preset == AVM_PRESET_FULL && p.allowChanges && !p.slow);
+        /* saved as shown */
+        GError *save = NULL;
+        g_assert_true(avm_plan_save_file(&p, path, &save));
+        char *saved = NULL;
+        g_assert_true(g_file_get_contents(path, &saved, NULL, NULL));
+        g_assert_nonnull(strstr(saved, "preset = \"full\""));
+        g_free(saved);
+    }
     avm_plan_clear(&p);
     /* and a saved target: the version before could keep such a pair */
     char *ini = g_build_filename(dir, "targets.ini", NULL);
     GError *e = NULL;
     g_assert_true(g_file_set_contents(ini, "[A]\nprofile=gds\npreset=1\nallow_changes=false\n\n"
                                            "[B]\nprofile=server\npreset=2\nallow_changes=false\n\n"
-                                           "[C]\nprofile=client\npreset=1\n", -1, NULL));
+                                           "[C]\nprofile=client\npreset=1\n\n"
+                                           "[D]\nprofile=server\npreset=0\nallow_changes=true\n",
+                                  -1, NULL));
     static const char *const names[] = {"A", "B"};
     for(size_t i = 0; i < G_N_ELEMENTS(names); i++) {
         avm_plan_init(&p);
@@ -495,6 +513,10 @@ static void test_preset_of_file(void) {
     avm_plan_init(&p);
     g_assert_true(avm_target_load(ini, "C", &p, &e));
     g_assert_true(p.preset == AVM_PRESET_FULL); /* a client's: as the preset says */
+    avm_plan_clear(&p);
+    avm_plan_init(&p);
+    g_assert_true(avm_target_load(ini, "D", &p, &e));
+    g_assert_true(p.preset == AVM_PRESET_FULL && p.allowChanges);
     avm_plan_clear(&p);
     g_unlink(ini);
     g_free(ini);

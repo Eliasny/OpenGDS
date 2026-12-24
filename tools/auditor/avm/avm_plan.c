@@ -96,8 +96,10 @@ void avm_plan_apply_preset(AvmPlan *p, AvmPreset preset) {
 void avm_plan_agree_preset(AvmPlan *p) {
     if(p->profile == AVM_PROFILE_CLIENT)
         return; /* its plan has no permission of its own */
-    if(!p->allowChanges && p->preset != AVM_PRESET_QUICK)
+    if(!p->allowChanges)
         p->preset = AVM_PRESET_QUICK;
+    else if(p->preset == AVM_PRESET_QUICK)
+        p->preset = AVM_PRESET_FULL;
 }
 
 void avm_plan_set_profile(AvmPlan *p, AvmProfile profile) {

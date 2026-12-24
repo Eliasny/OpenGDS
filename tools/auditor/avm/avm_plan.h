@@ -72,8 +72,10 @@ void avm_plan_extra_set(AvmPlan *p, const char *key, char **values);
 void avm_plan_clear(AvmPlan *p);
 /* Choose a preset: sets allowChanges from it. */
 void avm_plan_apply_preset(AvmPlan *p, AvmPreset preset);
-/* For a plan just read: a server or gds plan that may not change the target
- * is shown as the quick check, because the other presets allow changes. */
+/* For a plan just read, server and gds: the preset shown agrees with the
+ * permission to change the target. Without it the plan is the quick check,
+ * because the other presets allow changes; with it a quick check, which says
+ * read-only, is a full run. */
 void avm_plan_agree_preset(AvmPlan *p);
 /* Another kind of target: a new plan. Nothing of the old one's test choice,
  * name, permission to change the target or keys without a form field carries
