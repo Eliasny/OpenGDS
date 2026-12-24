@@ -30,6 +30,12 @@ gdsadm push now urn:example:press7 $CONN                                       #
 
 `--product-uri` is the URI the vendor gave the product (§6.5.5), not the ApplicationUri. Without it the record has no ProductUri. For a new device in the application setup state use `gdsadm push setup` (see below) in place of the first two commands.
 
+## Host names
+
+The certificate of a server `gdsadm` connects to, the GDS or a device, has to name the host of the URL (OPC 10000-4 §6.1.3 Table 100, "Host Name"): a DNS name or an IP address in its subjectAltName. Otherwise the connection is refused with Bad_CertificateHostNameInvalid before anything is sent, and `gdsadm` says which names the certificate has. Use one of them, or get the server a certificate that names the address (`opengdsd`: `hostname` in `opengds.conf`; a device: push one with a DiscoveryUrl of that address in its record).
+
+A privileged user may suppress this check (the same table): `--suppress-hostname-invalid` for the GDS, `--suppress-device-hostname-invalid` for the device. `gdsadm` then connects and prints a warning. The ApplicationUri check cannot be suppressed. `--gds-uri URI` also pins the GDS's ApplicationUri. Over Reverse Connect no URL is dialled, so there is no host name to compare.
+
 ## Scheduled pushes
 
 With `push = true` in `opengds.conf`, `opengdsd` keeps its push targets up to date by itself (`src/push/push_engine.c`). It is off by default.

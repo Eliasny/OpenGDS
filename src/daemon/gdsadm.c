@@ -5,7 +5,8 @@
  *   gdsadm certs status --store PATH        latest certificate of each application
  *   gdsadm approvals list --store PATH      certificate requests waiting for approval
  *   gdsadm approvals approve|reject --url URL --user NAME --password-file F
- *          --trust CA.der [--crl CA.crl] [--comment TEXT] REQUEST_ID
+ *          --trust CA.der [--crl CA.crl] [--gds-uri URI]
+ *          [--suppress-hostname-invalid] [--comment TEXT] REQUEST_ID
  *
  * Over OPC UA, as a standard Administration Component (gdsadm_push.c):
  *   gdsadm apps register ...                RegisterApplication on the GDS
@@ -59,8 +60,8 @@ static void print_usage(FILE *stream) {
                     "       gdsadm certs status --store PATH\n"
                     "       gdsadm approvals list --store PATH\n"
                     "       gdsadm approvals approve|reject --url URL --user NAME "
-                    "--password-file F --trust CA.der [--crl CA.crl] [--comment TEXT] "
-                    "REQUEST_ID\n"
+                    "--password-file F --trust CA.der [--crl CA.crl] [--gds-uri URI] "
+                    "[--suppress-hostname-invalid] [--comment TEXT] REQUEST_ID\n"
                     "       gdsadm apps register --uri URI --name NAME --type TYPE [--product-uri URI]\n"
                     "                       [--discovery-url URL]... CONNECTION\n"
                     "       gdsadm apps import FILE --dry-run | CONNECTION\n"
@@ -74,13 +75,17 @@ static void print_usage(FILE *stream) {
                     "       gdsadm push keycred URI --service NAME [--endpoint-url URL]... [device options] CONNECTION\n"
                     "       gdsadm push keycred-delete URI --service NAME [device options] CONNECTION\n"
                     "       gdsadm watch --url URL --user NAME --password-file F --trust CA.der\n"
-                    "                    [--crl CA.crl] [--json] [--count N] [--seconds N]\n"
+                    "                    [--crl CA.crl] [--gds-uri URI] [--suppress-hostname-invalid] "
+                    "[--json] [--count N] [--seconds N]\n"
                     "       gdsadm roles list CONNECTION\n"
                     "       gdsadm roles add-identity|remove-identity ROLE TYPE CRITERIA CONNECTION\n"
                     "       gdsadm roles add-app|remove-app ROLE APPLICATION_URI CONNECTION\n"
                     "       gdsadm --help | --version\n"
                     "  CONNECTION: --gds URL --cert DER --key DER --trust DER... [--crl DER]...\n"
-                    "              --user NAME --password-file FILE\n");
+                    "              --user NAME --password-file FILE [--gds-uri URI]\n"
+                    "              [--suppress-hostname-invalid]\n"
+                    "  The certificate of the server has to name the host of its URL;\n"
+                    "  push commands take --suppress-device-hostname-invalid for the device.\n");
 }
 
 static int usage(void) {
@@ -213,7 +218,8 @@ static int approvals_list(int argc, char **argv) {
 }
 
 typedef struct {
-    const char *url, *user, *passwordFile, *trust, *crl, *comment, *requestId;
+    const char *url, *user, *passwordFile, *trust, *crl, *comment, *requestId, *gdsUri;
+    bool suppressHost;
 } respond_args;
 
 static bool parse_respond(int argc, char **argv, respond_args *a) {
@@ -221,7 +227,12 @@ static bool parse_respond(int argc, char **argv, respond_args *a) {
     int i = 3;
     for(; i + 1 < argc; i += 2) {
         const char *k = argv[i], *v = argv[i + 1];
-        if(strcmp(k, "--url") == 0)
+        if(strcmp(k, "--suppress-hostname-invalid") == 0) {
+            a->suppressHost = true;
+            i--; /* it has no value */
+        } else if(strcmp(k, "--gds-uri") == 0)
+            a->gdsUri = v;
+        else if(strcmp(k, "--url") == 0)
             a->url = v;
         else if(strcmp(k, "--user") == 0)
             a->user = v;
@@ -297,15 +308,29 @@ static int approvals_respond(int argc, char **argv, UA_Int32 resp) {
         gds_buf_free(&ca);
         return 1;
     }
-    gdsc_admin_cfg cfg = {a.url, a.user, &pw, &ca, 1, a.crl ? &crl : NULL, a.crl ? 1u : 0u, 0,
-                          NULL, GDSC_HOST_ENFORCE, NULL};
+    gds_buf other = {0};
+    gdsc_admin_cfg cfg = {a.url,
+                          a.user,
+                          &pw,
+                          &ca,
+                          1,
+                          a.crl ? &crl : NULL,
+                          a.crl ? 1u : 0u,
+                          0,
+                          a.gdsUri,
+                          a.suppressHost ? GDSC_HOST_SUPPRESS : GDSC_HOST_ENFORCE,
+                          &other};
     UA_Client *c = NULL;
     UA_StatusCode r = gdsc_admin_connect(&cfg, &c);
+    const UA_StatusCode connected = r;
     gds_buf_free_secret(&pw);
     if(r == UA_STATUSCODE_GOOD)
         r = respond2(c, &reqId, resp, a.comment);
     else
         fprintf(stderr, "gdsadm: connecting to %s: %s\n", a.url, UA_StatusCode_name(r));
+    if(other.len)
+        gdsadm_report_host("GDS", a.url, &other, connected, "--suppress-hostname-invalid");
+    gds_buf_free(&other);
     gdsc_admin_close(c);
     gds_buf_free(&ca);
     gds_buf_free(&crl);

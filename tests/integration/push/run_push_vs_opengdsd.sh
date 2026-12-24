@@ -210,6 +210,34 @@ echo "=============== 5. gdsadm push now (device trusted through the GDS CA) ===
     > "$W/push2.txt" 2>&1 || { cat "$W/push2.txt"; fail "second push"; }
 expect "the device presents the issued certificate" "$W/push2.txt"
 
+echo "=============== 5b. a device address its certificate lacks ==============="
+# "127.1" is 127.0.0.1 and in no name of the device's certificate
+# (OPC 10000-4 §6.1.3 Table 100, "Host Name")
+OTHER="opc.tcp://127.1:$DEV_PORT"
+dev_lists > "$W/lists3.txt"
+# shellcheck disable=SC2046
+if "$GDSADM" push now "$DEV_URI" --server-url "$OTHER" $(conn admin "$W/admin.pw") \
+    > "$W/push-other.txt" 2>&1; then
+    cat "$W/push-other.txt"; fail "a push to a device under another name succeeded"
+fi
+expect "BadCertificateHostNameInvalid" "$W/push-other.txt"
+expect "certificate of the device does not name the host of $OTHER" "$W/push-other.txt"
+expect "or pass --suppress-device-hostname-invalid" "$W/push-other.txt"
+dev_lists > "$W/lists4.txt"
+cmp "$W/lists3.txt" "$W/lists4.txt" || fail "the refused push changed the device's trust list"
+# the option for the GDS does not cover the device
+# shellcheck disable=SC2046
+"$GDSADM" push now "$DEV_URI" --server-url "$OTHER" --suppress-hostname-invalid \
+    $(conn admin "$W/admin.pw") > "$W/push-other2.txt" 2>&1 \
+    && { cat "$W/push-other2.txt"; fail "--suppress-hostname-invalid let the device pass"; }
+expect "BadCertificateHostNameInvalid" "$W/push-other2.txt"
+# shellcheck disable=SC2046
+"$GDSADM" push now "$DEV_URI" --server-url "$OTHER" --suppress-device-hostname-invalid \
+    $(conn admin "$W/admin.pw") > "$W/push-other3.txt" 2>&1 \
+    || { cat "$W/push-other3.txt"; fail "push with the device check suppressed"; }
+expect "let pass because of --suppress-device-hostname-invalid" "$W/push-other3.txt"
+expect "the device presents the issued certificate" "$W/push-other3.txt"
+
 echo "=============== 6. no CertificateAuthorityAdmin: refused ==============="
 # shellcheck disable=SC2046
 if "$GDSADM" push now "$DEV_URI" $(conn viewer "$W/viewer.pw") > "$W/push3.txt" 2>&1; then
