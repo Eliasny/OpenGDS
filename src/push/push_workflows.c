@@ -102,8 +102,9 @@ gds_status push_run(UA_Client *c, const push_job *job, push_report *rep) {
         return GDS_EINVAL;
     bool acr = false;
     gds_status s = GDS_OK;
-    /* §7.7.2 has the TrustList first; a certificate that may be refused is
-     * obtained before it */
+    /* A certificate that may be refused is obtained before the TrustList is
+     * written. The TrustList is still updated before the certificate is
+     * (§7.7.2 Table 22): CreateSigningRequest changes nothing here */
     const bool first = job->sign && job->mustNameHostOf;
     if(first)
         s = obtain_certificate(c, job, rep);
