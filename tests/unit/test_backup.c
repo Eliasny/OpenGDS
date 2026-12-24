@@ -1167,8 +1167,10 @@ static void test_not_there(const paths *p, const char *archive) {
     char *caSlash[] = {ARG(p->gdsctl), ARG("restore"), ARG("--archive"), ARG(archive),
                        ARG("--passphrase-file"), ARG(pf), ARG("--store"), ARG(db),
                        ARG("--ca-dir"), ARG(slash), NULL};
-    not_there(caSlash, err, join(f, slash, ".restoring"));
-    nothing_left(db, ca);
+    CHECK_EQ_INT(run_to(caSlash, err), 0); /* "n-ca/" is "n-ca" */
+    CHECK(exists(db) && exists(ca));
+    clean(db, ca);
+    (void)unlink(err);
     (void)unlink(pf);
 }
 
@@ -1517,6 +1519,102 @@ static void test_real_ca(const paths *p) {
     (void)unlink(archive);
 }
 
+/* One wrong argument or file: gdsctl leaves with exit code 2 and says which
+ * path, and why. */
+typedef struct {
+    const char *store, *ca, *out; /* backup */
+    const char *archive, *pass, *journal; /* restore */
+    const char *path, *what;      /* expected on stderr */
+} wrong_call;
+
+static void test_named(const paths *p) {
+    path dir, db, ca, out, pf, wf, good, err, rdb, rca, empty, junk, none, endless, torn, locked,
+        secret, caSlash;
+    join(dir, p->dest, "/named");
+    in(db, dir, "store.db");
+    in(ca, dir, "ca");
+    in(out, dir, "o.ogdsbak");
+    in(pf, dir, "pass");
+    in(wf, dir, "wrong");
+    in(good, dir, "good.ogdsbak");
+    in(err, dir, "stderr");
+    in(rdb, dir, "r.db");
+    in(rca, dir, "r-ca");
+    in(empty, dir, "empty.db");
+    in(junk, dir, "junk");
+    in(none, dir, "none");
+    in(endless, dir, "endless");
+    in(torn, endless, GDS_JOURNAL_FILE);
+    in(locked, dir, "locked");
+    in(secret, locked, "secret");
+    CHECK(gds_mkdirs(ca, 0700) == GDS_OK);
+    CHECK(mkdir(endless, 0700) == 0);
+    CHECK(mkdir(locked, 0700) == 0);
+    put_file(pf, passBytes, sizeof(passBytes) - 1);
+    put_file(wf, wrongBytes, sizeof(wrongBytes) - 1);
+    put_file(empty, "", 0);
+    put_file(junk, "not a database, and not an archive: just these words.....", 56);
+    static char noLineEnd[5000];
+    memset(noLineEnd, 'x', sizeof(noLineEnd));
+    put_file(torn, noLineEnd, sizeof(noLineEnd));
+    put_file(secret, "x", 1);
+    CHECK(chmod(secret, 0) == 0);
+    static char tooLong[5000];
+    memset(tooLong, 'n', sizeof(tooLong) - 1);
+    gds_store *st = NULL;
+    UA_Guid app;
+    path journal;
+    seed(db, in(journal, ca, GDS_JOURNAL_FILE), &st, &app);
+    gds_store_close(st);
+    CHECK(gds_backup_create(db, ca, good, &pass, COST) == GDS_OK);
+
+    const wrong_call calls[] = {
+        {.store = none, .path = none, .what = ": No such file or directory"},
+        {.store = dir, .path = dir, .what = ": Is a directory"},
+        {.store = empty, .path = empty, .what = ": is empty, not a store"},
+        {.store = junk, .path = junk, .what = ": store snapshot: file is not a database"},
+        {.ca = none, .path = none, .what = ": No such file or directory"},
+        {.ca = endless, .path = torn, .what = " has no line end in its last 4096 bytes"},
+        {.ca = locked, .path = secret, .what = " cannot be opened: Permission denied"},
+        {.out = tooLong, /* says() takes a short end of it */
+         .path = tooLong + sizeof(tooLong) - 100, .what = ": File name too long"},
+        {.archive = junk, .path = junk, .what = ": is not an archive that gdsctl backup made"},
+        {.archive = good, .pass = wf, .path = good,
+         .what = ": wrong passphrase, or the archive was changed"},
+        {.archive = good, .journal = none, .path = none, .what = ": No such file or directory"},
+        {.archive = good, .journal = dir, .path = dir, .what = ": Is a directory"},
+    };
+    for(size_t i = 0; i < GDS_ARRAY_SIZE(calls); i++) {
+        const wrong_call *c = &calls[i];
+        if(c->ca == locked && geteuid() == 0)
+            continue; /* root reads every file */
+        char *backup[] = {ARG(p->gdsctl), ARG("backup"), ARG("--store"),
+                          ARG(c->store ? c->store : db), ARG("--ca-dir"), ARG(c->ca ? c->ca : ca),
+                          ARG("--out"), ARG(c->out ? c->out : out), ARG("--passphrase-file"),
+                          ARG(pf), ARG("--kdf-cost"), ARG("10"), NULL};
+        char *restore[] = {ARG(p->gdsctl), ARG("restore"), ARG("--archive"), ARG(c->archive),
+                           ARG("--passphrase-file"), ARG(c->pass ? c->pass : pf), ARG("--store"),
+                           ARG(rdb), ARG("--ca-dir"), ARG(rca),
+                           c->journal ? ARG("--journal") : NULL, ARG(c->journal), NULL};
+        if(!CHECK_EQ_INT(run_to(c->archive ? restore : backup, err), 2) ||
+           !CHECK(says(err, c->path, c->what)))
+            fprintf(stderr, "  case %zu:%s\n", i, c->what);
+        no_archive(out);
+        nothing_left(rdb, rca);
+    }
+    /* a slash at the end of --ca-dir is accepted */
+    join(caSlash, ca, "//");
+    char *slash[] = {ARG(p->gdsctl), ARG("backup"), ARG("--store"), ARG(db), ARG("--ca-dir"),
+                     ARG(caSlash), ARG("--out"), ARG(out), ARG("--passphrase-file"), ARG(pf),
+                     ARG("--kdf-cost"), ARG("10"), NULL};
+    CHECK_EQ_INT(run(slash), 0);
+    (void)unlink(out);
+    rm_tree(ca);
+    rm_tree(endless);
+    rm_tree(locked);
+    rm_files(dir);
+}
+
 int main(int argc, char **argv) {
     if(argc < 3) {
         fprintf(stderr, "usage: %s <dir> <gdsctl>\n", argv[0]);
@@ -1557,6 +1655,7 @@ int main(int argc, char **argv) {
         test_not_there(&p, archive);
         test_other_schema(&p);
         test_backup_warns(&p);
+        test_named(&p);
     }
     gds_store_close(st);
     (void)unlink(archive);

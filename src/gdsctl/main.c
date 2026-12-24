@@ -64,11 +64,19 @@ static bool set_once(const char **dst, const char *v) {
     return true;
 }
 
-static bool option(options *o, const char *k, const char *v) {
+/* "dir/" is "dir": names are made by adding to a directory's */
+static void no_end_slash(char *path) {
+    for(size_t n = strlen(path); n > 1 && path[n - 1] == '/'; n--)
+        path[n - 1] = '\0';
+}
+
+static bool option(options *o, const char *k, char *v) {
     if(strcmp(k, "--store") == 0)
         return set_once(&o->store, v);
-    if(strcmp(k, "--ca-dir") == 0 && o->cmd != CMD_VERIFY)
+    if(strcmp(k, "--ca-dir") == 0 && o->cmd != CMD_VERIFY) {
+        no_end_slash(v);
         return set_once(&o->caDir, v);
+    }
     if(strcmp(k, "--out") == 0 && o->cmd == CMD_BACKUP)
         return set_once(&o->out, v);
     if(strcmp(k, "--archive") == 0 && o->cmd == CMD_RESTORE)
@@ -195,8 +203,7 @@ static int restore(const options *o) {
         return 1;
     }
     if(r != GDS_OK) {
-        fprintf(stderr, "gdsctl: restore: %s%s\n", gds_status_name(r),
-                r == GDS_ECRYPTO ? " (wrong passphrase or damaged archive)" : "");
+        fprintf(stderr, "gdsctl: restore: %s\n", gds_status_name(r));
         return 2;
     }
     printf("restored %lld files: %lld certificates, %lld audit rows, %lld issued entries, "
