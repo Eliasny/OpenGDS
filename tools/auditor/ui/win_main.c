@@ -330,9 +330,20 @@ gboolean aud_running(const Aud *a) {
     return a->run && avm_run_is_running(a->run) && !a->replaying;
 }
 
+const char *aud_own_name(const Aud *a) {
+    if(a->targetName)
+        return a->targetName;
+    return a->plan.name && *a->plan.name ? a->plan.name : NULL;
+}
+
+char *aud_plan_file_name(const Aud *a) {
+    const char *name = aud_own_name(a);
+    return g_strdup_printf("%s.toml", name ? name : "plan");
+}
+
 const char *aud_target_name(const Aud *a) {
-    if(a->plan.name && *a->plan.name)
-        return a->plan.name;
+    if(aud_own_name(a))
+        return aud_own_name(a);
     if(a->plan.profile == AVM_PROFILE_CLIENT)
         return "the client";
     return a->plan.url && *a->plan.url ? a->plan.url : "the target";
@@ -584,7 +595,8 @@ static void on_run_event(AvmRun *run, const ga_event *ev, void *user) {
         break;
     case GA_EV_RESUMED:
         aud_log(a, NULL, "Resumed", NULL);
-        aud_status(a, a->plan.allowChanges ? "Changes allowed" : "Read only");
+        /* what this run may do, not what the form says by now */
+        aud_status(a, avm_run_results(a->run)->allowChanges ? "Changes allowed" : "Read only");
         break;
     case GA_EV_PROMPT:
         aud_log(a, test_of(a, ev->n), "Operator step", ev->text);
@@ -689,11 +701,12 @@ static void start_now(Aud *a, const char *only) {
     GError *e = NULL;
     AvmPlan *p = &a->plan;
     char *keep = only ? g_strdup(avm_plan_only(p)) : NULL;
+    gboolean none = p->noTests;
     if(only)
         avm_plan_set_only(p, only);
     char **argv = avm_plan_argv(p, a->engine, AVM_EVENTS_FD, reportDir, &e);
     if(only)
-        avm_plan_set_only(p, keep);
+        avm_plan_set_only(p, none ? "" : keep);
     g_free(keep);
     AvmRun *run = NULL;
     if(argv) {
@@ -731,7 +744,7 @@ static void on_allowed(gboolean allowed, gpointer user) {
 }
 
 void aud_start(Aud *a, const char *only) {
-    if(aud_running(a))
+    if(aud_running(a) || (!only && a->plan.noTests))
         return;
     if(a->tab == AUD_TAB_TARGET)
         page_target_read(a);
@@ -741,12 +754,14 @@ void aud_start(Aud *a, const char *only) {
         g_free(problem);
         return;
     }
-    char *saved = avm_plan_default_path();
-    GError *e = NULL;
-    if(!avm_plan_save(&a->plan, saved, &e))
-        g_warning("cannot keep the plan in %s: %s", saved, e ? e->message : "");
-    g_clear_error(&e);
-    g_free(saved);
+    if(!a->plan.noTests) { /* "Test again": the file keeps what it had */
+        char *saved = avm_plan_default_path();
+        GError *e = NULL;
+        if(!avm_plan_save(&a->plan, saved, &e))
+            g_warning("cannot keep the plan in %s: %s", saved, e ? e->message : "");
+        g_clear_error(&e);
+        g_free(saved);
+    }
     if(a->plan.allowChanges && a->plan.profile != AVM_PROFILE_CLIENT) {
         char *thumb = avm_plan_thumbprint(&a->plan);
         pending_start *s = g_new0(pending_start, 1);
@@ -843,6 +858,7 @@ gboolean win_main_open_plan(GtkWindow *win, const char *path, GError **error) {
     a->plan = p; /* the window takes the loaded plan whole */
     g_free(a->planFile);
     a->planFile = g_strdup(path);
+    g_clear_pointer(&a->targetName, g_free);
     page_target_sync(a);
     aud_plan_changed(a);
     return TRUE;
@@ -875,13 +891,24 @@ ACT(open_plan) {
     g_object_unref(d);
 }
 
+gboolean aud_refuse_no_tests(const Aud *a, GtkWindow *parent, const char *title) {
+    if(a->plan.noTests)
+        ogui_show_message(parent, title,
+                          "No test is chosen. Choose at least one test on the Tests tab, then "
+                          "save.");
+    return a->plan.noTests;
+}
+
 static void save_to(Aud *a, const char *path) {
+    if(aud_refuse_no_tests(a, a->win, "The plan was not saved"))
+        return;
     GError *e = NULL;
     if(avm_plan_save_file(&a->plan, path, &e)) {
         char *keep = g_strdup(path); /* path may be a->planFile (Save) */
         g_free(a->planFile);
         a->planFile = keep;
         update_title(a);
+        page_tests_update_props(a); /* they name the file */
         char *m = g_strdup_printf("Saved. The same run headless: gdsaudit run %s", keep);
         aud_log(a, NULL, "Plan saved", m);
         g_free(m);
@@ -891,6 +918,12 @@ static void save_to(Aud *a, const char *path) {
         g_free(m);
     }
     g_clear_error(&e);
+}
+
+void win_main_save_plan(GtkWindow *win, const char *path) {
+    Aud *a = aud_from_window(win);
+    if(a)
+        save_to(a, path);
 }
 
 static void on_plan_saved(GObject *src, GAsyncResult *res, gpointer data) {
@@ -912,8 +945,10 @@ ACT(save_plan_as) {
     Aud *a = data;
     if(a->tab == AUD_TAB_TARGET)
         page_target_read(a);
+    if(aud_refuse_no_tests(a, a->win, "The plan was not saved"))
+        return;
     GtkFileDialog *d = plan_dialog("Save the test plan");
-    char *name = g_strdup_printf("%s.toml", a->plan.name && *a->plan.name ? a->plan.name : "plan");
+    char *name = aud_plan_file_name(a);
     gtk_file_dialog_set_initial_name(d, name);
     g_free(name);
     gtk_file_dialog_save(d, a->win, NULL, on_plan_saved, a);
@@ -1279,6 +1314,7 @@ static void aud_free(gpointer p) {
     g_clear_pointer(&a->tests, g_ptr_array_unref);
     g_free(a->testsError);
     g_free(a->planFile);
+    g_free(a->targetName);
     g_free(a->engine);
     g_free(a);
 }

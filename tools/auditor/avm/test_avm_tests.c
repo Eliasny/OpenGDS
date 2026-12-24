@@ -63,12 +63,21 @@ static void test_only(void) {
     for(guint i = 0; i < a->len; i++) {
         const AvmTest *t = g_ptr_array_index(a, i);
         gboolean want = g_hash_table_contains(chosen, t->id);
-        g_assert_cmpint(avm_plan_chooses(&p, t->id), ==, want);
+        g_assert_cmpint(avm_test_chosen(&p, t), ==, want);
         g_assert_cmpint(ga_plan_only_match(only, t->id), ==, want);
     }
     avm_plan_set_only(&p, NULL);
     g_assert_null(avm_plan_only(&p));
-    g_assert_true(avm_plan_chooses(&p, "anything"));
+    g_assert_true(avm_test_chosen(&p, g_ptr_array_index(a, 0)));
+    avm_plan_set_only(&p, ""); /* none: no key, and no test is chosen */
+    g_assert_true(p.noTests);
+    g_assert_null(avm_plan_only(&p));
+    for(guint i = 0; i < a->len; i++)
+        g_assert_false(avm_test_chosen(&p, g_ptr_array_index(a, i)));
+    GKeyFile *k = g_key_file_new(); /* a loaded form says what it has */
+    avm_plan_from_keyfile(&p, k, "plan");
+    g_assert_false(p.noTests);
+    g_key_file_unref(k);
     g_free(only);
     g_hash_table_remove_all(chosen);
     only = avm_tests_only(a, chosen);

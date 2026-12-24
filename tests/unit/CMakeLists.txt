@@ -9,6 +9,7 @@
 # (unit_approvals, unit_owned_nodes and unit_store_slot serve no client and
 # let the system choose their port.)
 # A new test takes 1000 ports that are not in this list:
+#    2000 unit_register_new
 #    3000 unit_approval_audit
 #    7000 unit_host_check
 #    8000 unit_library_patches
@@ -27,6 +28,8 @@
 # and these have fewer than 1000:
 #   31100 unit_revoked_app (400)
 #   31500, 32000 unit_own_config (500 each)
+#   20100 unit_renew_live_exchange, unit_renew_live_connecting (900)
+#   32500 unit_lockout (250)
 add_executable(test_store test_store.c)
 target_link_libraries(test_store PRIVATE gds_store)
 add_test(NAME unit_store COMMAND test_store "${CMAKE_CURRENT_BINARY_DIR}/store-run")
@@ -38,6 +41,11 @@ add_executable(test_ca_seal test_ca_seal.c)
 target_link_libraries(test_ca_seal PRIVATE gds_ca)
 add_test(NAME unit_ca_seal COMMAND test_ca_seal "${CMAKE_CURRENT_BINARY_DIR}/ca-seal-run")
 
+# what a record's certificate will name (common/url_host.h) against the CA
+add_executable(test_record_hosts test_record_hosts.c)
+target_link_libraries(test_record_hosts PRIVATE gds_ca)
+add_test(NAME unit_record_hosts
+         COMMAND test_record_hosts "${CMAKE_CURRENT_BINARY_DIR}/record-hosts-run")
 # the certificate's subjectPublicKeyInfo copied from the CSR (src/ca/ca_x509.c)
 add_executable(test_ca_pubkey test_ca_pubkey.c)
 target_link_libraries(test_ca_pubkey PRIVATE gds_ca)
@@ -81,6 +89,15 @@ add_test(NAME unit_directory_query COMMAND test_directory_query
 add_executable(test_renew test_renew.c)
 target_link_libraries(test_renew PRIVATE gds_daemon)
 add_test(NAME unit_renew COMMAND test_renew "${CMAKE_CURRENT_BINARY_DIR}/renew-run")
+# the GDS's own certificate exchanged while the server runs, over the wire
+add_executable(test_renew_live test_renew_live.c)
+target_link_libraries(test_renew_live PRIVATE gds_server gds_client)
+foreach(t exchange connecting)
+    add_test(NAME unit_renew_live_${t}
+             COMMAND test_renew_live "${CMAKE_CURRENT_BINARY_DIR}/renew-live-${t}-run" ${t})
+    # one port block for both
+    set_tests_properties(unit_renew_live_${t} PROPERTIES TIMEOUT 120 RESOURCE_LOCK renew_live_port)
+endforeach()
 # the records of the Directory and who may change them, over the wire
 add_executable(test_directory_records test_directory_records.c)
 target_link_libraries(test_directory_records PRIVATE gds_server gds_client)
@@ -110,6 +127,19 @@ add_test(NAME gdsadm_refuses_device_option_reverse
          COMMAND gdsadm push now urn:x --reverse-port 4843 --suppress-device-hostname-invalid)
 set_tests_properties(gdsadm_refuses_device_option_reverse PROPERTIES
                      PASS_REGULAR_EXPRESSION "does nothing with --reverse-port")
+# a device's ApplicationUri of 1024 bytes (GDS_MAX_APPLICATION_URI) gets as far
+# as the files, one byte more is refused
+string(REPEAT "x" 1020 uri_rest)
+set(push_setup gdsadm push setup --server-cert /x --server-url opc.tcp://localhost:1
+    --gds opc.tcp://localhost:1 --cert /x --key /x --trust /x --user u --password-file /x)
+add_test(NAME gdsadm_takes_longest_device_uri
+         COMMAND ${push_setup} --server-uri "urn:${uri_rest}")
+set_tests_properties(gdsadm_takes_longest_device_uri PROPERTIES
+                     PASS_REGULAR_EXPRESSION "reading the certificate")
+add_test(NAME gdsadm_refuses_longer_device_uri
+         COMMAND ${push_setup} --server-uri "urn:x${uri_rest}")
+set_tests_properties(gdsadm_refuses_longer_device_uri PROPERTIES
+                     PASS_REGULAR_EXPRESSION "usage: gdsadm push setup")
 add_test(NAME opengdsd_refuses_bad_args COMMAND opengdsd)
 set_tests_properties(opengdsd_refuses_bad_args PROPERTIES WILL_FAIL TRUE)
 # --help, --version and a wrong option of each command-line program
@@ -224,6 +254,13 @@ add_executable(test_pull_agent test_pull_agent.c)
 target_link_libraries(test_pull_agent PRIVATE fault_gds gds_client)
 add_test(NAME unit_pull_agent COMMAND test_pull_agent "${CMAKE_CURRENT_BINARY_DIR}/pull-agent-run")
 set_tests_properties(unit_pull_agent PROPERTIES TIMEOUT 240)
+# FindApplications before RegisterApplication (gdsc_register_new), against that
+# GDS
+add_executable(test_register_new test_register_new.c)
+target_link_libraries(test_register_new PRIVATE fault_gds gds_client)
+add_test(NAME unit_register_new
+         COMMAND test_register_new "${CMAKE_CURRENT_BINARY_DIR}/register-new-run")
+set_tests_properties(unit_register_new PROPERTIES TIMEOUT 120)
 
 add_executable(test_backup test_backup.c)
 target_link_libraries(test_backup PRIVATE gds_backup)
@@ -302,6 +339,15 @@ add_executable(test_keycred_source test_keycred_source.c)
 target_link_libraries(test_keycred_source PRIVATE gds_server)
 add_test(NAME unit_keycred_source COMMAND test_keycred_source "${CMAKE_CURRENT_BINARY_DIR}/keycred-source-run")
 set_tests_properties(unit_keycred_source PROPERTIES TIMEOUT 120)
+
+# failed identity checks and their limits (src/server/gds_lockout.c)
+add_executable(test_lockout test_lockout.c)
+target_link_libraries(test_lockout PRIVATE gds_server)
+# the test counts the passwords the server hashes, and spoils an encrypted one
+target_link_options(test_lockout PRIVATE "LINKER:--wrap=PKCS5_PBKDF2_HMAC"
+                    "LINKER:--wrap=EVP_PKEY_encrypt")
+add_test(NAME unit_lockout COMMAND test_lockout "${CMAKE_CURRENT_BINARY_DIR}/lockout-run")
+set_tests_properties(unit_lockout PROPERTIES TIMEOUT 240)
 
 # OpenGDS O5: the AuthorizationService (Part 12 §9.6)
 add_executable(test_authz test_authz.c)

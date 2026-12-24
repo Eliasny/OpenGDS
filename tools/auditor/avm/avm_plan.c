@@ -1,6 +1,7 @@
 /* OpenGDS Auditor view-model - plan, presets and the headless command line.
  * SPDX-License-Identifier: MPL-2.0 */
 #include "avm_plan.h"
+#include "avm_tests.h"
 
 #include <string.h>
 
@@ -36,6 +37,25 @@ const char *avm_preset_label(AvmPreset p) {
 
 const char *avm_preset_description(AvmPreset p) {
     return (size_t)p < AVM_PRESET_COUNT ? presetDescriptions[p] : "";
+}
+
+gboolean avm_plan_slow_left_out(const AvmPlan *p) {
+    /* a client's slow tests are not this field's, and a gds profile has none */
+    return p->profile == AVM_PROFILE_SERVER && p->preset != AVM_PRESET_QUICK && !p->slow;
+}
+
+#define BUT_SLOW "except the slow ones (tests.slow is off in this plan)"
+
+const char *avm_plan_description(const AvmPlan *p) {
+    if(!avm_plan_slow_left_out(p))
+        return avm_preset_description(p->preset);
+    if(p->preset == AVM_PRESET_FULL)
+        return "Runs every test, including those that change the target, " BUT_SLOW
+               ". The Auditor saves the target's trust list and certificates first and restores "
+               "them at the end.";
+    return "Runs every test with changes allowed " BUT_SLOW ", and needs the hooks for operator "
+           "steps, so a run with any Not tested result is marked Incomplete. Self-test, not OPC "
+           "Foundation certification.";
 }
 
 void avm_plan_extra_free(gpointer x) {
@@ -90,6 +110,25 @@ void avm_plan_apply_preset(AvmPlan *p, AvmPreset preset) {
     p->preset = preset;
     p->allowChanges = preset != AVM_PRESET_QUICK;
     p->slow = preset != AVM_PRESET_QUICK; /* a full run is every test */
+}
+
+void avm_plan_agree_preset(AvmPlan *p) {
+    if(p->profile == AVM_PROFILE_CLIENT)
+        return; /* its plan has no permission of its own */
+    if(!p->allowChanges)
+        p->preset = AVM_PRESET_QUICK;
+    else if(p->preset == AVM_PRESET_QUICK)
+        p->preset = AVM_PRESET_FULL;
+}
+
+void avm_plan_set_profile(AvmPlan *p, AvmProfile profile) {
+    if(p->profile == profile)
+        return;
+    p->profile = profile;
+    avm_plan_set_only(p, NULL);
+    avm_plan_set(&p->name, "");
+    avm_plan_apply_preset(p, AVM_PRESET_QUICK);
+    g_ptr_array_set_size(p->extra, 0); /* what the form has no field for */
 }
 
 static gboolean set(const char *s) {
@@ -197,6 +236,7 @@ void avm_plan_to_keyfile(const AvmPlan *p, GKeyFile *k, const char *group) {
     g_key_file_set_string(k, group, "profile", avm_profile_name(p->profile));
     g_key_file_set_integer(k, group, "preset", (gint)p->preset);
     g_key_file_set_boolean(k, group, "allow_changes", p->allowChanges);
+    g_key_file_set_boolean(k, group, "slow", p->slow);
     g_key_file_set_boolean(k, group, "tofu", p->tofu);
     g_key_file_set_integer(k, group, "listen_port", (gint)p->listenPort);
 #define SAVE(key, member) g_key_file_set_string(k, group, key, p->member ? p->member : "");
@@ -220,8 +260,27 @@ gboolean avm_keyfile_save(GKeyFile *k, const char *path, GError **error) {
     return ok;
 }
 
+/* A line of last-plan.toml: its name is the plan's own. The version before
+ * kept a saved target's name there and wrote no such line. A comment, so
+ * that it reads the file still. */
+#define OWN_NAME "# x.own_name = true\n"
+
 gboolean avm_plan_save(const AvmPlan *p, const char *path, GError **error) {
-    return avm_plan_save_file(p, path, error);
+    char *text = NULL;
+    if(!avm_plan_save_file(p, path, error) || !g_file_get_contents(path, &text, NULL, error))
+        return FALSE;
+    char *marked = g_strconcat(text, OWN_NAME, NULL);
+    gboolean ok = g_file_set_contents(path, marked, -1, error);
+    g_free(marked);
+    g_free(text);
+    return ok;
+}
+
+static gboolean has_own_name(const char *path) {
+    char *text = NULL;
+    gboolean own = g_file_get_contents(path, &text, NULL, NULL) && strstr(text, "\n" OWN_NAME);
+    g_free(text);
+    return own;
 }
 
 static void load_numbers(AvmPlan *p, GKeyFile *k, const char *group) {
@@ -233,6 +292,10 @@ static void load_numbers(AvmPlan *p, GKeyFile *k, const char *group) {
     gboolean b = g_key_file_get_boolean(k, group, "allow_changes", &e);
     if(!e)
         p->allowChanges = b;
+    g_clear_error(&e);
+    b = g_key_file_get_boolean(k, group, "slow", &e);
+    if(!e) /* without the key, what the stored preset means */
+        p->slow = b;
     g_clear_error(&e);
     b = g_key_file_get_boolean(k, group, "tofu", &e);
     if(!e)
@@ -266,6 +329,7 @@ static void load_extra_key(AvmPlan *p, GKeyFile *k, const char *group, const cha
 
 static void load_extra(AvmPlan *p, GKeyFile *k, const char *group) {
     g_ptr_array_set_size(p->extra, 0); /* the loaded plan's own, not the last one's */
+    p->noTests = FALSE;
     char **keys = g_key_file_get_keys(k, group, NULL, NULL);
     for(char **key = keys; key && *key; key++)
         load_extra_key(p, k, group, *key);
@@ -279,6 +343,7 @@ void avm_plan_from_keyfile(AvmPlan *p, GKeyFile *k, const char *group) {
             p->profile = (AvmProfile)i;
     g_free(profile);
     load_numbers(p, k, group);
+    avm_plan_agree_preset(p);
 #define LOAD(key, member) load_string(k, group, key, &p->member);
     PLAN_STRINGS(LOAD)
 #undef LOAD
@@ -300,9 +365,13 @@ static gboolean load_legacy(AvmPlan *p, const char *path, GError **error) {
 }
 
 gboolean avm_plan_load(AvmPlan *p, const char *path, GError **error) {
-    if(!g_file_test(path, G_FILE_TEST_EXISTS) && g_str_has_suffix(path, "last-plan.toml"))
-        return load_legacy(p, path, error);
-    return avm_plan_load_file(p, path, error);
+    gboolean old = !g_file_test(path, G_FILE_TEST_EXISTS) && g_str_has_suffix(path, "last-plan.toml");
+    if(!(old ? load_legacy(p, path, error) : avm_plan_load_file(p, path, error)))
+        return FALSE;
+    /* no name of a saved target may follow to another address */
+    if(old || !has_own_name(path))
+        avm_plan_set(&p->name, "");
+    return TRUE;
 }
 
 char *avm_plan_default_path(void) {

@@ -41,14 +41,14 @@ GPtrArray *avm_tests_groups(const GPtrArray *tests);
  * "Changes, operator". */
 const char *avm_test_does(const AvmTest *t);
 
-/* tests.only of the plan (NULL: every test) and setting it (NULL or ""
- * removes it). */
+/* tests.only of the plan (NULL: every test) and setting it: NULL is every
+ * test, "" is none (p->noTests). Both remove the key. */
 const char *avm_plan_only(const AvmPlan *p);
 void avm_plan_set_only(AvmPlan *p, const char *only);
 
-/* TRUE if the plan's tests.only chooses test id (as the engine decides it,
- * ga_plan_only_match). */
-gboolean avm_plan_chooses(const AvmPlan *p, const char *id);
+/* TRUE if the plan chooses test t: FALSE when no test is chosen, else as
+ * the engine decides it from tests.only (ga_plan_only_match). */
+gboolean avm_test_chosen(const AvmPlan *p, const AvmTest *t);
 
 /* The tests.only value that chooses exactly the ids in chosen out of
  * tests: NULL if all of them are chosen, "" if none is. An id is written

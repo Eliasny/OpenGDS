@@ -139,6 +139,131 @@ static UA_Client *user_session(gds_target *t, const char *name, const char *pw,
     return c;
 }
 
+/* A GDS may limit sign-ins after wrong passwords (OPC 10000-4 §7.40.2.1),
+ * and these tests send some. So a refusal is judged by controls, sign-ins as
+ * --user, which is known to work: one just before and two just after. When all
+ * three work, what the GDS answered in between is not the limit. Two after,
+ * because a limit that lets one sign-in through per interval can refuse the
+ * step unseen and let the next control through when the interval ends in
+ * between; it then refuses the control after that one. A sign-in that works
+ * needs no control. */
+#define SIGNIN_LIMIT "the GDS may be limiting sign-ins from the Auditor's certificate after " \
+                     "wrong passwords; trust or register it there, and leave five minutes " \
+                     "between runs"
+/* a lock-out may end by itself between the step and the controls when they
+ * take longer */
+#define SIGNIN_SECONDS 30.0
+
+/* Which controls were refused, NULL for none; r gets the first answer. next
+ * is not made, and left Good, when after was refused. */
+static const char *refused_control(spec_control before, spec_control after, spec_control next,
+                                   UA_StatusCode *r) {
+    bool first = before.status != UA_STATUSCODE_GOOD, second = after.status != UA_STATUSCODE_GOOD,
+         third = next.status != UA_STATUSCODE_GOOD;
+    if(!first && !second && !third)
+        return NULL;
+    *r = first ? before.status : second ? after.status : next.status;
+    if(second)
+        return first ? "before and after it" : "after it";
+    if(third)
+        return first ? "before it and the second one after it" : "second after it";
+    return "before it";
+}
+
+ga_verdict spec_p18_signin(spec_control before, UA_StatusCode step, spec_control after,
+                           spec_control next, double seconds, bool expectRefused, char *why,
+                           size_t whyLen) {
+    const char *got = UA_StatusCode_name(step);
+    why[0] = '\0';
+    if(step == UA_STATUSCODE_GOOD) { /* no limit lets a sign-in through */
+        if(!expectRefused)
+            return GA_PASS;
+        (void)snprintf(why, whyLen, "succeeded; it had to be refused");
+        return GA_FAIL;
+    }
+    if(!before.have || !after.have) {
+        (void)snprintf(why, whyLen, "-> %s; without --user there is no control sign-in, so a "
+                                    "sign-in limit cannot be ruled out", got);
+        return GA_NOT_TESTED;
+    }
+    UA_StatusCode r = UA_STATUSCODE_GOOD;
+    const char *which = refused_control(before, after, next, &r);
+    if(which) {
+        (void)snprintf(why, whyLen, "-> %s, and the control (a sign-in as --user) %s was "
+                                    "refused (%s): " SIGNIN_LIMIT,
+                       got, which, UA_StatusCode_name(r));
+        return GA_NOT_TESTED;
+    }
+    if(seconds > SIGNIN_SECONDS) {
+        (void)snprintf(why, whyLen, "-> %s, but it and its control sign-ins took %.1f s, "
+                                    "too long to rule out a sign-in limit", got, seconds);
+        return GA_NOT_TESTED;
+    }
+    if(expectRefused)
+        return GA_PASS;
+    (void)snprintf(why, whyLen, "-> %s, and a sign-in as --user worked just before it and "
+                                "twice just after it", got);
+    return GA_FAIL;
+}
+
+static spec_control control(gds_target *t) {
+    spec_control k = {t->user != NULL, UA_STATUSCODE_GOOD};
+    if(k.have)
+        gt_drop(user_session(t, t->user, t->password, &k.status));
+    return k;
+}
+
+typedef struct {
+    UA_DateTime start;
+    spec_control before;
+} bracket;
+
+static bracket bracket_begin(gds_target *t) {
+    bracket b;
+    b.start = UA_DateTime_nowMonotonic();
+    b.before = control(t);
+    return b;
+}
+
+/* The controls after a refused step, then the verdict on the step: true to go
+ * on, else the test has its verdict */
+static bool bracket_end(ga_ctx *ctx, gds_target *t, const bracket *b, UA_StatusCode step,
+                        bool expectRefused, const char *what) {
+    spec_control after = {false, UA_STATUSCODE_GOOD}, next = after;
+    if(step != UA_STATUSCODE_GOOD) {
+        after = control(t);
+        if(after.status == UA_STATUSCODE_GOOD)
+            next = control(t);
+    }
+    double s = (double)(UA_DateTime_nowMonotonic() - b->start) / (double)UA_DATETIME_SEC;
+    char why[400];
+    ga_verdict v =
+        spec_p18_signin(b->before, step, after, next, s, expectRefused, why, sizeof(why));
+    if(v == GA_FAIL)
+        ga_fail(ctx, "%s %s", what, why);
+    else if(v != GA_PASS)
+        ga_not_tested(ctx, "%s %s", what, why);
+    return v == GA_PASS;
+}
+
+/* A judged sign-in as name. session (may be NULL) gets the Session when the
+ * test goes on with one, status (may be NULL) the answer. */
+static bool judged_signin(ga_ctx *ctx, gds_target *t, const char *name, const char *pw,
+                          bool expectRefused, const char *what, UA_Client **session,
+                          UA_StatusCode *status) {
+    bracket b = bracket_begin(t);
+    UA_StatusCode r;
+    UA_Client *c = user_session(t, name, pw, &r);
+    bool ok = bracket_end(ctx, t, &b, r, expectRefused, what);
+    if(status)
+        *status = r;
+    if(session && ok)
+        *session = c;
+    else
+        gt_drop(c);
+    return ok;
+}
+
 static bool admin(ga_ctx *ctx, gds_target *t) {
     UA_StatusCode r = gt_session(t);
     if(r != UA_STATUSCODE_GOOD)
@@ -518,10 +643,11 @@ static void t_user_rule_grants_role(ga_ctx *ctx, void *p) {
                            ? rule_call(t->client, da, "AddIdentity",
                                        UA_IDENTITYCRITERIATYPE_USERNAME, name)
                            : r;
-    UA_StatusCode reg = UA_STATUSCODE_BADINTERNALERROR, before = UA_STATUSCODE_BADINTERNALERROR;
+    UA_StatusCode reg = UA_STATUSCODE_BADINTERNALERROR;
+    bool signedIn = false;
     if(r == UA_STATUSCODE_GOOD && ra == UA_STATUSCODE_GOOD) {
-        UA_StatusCode cr;
-        UA_Client *c = user_session(t, name, pw, &cr);
+        UA_Client *c = NULL;
+        signedIn = judged_signin(ctx, t, name, pw, false, "the user's session", &c, NULL);
         if(c) {
             char uri[URI_LEN];
             gt_unique_uri(t, uri, sizeof(uri));
@@ -547,10 +673,7 @@ static void t_user_rule_grants_role(ga_ctx *ctx, void *p) {
             }
             gt_free_out(out, outN);
             gt_drop(c);
-        } else {
-            reg = cr;
         }
-        before = UA_STATUSCODE_GOOD;
     }
     if(ra == UA_STATUSCODE_GOOD)
         (void)rule_call(t->client, da, "RemoveIdentity", UA_IDENTITYCRITERIATYPE_USERNAME, name);
@@ -559,9 +682,9 @@ static void t_user_rule_grants_role(ga_ctx *ctx, void *p) {
     if(r != UA_STATUSCODE_GOOD || ra != UA_STATUSCODE_GOOD)
         ga_not_tested(ctx, "setup: AddUser -> %s, AddIdentity on DiscoveryAdmin -> %s",
                       UA_StatusCode_name(r), UA_StatusCode_name(ra));
-    else if(before == UA_STATUSCODE_GOOD && reg == UA_STATUSCODE_GOOD)
+    else if(signedIn && reg == UA_STATUSCODE_GOOD)
         ga_pass(ctx, "the user mapped to DiscoveryAdmin registered an application");
-    else
+    else if(signedIn)
         ga_fail(ctx, "the user mapped to DiscoveryAdmin could not register: %s",
                 UA_StatusCode_name(reg));
 }
@@ -583,28 +706,26 @@ static void t_change_password(ga_ctx *ctx, void *p) {
         ga_not_tested(ctx, "setup: AddUser -> %s", UA_StatusCode_name(r));
         return;
     }
-    UA_StatusCode cr, wrong = UA_STATUSCODE_GOOD, ch = UA_STATUSCODE_BADINTERNALERROR;
-    UA_StatusCode oldLogin = UA_STATUSCODE_GOOD, newLogin = UA_STATUSCODE_BADINTERNALERROR;
-    UA_Client *c = user_session(t, name, pw, &cr);
+    UA_StatusCode wrong = UA_STATUSCODE_GOOD;
+    UA_Client *c = NULL;
+    bool ok = judged_signin(ctx, t, name, pw, false, "the new user's session", &c, NULL);
     if(c) {
         wrong = change_password(c, pw2, pw2);
-        ch = change_password(c, pw, pw2);
+        bracket b = bracket_begin(t);
+        UA_StatusCode ch = change_password(c, pw, pw2);
+        ok = bracket_end(ctx, t, &b, ch, false, "ChangePassword with the right old password");
         gt_drop(c);
-        UA_Client *o = user_session(t, name, pw, &oldLogin);
-        gt_drop(o);
-        UA_Client *n = user_session(t, name, pw2, &newLogin);
-        gt_drop(n);
     }
+    /* the right one first: the refusal of the old one is a wrong password */
+    ok = ok && judged_signin(ctx, t, name, pw2, false, "after ChangePassword the new password",
+                             NULL, NULL);
+    ok = ok && judged_signin(ctx, t, name, pw, true, "after ChangePassword the old password",
+                             NULL, NULL);
     if(gt_session(t) == UA_STATUSCODE_GOOD)
         (void)str_call(t->client, user_mgmt(), "RemoveUser", name);
-    if(!c)
-        ga_fail(ctx, "the new user cannot open a session: %s", UA_StatusCode_name(cr));
-    else if(ch != UA_STATUSCODE_GOOD)
-        ga_fail(ctx, "ChangePassword -> %s", UA_StatusCode_name(ch));
-    else if(oldLogin == UA_STATUSCODE_GOOD || newLogin != UA_STATUSCODE_GOOD)
-        ga_fail(ctx, "after ChangePassword the old password -> %s, the new -> %s",
-                UA_StatusCode_name(oldLogin), UA_StatusCode_name(newLogin));
-    else if(wrong != UA_STATUSCODE_BADIDENTITYTOKENINVALID)
+    if(!ok)
+        return;
+    if(wrong != UA_STATUSCODE_BADIDENTITYTOKENINVALID)
         ga_warn(ctx, "a wrong old password -> %s; the spec names Bad_IdentityTokenInvalid",
                 UA_StatusCode_name(wrong));
     else
@@ -628,19 +749,18 @@ static void t_disable_user(ga_ctx *ctx, void *p) {
         return;
     }
     UA_StatusCode d = disable_user(t->client, name), login = UA_STATUSCODE_GOOD;
-    if(d == UA_STATUSCODE_GOOD) {
-        UA_Client *c = user_session(t, name, pw, &login);
-        gt_drop(c);
-    }
+    bool refusedAsDisabled = false;
+    if(d == UA_STATUSCODE_GOOD)
+        refusedAsDisabled = judged_signin(ctx, t, name, pw, true, "the disabled user's session",
+                                          NULL, &login);
     (void)str_call(t->client, user_mgmt(), "RemoveUser", name);
     if(d == UA_STATUSCODE_BADNOTSUPPORTED)
         ga_not_supported(ctx, "ModifyUser Disabled -> Bad_NotSupported");
     else if(d != UA_STATUSCODE_GOOD)
         ga_fail(ctx, "ModifyUser Disabled -> %s", UA_StatusCode_name(d));
-    else if(login == UA_STATUSCODE_GOOD)
-        ga_fail(ctx, "a disabled user opened a session");
-    else
-        ga_pass(ctx, "the disabled user is refused (%s)", UA_StatusCode_name(login));
+    else if(refusedAsDisabled)
+        ga_pass(ctx, "the disabled user is refused (%s), between sign-ins as --user that "
+                     "worked", UA_StatusCode_name(login));
 }
 
 /* §5.2.7: RemoveUser of the caller's own user */
@@ -660,9 +780,11 @@ static void t_remove_self(ga_ctx *ctx, void *p) {
                            ? rule_call(t->client, sa, "AddIdentity",
                                        UA_IDENTITYCRITERIATYPE_USERNAME, name)
                            : r;
-    UA_StatusCode self = UA_STATUSCODE_GOOD, cr = UA_STATUSCODE_GOOD;
+    UA_StatusCode self = UA_STATUSCODE_GOOD;
+    bool signedIn = false;
     if(ra == UA_STATUSCODE_GOOD) {
-        UA_Client *c = user_session(t, name, pw, &cr);
+        UA_Client *c = NULL;
+        signedIn = judged_signin(ctx, t, name, pw, false, "the user's session", &c, NULL);
         if(c)
             self = str_call(c, user_mgmt(), "RemoveUser", name);
         gt_drop(c);
@@ -672,10 +794,10 @@ static void t_remove_self(ga_ctx *ctx, void *p) {
             (void)rule_call(t->client, sa, "RemoveIdentity", UA_IDENTITYCRITERIATYPE_USERNAME, name);
         (void)str_call(t->client, user_mgmt(), "RemoveUser", name);
     }
-    if(r != UA_STATUSCODE_GOOD || ra != UA_STATUSCODE_GOOD || cr != UA_STATUSCODE_GOOD)
-        ga_not_tested(ctx, "setup: AddUser -> %s, AddIdentity -> %s, session -> %s",
-                      UA_StatusCode_name(r), UA_StatusCode_name(ra), UA_StatusCode_name(cr));
-    else
+    if(r != UA_STATUSCODE_GOOD || ra != UA_STATUSCODE_GOOD)
+        ga_not_tested(ctx, "setup: AddUser -> %s, AddIdentity -> %s", UA_StatusCode_name(r),
+                      UA_StatusCode_name(ra));
+    else if(signedIn)
         refused(ctx, self, UA_STATUSCODE_BADINVALIDSELFREFERENCE, "RemoveUser of the caller");
 }
 

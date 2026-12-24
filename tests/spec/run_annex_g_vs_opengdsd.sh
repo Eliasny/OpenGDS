@@ -17,7 +17,8 @@
 #      the SecurityAdmin Role, G.2), and gdsadm push setup with a --cert the
 #      GDS's trust list does not vouch for (12 §7.7.2 Table 22). Then gdsadm push
 #      setup --reverse-port (the existing record is reused, and what differs
-#      from it is printed) and push now --reverse-port
+#      from it is printed; as a user without DiscoveryAdmin, which only a new
+#      record needs) and push now --reverse-port
 #   7. examples/pull_agent: first run registers with ApplicationAdmin
 #      credentials and gets a certificate and the trust list; the second
 #      run uses the certificate alone, finds nothing to update and does not
@@ -76,7 +77,10 @@ printf 'secret\n' > "$W/setup.pw"
 printf 'annex-g-ca-passphrase\n' > "$W/ca.pw"
 chmod 600 "$W/admin.pw" "$W/setup.pw" "$W/ca.pw"
 CRED=$("$GDSADM" hash-password < "$W/admin.pw") || fail "gdsadm hash-password"
-echo "admin DiscoveryAdmin,CertificateAuthorityAdmin $CRED" > "$W/users"
+{
+    echo "admin DiscoveryAdmin,CertificateAuthorityAdmin $CRED"
+    echo "issuer CertificateAuthorityAdmin $CRED"
+} > "$W/users"
 chmod 600 "$W/users"
 cat > "$W/opengds.conf" <<CONF
 application_uri = urn:opengds:annex-g:gds
@@ -124,6 +128,8 @@ openssl req -x509 -config "$W/foreign.cnf" -newkey rsa:2048 -nodes -sha256 -days
     -keyout "$W/foreign.pem" -outform DER -out "$W/foreign.der" > "$W/openssl.txt" 2>&1 \
     || { cat "$W/openssl.txt"; fail "openssl req"; }
 openssl pkey -in "$W/foreign.pem" -outform DER -out "$W/foreign.key" || fail "openssl pkey"
+ISSUER="--gds $GDS --cert $ADM_CERT --key $ADM_KEY --trust $W/ca/ca.der --crl $W/ca/ca.crl \
+--user issuer --password-file $W/admin.pw"
 FOREIGN="--gds $GDS --cert $W/foreign.der --key $W/foreign.key --trust $W/ca/ca.der \
 --crl $W/ca/ca.crl --user admin --password-file $W/admin.pw"
 
@@ -188,9 +194,9 @@ expect "push setup stopped because of --cert; $DEV_URI stays registered with the
 grep -q "push setup failed at" "$W/setup4.txt" && fail "the registration did not fail, --cert did"
 [ -z "$(find "$W"/pki-dev2/ApplCerts/trusted "$W"/pki-dev2/ApplCerts/issuer -type f 2>/dev/null)" ] \
     || fail "a refused push wrote to the trust list of device 2"
-# shellcheck disable=SC2086
+# shellcheck disable=SC2086 # ISSUER too
 "$GDSADM" push setup --reverse-port "$REV_PORT" --server-uri "$DEV_URI" \
-    --server-cert "$DEV2_CERT" $SETUP $CONN > "$W/setup3.txt" 2>&1 \
+    --server-cert "$DEV2_CERT" $SETUP $ISSUER > "$W/setup3.txt" 2>&1 \
     || { cat "$W/setup3.txt"; fail "push setup over Reverse Connect"; }
 cat "$W/setup3.txt"
 expect "before: State NoConfiguration, InApplicationSetup TRUE" "$W/setup3.txt"

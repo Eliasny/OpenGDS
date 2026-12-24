@@ -3,11 +3,13 @@
  * what opengdsd says when the signer does not answer in time.
  * SPDX-License-Identifier: MPL-2.0 */
 #include <openssl/evp.h>
+#include <openssl/pem.h>
 #include <openssl/x509.h>
 
 #include <fcntl.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "ca.h"
@@ -54,19 +56,26 @@ static void test_rule(void) {
             fprintf(stderr, "  row %zu\n", i);
 }
 
-/* Replace data/own/cert.der by the same certificate, valid from now + from
- * to now + to (seconds), and return it. */
-static bool redate_own(const char *certPath, const char *keyPath, long long from, long long to,
-                       gds_buf *out) {
-    gds_buf cert = {0}, key = {0};
-    if(!CHECK(gds_file_read(certPath, 65536, &cert) == GDS_OK) ||
-       !CHECK(gds_file_read(keyPath, 65536, &key) == GDS_OK)) {
-        gds_buf_free(&cert);
+static const char *caKeyPath; /* of the test's CA */
+static char caPassphrase[] = "renew-test-passphrase";
+
+static EVP_PKEY *ca_key(void) {
+    FILE *f = fopen(caKeyPath, "r");
+    EVP_PKEY *k = f ? PEM_read_PrivateKey(f, NULL, NULL, caPassphrase) : NULL;
+    if(f)
+        (void)fclose(f);
+    return k;
+}
+
+/* Replace data/own/cert.der by the same certificate of the same CA, valid from
+ * now + from to now + to (seconds), and return it. */
+static bool redate_own(const char *certPath, long long from, long long to, gds_buf *out) {
+    gds_buf cert = {0};
+    if(!CHECK(gds_file_read(certPath, 65536, &cert) == GDS_OK))
         return false;
-    }
-    const unsigned char *pc = cert.data, *pk = key.data;
+    const unsigned char *pc = cert.data;
     X509 *x = d2i_X509(NULL, &pc, (long)cert.len);
-    EVP_PKEY *k = d2i_AutoPrivateKey(NULL, &pk, (long)key.len);
+    EVP_PKEY *k = ca_key();
     unsigned char *der = NULL;
     int n = -1;
     if(x && k && X509_gmtime_adj(X509_getm_notBefore(x), (long)from) &&
@@ -78,16 +87,15 @@ static bool redate_own(const char *certPath, const char *keyPath, long long from
     X509_free(x);
     EVP_PKEY_free(k);
     gds_buf_free(&cert);
-    gds_buf_free_secret(&key);
     return ok;
 }
 
 /* The start of opengdsd with this certificate: is it renewed? */
 static void start_with(const gdsd_own_params *p, gds_store *st, gds_ca *ca, const char *certPath,
-                       const char *keyPath, long long from, long long to, bool renewed) {
+                       long long from, long long to, bool renewed) {
     gds_buf had = {0}, cert = {0}, key = {0};
-    if(redate_own(certPath, keyPath, from, to, &had) &&
-       CHECK(gdsd_own_cert(p, st, ca, &cert, &key) == GDS_OK) &&
+    if(redate_own(certPath, from, to, &had) &&
+       CHECK(gdsd_own_cert(p, st, ca, &cert, &key, NULL) == GDS_OK) &&
        !CHECK((cert.len != had.len || memcmp(cert.data, had.data, cert.len) != 0) == renewed))
         fprintf(stderr, "  from %lld to %lld, lead %u\n", from, to, p->renewBeforeDays);
     gds_buf_free(&had);
@@ -105,8 +113,8 @@ static bool names(const char *certPath, const char *host) {
 
 /* A data directory whose certificate names one host, started with more: a new
  * one long before it is due, which names them all (OPC 10000-4 §5.5.1) */
-static void test_more_names(gdsd_own_params p, gds_store *st, gds_ca *ca, const char *certPath,
-                            const char *keyPath) {
+static void test_more_names(gdsd_own_params p, gds_store *st, gds_ca *ca,
+                            const char *certPath) {
     p.renewBeforeDays = 0;
     /* only the loopback: both of its names */
     CHECK(names(certPath, "localhost") && names(certPath, "127.0.0.1"));
@@ -114,39 +122,140 @@ static void test_more_names(gdsd_own_params p, gds_store *st, gds_ca *ca, const 
     static const char more[2][GDS_MAX_HOST + 1] = {"gds.example", "192.0.2.7"};
     p.moreHosts = more;
     p.moreHostsN = 2;
-    start_with(&p, st, ca, certPath, keyPath, -HOUR, 365 * DAY, true);
+    start_with(&p, st, ca, certPath, -HOUR, 365 * DAY, true);
     CHECK(names(certPath, "localhost") && names(certPath, "127.0.0.1") &&
           names(certPath, "gds.example") && names(certPath, "192.0.2.7"));
-    start_with(&p, st, ca, certPath, keyPath, -HOUR, 365 * DAY, false);
+    start_with(&p, st, ca, certPath, -HOUR, 365 * DAY, false);
     p.moreHostsN = 0; /* a name less is no reason */
-    start_with(&p, st, ca, certPath, keyPath, -HOUR, 365 * DAY, false);
+    start_with(&p, st, ca, certPath, -HOUR, 365 * DAY, false);
+}
+
+/* ---- the write of a new pair ---- */
+
+typedef struct {
+    char cert[1100], key[1100], newCert[1100], newKey[1100], tmpCert[1100];
+    gds_buf c[2], k[2]; /* the present pair and a new one */
+} pairs;
+
+static bool load(const char *certPath, const char *keyPath, gds_buf *cert, gds_buf *key) {
+    return CHECK(gds_file_read(certPath, GDS_MAX_CERT_SIZE, cert) == GDS_OK) &&
+           CHECK(gds_file_read(keyPath, GDS_MAX_CERT_SIZE, key) == GDS_OK);
+}
+
+static bool same(const gds_buf *a, const gds_buf *b) {
+    return a->len == b->len && a->len > 0 && memcmp(a->data, b->data, a->len) == 0;
+}
+
+static bool put(const char *path, const gds_buf *b) {
+    return CHECK(gds_file_write_atomic(path, b->data, b->len, 0600) == GDS_OK);
+}
+
+/* The files in place are pair i, and no new one is left */
+static bool in_place(const pairs *f, int i) {
+    gds_buf cert = {0}, key = {0};
+    bool ok = load(f->cert, f->key, &cert, &key) && same(&cert, &f->c[i]) && same(&key, &f->k[i]) &&
+              access(f->newCert, F_OK) != 0 && access(f->newKey, F_OK) != 0;
+    gds_buf_free(&cert);
+    gds_buf_free_secret(&key);
+    return ok;
+}
+
+/* The start of opengdsd finds this: it takes pair want */
+static void start_after(const gdsd_own_params *p, gds_store *st, gds_ca *ca, const pairs *f,
+                        int want, const char *state) {
+    gds_buf cert = {0}, key = {0};
+    if(!CHECK(gdsd_own_cert(p, st, ca, &cert, &key, NULL) == GDS_OK) ||
+       !CHECK(same(&cert, &f->c[want]) && same(&key, &f->k[want]) && in_place(f, want)))
+        fprintf(stderr, "  with %s\n", state);
+    gds_buf_free(&cert);
+    gds_buf_free_secret(&key);
+}
+
+/* Starts after a write that the program's stop interrupted */
+static void test_interrupted(const gdsd_own_params *p, gds_store *st, gds_ca *ca,
+                             const pairs *f) {
+    if(put(f->cert, &f->c[0]) && put(f->key, &f->k[0]) && put(f->newKey, &f->k[1]) &&
+       put(f->newCert, &f->c[1]))
+        start_after(p, st, ca, f, 1, "both new files");
+    if(put(f->cert, &f->c[0]) && put(f->key, &f->k[1]) && put(f->newCert, &f->c[1]))
+        start_after(p, st, ca, f, 1, "cert.der.new beside the new key");
+    if(put(f->cert, &f->c[0]) && put(f->key, &f->k[0]) && put(f->newKey, &f->k[1]))
+        start_after(p, st, ca, f, 0, "key.der.new alone");
+    /* a stop inside one of the two writes: its part goes, and one held a key */
+    char part[2][1200];
+    if(CHECK(gds_path(part[0], sizeof(part[0]), "%s.tmp", f->newKey) == GDS_OK) &&
+       CHECK(gds_path(part[1], sizeof(part[1]), "%s.tmp", f->newCert) == GDS_OK) &&
+       put(f->cert, &f->c[0]) && put(f->key, &f->k[0]) && put(part[0], &f->k[1]) &&
+       put(part[1], &f->c[1])) {
+        start_after(p, st, ca, f, 0, "parts of a write");
+        CHECK(access(part[0], F_OK) != 0 && access(part[1], F_OK) != 0);
+    }
+}
+
+static void test_write(const gdsd_own_params *p, gds_store *st, gds_ca *ca) {
+    pairs f;
+    memset(&f, 0, sizeof(f));
+    if(!CHECK(gds_path(f.cert, sizeof(f.cert), "%s/own/cert.der", p->dataDir) == GDS_OK) ||
+       !CHECK(gds_path(f.key, sizeof(f.key), "%s/own/key.der", p->dataDir) == GDS_OK) ||
+       !CHECK(gds_path(f.newCert, sizeof(f.newCert), "%s.new", f.cert) == GDS_OK) ||
+       !CHECK(gds_path(f.newKey, sizeof(f.newKey), "%s.new", f.key) == GDS_OK) ||
+       !CHECK(gds_path(f.tmpCert, sizeof(f.tmpCert), "%s.tmp", f.newCert) == GDS_OK))
+        return;
+    (void)rmdir(f.tmpCert); /* of an earlier run */
+    /* two pairs that serve: the present one, and the one a renewal made */
+    gds_buf had = {0}, cert = {0}, key = {0};
+    bool ok = load(f.cert, f.key, &f.c[0], &f.k[0]) &&
+              redate_own(f.cert, -336 * DAY, 29 * DAY, &had) &&
+              CHECK(gdsd_own_cert(p, st, ca, &cert, &key, NULL) == GDS_OK) &&
+              load(f.cert, f.key, &f.c[1], &f.k[1]) && CHECK(!same(&f.k[0], &f.k[1]));
+    gds_buf_free(&had);
+    gds_buf_free(&cert);
+    gds_buf_free_secret(&key);
+
+    /* the certificate's file cannot be written: the old pair stays */
+    if(ok && put(f.cert, &f.c[0]) && put(f.key, &f.k[0]) && CHECK(mkdir(f.tmpCert, 0700) == 0)) {
+        CHECK(gdsd_own_write(p, &f.c[1], &f.k[1]) != GDS_OK);
+        CHECK(in_place(&f, 0));
+        CHECK(rmdir(f.tmpCert) == 0);
+        CHECK(gdsd_own_write(p, &f.c[1], &f.k[1]) == GDS_OK);
+        CHECK(in_place(&f, 1));
+    }
+    if(ok)
+        test_interrupted(p, st, ca, &f);
+    for(int i = 0; i < 2; i++) {
+        gds_buf_free(&f.c[i]);
+        gds_buf_free_secret(&f.k[i]);
+    }
 }
 
 static void test_own_cert(const char *dir, gds_store *st, gds_ca *ca) {
-    char data[1024], certPath[1100], keyPath[1100];
+    char data[1024], certPath[1100], caKey[1100];
     if(!CHECK(gds_path(data, sizeof(data), "%s/data", dir) == GDS_OK) ||
        !CHECK(gds_path(certPath, sizeof(certPath), "%s/own/cert.der", data) == GDS_OK) ||
-       !CHECK(gds_path(keyPath, sizeof(keyPath), "%s/own/key.der", data) == GDS_OK))
+       !CHECK(gds_path(caKey, sizeof(caKey), "%s/ca/ca.key.pem", dir) == GDS_OK))
         return;
+    caKeyPath = caKey;
     (void)unlink(certPath); /* of an earlier run */
     gdsd_own_params p = {data, "urn:opengds:test:renew", "OpenGDS renew test",
                          "urn:opengds:test", "localhost", 4840, 0, NULL, 0, true};
     gds_buf cert = {0}, key = {0};
-    bool issued = CHECK(gdsd_own_cert(&p, st, ca, &cert, &key) == GDS_OK);
+    bool issued = CHECK(gdsd_own_cert(&p, st, ca, &cert, &key, NULL) == GDS_OK);
     gds_buf_free(&cert);
     gds_buf_free_secret(&key);
     if(!issued)
         return;
-    start_with(&p, st, ca, certPath, keyPath, -334 * DAY, 31 * DAY, false);
-    start_with(&p, st, ca, certPath, keyPath, -336 * DAY, 29 * DAY, true);
-    start_with(&p, st, ca, certPath, keyPath, -HOUR, 20 * DAY - HOUR, false);
-    start_with(&p, st, ca, certPath, keyPath, -14 * DAY, 6 * DAY, true);
-    start_with(&p, st, ca, certPath, keyPath, HOUR, 365 * DAY, true); /* not yet valid */
+    start_with(&p, st, ca, certPath, -334 * DAY, 31 * DAY, false);
+    start_with(&p, st, ca, certPath, -336 * DAY, 29 * DAY, true);
+    start_with(&p, st, ca, certPath, -HOUR, 20 * DAY - HOUR, false);
+    start_with(&p, st, ca, certPath, -14 * DAY, 6 * DAY, true);
+    start_with(&p, st, ca, certPath, HOUR, 365 * DAY, true); /* not yet valid */
     p.renewBeforeDays = 20;
-    start_with(&p, st, ca, certPath, keyPath, -336 * DAY, 29 * DAY, false);
+    start_with(&p, st, ca, certPath, -336 * DAY, 29 * DAY, false);
     p.renewBeforeDays = 60;
-    start_with(&p, st, ca, certPath, keyPath, -306 * DAY, 59 * DAY, true);
-    test_more_names(p, st, ca, certPath, keyPath);
+    start_with(&p, st, ca, certPath, -306 * DAY, 59 * DAY, true);
+    test_more_names(p, st, ca, certPath);
+    p.renewBeforeDays = 0;
+    test_write(&p, st, ca);
 }
 
 /* The start with a signer that is a socket and nothing behind it: *said is
@@ -172,7 +281,7 @@ static void start_without_signer(const char *dir, gds_store *st, bool ends, gds_
     (void)unlink(path);
     int fd = open(err, O_WRONLY | O_CREAT | O_TRUNC, 0600), was = dup(2);
     CHECK(fd >= 0 && was >= 0 && dup2(fd, 2) == 2);
-    gds_status r = gdsd_start_own_cert(&p, st, ca, 1000, &cert, &key);
+    gds_status r = gdsd_start_own_cert(&p, st, ca, 1000, &cert, &key, NULL);
     CHECK(dup2(was, 2) == 2);
     CHECK_EQ_INT(r, GDS_EREMOTE);
     (void)close(was);

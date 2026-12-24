@@ -234,6 +234,10 @@ char **avm_targets_list(const char *path) {
 gboolean avm_target_save(const char *path, const char *name, const AvmPlan *p, GError **error) {
     if(!check_name(name, error))
         return FALSE;
+    if(p->noTests) { /* loaded again it would run every test */
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "No test is chosen.");
+        return FALSE;
+    }
     GKeyFile *k = load_file(path, FALSE, error);
     if(!k)
         return FALSE;
@@ -251,9 +255,13 @@ gboolean avm_target_load(const char *path, const char *name, AvmPlan *p, GError 
     if(!k)
         return FALSE;
     gboolean ok = g_key_file_has_group(k, name);
-    if(ok)
+    if(ok) {
         avm_plan_from_keyfile(p, k, name);
-    else
+        /* the version before wrote the target's name as the plan's too; it
+         * must not stay when the form becomes another target */
+        if(!g_strcmp0(p->name, name))
+            avm_plan_set(&p->name, "");
+    } else
         g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "No saved target named %s", name);
     g_key_file_unref(k);
     return ok;

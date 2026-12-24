@@ -359,7 +359,7 @@ UA_StatusCode ogm_job_app_edit(UA_Client *c, gpointer data) {
     ogm_app_edit_job *j = data;
     switch(j->op) {
     case OGM_APP_REGISTER:
-        return gdsc_register_application(c, j->ns, &j->rec, &j->newId);
+        return gdsc_register_new(c, j->ns, &j->rec, &j->newId, NULL, NULL);
     case OGM_APP_UPDATE:
         return gdsc_update_application(c, j->ns, &j->rec);
     case OGM_APP_UNREGISTER:

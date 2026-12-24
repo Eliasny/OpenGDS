@@ -191,7 +191,45 @@ GDS_MUST_CHECK gds_status gds_server_set_peer_servers(gds_server *s,
 GDS_MUST_CHECK gds_status gds_server_add_privilege_provider(gds_server *s,
                                                             const gds_privilege_provider *p);
 
-/* The underlying open62541 server (tests). */
+/* ---- the GDS's own certificate ----
+ * Exchanges the application instance certificate and its private key (both
+ * DER, the key RSA) while the server runs. Every SecurityPolicy takes the new
+ * pair, and the SecureChannels that use the old one are closed (OPC 10000-12
+ * §7.10.9), so each client has to connect again. The pair is copied.
+ * The exchange runs on the server's thread and the caller waits up to 10 s:
+ * call this from any thread except that one. A call with the pair that is in
+ * place changes nothing and closes no SecureChannel.
+ * GDS_EINVAL: not DER, not RSA or the key is not the certificate's (nothing
+ * changed); GDS_ESTATE: an embedding program's user list is being changed,
+ * try again; GDS_EREMOTE: the 10 s are over or the server does not run (the
+ * exchange may still happen), or an earlier exchange still waits for the
+ * server's thread (nothing is queued); GDS_ENOMEM; GDS_EIO: it failed, with
+ * a line on stderr. Some SecurityPolicies may then hold the new pair already;
+ * calling again with the same pair finishes the exchange. */
+GDS_MUST_CHECK gds_status gds_server_set_own_cert(gds_server *s, const gds_buf *cert,
+                                                  const gds_buf *key);
+
+/* A certificate for the server itself from its own CA, for a caller that drops its key when
+ * the call fails. rec is the server's own record as it has to be; its applicationId is
+ * ignored. When no record has rec's ApplicationUri it is registered as by
+ * gds_server_register_application. When one has, only its DiscoveryUrls are compared: if they
+ * differ from rec's they are set to rec's (the certificate names their hosts), and an
+ * ApplicationRegistrationChangedAuditEventType event is written as for UpdateApplication.
+ * Then csr is signed as by gds_server_sign_request, with the DefaultApplicationGroup and its
+ * RsaSha256ApplicationCertificateType, with one difference: a request that is not signed
+ * within timeoutMs is set to Failed, so it is never signed later (GDS_EREMOTE). *cert: the
+ * certificate; clear it with UA_ByteString_clear. Other results as gds_server_sign_request. */
+GDS_MUST_CHECK gds_status gds_server_sign_own_cert(gds_server *s, const char *actor,
+                                                   const UA_ApplicationRecordDataType *rec,
+                                                   const UA_ByteString *csr, uint32_t timeoutMs,
+                                                   UA_ByteString *cert);
+
+/* The underlying open62541 server (tests). Two callbacks of its configuration
+ * are OpenGDS's own: serviceNotificationCallback and
+ * secureChannelNotificationCallback count the sign-ins that the library
+ * refuses itself (gds_access.c). A program that sets one of them must call
+ * the function it found there, or that counting stops; the library's
+ * globalNotificationCallback is free. */
 UA_Server *gds_server_ua(gds_server *s);
 
 #endif

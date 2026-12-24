@@ -12,6 +12,9 @@ GtkWindow *win_main_new(GtkApplication *app);
 /* Open a plan file (TOML), as File > Open plan. */
 gboolean win_main_open_plan(GtkWindow *win, const char *path, GError **error);
 
+/* Save the plan to path, as File > Save plan as. */
+void win_main_save_plan(GtkWindow *win, const char *path);
+
 /* Show a stored run (a run folder with events.jsonl, also a headless
  * run's) in Results. FALSE and *error if it cannot be read or a run is
  * going. */

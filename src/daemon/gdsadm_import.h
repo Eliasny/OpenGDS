@@ -1,6 +1,6 @@
 /* gdsadm apps import: parse a file of application records (OpenGDS plan,
  * W1, cmd_import). Each record is later registered with the standard
- * RegisterApplication (OPC 10000-12 §6.5.5), one call per record.
+ * RegisterApplication (OPC 10000-12 §6.5.5), one call per new record.
  *
  * CSV (RFC 4180, UTF-8): a header row names the columns, in any order:
  *   ApplicationUri, ApplicationName, ApplicationType   required

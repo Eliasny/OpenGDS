@@ -236,7 +236,7 @@ static void test_plan_files(void) {
     avm_plan_set(&p.name, "Line 3 GDS");
     same_run(&p, path);
     avm_plan_init(&q);
-    g_assert_true(avm_plan_load(&q, path, &e));
+    g_assert_true(avm_plan_load_file(&q, path, &e));
     g_assert_no_error(e);
     g_assert_true(q.profile == AVM_PROFILE_GDS && q.preset == AVM_PRESET_CERT && q.allowChanges);
     eq_str(q.url, "opc.tcp://gds:58810");
@@ -253,7 +253,7 @@ static void test_plan_files(void) {
     avm_plan_set(&p.triggerCmd, "/opt/start 'two words'");
     same_run(&p, path);
     avm_plan_init(&q);
-    g_assert_true(avm_plan_load(&q, path, &e));
+    g_assert_true(avm_plan_load_file(&q, path, &e));
     g_assert_true(q.profile == AVM_PROFILE_CLIENT && q.listenPort == 4999);
     /* the same words (on Windows the path comes back as '\\opt\\start',
      * quoted because of its backslashes) */
@@ -279,7 +279,7 @@ static void test_plan_files(void) {
                        "[report]\ndir = \"out\"\n";
     g_assert_true(g_file_set_contents(path, text, -1, NULL));
     avm_plan_init(&q);
-    g_assert_true(avm_plan_load(&q, path, &e));
+    g_assert_true(avm_plan_load_file(&q, path, &e));
     char *sub = g_path_get_dirname(path);
     char *cert = g_build_filename(sub, "certs", "plc.der", NULL);
     eq_str(q.serverCert, cert);
@@ -326,7 +326,7 @@ static void test_plan_files(void) {
     g_assert_true(g_file_set_contents(path, "profile = \"server\"\n[target]\npasword = 1\n", -1,
                                       NULL));
     avm_plan_init(&q);
-    g_assert_false(avm_plan_load(&q, path, &e));
+    g_assert_false(avm_plan_load_file(&q, path, &e));
     g_assert_nonnull(e);
     g_assert_nonnull(strstr(e->message, ":3"));
     g_clear_error(&e);
@@ -357,6 +357,326 @@ static void test_plan_files(void) {
     g_free(dir);
 }
 
+/* A file cannot say "no test": without tests.only every test runs. */
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): flat checks
+static void test_no_tests(void) {
+    char *dir = g_dir_make_tmp("avm-none-XXXXXX", NULL);
+    char *path = g_build_filename(dir, "plan.toml", NULL);
+    char *ini = g_build_filename(dir, "targets.ini", NULL);
+    AvmPlan p;
+    avm_plan_init(&p);
+    avm_plan_set(&p.workDir, "/w");
+    p.tofu = TRUE;
+    p.noTests = TRUE;
+    GError *e = NULL;
+    g_assert_false(avm_plan_save_file(&p, path, &e));
+    g_assert_error(e, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+    g_clear_error(&e);
+    g_assert_false(avm_target_save(ini, "PLC", &p, &e));
+    g_assert_error(e, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+    g_clear_error(&e);
+    g_assert_null(avm_plan_argv(&p, "/bin/gdsaudit", "", "", &e));
+    g_assert_error(e, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+    g_clear_error(&e);
+    g_assert_false(g_file_test(path, G_FILE_TEST_EXISTS));
+    g_assert_false(g_file_test(ini, G_FILE_TEST_EXISTS));
+    avm_plan_clear(&p);
+    g_rmdir(dir);
+    g_free(ini);
+    g_free(path);
+    g_free(dir);
+}
+
+/* Another kind of target: a new plan. */
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): flat checks
+static void test_profile(void) {
+    AvmPlan p;
+    avm_plan_init(&p);
+    avm_plan_set(&p.workDir, "/w");
+    avm_plan_set(&p.url, "opc.tcp://plc:4840");
+    avm_plan_set(&p.name, "PLC 7");
+    avm_plan_apply_preset(&p, AVM_PRESET_FULL);
+    static const char *const kept[][2] = {{"tests.only", "SRV-TL"},
+                                          {"tests.expect", "/w/expect.csv"},
+                                          {"tests.stop_after", "SRV-TL-02"},
+                                          {"tests.cycle_period", "60"},
+                                          {"target.listen_any", "true"},
+                                          {"tests.request_timeout", "45"}};
+    for(size_t i = 0; i < G_N_ELEMENTS(kept); i++) {
+        char **v = g_new0(char *, 2);
+        v[0] = g_strdup(kept[i][1]);
+        avm_plan_extra_set(&p, kept[i][0], v);
+    }
+    avm_plan_set_profile(&p, AVM_PROFILE_SERVER); /* the same: nothing changes */
+    g_assert_true(p.preset == AVM_PRESET_FULL && p.allowChanges);
+    g_assert_true(p.extra->len == G_N_ELEMENTS(kept));
+    eq_str(p.name, "PLC 7");
+
+    avm_plan_set_profile(&p, AVM_PROFILE_GDS);
+    g_assert_true(p.profile == AVM_PROFILE_GDS && p.preset == AVM_PRESET_QUICK);
+    g_assert_false(p.allowChanges);
+    g_assert_false(p.slow);
+    eq_str(p.name, "");
+    eq_str(p.url, "opc.tcp://plc:4840");
+    avm_plan_set(&p.trustFiles, "/a/ca.der");
+    char *s = plan_part(&p);
+    eq_str(s, "gds --url opc.tcp://plc:4840 --trust /a/ca.der --work /w");
+    g_free(s);
+    g_assert_true(p.extra->len == 0); /* nothing of the old plan comes back */
+    p.noTests = TRUE;
+    avm_plan_set_profile(&p, AVM_PROFILE_CLIENT);
+    g_assert_false(p.noTests);
+    avm_plan_clear(&p);
+}
+
+/* The version before wrote a saved target's name as the plan's too. */
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): flat checks
+static void test_target_name(void) {
+    char *dir = g_dir_make_tmp("avm-name-XXXXXX", NULL);
+    char *ini = g_build_filename(dir, "targets.ini", NULL);
+    GError *e = NULL;
+    g_assert_true(g_file_set_contents(ini, "[PLC 7]\nprofile=server\nname=PLC 7\n\n"
+                                           "[PLC 8]\nprofile=server\nname=Line 3\n", -1, NULL));
+    AvmPlan p;
+    avm_plan_init(&p);
+    g_assert_true(avm_target_load(ini, "PLC 7", &p, &e));
+    g_assert_no_error(e);
+    eq_str(p.name, ""); /* the window holds the target's name itself */
+    g_assert_true(avm_target_load(ini, "PLC 8", &p, &e));
+    eq_str(p.name, "Line 3"); /* a plan file's name */
+    avm_plan_clear(&p);
+    g_unlink(ini);
+    g_rmdir(dir);
+    g_free(ini);
+    g_free(dir);
+}
+
+static void load_text(AvmPlan *p, const char *path, const char *text) {
+    GError *e = NULL;
+    g_assert_true(g_file_set_contents(path, text, -1, NULL));
+    g_assert_true(avm_plan_load_file(p, path, &e));
+    g_assert_no_error(e);
+}
+
+/* The preset and the permission to change the target never disagree. */
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): flat checks
+static void test_preset_of_file(void) {
+    char *dir = g_dir_make_tmp("avm-preset-XXXXXX", NULL);
+    char *path = g_build_filename(dir, "plan.toml", NULL);
+    AvmPlan p;
+    avm_plan_init(&p);
+    /* a client's plan has no tests.allow_changes: the preset says it */
+    load_text(&p, path, "profile = \"client\"\npreset = \"full\"\n");
+    g_assert_true(p.preset == AVM_PRESET_FULL && p.allowChanges);
+    avm_plan_set_profile(&p, AVM_PROFILE_GDS);
+    g_assert_true(p.preset == AVM_PRESET_QUICK && !p.allowChanges);
+    /* server and gds: without the key nothing is changed, so the preset is Quick */
+    load_text(&p, path, "profile = \"server\"\npreset = \"full\"\n[tests]\nslow = true\n");
+    g_assert_true(p.preset == AVM_PRESET_QUICK && !p.allowChanges && p.slow);
+    load_text(&p, path, "profile = \"gds\"\npreset = \"certification\"\n");
+    g_assert_true(p.preset == AVM_PRESET_QUICK && !p.allowChanges);
+    load_text(&p, path,
+              "profile = \"gds\"\npreset = \"certification\"\n[tests]\nallow_changes = true\n");
+    g_assert_true(p.preset == AVM_PRESET_CERT && p.allowChanges);
+    /* and with the permission the preset is never Quick, which says read-only */
+    static const char *const profiles[] = {"server", "gds"};
+    for(size_t i = 0; i < G_N_ELEMENTS(profiles); i++) {
+        char *text = g_strdup_printf("profile = \"%s\"\npreset = \"quick\"\n[tests]\n"
+                                     "allow_changes = true\n", profiles[i]);
+        load_text(&p, path, text);
+        g_free(text);
+        g_assert_true(p.preset == AVM_PRESET_FULL && p.allowChanges && !p.slow);
+        /* saved as shown */
+        GError *save = NULL;
+        g_assert_true(avm_plan_save_file(&p, path, &save));
+        char *saved = NULL;
+        g_assert_true(g_file_get_contents(path, &saved, NULL, NULL));
+        g_assert_nonnull(strstr(saved, "preset = \"full\""));
+        g_free(saved);
+    }
+    avm_plan_clear(&p);
+    /* and a saved target: the version before could keep such a pair */
+    char *ini = g_build_filename(dir, "targets.ini", NULL);
+    GError *e = NULL;
+    g_assert_true(g_file_set_contents(ini, "[A]\nprofile=gds\npreset=1\nallow_changes=false\n\n"
+                                           "[B]\nprofile=server\npreset=2\nallow_changes=false\n\n"
+                                           "[C]\nprofile=client\npreset=1\n\n"
+                                           "[D]\nprofile=server\npreset=0\nallow_changes=true\n",
+                                  -1, NULL));
+    static const char *const names[] = {"A", "B"};
+    for(size_t i = 0; i < G_N_ELEMENTS(names); i++) {
+        avm_plan_init(&p);
+        g_assert_true(avm_target_load(ini, names[i], &p, &e));
+        g_assert_no_error(e);
+        g_assert_true(p.preset == AVM_PRESET_QUICK && !p.allowChanges);
+        avm_plan_clear(&p);
+    }
+    avm_plan_init(&p);
+    g_assert_true(avm_target_load(ini, "C", &p, &e));
+    g_assert_true(p.preset == AVM_PRESET_FULL); /* a client's: as the preset says */
+    avm_plan_clear(&p);
+    avm_plan_init(&p);
+    g_assert_true(avm_target_load(ini, "D", &p, &e));
+    g_assert_true(p.preset == AVM_PRESET_FULL && p.allowChanges);
+    avm_plan_clear(&p);
+    g_unlink(ini);
+    g_free(ini);
+    g_unlink(path);
+    g_rmdir(dir);
+    g_free(path);
+    g_free(dir);
+}
+
+/* The form takes one CRL; a plan with more keeps them all. */
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): flat checks
+static void test_two_crls(void) {
+    char *dir = g_dir_make_tmp("avm-crl-XXXXXX", NULL);
+    char *path = g_build_filename(dir, "plan.toml", NULL);
+    char *ini = g_build_filename(dir, "targets.ini", NULL);
+    char *a = g_build_filename(dir, "a.crl", NULL);
+    char *b = g_build_filename(dir, "b.crl", NULL);
+    char *want = g_strdup_printf("--crl %s --crl %s", a, b);
+    GError *e = NULL;
+    AvmPlan p, q;
+    avm_plan_init(&p);
+    load_text(&p, path, "profile = \"gds\"\n[target]\nurl = \"opc.tcp://gds:58810\"\n"
+                        "trust = [\"ca.der\"]\ncrl = [\"a.crl\", \"b.crl\"]\n");
+    char *text = avm_plan_crls_text(&p);
+    eq_str(text, "2 CRLs from the plan: a.crl, b.crl");
+    g_free(text);
+    char *s = plan_part(&p);
+    g_assert_nonnull(strstr(s, want)); /* the window's run */
+    g_free(s);
+    same_run(&p, path); /* saved, and opened again */
+    avm_plan_init(&q);
+    g_assert_true(avm_plan_load_file(&q, path, &e));
+    s = plan_part(&q);
+    g_assert_nonnull(strstr(s, want));
+    g_free(s);
+    avm_plan_clear(&q);
+    g_assert_true(avm_target_save(ini, "GDS", &p, &e));
+    avm_plan_init(&q);
+    g_assert_true(avm_target_load(ini, "GDS", &q, &e));
+    g_assert_no_error(e);
+    s = plan_part(&q);
+    g_assert_nonnull(strstr(s, want));
+    g_free(s);
+    avm_plan_clear(&q);
+    avm_plan_set(&p.crlFile, "/c/typed.crl"); /* the form's field replaces them */
+    s = plan_part(&p);
+    g_assert_nonnull(strstr(s, "--crl /c/typed.crl"));
+    g_assert_null(strstr(s, "a.crl"));
+    g_free(s);
+    g_assert_null(avm_plan_crls_text(&p));
+    /* a long list is cut */
+    avm_plan_set(&p.crlFile, "");
+    char **many = g_new0(char *, 21);
+    for(int i = 0; i < 20; i++)
+        many[i] = g_strdup_printf("/c/authority-%02d.crl", i);
+    avm_plan_extra_set(&p, "target.crl", many);
+    text = avm_plan_crls_text(&p);
+    g_assert_true(g_str_has_prefix(text, "20 CRLs from the plan: authority-00.crl, "));
+    g_assert_true(g_utf8_strlen(text, -1) == 80 && g_str_has_suffix(text, "\u2026"));
+    g_free(text);
+    avm_plan_clear(&p);
+    g_unlink(ini);
+    g_unlink(path);
+    g_rmdir(dir);
+    g_free(want);
+    g_free(b);
+    g_free(a);
+    g_free(ini);
+    g_free(path);
+    g_free(dir);
+}
+
+/* What p runs stays as it is through a saved target. */
+static void same_target_run(const AvmPlan *p, const char *ini) {
+    GError *e = NULL;
+    g_assert_true(avm_target_save(ini, "again", p, &e));
+    AvmPlan q;
+    avm_plan_init(&q);
+    g_assert_true(avm_target_load(ini, "again", &q, &e));
+    g_assert_no_error(e);
+    char *was = plan_part(p);
+    char *now = plan_part(&q);
+    eq_str(now, was);
+    g_free(was);
+    g_free(now);
+    avm_plan_clear(&q);
+}
+
+/* The slow tests run only where the plan says so, also after a save. */
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): flat checks
+static void test_slow(void) {
+    char *dir = g_dir_make_tmp("avm-slow-XXXXXX", NULL);
+    char *path = g_build_filename(dir, "plan.toml", NULL);
+    char *ini = g_build_filename(dir, "targets.ini", NULL);
+    /* targets of the version before, which kept no slow setting */
+    g_assert_true(g_file_set_contents(ini, "[A]\nprofile=server\npreset=0\nallow_changes=true\n\n"
+                                           "[B]\nprofile=server\npreset=1\nallow_changes=false\n",
+                                      -1, NULL));
+    GError *e = NULL;
+    AvmPlan p;
+    avm_plan_init(&p);
+    g_assert_true(avm_target_load(ini, "A", &p, &e));
+    g_assert_true(p.preset == AVM_PRESET_FULL && p.allowChanges && !p.slow);
+    same_target_run(&p, ini);
+    avm_plan_clear(&p);
+    /* preset 1 means slow; without the permission it is the quick check,
+     * and what it runs keeps --slow: both slow tests need changes */
+    avm_plan_init(&p);
+    g_assert_true(avm_target_load(ini, "B", &p, &e));
+    g_assert_true(p.preset == AVM_PRESET_QUICK && !p.allowChanges && p.slow);
+    same_target_run(&p, ini);
+    avm_plan_clear(&p);
+    avm_plan_init(&p);
+    load_text(&p, path, "profile = \"server\"\npreset = \"quick\"\n[tests]\nallow_changes = true\n");
+    char *was = plan_part(&p);
+    g_assert_null(strstr(was, "--slow"));
+    same_run(&p, path);
+    g_assert_true(avm_plan_load_file(&p, path, &e));
+    char *now = plan_part(&p);
+    eq_str(now, was);
+    g_free(was);
+    g_free(now);
+    same_target_run(&p, ini);
+    avm_plan_clear(&p);
+    g_unlink(ini);
+    g_unlink(path);
+    g_rmdir(dir);
+    g_free(ini);
+    g_free(path);
+    g_free(dir);
+}
+
+/* The window keeps its plan's own name between sessions, and not the name
+ * the version before wrote there from a saved target. */
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): flat checks
+static void test_last_name(void) {
+    char *dir = g_dir_make_tmp("avm-last-XXXXXX", NULL);
+    char *last = g_build_filename(dir, "last-plan.toml", NULL);
+    g_assert_true(g_file_set_contents(last, "profile = \"server\"\nname = \"Old box\"\n", -1,
+                                      NULL));
+    GError *e = NULL;
+    AvmPlan p;
+    avm_plan_init(&p);
+    g_assert_true(avm_plan_load(&p, last, &e));
+    eq_str(p.name, "");
+    avm_plan_set(&p.name, "Line 3");
+    g_assert_true(avm_plan_save(&p, last, &e));
+    g_assert_no_error(e);
+    avm_plan_clear(&p);
+    avm_plan_init(&p);
+    g_assert_true(avm_plan_load(&p, last, &e));
+    eq_str(p.name, "Line 3");
+    avm_plan_clear(&p);
+    g_unlink(last);
+    g_rmdir(dir);
+    g_free(last);
+    g_free(dir);
+}
+
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/avm/plan/presets", test_presets);
@@ -365,5 +685,12 @@ int main(int argc, char **argv) {
     g_test_add_func("/avm/plan/client", test_client);
     g_test_add_func("/avm/plan/thumbprint", test_thumbprint);
     g_test_add_func("/avm/plan/files", test_plan_files);
+    g_test_add_func("/avm/plan/no-tests", test_no_tests);
+    g_test_add_func("/avm/plan/profile", test_profile);
+    g_test_add_func("/avm/plan/target-name", test_target_name);
+    g_test_add_func("/avm/plan/two-crls", test_two_crls);
+    g_test_add_func("/avm/plan/preset-of-file", test_preset_of_file);
+    g_test_add_func("/avm/plan/slow", test_slow);
+    g_test_add_func("/avm/plan/last-name", test_last_name);
     return g_test_run();
 }

@@ -134,6 +134,7 @@ const char *avm_plan_only(const AvmPlan *p) {
 }
 
 void avm_plan_set_only(AvmPlan *p, const char *only) {
+    p->noTests = only && !*only;
     if(!only || !*only) {
         for(guint i = 0; p->extra && i < p->extra->len; i++) {
             const AvmPlanExtra *x = g_ptr_array_index(p->extra, i);
@@ -149,8 +150,8 @@ void avm_plan_set_only(AvmPlan *p, const char *only) {
     avm_plan_extra_set(p, ONLY_KEY, v);
 }
 
-gboolean avm_plan_chooses(const AvmPlan *p, const char *id) {
-    return ga_plan_only_match(avm_plan_only(p), id);
+gboolean avm_test_chosen(const AvmPlan *p, const AvmTest *t) {
+    return !p->noTests && ga_plan_only_match(avm_plan_only(p), t->id);
 }
 
 /* TRUE if id is the prefix of another test's id, so "--only id" would
