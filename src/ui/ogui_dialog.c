@@ -271,3 +271,11 @@ void ogui_show_message(GtkWindow *parent, const char *title, const char *text) {
     message(parent, title, body, NULL);
     g_free(body);
 }
+
+gboolean ogui_save_bytes(GFile *f, GBytes *bytes, GtkWindow *parent) {
+    (void)parent;
+    gsize len = 0;
+    const char *d = g_bytes_get_data(bytes, &len);
+    (void)g_file_replace_contents(f, d, len, NULL, FALSE, G_FILE_CREATE_NONE, NULL, NULL, NULL);
+    return TRUE;
+}

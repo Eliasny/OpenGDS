@@ -9,6 +9,9 @@
  *   T3  the search field shows the page's own filter
  *   T4  Pause changes its own button
  *   T5  the comment belongs to one request, and Reject sends it
+ *   T8  an export that fails says so: the trust list's, the audit log's and
+ *       the certificate viewer's
+ *   T9  an empty view says why, a collapsed tree item and the Enable label
  *   T12 a form that waits for its answer: Cancel, Disconnect, another
  *       sign-in and a lost connection
  *
@@ -18,6 +21,7 @@
  * Usage: test_ogm_pages URL CA_DER CRL_DER PASSWORD_FILE SERVER_PID PKI_DIR
  * SPDX-License-Identifier: MPL-2.0 */
 #include <gtk/gtk.h>
+#include <glib/gstdio.h>
 
 #include <open62541/client_highlevel.h>
 
@@ -30,6 +34,7 @@
 #include "ogm_internal.h"
 #include "ogui_cert.h"
 #include "ogui_dialog.h"
+#include "ogui_nav.h"
 #include "ogui_pki.h"
 #include "ogui_session.h"
 #include "ogui_shell.h"
@@ -46,6 +51,9 @@
 /* columns of the trust list's and the applications' tables */
 #define T_CRL 4
 #define C_NAME 1
+#define C_STATUS 6
+/* and of the requests' table */
+#define R_APP 1
 
 static struct {
     const char *url, *ca, *crl, *pki;
@@ -1462,6 +1470,240 @@ static void test_secadmin(void) {
     sign_in("admin");
 }
 
+/* ---- T8 ---- */
+
+static gboolean is_chooser(GtkWidget *w, const char *u) {
+    (void)u;
+    return GTK_IS_FILE_CHOOSER(w);
+}
+
+/* The file chooser among the windows, or NULL. */
+static GtkWindow *chooser(void) {
+    for(guint i = 0; i < 16 && extra(i); i++)
+        if(nth_widget(GTK_WIDGET(extra(i)), is_chooser, NULL, 0))
+            return extra(i);
+    return NULL;
+}
+
+static gboolean chooser_open(void) {
+    return chooser() != NULL;
+}
+
+static gboolean chooser_closed(void) {
+    return chooser() == NULL;
+}
+
+/* The message window with this heading, or NULL. */
+static GtkWindow *saying(const char *heading) {
+    for(guint i = 0; i < 16 && extra(i); i++)
+        if(shows(extra(i), heading))
+            return extra(i);
+    return NULL;
+}
+
+/* Save as `dir`/`name` in the open file chooser. */
+static void save_as(const char *dir, const char *name) {
+    if(!CHECK(wait_for(chooser_open)))
+        return;
+    GtkWindow *w = chooser();
+    run_for(1000); /* it reads its folder first */
+    GFile *folder = g_file_new_for_path(dir);
+    G_GNUC_BEGIN_IGNORE_DEPRECATIONS /* GtkFileDialog's own window */
+    CHECK(gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(w), folder, NULL));
+    gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(w), name);
+    run_for(500);
+    gtk_dialog_response(GTK_DIALOG(w), GTK_RESPONSE_ACCEPT);
+    G_GNUC_END_IGNORE_DEPRECATIONS
+    g_object_unref(folder);
+    CHECK(wait_for(chooser_closed));
+    run_for(500);
+}
+
+static void open_trust_export(void) {
+    act("tl-export");
+}
+
+static void open_audit_export(void) {
+    act("audit-export");
+}
+
+static void open_viewer_export(void) {
+    act("tl-view");
+    run_for(200);
+    CHECK(press(extra(0), "Export…"));
+}
+
+/* Once into a directory that takes it, once where nothing can be made. */
+static void export_twice(void (*start)(void), const char *name, const char *begins,
+                         const char *picture) {
+    const char *heading = "The file was not written";
+    char *dir = g_dir_make_tmp("ogm-export-XXXXXX", NULL);
+    if(!CHECK(dir != NULL))
+        return;
+    char *path = g_build_filename(dir, name, NULL);
+    start();
+    save_as(dir, name);
+    char *got = NULL;
+    gsize len = 0;
+    CHECK(g_file_get_contents(path, &got, &len, NULL));
+    CHECK(got && len > strlen(begins) && memcmp(got, begins, strlen(begins)) == 0);
+    CHECK(saying(heading) == NULL);
+    close_extras();
+
+    start();
+    save_as("/proc", name);
+    GtkWindow *w = saying(heading);
+    if(!CHECK(w != NULL))
+        printf("%s: nothing says that the file was not written\n", picture);
+    shot(w, picture);
+    close_extras();
+
+    (void)g_remove(path);
+    CHECK(g_rmdir(dir) == 0);
+    g_free(got);
+    g_free(path);
+    g_free(dir);
+}
+
+static void test_export(void) {
+    printf("=== T8. exports\n");
+    close_extras();
+    open_page("groups.app");
+    char id[OGUI_THUMB_MAX]; /* the server's own CA is still there */
+    thumb(K.gdsca, id, sizeof(id));
+    CHECK(ogui_table_select(table_of("groups.app"), id));
+    run_for(100);
+    export_twice(open_trust_export, "trust.der", "\x30\x82", "message-export-trust");
+    export_twice(open_viewer_export, "viewer.der", "\x30\x82", "message-export-viewer");
+    export_twice(open_viewer_export, "viewer.pem", "-----BEGIN CERTIFICATE-----\n",
+                 "message-export-pem");
+    open_page("audit");
+    export_twice(open_audit_export, "audit.csv", "Time,EventType,", "message-export-audit");
+}
+
+/* ---- T9 ---- */
+
+static gboolean is_visible_label(GtkWidget *w, const char *text) {
+    return has_label(w, text) && gtk_widget_get_mapped(w);
+}
+
+/* The main window has this label on the screen. */
+static gboolean on_screen(const char *text) {
+    return nth_widget(GTK_WIDGET(main_window()), is_visible_label, text, 0) != NULL;
+}
+
+static void find_on(const char *nav, const char *text) {
+    open_page(nav);
+    gtk_editable_set_text(search(), text);
+    run_for(300);
+}
+
+/* What a user who is not told everything sees, with two requests waiting. */
+static void test_notes(void) {
+    printf("=== T9. empty views\n");
+    const char *roles = "What each role may do";
+    const char *only = "Only a RegistrationAuthorityAdmin can read and decide requests.";
+    const char *certs = "The server does not show this application's certificates to this user.";
+    sign_out();
+    sign_in("operator");
+    open_page("access.users");
+    CHECK(on_screen("Only a SecurityAdmin sees the users."));
+    CHECK(on_screen(roles));
+    shot(main_window(), "users-operator");
+    open_page("apps");
+    CHECK(has_text("apps", C_STATUS, "Certificate not shown"));
+    CHECK(ogui_table_select(table_of("apps"), row_id("apps", 0)));
+    run_for(100);
+    CHECK(on_screen(certs));
+    shot(main_window(), "apps-operator");
+
+    sign_out();
+    sign_in("secadmin");
+    CHECK(wait_for(two_requests));
+    open_page("access.users");
+    CHECK(!on_screen("Only a SecurityAdmin sees the users."));
+    CHECK(rows("access.users") > 0);
+    open_page("requests");
+    CHECK_EQ_INT(rows("requests"), 2);
+    for(guint i = 0; i < 2; i++) {
+        OguiRow *r = ogui_table_find(table_of("requests"), row_id("requests", i), NULL);
+        CHECK(r && strcmp(ogui_row_get_text(r, R_APP), "") == 0);
+    }
+    CHECK(on_screen(only));
+    CHECK(!on_screen("Certificate to issue"));
+    shot(main_window(), "requests-secadmin");
+
+    sign_out();
+    sign_in("admin");
+    CHECK(wait_for(two_requests));
+    open_page("requests");
+    CHECK(!on_screen(only) && on_screen("Certificate to issue"));
+    find_on("access.users", "zzz");
+    CHECK(on_screen("No user matches.") && on_screen(roles));
+    find_on("access.users", "");
+    CHECK(!on_screen("No user matches."));
+    find_on("access.roles", "zzz");
+    CHECK(on_screen("No role matches."));
+    find_on("access.roles", "");
+    CHECK(!on_screen("No role matches."));
+}
+
+/* The toolbar's button of the selected user. */
+static void user_tool(const char *id, const char *label, const char *not) {
+    CHECK(ogm_manager_select(T.m, id));
+    run_for(100);
+    if(!CHECK(on_screen(label) && !on_screen(not)))
+        printf("%s: the button does not say \"%s\"\n", id, label);
+}
+
+static void other_user(ogm_user_op op) {
+    ogm_user_job *j = ogm_user_job_new(op, "t9off");
+    if(op == OGM_USER_ADD) {
+        j->password = g_strdup(PW16);
+    } else if(op == OGM_USER_MODIFY) {
+        j->setConfig = TRUE;
+        j->config = 0x2; /* Disabled (OPC 10000-18 §5.2.2) */
+    }
+    CHECK_EQ_INT(other_run(ogm_job_user, j), UA_STATUSCODE_GOOD);
+    ogm_user_job_free(j);
+}
+
+/* A collapsed item, and the button of a disabled user. */
+static void test_states(void) {
+    printf("=== T9. a collapsed item and a disabled user\n");
+    close_extras();
+    other_user(OGM_USER_ADD);
+    other_user(OGM_USER_MODIFY);
+    open_page("access.users");
+    page("access.users")->refresh(page("access.users"));
+    (void)settle();
+    user_tool("1:t9off", "Enable", "Disable");
+    user_tool("1:approver", "Disable", "Enable");
+    user_tool("1:t9off", "Enable", "Disable");
+    other_user(OGM_USER_REMOVE);
+
+    open_page("apps");
+    guint all = rows("apps");
+    open_page("apps.clients");
+    CHECK(rows("apps") < all);
+    GtkWidget *nav = ogm_manager_nav(T.m);
+    ogui_nav_item_set_expanded(ogui_nav_find(nav, "apps"), FALSE);
+    run_for(200);
+    CHECK_EQ_INT(rows("apps"), all);
+    CHECK(g_strcmp0(ogui_nav_selected(nav), "apps") == 0);
+    ogui_nav_item_set_expanded(ogui_nav_find(nav, "apps"), TRUE);
+    run_for(200);
+    open_page("apps.clients");
+    guint clients = rows("apps");
+    /* with the whole tree closed the page stays as it is */
+    ogui_nav_item_set_expanded(ogui_nav_find(nav, "server"), FALSE);
+    run_for(200);
+    CHECK_EQ_INT(rows("apps"), clients);
+    ogui_nav_item_set_expanded(ogui_nav_find(nav, "server"), TRUE);
+    run_for(200);
+    open_page("apps");
+}
+
 /* ---- the program ---- */
 
 static void nothing(GSimpleAction *a, GVariant *v, gpointer data) {
@@ -1503,13 +1745,21 @@ static void on_activate(GtkApplication *app, gpointer data) {
         CHECK(wait_for(two_requests));
         test_rights_unread();
         CHECK(wait_for(two_requests));
+        test_notes();
+        CHECK(wait_for(two_requests));
         test_forms();
         close_extras();
         test_trust();
+        test_export();
+        test_states();
         test_search();
         test_pause();
         test_comment();
         test_waiting();
+        /* the server is gone */
+        CHECK(ogm_manager_open(T.m, "audit"));
+        run_for(300);
+        CHECK(on_screen("Not connected."));
     }
 
     UA_TrustListDataType_clear(&seen);
