@@ -63,7 +63,11 @@ UA_Client *st_new_client(const srv_target *t, st_role role, bool withPinned,
     bool adminApp = role == ST_ADMIN && !t->adminUser && t->adminCert.len;
     const gds_buf *c = adminApp ? &t->adminCert : &t->cert;
     const gds_buf *k = adminApp ? &t->adminKey : &t->key;
-    return uac_new_secure_mode(c, k, trust, n, crls, nc, t->appUri,
+    /* the ApplicationUri announced has to be the certificate's (OPC 10000-4
+     * §5.7.2): --admin-cert brings its own */
+    char uri[GDS_MAX_APPLICATION_URI + 1];
+    bool own = x509_san_uri(c, uri, sizeof(uri)) == GDS_OK && uri[0];
+    return uac_new_secure_mode(c, k, trust, n, crls, nc, own ? uri : t->appUri,
                                policyUri ? policyUri : POLICY_RSAPSS, mode);
 }
 

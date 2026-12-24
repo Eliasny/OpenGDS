@@ -279,6 +279,13 @@ static gds_status setup_and_push(const push_setup_job *j, push_setup_report *rep
         pj.signCtx = j->signCtx;
         pj.issuers = j->trust;
         pj.issuersN = j->trustN;
+        /* steps 4 and 5 dial the device again: a certificate they would refuse
+         * for its host names is not pushed */
+        if(!j->conn.reversePort && (j->conn.hostCheck == GDSC_HOST_ENFORCE ||
+                                    j->conn.hostCheck == GDSC_HOST_ENFORCE_LOCAL)) {
+            pj.mustNameHostOf = j->conn.endpointUrl;
+            pj.localDomain = j->conn.hostCheck == GDSC_HOST_ENFORCE_LOCAL;
+        }
         st = push_run(cl, &pj, &rep->push);
         if(st != GDS_OK) {
             rep->failedStep = PUSH_SETUP_STEP_PUSH;

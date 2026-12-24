@@ -101,8 +101,9 @@ static void stop_cb(UA_Server *ua, void *data) {
 
 static bool make_cert(const char *cn, const char *uri, pair *p) {
     UA_String subject[] = {UA_STRING((char *)(uintptr_t)cn), UA_STRING_STATIC("O=OpenGDS")};
-    UA_String san[] = {UA_STRING((char *)(uintptr_t)uri), UA_STRING_STATIC("DNS:localhost")};
-    return UA_CreateCertificate(UA_Log_Stdout, subject, 2, san, 2, UA_CERTIFICATEFORMAT_DER,
+    UA_String san[] = {UA_STRING((char *)(uintptr_t)uri), UA_STRING_STATIC("DNS:localhost"),
+                       UA_STRING_STATIC("IP:127.0.0.1")};
+    return UA_CreateCertificate(UA_Log_Stdout, subject, 2, san, 3, UA_CERTIFICATEFORMAT_DER,
                                 NULL, &p->key, &p->cert) == UA_STATUSCODE_GOOD;
 }
 
@@ -195,6 +196,7 @@ static UA_StatusCode push_client_as(const char *url, const pair *app, const UA_B
     c.identity = GDSC_IDENTITY_X509;
     c.identityCert = user && !keyOnly ? &uc : NULL;
     c.identityKey = user ? &uk : NULL;
+    c.hostCheck = GDSC_HOST_ENFORCE;
     gdsc_session *s = NULL;
     UA_StatusCode r = gdsc_session_open(&c, &s);
     if(r == UA_STATUSCODE_GOOD) {

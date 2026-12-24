@@ -14,18 +14,18 @@ add_library(gdsaudit_report STATIC
     "${GA_CU_TABLE_C}")
 target_include_directories(gdsaudit_report PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/report"
-    PRIVATE "${CMAKE_SOURCE_DIR}/src")
+    PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(gdsaudit_report PRIVATE gds_hardening)
 
 # Plan files (TOML subset): libc only, linked by the headless binary and
 # the desktop UI
 add_library(gdsaudit_plan STATIC core/plan.c)
 target_include_directories(gdsaudit_plan PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
-    PRIVATE "${CMAKE_SOURCE_DIR}/src")
+    PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(gdsaudit_plan PRIVATE gds_hardening)
 if(GDSAUDIT_SELFTESTS) # tests and self-test targets: full Linux builds only
 add_executable(test_plan core/test_plan.c)
-target_include_directories(test_plan PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_include_directories(test_plan PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(test_plan PRIVATE gdsaudit_plan gds_hardening)
 add_test(NAME auditor_plan_files COMMAND test_plan)
 # gdsaudit run PLAN gives the run of the command line it stands for
@@ -61,6 +61,11 @@ foreach(t push_test_server pull_test_client push_driver mock_gds)
     target_link_libraries(${t} PRIVATE gdsaudit_core)
 endforeach()
 
+# A stored test certificate that lacks the test servers' address is issued anew
+add_executable(test_identity_address core/test_identity_address.c)
+target_link_libraries(test_identity_address PRIVATE gdsaudit_core)
+add_test(NAME auditor_identity_address
+         COMMAND test_identity_address "${CMAKE_CURRENT_BINARY_DIR}/identity-address-run")
 # End-to-end self-test: pull, push, restart persistence, non-admin refused
 add_test(NAME selftest_demo_flow
          COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/selftest/run_demo.sh"
@@ -76,16 +81,28 @@ target_link_libraries(gdsaudit PRIVATE gdsaudit_profile_server gdsaudit_plan)
 if(GDSAUDIT_SELFTESTS) # tests and self-test targets: full Linux builds only
 # The event stream round trip, the parser's refusals and the report writers
 add_executable(test_report report/test_report.c)
-target_include_directories(test_report PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_include_directories(test_report PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(test_report PRIVATE gdsaudit_report gds_hardening)
 add_test(NAME auditor_report_events COMMAND test_report)
 # Operator prompts: ga_prompt through the --prompts reader, and its parser
 add_executable(test_prompts cli/test_prompts.c cli/prompts.c)
-target_include_directories(test_prompts PRIVATE "${CMAKE_SOURCE_DIR}/src"
+target_include_directories(test_prompts PRIVATE "${PROJECT_SOURCE_DIR}/src"
                                                "${CMAKE_CURRENT_SOURCE_DIR}/cli")
 target_link_libraries(test_prompts PRIVATE gdsaudit_core gds_hardening)
 add_test(NAME auditor_prompts COMMAND test_prompts)
 set_tests_properties(auditor_prompts PROPERTIES TIMEOUT 30)
+# Expired identities stop the run (cli), an expired test PKI is made anew
+add_executable(test_identity core/test_identity.c)
+target_include_directories(test_identity PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(test_identity PRIVATE gdsaudit_core gds_hardening)
+add_test(NAME auditor_test_pki_expiry
+         COMMAND test_identity "${CMAKE_CURRENT_BINARY_DIR}/test-pki-run")
+set_tests_properties(auditor_test_pki_expiry PROPERTIES TIMEOUT 120)
+add_test(NAME auditor_identity_dates
+         COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/cli/test_identity.sh"
+                 "$<TARGET_FILE:gdsaudit>" "$<TARGET_FILE:test_identity>"
+                 "${CMAKE_CURRENT_BINARY_DIR}/identity-run")
+set_tests_properties(auditor_identity_dates PROPERTIES TIMEOUT 120)
 # Pause and resume between tests (SIGUSR1/SIGUSR2) against push_test_server.
 add_test(NAME auditor_pause_resume
          COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/cli/test_pause.sh"

@@ -126,6 +126,7 @@ OpenGDS as the CertificateManager and Administration Component that pushes
 | Spec item | Clause | Tests |
 |---|---|---|
 | Only TrustedCertificates are trusted; IssuerCertificates complete a chain | 12 §7.8.2.8; 4 §6.1.3 | `unit_push_trust`; `integration_push_engine` cases `issuer-only`, `renew-foreign`, `rejected-issuer-only` |
+| A server's certificate names the host of the URL used, and its ApplicationUri; a suppressed host check is reported | 4 §6.1.3 (Table 100), §5.5.1; 12 §5.3.5 | `unit_host_check`; `integration_gdsadm_host`; `integration_push_engine` cases `host-name-report`, `host-name-enforce`; `integration_push_vs_opengdsd` step 5b; `integration_ui_signin` |
 | DiscoveryAdmin has no right to request certificates: no "Register and trust" for the ApplicationUri of a push target | 12 §7.2 (Table 18), §7.8.2.8 | `integration_push_engine` cases `rejected-target`, `rejected-target-later` |
 | The pushed TrustList must trust the one who pushes it | 12 §7.7.2 (Table 22) | `unit_push_trust`; `integration_push_vs_opengdsd` step 3b; `spec_annex_g_vs_opengdsd` step 6 |
 | The session with the GDS ends with the last call to it | 12 §6.3 | `integration_push_vs_opengdsd` step 4 |
@@ -146,7 +147,7 @@ end with opengdsd by `tests/spec/run_annex_g_vs_opengdsd.sh`.
 | Push setup: trust list, certificate, ApplyChanges; CancelChanges on failure, device stays in setup | 12 Annex G.2, §7.7.2, §7.10.11 | `annexg.g2.setup` (pass), `annexg.g2.presents-issued` (pass), `annexg.g2.cancel-in-setup` (pass) |
 | Push setup: SecurityAdmin Role configured (AddIdentity, Application rule), device leaves setup | 12 Annex G.2, G.3; 18 §4.4.3, §4.4.5 | `annexg.g2.admin-rule` (pass), `annexg.g2.setup` (pass) |
 | Reverse Connect: ReverseHello, Server identity checked | 6 §7.1.3 (Table 78) | `annexg.rc.wrong-uri` (pass), `annexg.rc.setup` (pass) |
-| Pull setup: register, CSR with a new key, FinishRequest, trust list, persisted together | 12 Annex G.1, §7.6 (Table 21) | `annexg.g1.first` (pass) |
+| Pull setup: register, CSR with a new key, FinishRequest, trust list, persisted together | 12 Annex G.1, §7.6 (Table 21) | `annexg.g1.first` (pass); persisted as one set: `integration_pull_agent_files_1` to `_3` (pass) |
 | Pull setup: the issued certificate instead of credentials; no connection to an untrusted GDS | 12 Annex G.1 | `annexg.g1.renew-check` (pass), `annexg.g1.untrusted-gds` (pass) |
 | Pull setup: a pending request continues in the next run | 12 §7.6 (Table 21, SigningRequestPending) | `annexg.g1.pending` (pass) |
 | Pull: an answer of FinishRequest that got lost: asked again, or the certificate from GetCertificates with the key that was kept | 12 §7.6 (Table 21, FinishRequest), §7.9.5, §7.9.8 | `annexg.g1.lost-answer` (pass), `annexg.g1.recover` (pass) |

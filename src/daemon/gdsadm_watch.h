@@ -9,6 +9,8 @@
 #include <stdbool.h>
 #include <stdio.h>
 
+#include "common/buf.h"
+
 /* The select clauses, in this order (OPC 10000-4 §7.7.4 SimpleAttributeOperand). */
 typedef enum {
     GW_EVENT_ID,      /* BaseEventType (OPC 10000-5 §6.4.2) */
@@ -43,8 +45,16 @@ void gdsadm_watch_print(FILE *out, bool json, const UA_Variant *fields, const ch
  * anything else (control characters, a backslash, malformed bytes) as \xNN */
 void gdsadm_put_text(FILE *out, const UA_Byte *d, size_t n);
 
+/* For stderr, after a connection to url whose certificate did not name its
+ * host (gdsc_session_cfg.hostMismatch): r Bad_CertificateHostNameInvalid, the
+ * refusal and what to do; else one line that it was let pass because of
+ * `option`. who: "GDS" or "device" */
+void gdsadm_report_host(const char *who, const char *url, const gds_buf *cert, UA_StatusCode r,
+                        const char *option);
+
 /* gdsadm watch --url URL --user NAME --password-file F --trust CA.der
- *              [--trust DER]... [--crl DER]... [--json] [--count N] [--seconds N] */
+ *              [--trust DER]... [--crl DER]... [--gds-uri URI]
+ *              [--suppress-hostname-invalid] [--json] [--count N] [--seconds N] */
 int gdsadm_watch(int argc, char **argv);
 
 #endif

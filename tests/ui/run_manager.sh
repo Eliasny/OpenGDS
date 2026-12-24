@@ -173,6 +173,23 @@ works smoke.log groups.app "tl-add-cert=1 tl-add-crl=1 tl-remove=1 tl-view=1 tl-
 works smoke.log access.users "user-add=1 user-password=0 user-disable=0 user-remove=0"
 works smoke.log audit "audit-export=1 audit-pause=1"
 
+# "127.1" is the server's address and in no name of its certificate. The advice
+# to pass --suppress-hostname-invalid follows the refusal for the host name
+# only, not another failure of a run that was given it (nobody is no user)
+(URL="opc.tcp://127.1:$PORT"; USER_NAME=nobody; run_manager --smoke) > "$W/host1.log" 2>&1 \
+    && fail "a certificate without the host was let pass"
+cat "$W/host1.log"
+grep -q "BadCertificateHostNameInvalid\|does not name the host" "$W/host1.log" \
+    && grep -q "or pass --suppress-hostname-invalid" "$W/host1.log" \
+    || fail "no advice with the refusal for the host name"
+(URL="opc.tcp://127.1:$PORT"; USER_NAME=nobody; run_manager --smoke --suppress-hostname-invalid) \
+    > "$W/host2.log" 2>&1 && fail "a user that does not exist signed in"
+cat "$W/host2.log"
+grep -q "warning: the server's certificate does not name the host .*let pass because of --suppress-hostname-invalid" \
+    "$W/host2.log" || fail "the mismatch that was let pass is not said"
+grep -q "or pass --suppress-hostname-invalid" "$W/host2.log" \
+    && fail "advised to pass the option that was given"
+
 if [ -n "$SHOTS" ]; then
     mkdir -p "$SHOTS"
     OGM_SELECT_APP=$P:press1 run_manager --screenshot "$SHOTS" > "$W/shots.log" 2>&1 \

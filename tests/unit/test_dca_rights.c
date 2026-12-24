@@ -105,8 +105,9 @@ static bool make_named_cert(const char *cn, const char *dns, const char *uri, pa
     char sanUri[128];
     (void)snprintf(sanUri, sizeof(sanUri), "URI:%s", uri);
     UA_String subject[] = {UA_STRING((char *)(uintptr_t)cn), UA_STRING_STATIC("O=OpenGDS")};
-    UA_String san[] = {UA_STRING(sanUri), UA_STRING((char *)(uintptr_t)dns)};
-    return UA_CreateCertificate(UA_Log_Stdout, subject, 2, san, 2, UA_CERTIFICATEFORMAT_DER,
+    UA_String san[] = {UA_STRING(sanUri), UA_STRING((char *)(uintptr_t)dns),
+                       UA_STRING_STATIC("IP:127.0.0.1")};
+    return UA_CreateCertificate(UA_Log_Stdout, subject, 2, san, 3, UA_CERTIFICATEFORMAT_DER,
                                 NULL, &p->key, &p->cert) == UA_STATUSCODE_GOOD;
 }
 
@@ -503,6 +504,7 @@ static void test_agent(gds_server *s, const char *url) {
     cfg.finishDelayMs = 100;
     cfg.finishRepeat = 100;
     cfg.persist = persist;
+    cfg.hostCheck = GDSC_HOST_ENFORCE;
     int waiting = pending_requests(s);
     gdsc_pull_result res;
     CHECK_EQ_INT(gdsc_pull_agent_run(&cfg, &st, &res), UA_STATUSCODE_GOOD);

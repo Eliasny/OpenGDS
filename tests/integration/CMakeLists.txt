@@ -35,3 +35,6 @@ add_subdirectory(push)
 
 # W5: mDNS announce and gdsadm watch against opengdsd
 add_subdirectory(disc)
+
+# gdsadm against a GDS under a name its certificate does not have
+add_subdirectory(hostname)

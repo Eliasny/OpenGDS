@@ -225,6 +225,7 @@ static gdsc_session_cfg session_cfg(const gds_buf *trust, size_t trustN) {
     c.crls = &F.crlDer;
     c.crlN = 1;
     c.identity = GDSC_IDENTITY_APP_CERT;
+    c.hostCheck = GDSC_HOST_ENFORCE;
     return c;
 }
 
