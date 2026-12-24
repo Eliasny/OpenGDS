@@ -249,7 +249,8 @@ gdsaudit run plans/plc.toml
 ```
 
 The desktop UI (`gdsaudit-gui`) runs the same engine, so it gives the same
-verdicts. Read-only is its default; allowing changes asks for a confirmation
+verdicts. Read-only is its default, and a change of the kind of target starts
+a new read-only plan; allowing changes asks for a confirmation
 naming the device, its address and the pinned certificate's thumbprint. Its
 tabs follow the work: Target (what is tested and how the Auditor reaches it),
 Tests (a preset: quick read-only check, full run, or preparation for
@@ -258,6 +259,11 @@ Incomplete; and the checklist of tests), Run, Results (each test's evidence,
 notes, clause and ConformanceUnit; Copy as bug report) and Compare runs (a run
 next to the one of the same target before it). The checklist is saved as
 `tests.only`, so the plan runs the same tests headless.
+A server plan runs its slow tests only with `tests.slow = true`; where a full
+run or a certification preparation leaves them out, the window says so. While
+the CRL field is empty it shows the several CRLs that a GDS plan holds from
+its file: type a CRL there to replace them, and choosing another kind of
+target drops them.
 
 ## 8. Reading the results
 
