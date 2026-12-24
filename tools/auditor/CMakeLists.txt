@@ -61,6 +61,11 @@ foreach(t push_test_server pull_test_client push_driver mock_gds)
     target_link_libraries(${t} PRIVATE gdsaudit_core)
 endforeach()
 
+# A stored test certificate that no longer serves is issued anew
+add_executable(test_identity core/test_identity.c)
+target_link_libraries(test_identity PRIVATE gdsaudit_core)
+add_test(NAME auditor_identity
+         COMMAND test_identity "${CMAKE_CURRENT_BINARY_DIR}/identity-run")
 # End-to-end self-test: pull, push, restart persistence, non-admin refused
 add_test(NAME selftest_demo_flow
          COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/selftest/run_demo.sh"

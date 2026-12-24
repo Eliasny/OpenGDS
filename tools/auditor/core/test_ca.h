@@ -37,7 +37,8 @@ GDS_MUST_CHECK gds_status testca_issue(const testca_t *ca, const char *commonNam
                                        const char *applicationUri, const char *dnsName,
                                        int days, gds_buf *certOut, gds_buf *keyOut);
 
-/* Load <dir>/<name>.der + <name>.key.der, or issue and save them. */
+/* Load <dir>/<name>.der + <name>.key.der, or issue and save them; a stored
+ * certificate that does not name 127.0.0.1 is replaced. */
 GDS_MUST_CHECK gds_status testca_identity(const testca_t *ca, const char *dir, const char *name,
                                           const char *commonName, const char *applicationUri,
                                           gds_buf *certOut, gds_buf *keyOut);

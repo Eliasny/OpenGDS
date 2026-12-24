@@ -345,6 +345,15 @@ cleanup:
     return ret;
 }
 
+/* The test servers give out URLs with 127.0.0.1 */
+static bool names_loopback(const gds_buf *der) {
+    const unsigned char *p = der->data;
+    X509 *x = d2i_X509(NULL, &p, (long)der->len);
+    const bool ok = x && X509_check_ip_asc(x, "127.0.0.1", 0) == 1;
+    X509_free(x);
+    return ok;
+}
+
 gds_status testca_identity(const testca_t *ca, const char *dir, const char *name,
                            const char *commonName, const char *applicationUri,
                            gds_buf *certOut, gds_buf *keyOut) {
@@ -355,7 +364,7 @@ gds_status testca_identity(const testca_t *ca, const char *dir, const char *name
         return r;
     if(gds_file_read(cp, GDS_MAX_CERT_SIZE, certOut) == GDS_OK &&
        gds_file_read(kp, GDS_MAX_KEY_SIZE, keyOut) == GDS_OK &&
-       x509_key_matches(certOut, keyOut))
+       x509_key_matches(certOut, keyOut) && names_loopback(certOut))
         return GDS_OK;
     gds_buf_free(certOut);
     gds_buf_free_secret(keyOut);
