@@ -536,8 +536,9 @@ GDS_MUST_CHECK gds_status gds_server_set_issuance_allowed(struct gds_server *s,
  * queued and may still be signed; its certificate then appears in the
  * directory as usual).
  * With this call the embedder approves the names in the record.
- * UpdateApplication is open to the application itself (§6.5.7), so the
- * names in the record of an application that is not in the push target list
+ * UpdateApplication is open to the application itself (§6.5.7), so without
+ * an approval hook (gds_server_set_approval_hook) the names in the record of
+ * an application that is not in the push target list
  * (gds_server_push_targets) may be the application's own wish: a program
  * that signs for it must look at them. */
 GDS_MUST_CHECK gds_status gds_server_sign_request(struct gds_server *s, const char *actor,
@@ -588,10 +589,10 @@ GDS_MUST_CHECK gds_status gds_server_set_application_rights_hook(struct gds_serv
  * before. It runs on a plugin worker, the call completing
  * asynchronously; it must not block for long. Set it before
  * gds_server_run; GDS_ESTATE after.
- * An application may change its own record (§6.5.7), and the certificate
- * is built from the record. So a hook that approves must look at the names
- * in it when they matter to the program; while the hook runs, the
- * application cannot add names. */
+ * While a hook is set, an application cannot add names to its own record
+ * (§6.5.7; UpdateApplication answers Bad_UserAccessDenied, unless approval
+ * is "auto"), because the certificate is built from the record and the hook
+ * is not told the names. */
 typedef bool (*gds_approve_fn)(void *ctx, const gds_caller *caller,
                                const UA_NodeId *applicationId);
 GDS_MUST_CHECK gds_status gds_server_set_approval_hook(struct gds_server *s, gds_approve_fn fn,

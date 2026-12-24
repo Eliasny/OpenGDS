@@ -131,19 +131,21 @@ static bool find_target(void *ctx, const gds_push_target_row *row) {
 /* Stores the record. A certificate is built from the record when it is signed
  * (gds_certmgr.c), which may be after this call. selfAdds: the application
  * itself adds names. That is refused
+ * - with Bad_UserAccessDenied (§6.5.7) when the application is a push target
+ *   or the embedder has set an approval hook: then a certificate is signed
+ *   from the record without anybody looking at its names, since the push
+ *   engine asks nobody (push_engine.c) and the hook is told no names. Only a
+ *   DiscoveryAdmin may give the application a new name;
  * - with Bad_InvalidState while a request of the application waits to be
- *   signed or for an administrator, or the approval hook is asked about it:
- *   the names would get into a certificate that was approved for the old ones;
- * - with Bad_UserAccessDenied (§6.5.7) when the application is a push target:
- *   the push engine signs from the record without asking anyone
- *   (push_engine.c), so only a DiscoveryAdmin may give it a new name.
+ *   signed or for an administrator: the names would get into a certificate
+ *   that was approved for the old ones.
  * storeLock keeps the signing worker from reading the record between the
  * check and the change. */
 static UA_StatusCode write_record(gds_server *s, const UA_ApplicationRecordDataType *rec,
                                   bool selfAdds) {
     const UA_Guid *id = &rec->applicationId.identifier.guid;
-    if(selfAdds && gds_embed_approval_open(s, id))
-        return UA_STATUSCODE_BADINVALIDSTATE;
+    if(selfAdds && s->approve)
+        return UA_STATUSCODE_BADUSERACCESSDENIED;
     app_search open = {id, false}, pushed = {id, false};
     gds_status st = GDS_OK;
     gds_lock(s);

@@ -10,8 +10,8 @@
  * own records and no other (ApplicationSelfAdmin, §6.5.7, §6.5.8), and a
  * renewal waits for an administrator when the certificate would name more
  * than the one before (approval "renewals"). An application that is a push
- * target adds no name at all, and none joins a certificate the embedder's
- * approval hook is asked about.
+ * target adds no name at all. A second server has the embedder's approval
+ * hook set: there no application adds one.
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/client_config_default.h>
 #include <open62541/client_highlevel.h>
@@ -30,7 +30,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <time.h>
 #include <unistd.h>
 
 #include "ca.h"
@@ -914,88 +913,33 @@ static void test_push_target(fixture *f) {
 
 /* ---- the embedder's approval hook ---- */
 
-/* While hold is set, the hook waits for it to clear and then says yes;
- * otherwise it says no at once. */
-static struct {
-    pthread_mutex_t lock;
-    pthread_cond_t changed;
-    bool hold, asked;
-} hook = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, false, false};
-
 static bool approve(void *ctx, const gds_caller *caller, const UA_NodeId *app) {
     (void)ctx, (void)caller, (void)app;
-    pthread_mutex_lock(&hook.lock);
-    bool yes = hook.hold;
-    hook.asked = yes;
-    pthread_cond_broadcast(&hook.changed);
-    while(hook.hold)
-        pthread_cond_wait(&hook.changed, &hook.lock);
-    pthread_mutex_unlock(&hook.lock);
-    return yes;
+    return true;
 }
 
-static void hook_hold(bool on) {
-    pthread_mutex_lock(&hook.lock);
-    hook.hold = on;
-    pthread_cond_broadcast(&hook.changed);
-    pthread_mutex_unlock(&hook.lock);
-}
-
-static bool hook_asked(void) {
-    struct timespec until;
-    if(clock_gettime(CLOCK_REALTIME, &until) != 0)
-        return false;
-    until.tv_sec += 20;
-    int r = 0;
-    pthread_mutex_lock(&hook.lock);
-    while(!hook.asked && r == 0)
-        r = pthread_cond_timedwait(&hook.changed, &hook.lock, &until);
-    bool asked = hook.asked;
-    pthread_mutex_unlock(&hook.lock);
-    return asked;
-}
-
-typedef struct {
-    fixture *f;
-    application *a;
-    bool ok, approved;
-} renewal;
-
-static void *renew_main(void *arg) {
-    renewal *r = arg;
-    r->ok = renew(r->f, r->a, &r->approved);
-    return NULL;
-}
-
-/* The request the hook is asked about is not stored yet, and is signed from
- * the record as it is after the hook's yes. */
-static void test_hook_request(fixture *f) {
+/* The hook is told no names, so the application adds none itself */
+static void test_approval_hook(fixture *f) {
     application a;
-    if(!enrol(f, &a, "hook", UA_APPLICATIONTYPE_SERVER, "opc.tcp://hook.example:4840", NULL)) {
+    if(!enrol(f, &a, "hook", UA_APPLICATIONTYPE_SERVER, "opc.tcp://hook.example:4840",
+              "opc.tcp://hook2.example:4840")) {
         pair_clear(&a.p);
         return;
     }
-    set_url(&a, 0, "opc.tcp://hook2.example:4840");
-    set_url(&a, 1, "opc.tcp://hook3.example:4840");
+    set_url(&a, 2, "opc.tcp://bank.example:4840");
+    CHECK_EQ_INT(self_update(f, &a), UA_STATUSCODE_BADUSERACCESSDENIED);
+    CHECK(stored_urls(f, a.uri,
+                      LIST("opc.tcp://hook.example:4840", "opc.tcp://hook2.example:4840")));
+    /* what adds no name is taken */
+    a.r.rec.discoveryUrlsSize = 1;
+    CHECK_EQ_INT(self_update(f, &a), UA_STATUSCODE_GOOD);
+    a.r.caps[0] = UA_STRING("HD");
+    CHECK_EQ_INT(self_update(f, &a), UA_STATUSCODE_GOOD);
+    /* a DiscoveryAdmin adds the name; the hook approves the renewal */
+    set_url(&a, 1, "opc.tcp://bank.example:4840");
     CHECK_EQ_INT(update_app(f, f->admin, &a.r), UA_STATUSCODE_GOOD);
-    UA_Client *c = connect_as(f, &a.p, a.uri, NULL);
-    renewal r = {f, &a, false, false};
-    pthread_t t;
-    hook_hold(true);
-    if(CHECK(c != NULL) && CHECK(pthread_create(&t, NULL, renew_main, &r) == 0)) {
-        if(CHECK(hook_asked())) {
-            a.r.rec.discoveryUrlsSize = 1;
-            CHECK_EQ_INT(update_app(f, c, &a.r), UA_STATUSCODE_GOOD);
-            set_url(&a, 1, "opc.tcp://bank.example:4840");
-            CHECK_EQ_INT(update_app(f, c, &a.r), UA_STATUSCODE_BADINVALIDSTATE);
-        }
-        hook_hold(false);
-        (void)pthread_join(t, NULL);
-        CHECK(r.ok && r.approved);
-        CHECK(cert_hosts(&a.p.cert, "DNS:hook2.example"));
-    }
-    hook_hold(false);
-    drop(c);
+    CHECK(renews(f, &a, true));
+    CHECK(cert_hosts(&a.p.cert, "DNS:hook.example DNS:bank.example"));
     pair_clear(&a.p);
 }
 
@@ -1031,26 +975,30 @@ static bool wait_listening(UA_UInt16 port) {
     return false;
 }
 
-static void serve(fixture *f, UA_UInt16 port) {
+static void test_records(fixture *f) {
+    test_reverse_connect(f);
+    test_capabilities(f);
+    test_uri_rules(f);
+    test_find(f);
+    test_locales(f);
+    test_self(f);
+    test_renewals(f);
+    test_renewals_with_less(f);
+    test_open_request(f);
+    test_push_target(f);
+}
+
+/* Runs the server of f, with a session of the administrator, around cases */
+static void serve(fixture *f, UA_UInt16 port, void (*cases)(fixture *)) {
     pthread_t loop;
+    running = true;
     if(!CHECK(pthread_create(&loop, NULL, loop_main, f->s) == 0))
         return;
     (void)snprintf(f->url, sizeof(f->url), "opc.tcp://127.0.0.1:%u", (unsigned)port);
     CHECK(wait_listening(port));
     f->admin = connect_as(f, &f->stranger, ADMIN_URI, "admin");
-    if(CHECK(f->admin != NULL)) {
-        test_reverse_connect(f);
-        test_capabilities(f);
-        test_uri_rules(f);
-        test_find(f);
-        test_locales(f);
-        test_self(f);
-        test_renewals(f);
-        test_renewals_with_less(f);
-        test_open_request(f);
-        test_push_target(f);
-        test_hook_request(f);
-    }
+    if(CHECK(f->admin != NULL))
+        cases(f);
     drop(f->admin);
     (void)UA_Server_addTimedCallback(gds_server_ua(f->s), stop_cb, &running,
                                      UA_DateTime_nowMonotonic(), NULL);
@@ -1075,7 +1023,7 @@ static void test_served(fixture *f, const char *dir) {
         return;
     gds_server_config cfg;
     memset(&cfg, 0, sizeof(cfg));
-    cfg.port = (UA_UInt16)(10000 + getpid() % 1000);
+    cfg.port = (UA_UInt16)(10000 + getpid() % 500);
     cfg.loopbackOnly = true;
     cfg.applicationUri = TEST_URI;
     cfg.productUri = "urn:opengds:test";
@@ -1086,9 +1034,15 @@ static void test_served(fixture *f, const char *dir) {
     cfg.ca = f->ca;
     cfg.users = &users;
     cfg.approval = GDS_APPROVE_RENEWALS;
+    if(CHECK(gds_server_new(&cfg, &f->s) == GDS_OK))
+        serve(f, cfg.port, test_records);
+    gds_server_delete(f->s);
+    f->s = NULL;
+    /* a second server, with an approval hook */
+    cfg.port = (UA_UInt16)(10500 + getpid() % 500);
     if(CHECK(gds_server_new(&cfg, &f->s) == GDS_OK) &&
        CHECK(gds_server_set_approval_hook(f->s, approve, NULL) == GDS_OK))
-        serve(f, cfg.port);
+        serve(f, cfg.port, test_approval_hook);
     gds_server_delete(f->s);
 }
 

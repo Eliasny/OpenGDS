@@ -777,18 +777,6 @@ UA_StatusCode gds_embed_defer_approval(gds_server *s, UA_MethodCallback fn,
     return enqueue(s, slot, j, output);
 }
 
-/* The request the hook is asked about is stored only when the method runs
- * again. The job stays in plugInflight until then (drain clears the slot
- * after rerun_gds_method), so the stored request takes over with no gap. */
-bool gds_embed_approval_open(const gds_server *s, const UA_Guid *app) {
-    for(size_t i = 0; i < GDS_PLUGIN_QUEUE; i++) {
-        const gds_job *j = s->plugInflight[i];
-        if(j && j->approval && UA_Guid_equal(&j->app, app))
-            return true;
-    }
-    return false;
-}
-
 gds_status gds_embed_pool_start(gds_server *s) {
     pthread_mutex_lock(&s->bindLock); /* one starter at a time */
     gds_status st = pool_start(s);
