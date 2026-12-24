@@ -200,6 +200,13 @@ void page_target_read(Aud *a) {
 
 static void show_certificate(Aud *a);
 
+/* The empty CRL field says which CRLs the plan holds. */
+static void show_kept_crls(Aud *a) {
+    char *text = avm_plan_crls_text(&a->plan);
+    gtk_entry_set_placeholder_text(a->target->crl, text ? text : "optional");
+    g_free(text);
+}
+
 /* The tree marks the saved target the form is, else its root: then a click
  * on a saved target is always a change of selection, which loads it. */
 static void mark_target(Aud *a) {
@@ -244,6 +251,7 @@ void page_target_sync(Aud *a) {
     gtk_spin_button_set_value(t->port, p->listenPort);
     gtk_check_button_set_active(t->tofu, p->tofu);
     t->syncing = FALSE;
+    show_kept_crls(a);
     mark_target(a);
     sync_visibility(t);
     if(a->tab == AUD_TAB_TARGET)
@@ -259,6 +267,7 @@ static void on_profile(GtkCheckButton *b, gpointer data) {
     g_clear_pointer(&a->planFile, g_free); /* Save must not overwrite the old plan */
     forget_target(a);
     page_target_read(a);
+    show_kept_crls(a); /* another kind of target has none */
     aud_plan_changed(a);
     if(a->tab == AUD_TAB_TARGET)
         show_certificate(a);

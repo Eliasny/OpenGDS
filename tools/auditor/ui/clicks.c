@@ -735,6 +735,40 @@ static gboolean head_target(void) {
     return TRUE;
 }
 
+/* The CRL field of the Target tab. */
+static GtkEntry *crl_field(void) {
+    GtkWidget *root = c.a->page[AUD_TAB_TARGET];
+    for(GtkWidget *w = root; w; w = next_widget(root, w))
+        if(GTK_IS_LABEL(w) && !strcmp(gtk_label_get_text(GTK_LABEL(w)), "CA revocation list"))
+            return GTK_ENTRY(gtk_label_get_mnemonic_widget(GTK_LABEL(w)));
+    return NULL;
+}
+
+static gboolean crls_open(void) {
+    aud_show_tab(c.a, AUD_TAB_TARGET);
+    open_plan("gds.toml");
+    return TRUE;
+}
+
+/* Several CRLs have no place in the field: it says what the plan holds. */
+static gboolean crls_shown(void) {
+    GtkEntry *e = crl_field();
+    CHECK(e && !*gtk_editable_get_text(GTK_EDITABLE(e)));
+    CHECK(e && !g_strcmp0(gtk_entry_get_placeholder_text(e), "2 CRLs from the plan: a.crl, b.crl"));
+    aud_show_tab(c.a, AUD_TAB_TESTS);
+    CHECK(find_label(c.a->propsBox, "/a.crl") && find_label(c.a->propsBox, "/b.crl"));
+    aud_show_tab(c.a, AUD_TAB_TARGET);
+    return TRUE;
+}
+
+static gboolean crls_dropped(void) {
+    CHECK(press(card(AUD_TAB_TARGET, "A device managed by a GDS")));
+    CHECK(press(card(AUD_TAB_TARGET, "A GDS")));
+    GtkEntry *e = crl_field();
+    CHECK(e && !g_strcmp0(gtk_entry_get_placeholder_text(e), "optional"));
+    return TRUE;
+}
+
 static const step_fn steps[] = {
     every_tab,
     none_open, none_press, none_save, none_saved, none_saved_as, none_target_name, none_target,
@@ -746,6 +780,7 @@ static const step_fn steps[] = {
     kind_card, kind_new_plan, name_loaded, name_again, port_loaded, port_again, save_as_new,
     saved_new, delete_it, deleted, find_endpoints, use_endpoint, endpoint_used,
     card_over_target, target_left, plan_over_target, no_prefill, head_target,
+    crls_open, crls_shown, crls_dropped,
 };
 
 static void on_log(const gchar *domain, GLogLevelFlags level, const gchar *text, gpointer data) {

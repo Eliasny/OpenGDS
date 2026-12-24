@@ -52,6 +52,10 @@ echo 'allow_changes = true' >> "$W/full.toml"
 printf 'profile = "client"\n[identity]\nwork = "%s"\n' "$W/auditor" > "$W/client.toml"
 plan "$W/cert.toml" 'preset = "certification"' SRV
 echo 'allow_changes = true' >> "$W/cert.toml"
+# a GDS plan with two CRLs (opened, never run)
+printf 'profile = "gds"\n[target]\nurl = "%s"\ntrust = ["ca.der"]\ncrl = ["a.crl", "b.crl"]\n' \
+    "$URL" > "$W/gds.toml"
+printf '[identity]\nwork = "%s"\n' "$W/auditor" >> "$W/gds.toml"
 
 # saved targets, one for a device and one for a client; the device's as the
 # version before wrote it, with its name as the plan's

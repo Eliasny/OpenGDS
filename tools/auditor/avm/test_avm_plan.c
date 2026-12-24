@@ -541,6 +541,9 @@ static void test_two_crls(void) {
     avm_plan_init(&p);
     load_text(&p, path, "profile = \"gds\"\n[target]\nurl = \"opc.tcp://gds:58810\"\n"
                         "trust = [\"ca.der\"]\ncrl = [\"a.crl\", \"b.crl\"]\n");
+    char *text = avm_plan_crls_text(&p);
+    eq_str(text, "2 CRLs from the plan: a.crl, b.crl");
+    g_free(text);
     char *s = plan_part(&p);
     g_assert_nonnull(strstr(s, want)); /* the window's run */
     g_free(s);
@@ -564,6 +567,17 @@ static void test_two_crls(void) {
     g_assert_nonnull(strstr(s, "--crl /c/typed.crl"));
     g_assert_null(strstr(s, "a.crl"));
     g_free(s);
+    g_assert_null(avm_plan_crls_text(&p));
+    /* a long list is cut */
+    avm_plan_set(&p.crlFile, "");
+    char **many = g_new0(char *, 21);
+    for(int i = 0; i < 20; i++)
+        many[i] = g_strdup_printf("/c/authority-%02d.crl", i);
+    avm_plan_extra_set(&p, "target.crl", many);
+    text = avm_plan_crls_text(&p);
+    g_assert_true(g_str_has_prefix(text, "20 CRLs from the plan: authority-00.crl, "));
+    g_assert_true(g_utf8_strlen(text, -1) == 80 && g_str_has_suffix(text, "\u2026"));
+    g_free(text);
     avm_plan_clear(&p);
     g_unlink(ini);
     g_unlink(path);

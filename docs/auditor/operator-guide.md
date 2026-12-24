@@ -247,7 +247,10 @@ notes, clause and ConformanceUnit; Copy as bug report) and Compare runs (a run
 next to the one of the same target before it). The checklist is saved as
 `tests.only`, so the plan runs the same tests headless.
 A server plan runs its slow tests only with `tests.slow = true`; where a full
-run or a certification preparation leaves them out, the window says so.
+run or a certification preparation leaves them out, the window says so. While
+the CRL field is empty it shows the several CRLs that a GDS plan holds from
+its file: type a CRL there to replace them, and choosing another kind of
+target drops them.
 
 ## 8. Reading the results
 

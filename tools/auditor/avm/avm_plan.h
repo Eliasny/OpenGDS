@@ -111,6 +111,11 @@ char **avm_plan_argv(const AvmPlan *p, const char *engine, const char *events,
  * and hooks.prompts belong to each UI run and are not taken. */
 ga_plan *avm_plan_to_ga(const AvmPlan *p, GError **error);
 gboolean avm_plan_from_ga(AvmPlan *p, const ga_plan *g, const char *baseDir, GError **error);
+/* A gds plan's several CRLs, which the form's one field cannot hold, while
+ * that field is empty; NULL otherwise. The plan owns them. */
+char *const *avm_plan_kept_crls(const AvmPlan *p);
+/* How many and their file names, cut when long; NULL if none. g_free it. */
+char *avm_plan_crls_text(const AvmPlan *p);
 /* The kept plan keys that apply to the profile, for people
  * ("tests.only = SRV-TL; ..."); NULL if none. g_free it. */
 char *avm_plan_extra_text(const AvmPlan *p);

@@ -201,6 +201,12 @@ static void show_plan_props(Aud *a) {
     ogui_props_row(props, "Changes allowed", a->plan.allowChanges ? "Yes" : "No", OGUI_PROP_TEXT);
     ogui_props_row(props, "Specification", "OPC 10000-12, v1.05.07", OGUI_PROP_DIM);
     ogui_props_note(props, avm_plan_description(&a->plan));
+    char *const *crls = avm_plan_kept_crls(&a->plan);
+    if(crls) {
+        ogui_props_group(props, "CRLs from the plan");
+        for(; *crls; crls++)
+            ogui_props_row(props, "CRL", *crls, OGUI_PROP_MONO | OGUI_PROP_WRAP);
+    }
     if(a->planFile) {
         ogui_props_group(props, "Plan file");
         ogui_props_row(props, "File", a->planFile, OGUI_PROP_MONO | OGUI_PROP_WRAP);
