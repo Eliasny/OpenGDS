@@ -891,7 +891,10 @@ static UA_StatusCode activate_token(UA_Server *server, UA_AccessControl *ac,
 }
 
 /* The sign-in limit (gds_lockout.c) around activate_token, for UserName and
- * X.509 tokens; Anonymous is how a locked-out application still renews its
+ * X.509 tokens. A login_cb that is out of memory arrives here as
+ * Bad_UserAccessDenied and counts, though nothing was judged: accepted, it
+ * takes a process without memory, and the count ends after five minutes.
+ * Anonymous is how a locked-out application still renews its
  * certificate. open62541 refuses some requests before it asks the plugin,
  * so they are neither counted nor limited here: a wrong client signature,
  * an unknown PolicyId, a password that does not decrypt, a wrong user token
@@ -903,18 +906,26 @@ static UA_StatusCode activate(UA_Server *server, UA_AccessControl *ac,
                               void **sessionContext) {
     const UA_DataType *type =
         token->encoding >= UA_EXTENSIONOBJECT_DECODED ? token->content.decoded.type : NULL;
-    if(type != &UA_TYPES[UA_TYPES_USERNAMEIDENTITYTOKEN] &&
-       type != &UA_TYPES[UA_TYPES_X509IDENTITYTOKEN])
+    gds_id_kind kind;
+    const UA_ByteString *id;
+    if(type == &UA_TYPES[UA_TYPES_USERNAMEIDENTITYTOKEN]) {
+        kind = GDS_ID_USERNAME;
+        id = &((const UA_UserNameIdentityToken *)token->content.decoded.data)->userName;
+    } else if(type == &UA_TYPES[UA_TYPES_X509IDENTITYTOKEN]) {
+        kind = GDS_ID_X509;
+        id = &((const UA_X509IdentityToken *)token->content.decoded.data)->certificateData;
+    } else {
         return activate_token(server, ac, ep, cert, sessionId, token, sessionContext);
+    }
     gds_server *s = UA_Server_getConfig(server)->context;
     if(gds_signin_refused(s, cert))
         return UA_STATUSCODE_BADUSERACCESSDENIED; /* as a wrong password */
     UA_StatusCode r = activate_token(server, ac, ep, cert, sessionId, token, sessionContext);
     if(r == UA_STATUSCODE_GOOD)
-        gds_signin_succeeded(s, cert);
+        gds_signin_succeeded(s, cert, kind, id);
     else if(r == UA_STATUSCODE_BADUSERACCESSDENIED || r == UA_STATUSCODE_BADIDENTITYTOKENREJECTED ||
             r == UA_STATUSCODE_BADIDENTITYTOKENINVALID)
-        gds_signin_failed(s, cert);
+        gds_signin_failed(s, cert, kind, id);
     return r;
 }
 

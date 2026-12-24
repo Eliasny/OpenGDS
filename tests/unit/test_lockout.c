@@ -1,7 +1,7 @@
 /* OpenGDS unit test: failed identity checks (gds_lockout.c, OPC 10000-4
- * §7.40.2.1, §5.7.3.1). The table and the shared count of unknown
- * certificates on their own, then ActivateSession of real clients over
- * SignAndEncrypt. The clock is the test's own, and the passwords the server
+ * §7.40.2.1, §5.7.3.1). The tables and the shared count of unknown
+ * certificates on their own, then ActivateSession and ChangePassword of real
+ * clients over SignAndEncrypt. The clock is the test's own, and the passwords the server
  * hashes are counted (--wrap in CMakeLists.txt).
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/client_config_default.h>
@@ -42,12 +42,14 @@
 typedef struct {
     UA_ByteString cert, key;
     char uri[64];
+    bool asWritten; /* send these bytes, not the library's re-encoding */
 } pair;
 
 typedef struct {
     gds_store *store;
     gds_ca *ca;
-    pair own, app, app2, trusted, user, nobody, stranger[STRANGERS];
+    /* app again: a renewed certificate, and the first one in other bytes */
+    pair own, app, renewed, rewritten, app2, trusted, user, nobody, stranger[STRANGERS];
     char url[64];
 } fixture;
 
@@ -90,29 +92,90 @@ static void key_n(uint8_t k[32], int n) {
     k[1] = (uint8_t)(n >> 8);
 }
 
-static void fail_n(gds_lockout *l, int n, int times) {
-    uint8_t k[32];
+static void mark_n(uint8_t m[GDS_MARK_LEN], char identity) {
+    memset(m, 0, GDS_MARK_LEN);
+    m[0] = (uint8_t)identity;
+}
+
+static void fail_as(gds_lockout *l, int n, bool unknown, char identity, int times) {
+    uint8_t k[32], m[GDS_MARK_LEN];
     key_n(k, n);
+    mark_n(m, identity);
     for(int i = 0; i < times; i++)
-        gds_lockout_failed(l, k, false, "a test client");
+        gds_lockout_failed(l, k, unknown, m, "a test client");
+}
+
+static void fail_n(gds_lockout *l, int n, int times) {
+    fail_as(l, n, false, 'a', times);
+}
+
+static void succeed_as(gds_lockout *l, int n, char identity) {
+    uint8_t k[32], m[GDS_MARK_LEN];
+    key_n(k, n);
+    mark_n(m, identity);
+    gds_lockout_succeeded(l, k, false, m);
 }
 
 static bool locked(gds_lockout *l, int n) {
     uint8_t k[32];
     key_n(k, n);
-    return gds_lockout_locked(l, k);
+    return gds_lockout_locked(l, k, false);
+}
+
+static gds_lockout *new_table(void) {
+    gds_lockout *l = gds_lockout_new();
+    if(CHECK(l != NULL))
+        gds_lockout_set_clock(l, fake_now);
+    return l;
+}
+
+/* A success forgets the failures of its identity, and failures age out. */
+static void test_counts(void) {
+    gds_lockout *l = new_table();
+    if(!l)
+        return;
+    fail_as(l, 1, false, 'b', 4);
+    succeed_as(l, 1, 'a');
+    CHECK(!locked(l, 1));
+    fail_as(l, 1, false, 'b', 1);
+    CHECK(locked(l, 1));
+
+    fail_n(l, 2, 4);
+    succeed_as(l, 2, 'a');
+    fail_n(l, 2, 4);
+    CHECK(!locked(l, 2));
+
+    fail_n(l, 3, 3);
+    advance(300);
+    fail_n(l, 3, 2);
+    CHECK(!locked(l, 3));
+
+    for(int i = 0; i < 5; i++) {
+        if(i > 0)
+            advance(70);
+        CHECK(!locked(l, 4));
+        fail_n(l, 4, 1);
+    }
+    CHECK(locked(l, 4));
+
+    /* five minutes old is too old, a second less is not */
+    fail_n(l, 5, 1);
+    advance(299);
+    fail_n(l, 5, 4);
+    CHECK(locked(l, 5));
+    fail_n(l, 6, 1);
+    advance(300);
+    fail_n(l, 6, 4);
+    CHECK(!locked(l, 6));
+    fail_n(l, 6, 1);
+    CHECK(locked(l, 6));
+    gds_lockout_free(l);
 }
 
 static void test_table(void) {
-    gds_lockout *l = gds_lockout_new();
-    if(!CHECK(l != NULL))
+    gds_lockout *l = new_table();
+    if(!l)
         return;
-    gds_lockout_set_clock(l, fake_now);
-    uint8_t k[32];
-    key_n(k, 1);
-    fail_n(l, 1, 4);
-    CHECK(!locked(l, 1));
-    gds_lockout_succeeded(l, k);
     fail_n(l, 1, 4);
     CHECK(!locked(l, 1));
     fail_n(l, 1, 1);
@@ -127,10 +190,8 @@ static void test_table(void) {
     gds_lockout_free(l);
 
     /* a flood of new certificates keeps what counts most */
-    l = gds_lockout_new();
-    if(!CHECK(l != NULL))
+    if(!(l = new_table()))
         return;
-    gds_lockout_set_clock(l, fake_now);
     fail_n(l, 1, 5);
     fail_n(l, 2, 4);
     for(int i = 0; i < 3 * GDS_MAX_LOCKOUTS; i++) {
@@ -142,11 +203,21 @@ static void test_table(void) {
     CHECK(locked(l, 2));
     gds_lockout_free(l);
 
-    /* all entries locked: the one that ends first goes */
-    l = gds_lockout_new();
-    if(!CHECK(l != NULL))
+    /* unknown certificates, however many failures they have, take no known
+     * client's place */
+    if(!(l = new_table()))
         return;
-    gds_lockout_set_clock(l, fake_now);
+    for(int i = 0; i < GDS_MAX_LOCKOUTS; i++)
+        fail_as(l, 100 + i, true, 'a', 4);
+    fail_n(l, 1, 3);
+    fail_as(l, 1000, true, 'a', 1);
+    fail_n(l, 1, 2);
+    CHECK(locked(l, 1));
+    gds_lockout_free(l);
+
+    /* all entries locked: the one that ends first goes */
+    if(!(l = new_table()))
+        return;
     for(int i = 0; i <= GDS_MAX_LOCKOUTS; i++) {
         advance(1);
         fail_n(l, i, 5);
@@ -190,11 +261,9 @@ static bool insert_app(gds_store *st, const char *uri, UA_ApplicationType type, 
     return gds_guid_random(id) == GDS_OK && gds_store_app_insert(st, id, &rec) == GDS_OK;
 }
 
-/* A client application certificate issued by the GDS CA. */
-static bool issue_client(fixture *f, const char *uri, pair *out) {
-    UA_Guid app;
-    if(!insert_app(f->store, uri, UA_APPLICATIONTYPE_CLIENT, &app))
-        return false;
+/* A certificate of the application, issued by the GDS CA. */
+static bool issue_for(fixture *f, const UA_Guid *appId, pair *out) {
+    UA_Guid app = *appId;
     EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)2048);
     X509_REQ *req = X509_REQ_new();
     unsigned char *k = NULL, *c = NULL;
@@ -239,6 +308,24 @@ static bool issue_client(fixture *f, const char *uri, pair *out) {
     return ok;
 }
 
+/* The same certificate with the length of its outer SEQUENCE in three bytes
+ * where two do (30 82 xx xx to 30 83 00 xx xx): the signed part and the key
+ * are the same, the bytes are not. */
+static bool rewrite(const pair *in, pair *out) {
+    size_t n = in->cert.length;
+    if(n < 4 || in->cert.data[0] != 0x30 || in->cert.data[1] != 0x82 ||
+       UA_ByteString_allocBuffer(&out->cert, n + 1) != UA_STATUSCODE_GOOD ||
+       UA_ByteString_copy(&in->key, &out->key) != UA_STATUSCODE_GOOD)
+        return false;
+    out->cert.data[0] = 0x30;
+    out->cert.data[1] = 0x83;
+    out->cert.data[2] = 0;
+    memcpy(out->cert.data + 3, in->cert.data + 2, n - 2);
+    memcpy(out->uri, in->uri, sizeof(out->uri));
+    out->asWritten = true;
+    return true;
+}
+
 static bool thumb(const UA_ByteString *der, uint8_t out[32]) {
     unsigned len = 0;
     return EVP_Digest(der->data, der->length, out, &len, EVP_sha256(), NULL) == 1 && len == 32;
@@ -256,6 +343,15 @@ static UA_Client *new_client(fixture *f, const pair *app) {
            UA_STATUSCODE_GOOD) {
         UA_ClientConfig_clear(&cfg);
         return NULL;
+    }
+    /* the library writes the certificate it loads anew, in the shortest form */
+    for(size_t i = 0; app->asWritten && i < cfg.securityPoliciesSize; i++) {
+        UA_ByteString *lc = &cfg.securityPolicies[i].localCertificate;
+        UA_ByteString_clear(lc);
+        if(UA_ByteString_copy(&app->cert, lc) != UA_STATUSCODE_GOOD) {
+            UA_ClientConfig_clear(&cfg);
+            return NULL;
+        }
     }
     cfg.timeout = CLIENT_TIMEOUT_MS;
     cfg.securityMode = UA_MESSAGESECURITYMODE_SIGNANDENCRYPT;
@@ -277,8 +373,8 @@ static void drop(UA_Client *c) {
 }
 
 /* One connection: with password, with a user certificate, or Anonymous. */
-static UA_StatusCode sign_in(fixture *f, const pair *app, const char *password,
-                             const pair *userCert) {
+static UA_StatusCode sign_in_as(fixture *f, const pair *app, const char *name,
+                                const char *password, const pair *userCert) {
     UA_Client *c = new_client(f, app);
     if(!c)
         return UA_STATUSCODE_BADOUTOFMEMORY;
@@ -287,10 +383,15 @@ static UA_StatusCode sign_in(fixture *f, const pair *app, const char *password,
         r = UA_ClientConfig_setAuthenticationCert(UA_Client_getConfig(c), userCert->cert,
                                                   userCert->key);
     if(r == UA_STATUSCODE_GOOD)
-        r = password ? UA_Client_connectUsername(c, f->url, "pw", password)
+        r = password ? UA_Client_connectUsername(c, f->url, name, password)
                      : UA_Client_connect(c, f->url);
     drop(c);
     return r;
+}
+
+static UA_StatusCode sign_in(fixture *f, const pair *app, const char *password,
+                             const pair *userCert) {
+    return sign_in_as(f, app, "pw", password, userCert);
 }
 
 #define RIGHT(app) sign_in(f, app, PASSWORD, NULL)
@@ -350,6 +451,93 @@ static void test_per_certificate(fixture *f) {
     /* none of this limits unknown certificates */
     CHECK_EQ_INT(RIGHT(&f->stranger[0]), UA_STATUSCODE_GOOD);
     CHECK_EQ_INT(RIGHT(&f->stranger[1]), UA_STATUSCODE_GOOD);
+    advance(300);
+}
+
+/* One application, whatever bytes its certificate is: renewed, or rewritten. */
+static void test_application(fixture *f) {
+    for(int i = 0; i < 5; i++)
+        WRONG(&f->app);
+    REFUSED_UNSEEN(&f->rewritten);
+    REFUSED_UNSEEN(&f->renewed);
+    advance(300);
+    /* the server does take these certificates */
+    CHECK_EQ_INT(RIGHT(&f->rewritten), UA_STATUSCODE_GOOD);
+    CHECK_EQ_INT(RIGHT(&f->renewed), UA_STATUSCODE_GOOD);
+}
+
+/* One user's password gives no new count for another's. */
+static void test_two_users(fixture *f) {
+    for(int i = 0; i < 4; i++)
+        CHECK_EQ_INT(sign_in_as(f, &f->app, "bee", "wrong", NULL),
+                     UA_STATUSCODE_BADUSERACCESSDENIED);
+    CHECK_EQ_INT(RIGHT(&f->app), UA_STATUSCODE_GOOD);
+    CHECK_EQ_INT(sign_in_as(f, &f->app, "bee", "wrong", NULL), UA_STATUSCODE_BADUSERACCESSDENIED);
+    REFUSED_UNSEEN(&f->app);
+    advance(300);
+}
+
+/* ---- ChangePassword (OPC 10000-18 §5.2.8) ---- */
+
+#define FIRST_PW  "Changing-password-1"
+#define SECOND_PW "Changing-password-2"
+
+static UA_StatusCode call_users(UA_Client *c, UA_UInt32 method, size_t n, UA_Variant *in) {
+    size_t outN = 0;
+    UA_Variant *out = NULL;
+    UA_StatusCode r =
+        UA_Client_call(c, UA_NODEID_NUMERIC(0, UA_NS0ID_USERMANAGEMENT),
+                       UA_NODEID_NUMERIC(0, method), n, in, &outN, &out);
+    UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
+    return r;
+}
+
+static UA_StatusCode change(UA_Client *c, const char *from, const char *to) {
+    UA_String a = UA_STRING((char *)(uintptr_t)from), b = UA_STRING((char *)(uintptr_t)to);
+    UA_Variant in[2];
+    UA_Variant_setScalar(&in[0], &a, &UA_TYPES[UA_TYPES_STRING]);
+    UA_Variant_setScalar(&in[1], &b, &UA_TYPES[UA_TYPES_STRING]);
+    return call_users(c, UA_NS0ID_USERMANAGEMENT_CHANGEPASSWORD, 2, in);
+}
+
+static bool add_managed(fixture *f, const char *name, const char *password) {
+    UA_String n = UA_STRING((char *)(uintptr_t)name), p = UA_STRING((char *)(uintptr_t)password);
+    UA_String d = UA_STRING_NULL;
+    UA_UInt32 mask = 0;
+    UA_Variant in[4];
+    UA_Variant_setScalar(&in[0], &n, &UA_TYPES[UA_TYPES_STRING]);
+    UA_Variant_setScalar(&in[1], &p, &UA_TYPES[UA_TYPES_STRING]);
+    UA_Variant_setScalar(&in[2], &mask, &UA_TYPES[UA_TYPES_USERCONFIGURATIONMASK]);
+    UA_Variant_setScalar(&in[3], &d, &UA_TYPES[UA_TYPES_STRING]);
+    UA_Client *c = new_client(f, &f->app2);
+    bool ok = c && UA_Client_connectUsername(c, f->url, "sec", PASSWORD) == UA_STATUSCODE_GOOD &&
+              call_users(c, UA_NS0ID_USERMANAGEMENT_ADDUSER, 4, in) == UA_STATUSCODE_GOOD;
+    drop(c);
+    return ok;
+}
+
+static void test_change_password(fixture *f) {
+    if(!CHECK(add_managed(f, "chg", FIRST_PW)))
+        return;
+    UA_Client *c = new_client(f, &f->app);
+    if(!CHECK(c && UA_Client_connectUsername(c, f->url, "chg", FIRST_PW) == UA_STATUSCODE_GOOD)) {
+        drop(c);
+        return;
+    }
+    /* the right old password forgets this user's failures */
+    for(int i = 0; i < 4; i++)
+        CHECK_EQ_INT(change(c, "wrong", SECOND_PW), UA_STATUSCODE_BADIDENTITYTOKENINVALID);
+    CHECK_EQ_INT(change(c, FIRST_PW, SECOND_PW), UA_STATUSCODE_GOOD);
+    for(int i = 0; i < 4; i++)
+        CHECK_EQ_INT(change(c, "wrong", FIRST_PW), UA_STATUSCODE_BADIDENTITYTOKENINVALID);
+    CHECK_EQ_INT(change(c, SECOND_PW, FIRST_PW), UA_STATUSCODE_GOOD);
+    for(int i = 0; i < 5; i++)
+        CHECK_EQ_INT(change(c, "wrong", SECOND_PW), UA_STATUSCODE_BADIDENTITYTOKENINVALID);
+    int before = hashed();
+    CHECK_EQ_INT(change(c, FIRST_PW, SECOND_PW), UA_STATUSCODE_BADIDENTITYTOKENINVALID);
+    CHECK_EQ_INT(hashed(), before);
+    REFUSED_UNSEEN(&f->app); /* the sign-in's count */
+    drop(c);
     advance(300);
 }
 
@@ -429,6 +617,9 @@ static void serve(fixture *f, gds_server *s, UA_UInt16 port) {
     if(CHECK(gds_server_trust_certificate(s, "test", &f->trusted.cert, CLIENT_TIMEOUT_MS) ==
              GDS_OK)) {
         test_per_certificate(f);
+        test_application(f);
+        test_two_users(f);
+        test_change_password(f);
         test_unknown(f);
     }
     (void)UA_Server_addTimedCallback(gds_server_ua(s), stop_cb, &running,
@@ -452,7 +643,10 @@ static void test_served(fixture *f, const char *dir) {
                                 sizeof(hash)) == GDS_OK) ||
        !CHECK(hex_of(&f->user.cert, tp)))
         return;
-    (void)snprintf(text, sizeof(text), "pw Operator %s\ncert Operator x509-sha256:%s\n", hash, tp);
+    (void)snprintf(text, sizeof(text),
+                   "pw Operator %s\nbee Operator %s\nsec SecurityAdmin %s\n"
+                   "cert Operator x509-sha256:%s\n",
+                   hash, hash, hash, tp);
     const pair *userCerts[] = {&f->user, &f->nobody};
     if(!CHECK(gds_path(path, sizeof(path), "%s/users", dir) == GDS_OK) ||
        !write_file(path, text, strlen(text)) || !CHECK(gds_users_load(path, &users) == GDS_OK) ||
@@ -464,7 +658,7 @@ static void test_served(fixture *f, const char *dir) {
         if(!CHECK(gds_path(path, sizeof(path), "%s/user%zu.der", certs, i) == GDS_OK) ||
            !write_file(path, userCerts[i]->cert.data, userCerts[i]->cert.length))
             return;
-    UA_UInt16 port = (UA_UInt16)(9000 + getpid() % 1000);
+    UA_UInt16 port = (UA_UInt16)(32500 + getpid() % 250);
     gds_server_config cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.port = port;
@@ -494,17 +688,21 @@ static bool self_signed(const char *name, pair *p) {
     return make_cert(cn, p->uri, p);
 }
 
-static bool registered(fixture *f, const char *name, pair *p) {
+static bool registered(fixture *f, const char *name, pair *p, UA_Guid *id) {
     (void)snprintf(p->uri, sizeof(p->uri), TEST_URI ":%s", name);
-    return issue_client(f, p->uri, p);
+    return insert_app(f->store, p->uri, UA_APPLICATIONTYPE_CLIENT, id) && issue_for(f, id, p);
 }
 
 static bool certificates(fixture *f) {
     static const char *const names[STRANGERS] = {"s0", "s1", "s2", "s3", "s4", "s5"};
+    UA_Guid app, app2;
     bool ok = make_cert("CN=OpenGDS sign-in limit test", "URI:" TEST_URI, &f->own) &&
-              registered(f, "app", &f->app) &&
-              registered(f, "app2", &f->app2) && self_signed("trusted", &f->trusted) &&
-              self_signed("user", &f->user) && self_signed("nobody", &f->nobody);
+              registered(f, "app", &f->app, &app) && issue_for(f, &app, &f->renewed) &&
+              rewrite(&f->app, &f->rewritten) && registered(f, "app2", &f->app2, &app2) &&
+              self_signed("trusted", &f->trusted) && self_signed("user", &f->user) &&
+              self_signed("nobody", &f->nobody);
+    if(ok)
+        memcpy(f->renewed.uri, f->app.uri, sizeof(f->renewed.uri));
     for(size_t i = 0; i < STRANGERS && ok; i++)
         ok = self_signed(names[i], &f->stranger[i]);
     return ok;
@@ -518,6 +716,7 @@ int main(int argc, char **argv) {
     CHECK(setenv("TZ", "UTC", 1) == 0);
     tzset();
     fakeNow = UA_DateTime_nowMonotonic();
+    test_counts();
     test_table();
     char db[1024], caDir[1024];
     CHECK(gds_mkdirs(argv[1], 0700) == GDS_OK);
@@ -535,7 +734,8 @@ int main(int argc, char **argv) {
     if(CHECK(gds_ca_openssl_open(&cc, &f.ca) == GDS_OK) &&
        CHECK(gds_store_open(db, &f.store) == GDS_OK) && CHECK(certificates(&f)))
         test_served(&f, argv[1]);
-    pair *all[] = {&f.own, &f.app, &f.app2, &f.trusted, &f.user, &f.nobody};
+    pair *all[] = {&f.own,     &f.app,  &f.renewed, &f.rewritten, &f.app2,
+                   &f.trusted, &f.user, &f.nobody};
     for(size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++)
         pair_clear(all[i]);
     for(size_t i = 0; i < STRANGERS; i++)

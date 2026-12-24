@@ -9,7 +9,6 @@
 # (unit_approvals serves no client and lets the system choose its port.)
 # A new test takes 1000 ports that are not in this list:
 #    8000 unit_library_patches
-#    9000 unit_lockout
 #   10000 unit_directory_records
 #   11000 ui_trust_list (tests/ui)     12000 unit_pull_agent
 #   13000 unit_user_executable
@@ -24,6 +23,7 @@
 # and these have fewer than 1000:
 #   31100 unit_revoked_app (400)
 #   31500, 32000 unit_own_config (500 each)
+#   32500 unit_lockout (250)
 add_executable(test_store test_store.c)
 target_link_libraries(test_store PRIVATE gds_store)
 add_test(NAME unit_store COMMAND test_store "${CMAKE_CURRENT_BINARY_DIR}/store-run")
@@ -270,7 +270,6 @@ target_link_libraries(test_keycred_source PRIVATE gds_server)
 add_test(NAME unit_keycred_source COMMAND test_keycred_source "${CMAKE_CURRENT_BINARY_DIR}/keycred-source-run")
 set_tests_properties(unit_keycred_source PROPERTIES TIMEOUT 120)
 
-# OpenGDS O5: the AuthorizationService (Part 12 §9.6)
 # failed identity checks and their limits (src/server/gds_lockout.c)
 add_executable(test_lockout test_lockout.c)
 target_link_libraries(test_lockout PRIVATE gds_server)
@@ -279,6 +278,7 @@ target_link_options(test_lockout PRIVATE "LINKER:--wrap=PKCS5_PBKDF2_HMAC")
 add_test(NAME unit_lockout COMMAND test_lockout "${CMAKE_CURRENT_BINARY_DIR}/lockout-run")
 set_tests_properties(unit_lockout PROPERTIES TIMEOUT 240)
 
+# OpenGDS O5: the AuthorizationService (Part 12 §9.6)
 add_executable(test_authz test_authz.c)
 target_link_libraries(test_authz PRIVATE gds_server)
 add_test(NAME unit_authz COMMAND test_authz "${CMAKE_CURRENT_BINARY_DIR}/authz-run")

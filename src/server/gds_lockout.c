@@ -2,18 +2,24 @@
  * applications after five failures"; §5.7.3.1: on a secured channel the
  * Client is its application instance).
  *
- * One table for ActivateSession (gds_access.c) and the token service
- * (gds_authz.c), keyed by the SHA-256 of the SecureChannel's client
- * certificate: after LOCKOUT_FAILS refused UserName or X.509 identities its
- * passwords and user certificates are not looked at for LOCKOUT_TIME. Only a
- * checked identity that succeeds clears the count.
+ * ActivateSession (gds_access.c), the token service (gds_authz.c) and
+ * ChangePassword (gds_users.c) share the counts. A client is the application
+ * that its SecureChannel's certificate names, so a renewed or re-encoded
+ * certificate keeps the count; any other certificate is its bytes
+ * (signin_key). After LOCKOUT_FAILS refused UserName or X.509 identities
+ * within LOCKOUT_TIME its passwords and user certificates are not looked at
+ * for LOCKOUT_TIME. A checked identity that succeeds forgets the failures of
+ * that identity only: several people can use one program, and the one who
+ * has an account must not reset the count of his guesses at another's.
  *
  * Any certificate opens a SecureChannel (gds_server.c), so a new one for
- * every guess would get around the table. Unknown certificates
+ * every guess would get around the count. Unknown certificates
  * (gds_access_cert_known says which) therefore also share one count: after
  * LOCKOUT_FAILS failures one identity of theirs is checked every SLOT_TIME
  * and the others are refused unseen, until QUIET_TIME passes without a
- * failure. Nothing waits: the server has one network thread.
+ * failure. Nothing waits: the server has one network thread. They have a
+ * table of their own, so that they cannot push out what is counted for a
+ * known client.
  *
  * In memory only: a restart forgets all of it.
  * SPDX-License-Identifier: MPL-2.0 */
@@ -34,16 +40,21 @@
 #define QUIET_TIME    ((UA_DateTime)300 * UA_DATETIME_SEC)
 
 typedef struct {
+    UA_DateTime at;
+    uint8_t mark[GDS_MARK_LEN]; /* the identity that was refused */
+} failure;
+
+typedef struct {
     uint8_t client[32];
-    unsigned fails;
-    UA_DateTime last;  /* the last failure */
+    failure f[LOCKOUT_FAILS]; /* those that still count, oldest first */
+    unsigned n;
     UA_DateTime until; /* locked until then */
 } entry;
 
 struct gds_lockout {
     pthread_mutex_t lock; /* leaf */
     gds_clock_fn now;     /* monotonic */
-    entry e[GDS_MAX_LOCKOUTS];
+    entry known[GDS_MAX_LOCKOUTS], unknown[GDS_MAX_LOCKOUTS];
     /* all unknown certificates together */
     unsigned fails;
     bool limiting;
@@ -76,47 +87,67 @@ void gds_lockout_set_clock(gds_lockout *l, gds_clock_fn now) {
     pthread_mutex_unlock(&l->lock);
 }
 
-/* ---- the table; lock held ---- */
+/* ---- a table; lock held ---- */
 
-static bool in_use(const entry *e, UA_DateTime now) {
-    return e->fails > 0 || e->until > now;
+/* Forgets the failures that are older than LOCKOUT_TIME, or that have this
+ * mark. */
+static void forget(entry *e, UA_DateTime now, const uint8_t *mark) {
+    unsigned kept = 0;
+    for(unsigned i = 0; i < e->n; i++)
+        if(now - e->f[i].at < LOCKOUT_TIME &&
+           !(mark && CRYPTO_memcmp(e->f[i].mark, mark, GDS_MARK_LEN) == 0))
+            e->f[kept++] = e->f[i];
+    e->n = kept;
 }
 
-static entry *find(gds_lockout *l, const uint8_t client[32], UA_DateTime now) {
-    for(size_t i = 0; i < GDS_MAX_LOCKOUTS; i++)
-        if(in_use(&l->e[i], now) && CRYPTO_memcmp(l->e[i].client, client, 32) == 0)
-            return &l->e[i];
+static bool in_use(const entry *e, UA_DateTime now) {
+    return e->n > 0 || e->until > now;
+}
+
+/* NULL: every entry has been through forget(). */
+static entry *find(entry *t, const uint8_t client[32], UA_DateTime now) {
+    for(size_t i = 0; i < GDS_MAX_LOCKOUTS; i++) {
+        forget(&t[i], now, NULL);
+        if(in_use(&t[i], now) && CRYPTO_memcmp(t[i].client, client, 32) == 0)
+            return &t[i];
+    }
     return NULL;
 }
 
 /* 0 empty, 1 has failures, 2 locked */
 static int rank(const entry *e, UA_DateTime now) {
-    return e->until > now ? 2 : e->fails > 0 ? 1 : 0;
+    return e->until > now ? 2 : e->n > 0 ? 1 : 0;
 }
 
 /* Which of two entries goes first when the table is full: the lower rank;
- * with failures the one with fewer, then the older; of two locked ones the
- * one that ends first. */
+ * with failures the one with fewer, then the one whose newest is older; of
+ * two locked ones the one that ends first. */
 static bool goes_before(const entry *a, const entry *b, UA_DateTime now) {
     int ra = rank(a, now), rb = rank(b, now);
     if(ra != rb)
         return ra < rb;
     if(ra == 2)
         return a->until < b->until;
-    return a->fails != b->fails ? a->fails < b->fails : a->last < b->last;
+    if(ra == 0)
+        return false;
+    return a->n != b->n ? a->n < b->n : a->f[a->n - 1].at < b->f[b->n - 1].at;
 }
 
-static entry *take(gds_lockout *l, const uint8_t client[32], UA_DateTime now) {
-    entry *e = find(l, client, now);
+static entry *take(entry *t, const uint8_t client[32], UA_DateTime now) {
+    entry *e = find(t, client, now);
     if(e)
         return e;
-    e = &l->e[0];
+    e = &t[0];
     for(size_t i = 1; i < GDS_MAX_LOCKOUTS; i++)
-        if(goes_before(&l->e[i], e, now))
-            e = &l->e[i];
+        if(goes_before(&t[i], e, now))
+            e = &t[i];
     memset(e, 0, sizeof(*e));
     memcpy(e->client, client, 32);
     return e;
+}
+
+static entry *table(gds_lockout *l, bool unknown) {
+    return unknown ? l->unknown : l->known;
 }
 
 static void limit_expire(gds_lockout *l, UA_DateTime now) {
@@ -132,10 +163,10 @@ static void limit_expire(gds_lockout *l, UA_DateTime now) {
 
 /* ---- the rules ---- */
 
-bool gds_lockout_locked(gds_lockout *l, const uint8_t client[32]) {
+bool gds_lockout_locked(gds_lockout *l, const uint8_t client[32], bool unknown) {
     pthread_mutex_lock(&l->lock);
     UA_DateTime now = l->now();
-    entry *e = find(l, client, now);
+    entry *e = find(table(l, unknown), client, now);
     bool locked = e && e->until > now;
     pthread_mutex_unlock(&l->lock);
     return locked;
@@ -163,17 +194,20 @@ bool gds_lockout_slot(gds_lockout *l) {
 }
 
 void gds_lockout_failed(gds_lockout *l, const uint8_t client[32], bool unknown,
-                        const char *who) {
+                        const uint8_t mark[GDS_MARK_LEN], const char *who) {
     pthread_mutex_lock(&l->lock);
     UA_DateTime now = l->now();
-    entry *e = take(l, client, now);
-    e->last = now;
-    if(e->until <= now && ++e->fails >= LOCKOUT_FAILS) {
-        e->until = now + LOCKOUT_TIME;
-        e->fails = 0;
-        fprintf(stderr, "opengds: sign-in: %s is locked out for %d minutes after %d failed "
-                        "identity checks\n", who,
-                (int)(LOCKOUT_TIME / (60 * UA_DATETIME_SEC)), LOCKOUT_FAILS);
+    entry *e = take(table(l, unknown), client, now);
+    if(e->until <= now) {
+        e->f[e->n].at = now;
+        memcpy(e->f[e->n].mark, mark, GDS_MARK_LEN);
+        if(++e->n >= LOCKOUT_FAILS) {
+            e->until = now + LOCKOUT_TIME;
+            e->n = 0;
+            fprintf(stderr, "opengds: sign-in: %s is locked out for %d minutes after %d failed "
+                            "identity checks\n", who,
+                    (int)(LOCKOUT_TIME / (60 * UA_DATETIME_SEC)), LOCKOUT_FAILS);
+        }
     }
     if(unknown) {
         limit_expire(l, now);
@@ -191,51 +225,87 @@ void gds_lockout_failed(gds_lockout *l, const uint8_t client[32], bool unknown,
     pthread_mutex_unlock(&l->lock);
 }
 
-void gds_lockout_succeeded(gds_lockout *l, const uint8_t client[32]) {
+void gds_lockout_succeeded(gds_lockout *l, const uint8_t client[32], bool unknown,
+                           const uint8_t mark[GDS_MARK_LEN]) {
     pthread_mutex_lock(&l->lock);
     UA_DateTime now = l->now();
-    entry *e = find(l, client, now);
-    if(e && e->until <= now)
-        memset(e, 0, sizeof(*e));
+    entry *e = find(table(l, unknown), client, now);
+    if(e)
+        forget(e, now, mark); /* a locked one has no failures */
     pthread_mutex_unlock(&l->lock);
 }
 
 /* ---- for a client certificate ---- */
 
-static bool key_of(const UA_ByteString *cert, uint8_t out[32]) {
-    static const uint8_t none = 0;
+/* SHA-256 over one byte and then the data */
+static bool tagged_sha256(uint8_t tag, const UA_Byte *data, size_t n, uint8_t out[32]) {
     unsigned len = 0;
-    size_t n = cert ? cert->length : 0;
-    return EVP_Digest(n ? cert->data : &none, n, out, &len, EVP_sha256(), NULL) == 1 &&
-           len == 32;
+    EVP_MD_CTX *c = EVP_MD_CTX_new();
+    bool ok = c && EVP_DigestInit_ex(c, EVP_sha256(), NULL) == 1 &&
+              EVP_DigestUpdate(c, &tag, 1) == 1 && (n == 0 || EVP_DigestUpdate(c, data, n) == 1) &&
+              EVP_DigestFinal_ex(c, out, &len) == 1 && len == 32;
+    EVP_MD_CTX_free(c);
+    return ok;
+}
+
+typedef struct {
+    uint8_t key[32];
+    bool unknown;
+    char uri[GDS_MAX_APPLICATION_URI + 1]; /* of an application, else empty */
+} client_id;
+
+/* What a certificate is counted under and in which table, both from one
+ * answer of gds_access_cert_known: an application's by its ApplicationUri
+ * (§5.7.3.1), any other by its bytes, as the trust list compares it. Runs on
+ * every sign-in with a user name or user certificate, before and after the
+ * check: it parses the certificate, verifies the GDS CA's signature, may ask
+ * the CA for its CRL and, for one that is no application's, reads the trust
+ * list. */
+static bool signin_key(gds_server *s, const UA_ByteString *cert, client_id *c) {
+    c->unknown = !gds_access_cert_known(s, cert, c->uri, sizeof(c->uri));
+    if(c->uri[0])
+        return tagged_sha256('A', (const UA_Byte *)c->uri, strlen(c->uri), c->key);
+    return tagged_sha256('C', cert ? cert->data : NULL, cert ? cert->length : 0, c->key);
+}
+
+static bool mark_of(gds_id_kind kind, const UA_ByteString *id, uint8_t out[GDS_MARK_LEN]) {
+    uint8_t h[32];
+    if(!tagged_sha256((uint8_t)kind, id->data, id->length, h))
+        return false;
+    memcpy(out, h, GDS_MARK_LEN);
+    return true;
 }
 
 bool gds_signin_refused(gds_server *s, const UA_ByteString *cert) {
-    uint8_t key[32];
-    if(!key_of(cert, key) || gds_lockout_locked(s->lockout, key))
+    client_id c;
+    if(!signin_key(s, cert, &c) || gds_lockout_locked(s->lockout, c.key, c.unknown))
         return true;
-    /* asked only while the limit is on: it reads the store */
-    return gds_lockout_limiting(s->lockout) && !gds_access_cert_known(s, cert, NULL, 0) &&
-           !gds_lockout_slot(s->lockout);
+    return c.unknown && !gds_lockout_slot(s->lockout);
 }
 
-void gds_signin_failed(gds_server *s, const UA_ByteString *cert) {
-    uint8_t key[32];
-    if(!key_of(cert, key))
+void gds_signin_failed(gds_server *s, const UA_ByteString *cert, gds_id_kind kind,
+                       const UA_ByteString *id) {
+    client_id c;
+    uint8_t mark[GDS_MARK_LEN];
+    if(!signin_key(s, cert, &c) || !mark_of(kind, id, mark))
         return;
-    char uri[GDS_MAX_APPLICATION_URI + 1], hex[2 * sizeof(key) + 1], who[sizeof(uri) + 16];
-    bool known = gds_access_cert_known(s, cert, uri, sizeof(uri));
-    if(uri[0])
-        (void)snprintf(who, sizeof(who), "%s", uri);
-    else if(gds_hex(key, sizeof(key), hex, sizeof(hex)) == GDS_OK)
+    char hex[2 * sizeof(c.key) + 1], who[sizeof(c.uri) + 16];
+    uint8_t md[32];
+    unsigned len = 0;
+    if(c.uri[0])
+        (void)snprintf(who, sizeof(who), "%s", c.uri);
+    else if(cert && EVP_Digest(cert->data, cert->length, md, &len, EVP_sha256(), NULL) == 1 &&
+            gds_hex(md, sizeof(md), hex, sizeof(hex)) == GDS_OK)
         (void)snprintf(who, sizeof(who), "certificate %s", hex);
     else
         (void)snprintf(who, sizeof(who), "a client");
-    gds_lockout_failed(s->lockout, key, !known, who);
+    gds_lockout_failed(s->lockout, c.key, c.unknown, mark, who);
 }
 
-void gds_signin_succeeded(gds_server *s, const UA_ByteString *cert) {
-    uint8_t key[32];
-    if(key_of(cert, key))
-        gds_lockout_succeeded(s->lockout, key);
+void gds_signin_succeeded(gds_server *s, const UA_ByteString *cert, gds_id_kind kind,
+                          const UA_ByteString *id) {
+    client_id c;
+    uint8_t mark[GDS_MARK_LEN];
+    if(signin_key(s, cert, &c) && mark_of(kind, id, mark))
+        gds_lockout_succeeded(s->lockout, c.key, c.unknown, mark);
 }

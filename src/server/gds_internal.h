@@ -81,17 +81,18 @@ typedef struct {
 } gds_crl;
 
 /* ---- failed identity checks (gds_lockout.c) ----
- * The table per client certificate (the SHA-256 of it) and the count all
- * unknown certificates share. Its own leaf lock; any thread. */
-#define GDS_MAX_LOCKOUTS 64
+ * A table for known clients and one for unknown certificates, and the count
+ * all unknown certificates share. Its own leaf lock; any thread. */
+#define GDS_MAX_LOCKOUTS 64 /* entries of each table */
+#define GDS_MARK_LEN     8  /* of the identity a failure was made with */
 typedef struct gds_lockout gds_lockout;
 typedef UA_DateTime (*gds_clock_fn)(void);
 gds_lockout *gds_lockout_new(void);
 void gds_lockout_free(gds_lockout *l);
 /* Another monotonic clock, for tests. */
 void gds_lockout_set_clock(gds_lockout *l, gds_clock_fn now);
-/* Is this certificate locked out? */
-bool gds_lockout_locked(gds_lockout *l, const uint8_t client[32]);
+/* Is this client locked out? */
+bool gds_lockout_locked(gds_lockout *l, const uint8_t client[32], bool unknown);
 /* Is the limit for unknown certificates on? Ends it, with its log line,
  * once it has been quiet long enough. */
 bool gds_lockout_limiting(gds_lockout *l);
@@ -100,13 +101,18 @@ bool gds_lockout_slot(gds_lockout *l);
 /* A refused and a successful UserName or X.509 identity; who names the
  * client in the log line of a lock-out. */
 void gds_lockout_failed(gds_lockout *l, const uint8_t client[32], bool unknown,
-                        const char *who);
-void gds_lockout_succeeded(gds_lockout *l, const uint8_t client[32]);
-/* The same for a SecureChannel's client certificate. refused: do not look
- * at the identity token. These take storeLock and may ask the CA. */
+                        const uint8_t mark[GDS_MARK_LEN], const char *who);
+void gds_lockout_succeeded(gds_lockout *l, const uint8_t client[32], bool unknown,
+                           const uint8_t mark[GDS_MARK_LEN]);
+/* The same for a SecureChannel's client certificate; id is the user name as
+ * it was sent, or the user certificate. refused: do not look at the identity
+ * token. These take storeLock and may ask the CA. */
+typedef enum { GDS_ID_USERNAME = 1, GDS_ID_X509 = 2 } gds_id_kind;
 bool gds_signin_refused(gds_server *s, const UA_ByteString *cert);
-void gds_signin_failed(gds_server *s, const UA_ByteString *cert);
-void gds_signin_succeeded(gds_server *s, const UA_ByteString *cert);
+void gds_signin_failed(gds_server *s, const UA_ByteString *cert, gds_id_kind kind,
+                       const UA_ByteString *id);
+void gds_signin_succeeded(gds_server *s, const UA_ByteString *cert, gds_id_kind kind,
+                          const UA_ByteString *id);
 /* Is it a certificate of a registered application, or one in the GDS's own
  * trust list (gds_access.c)? appUri, if not NULL, gets the ApplicationUri of
  * an application's certificate, else an empty string. */
