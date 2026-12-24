@@ -23,6 +23,7 @@
 #include "aud.h"
 #include "win_main.h"
 
+#include "common/no_prompt.h"
 #include "common/banned.h"
 
 static struct {
@@ -295,6 +296,7 @@ static int on_local_options(GApplication *app, GVariantDict *found, gpointer dat
 }
 
 int main(int argc, char **argv) {
+    gds_no_prompt();
     int keep = 1;
     for(int i = 1; i < argc; i++) {
         const char *a = argv[i];

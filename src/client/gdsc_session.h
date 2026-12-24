@@ -23,7 +23,10 @@
  * reverse connection), and a policy gdsc_policy_rank refuses still fails.
  * The same checks as for a direct connection follow: the Server certificate
  * against the trust list, and serverUri, which is required here because a
- * listening socket takes any caller. */
+ * listening socket takes any caller.
+ *
+ * Every call of this library that makes a client keeps OpenSSL from asking for
+ * a pass phrase at the terminal from then on (common/no_prompt.h). */
 #ifndef OPENGDS_CLIENT_GDSC_SESSION_H
 #define OPENGDS_CLIENT_GDSC_SESSION_H
 

@@ -21,6 +21,7 @@
 #include <sys/stat.h>
 
 #include "backup.h"
+#include "common/no_prompt.h"
 #include "common/safeint.h"
 #include "push_targets.h"
 #include "verify_audit.h"
@@ -198,6 +199,7 @@ static int restore(const options *o) {
 }
 
 int main(int argc, char **argv) {
+    gds_no_prompt();
     if(argc >= 2 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)) {
         print_usage(stdout);
         return 0;

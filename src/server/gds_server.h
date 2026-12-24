@@ -133,6 +133,8 @@ typedef struct {
 
 typedef struct gds_server gds_server;
 
+/* OpenSSL asks for no pass phrase at the terminal from this call on
+ * (common/no_prompt.h). */
 GDS_MUST_CHECK gds_status gds_server_new(const gds_server_config *cfg, gds_server **out);
 /* Runs until *running is false. */
 GDS_MUST_CHECK gds_status gds_server_run(gds_server *s, volatile UA_Boolean *running);

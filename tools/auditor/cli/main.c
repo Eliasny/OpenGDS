@@ -51,6 +51,7 @@
 #include <unistd.h>
 
 #include "common/limits.h"
+#include "common/no_prompt.h"
 #include "common/platform.h"
 #include "common/safeint.h"
 #include "client_profile.h"
@@ -772,6 +773,7 @@ static bool plan_command_line(int argc, char **argv, char ***out, int *outc) {
 int main(int argc, char **argv) {
     static front_end fe;
     static char **planArgs[2]; /* static: still reachable on early returns */
+    gds_no_prompt();
     if(argc < 2)
         return usage(argv[0]);
     if(strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {

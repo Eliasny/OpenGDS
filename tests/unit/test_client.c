@@ -11,6 +11,7 @@
 #include <open62541/plugin/log_stdout.h>
 #include <open62541/types.h>
 #include <openssl/evp.h>
+#include <openssl/ui.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
@@ -317,8 +318,12 @@ static void test_no_trust(void) {
     struct pollfd p = {.fd = fd, .events = POLLIN};
     CHECK_EQ_INT(poll(&p, 1, 0), 0);
     (void)close(fd);
-    /* it is the empty list: with an entry the agent gets as far as Connect */
+    /* it is the empty list: with an entry the agent gets as far as Connect. It
+     * makes the first client of this process: a program that embeds the library
+     * need not call gds_no_prompt() */
+    CHECK(UI_get_default_method() == UI_OpenSSL());
     CHECK(pull(url, &st, &password, 1, &res) != UA_STATUSCODE_GOOD);
+    CHECK(UI_get_default_method() != UI_OpenSSL());
     CHECK_EQ_INT(res.failedStep, GDSC_PULL_STEP_CONNECT);
     gdsc_pull_state_clear(&st);
 }

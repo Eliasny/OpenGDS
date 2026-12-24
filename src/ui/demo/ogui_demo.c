@@ -20,6 +20,7 @@
 
 #include "demo_certs.h"
 #include "ogui.h"
+#include "common/no_prompt.h"
 
 #include "common/banned.h"
 
@@ -607,6 +608,7 @@ static int on_local_options(GApplication *app, GVariantDict *found, gpointer dat
 }
 
 int main(int argc, char **argv) {
+    gds_no_prompt();
     demo d = {0};
     int keep = 1;
     for(int i = 1; i < argc; i++) {

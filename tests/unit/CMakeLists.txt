@@ -171,6 +171,12 @@ target_link_libraries(test_own_config PRIVATE gds_server)
 add_test(NAME unit_own_config COMMAND test_own_config "${CMAKE_CURRENT_BINARY_DIR}/own-config-run")
 set_tests_properties(unit_own_config PROPERTIES TIMEOUT 120)
 
+# OpenSSL asks for no pass phrase at the terminal (src/common/no_prompt.c)
+add_executable(test_no_prompt test_no_prompt.c)
+target_link_libraries(test_no_prompt PRIVATE gds_common)
+add_test(NAME unit_no_prompt COMMAND test_no_prompt)
+set_tests_properties(unit_no_prompt PROPERTIES TIMEOUT 60)
+
 # libgdsclient without a GDS: hosts in URLs, names in a CSR, no trust list
 add_executable(test_client test_client.c)
 target_link_libraries(test_client PRIVATE gds_client)
