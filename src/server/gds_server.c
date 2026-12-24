@@ -542,6 +542,8 @@ gds_status gds_server_add_role(gds_server *s, const char *name, const UA_NodeId 
     UA_StatusCode r = role_node(s, name, roleId);
     if(r == UA_STATUSCODE_GOOD)
         r = gds_roles_add_role_node(s, roleId, gds_role_bit(s->ns, roleId));
+    if(r == UA_STATUSCODE_GOOD)
+        r = gds_authz_roles_changed(s);
     if(r != UA_STATUSCODE_GOOD) {
         fprintf(stderr, "opengds: Role %s: %s\n", name, UA_StatusCode_name(r));
         gds_access_drop_last_role();
