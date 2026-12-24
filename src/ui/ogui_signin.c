@@ -10,6 +10,8 @@
 #include "ogui_style.h"
 #include "ogui_text.h"
 
+#include "client/gdsc_session.h"
+#include "common/url_host.h"
 #include "common/banned.h"
 
 #define RECENT_MAX 8
@@ -229,6 +231,15 @@ static void on_trust_answer(gboolean trust, gpointer data) {
         g_bytes_unref(der);
 }
 
+/* The certificate does not name the host of url: what it names, and what to
+ * do about it. There is no way past this in the dialog */
+static char *host_refused_text(const char *url, const char *names) {
+    return g_strdup_printf("The server's certificate does not name the host of %s. It names: %s. "
+                           "Connect with one of these names, or have the server's certificate "
+                           "name this address (opengdsd: hostname in opengds.conf).",
+                           url, names && *names ? names : "no host");
+}
+
 static void take_cert(signin *st, GBytes *der, guint32 status) {
     if(st->cancelled) {
         finish(st, FALSE);
@@ -255,8 +266,22 @@ static void take_cert(signin *st, GBytes *der, guint32 status) {
     g_object_set_data_full(G_OBJECT(st->win), "ogui-fetched", g_bytes_ref(der),
                            (GDestroyNotify)g_bytes_unref);
     set_busy(st, TRUE, "Waiting for your answer…");
-    ogui_cert_trust_dialog(st->win, gtk_editable_get_text(GTK_EDITABLE(st->url)), der,
-                           on_trust_answer, st);
+    /* a certificate that does not name the address is said to be one before
+     * anyone trusts it */
+    const char *url = gtk_editable_get_text(GTK_EDITABLE(st->url));
+    gsize len = 0;
+    const guint8 *d = g_bytes_get_data(der, &len);
+    const gds_buf leaf = {(uint8_t *)(uintptr_t)d, len};
+    char *wrong = NULL;
+    if(!gdsc_cert_names_host(&leaf, url, false)) {
+        char names[512];
+        gds_cert_host_list(d, len, names, sizeof(names));
+        char *what = host_refused_text(url, names);
+        wrong = g_strdup_printf("%s It cannot be trusted for this address.", what);
+        g_free(what);
+    }
+    ogui_cert_trust_dialog_unusable(st->win, url, der, wrong, on_trust_answer, st);
+    g_free(wrong);
 }
 
 static void on_fetched(GBytes *der, guint32 status, gpointer data) {
@@ -317,7 +342,16 @@ static void take_answer(signin *st, guint32 status) {
                                 "user may not sign in here. (BadUserAccessDenied)";
     else if((status & 0xFFFF0000u) == 0x810D0000u && st->askedTrust)
         text = NEEDS_CA; /* right after "Trust this server" */
-    show_error(st, text);
+    if((status & 0xFFFF0000u) == 0x80160000u) { /* BadCertificateHostNameInvalid */
+        char *what = host_refused_text(gtk_editable_get_text(GTK_EDITABLE(st->url)),
+                                       ogui_session_host_names(st->session));
+        char *all = g_strdup_printf("%s (BadCertificateHostNameInvalid)", what);
+        show_error(st, all);
+        g_free(all);
+        g_free(what);
+    } else {
+        show_error(st, text);
+    }
     set_busy(st, FALSE, NULL);
 }
 

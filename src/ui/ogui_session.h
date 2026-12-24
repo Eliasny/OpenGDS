@@ -50,6 +50,10 @@ typedef struct {
     GPtrArray *issuers;        /* GBytes, DER: CAs that only complete a pinned server's chain */
     guint timeoutMs;           /* per request; 0 = 10 s */
     gboolean events;           /* subscribe to the Server's events */
+    /* Connect also when the server's certificate does not name the host of
+     * url (OPC 10000-4 §6.1.3 Table 100); ogui_session_host_names then says
+     * so, and the program has to report it */
+    gboolean suppressHostNameInvalid;
 } OguiConnectParams;
 
 OguiConnectParams *ogui_connect_params_new(void);
@@ -94,6 +98,11 @@ const char *ogui_session_user(OguiSession *s);
 const char *ogui_session_policy(OguiSession *s);
 GBytes *ogui_session_server_cert(OguiSession *s);
 const char *ogui_session_server_name(OguiSession *s);
+/* After a connect, on the main thread: the names and addresses in the
+ * server's certificate if none of them is the host of the URL, else NULL.
+ * With the refusal BadCertificateHostNameInvalid, and with a session that
+ * suppressHostNameInvalid let pass */
+const char *ogui_session_host_names(OguiSession *s);
 
 /* Run `job` on the worker thread with the client; `done` gets its result
  * on the main thread. `free_data` (if any) frees job_data on the main

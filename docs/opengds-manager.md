@@ -16,6 +16,12 @@ opengds-manager --connect opc.tcp://gds:58810 --user admin \
                 --password-file admin.pw [--trust ca.der] [--crl ca.crl]
 ```
 
+The server's certificate has to name the host of the URL (OPC 10000-4
+§6.1.3 Table 100). The dialog says which names it has if it does not, and
+does not let it be trusted for that address. For screenshots and test
+set-ups, `--suppress-hostname-invalid` on the command line lets
+`--connect` go on, with a warning.
+
 ## Window
 
 The tree on the left lists the server, **Certificate requests** (with the
