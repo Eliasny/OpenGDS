@@ -734,6 +734,7 @@ void ogui_session_connect(OguiSession *s, const OguiConnectParams *params, OguiD
                           gpointer data) {
     gboolean replaced = s->connected;
     s->connected = FALSE;
+    g_clear_pointer(&s->hostNames, g_free); /* of an earlier connect */
     cmd *c = g_new0(cmd, 1);
     c->kind = CMD_CONNECT;
     c->generation = ++s->generation;
@@ -748,6 +749,7 @@ void ogui_session_connect(OguiSession *s, const OguiConnectParams *params, OguiD
 void ogui_session_disconnect(OguiSession *s) {
     s->connected = FALSE;
     s->generation++;
+    g_clear_pointer(&s->hostNames, g_free);
     cmd *c = g_new0(cmd, 1);
     c->kind = CMD_DISCONNECT;
     /* no reference: the worker frees the command, and dropping the last

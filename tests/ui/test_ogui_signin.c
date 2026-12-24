@@ -647,6 +647,21 @@ static void asked_with_spaces(const char *address) {
     g_clear_weak_pointer(&pending.win);
 }
 
+/* A refusal that a disconnect has overtaken: the names the session holds are
+ * those of an earlier connect, and the dialog shows none */
+static void refused_and_overtaken(void) {
+    dialog d = {0};
+    if(sign_in(&d, T.password)) {
+        ogui_session_disconnect(T.session); /* before the answer is delivered */
+        CHECK(wait_for(dialog_answered));
+        GtkWidget *root = GTK_WIDGET(d.win);
+        CHECK(first_widget(root, has_text, "does not name the host") != NULL);
+        CHECK(first_widget(root, has_text, "It names") == NULL);
+        press(d.cancel);
+    }
+    g_clear_weak_pointer(&d.win);
+}
+
 static void test_wrong_host(void) {
     printf("=== 10. an address the certificate does not name\n");
     sign_out();
@@ -660,6 +675,7 @@ static void test_wrong_host(void) {
     CHECK_EQ_INT(connect_by(byAddress, FALSE), UA_STATUSCODE_BADCERTIFICATEHOSTNAMEINVALID);
     CHECK(g_strcmp0(ogui_session_host_names(T.session), "127.0.0.1") == 0);
     CHECK(!connected());
+    refused_and_overtaken();
     CHECK_EQ_INT(connect_by(byAddress, TRUE), UA_STATUSCODE_GOOD);
     CHECK(connected());
     CHECK(g_strcmp0(ogui_session_host_names(T.session), "127.0.0.1") == 0); /* to be said */

@@ -239,10 +239,15 @@ static void on_trust_answer(gboolean trust, gpointer data) {
 /* The certificate does not name the host of url: what it names, and what to
  * do about it. There is no way past this in the dialog */
 static char *host_refused_text(const char *url, const char *names) {
-    return g_strdup_printf("The server's certificate does not name the host of %s. It names: %s. "
-                           "Connect with one of these names, or have the server's certificate "
-                           "name this address (opengdsd: hostname in opengds.conf).",
-                           url, names && *names ? names : "no host");
+    /* NULL: the names of this answer are not known any more */
+    char *listed = names ? g_strdup_printf(" It names: %s.", *names ? names : "no host")
+                         : g_strdup("");
+    char *text = g_strdup_printf("The server's certificate does not name the host of %s.%s "
+                                 "Connect with %s, or have the server's certificate name this "
+                                 "address (opengdsd: hostname in opengds.conf).",
+                                 url, listed, names ? "one of these names" : "a name it has");
+    g_free(listed);
+    return text;
 }
 
 static void take_cert(signin *st, GBytes *der, guint32 status) {

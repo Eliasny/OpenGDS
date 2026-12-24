@@ -101,7 +101,8 @@ const char *ogui_session_server_name(OguiSession *s);
 /* After a connect, on the main thread: the names and addresses in the
  * server's certificate if none of them is the host of the URL, else NULL.
  * With the refusal BadCertificateHostNameInvalid, and with a session that
- * suppressHostNameInvalid let pass */
+ * suppressHostNameInvalid let pass. A new connect or a disconnect forgets
+ * them: an answer that one of those has overtaken has NULL */
 const char *ogui_session_host_names(OguiSession *s);
 
 /* Run `job` on the worker thread with the client; `done` gets its result
