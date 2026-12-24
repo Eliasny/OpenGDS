@@ -233,7 +233,11 @@ certificate the server sends after the new one:
 | of the same CA, issued later | the server shows a new certificate, as after a renewal |
 | of the same CA, issued earlier | the trusted one is the later one |
 | that CA certificate issued only one of the two | it differs and does not come from the same CA |
-| no CA certificate that issued either | it cannot be told whether the same CA issued both |
+| no CA certificate that issued either | it differs, and it cannot be told whether the same CA issued both |
+
+The first two inform. The last two warn: a certificate of another CA, and one
+of which nothing can be told, are also what somebody who pretends to be the
+server would show.
 
 "Trust this server" removes every trusted certificate with the same
 ApplicationUri that was issued earlier; a later one is kept. The question

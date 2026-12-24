@@ -919,6 +919,23 @@ static GtkWidget *trust_button(GtkWindow *w) {
     return l ? gtk_widget_get_ancestor(l, GTK_TYPE_BUTTON) : NULL;
 }
 
+/* The banner that says `says` warns (the alarm marker) or informs */
+static void question_warns(const test_cert *leaf, const test_cert *ca, const char *says,
+                           gboolean warns) {
+    GBytes *chain = test_join(leaf->der, ca ? ca->der : NULL);
+    ogui_cert_trust_dialog(NULL, "opc.tcp://server:4840", chain, NULL, NULL);
+    GtkWindow *w = trust_window();
+    if(CHECK(w != NULL)) {
+        wantedText = says;
+        GtkWidget *l = first_widget(GTK_WIDGET(w), label_with_wanted);
+        GtkWidget *sign = l ? gtk_widget_get_first_child(gtk_widget_get_parent(l)) : NULL;
+        if(CHECK(sign != NULL))
+            CHECK_EQ_INT(gtk_widget_has_css_class(sign, "ogui-marker"), warns);
+        gtk_window_destroy(w);
+    }
+    g_bytes_unref(chain);
+}
+
 /* Pins of the oldest and the latest; the one between them removes the oldest */
 static void test_removed_count(void) {
     test_pki_empty();
@@ -964,10 +981,16 @@ static void test_known_application(void) {
     question_says(&P.leaf3, &P.ca2,
                   "Trusting it removes 1 older trusted certificate of this application.");
     /* a server that sends its certificate alone: nothing to check with */
+    const char *untold = "cannot be told: the server sent no CA certificate that issued either.";
     known(&P.leaf2, NULL, TRUE, OGUI_CA_UNKNOWN, TRUE, &P.leaf1);
-    question_says(&P.leaf2, NULL,
-                  "This application was trusted before with another certificate. Whether the "
-                  "same CA issued both cannot be told: the server sent no CA certificate.");
+    question_says(&P.leaf2, NULL, other);
+    question_warns(&P.leaf2, NULL, untold, TRUE);
+    /* made by anybody, with a CA certificate after it that issued neither */
+    known(&P.self, &P.ca2, TRUE, OGUI_CA_UNKNOWN, TRUE, &P.leaf1);
+    question_warns(&P.self, &P.ca2, untold, TRUE);
+    /* a renewal by the same CA informs; another CA warns */
+    question_warns(&P.leaf2, &P.ca, renewed, FALSE);
+    question_warns(&P.leaf3, &P.ca2, other, TRUE);
     /* made by anybody, with the real CA's certificate after it */
     known(&P.self, &P.ca, TRUE, OGUI_CA_OTHER, TRUE, &P.leaf1);
     question_says(&P.self, &P.ca, other);

@@ -277,10 +277,14 @@ static GtkWidget *trust_banner(const char *url, GBytes *der) {
     char until[32];
     ogui_format_date(old.notAfter, FALSE, until, sizeof(until));
     char *markup;
-    if(ca == OGUI_CA_UNKNOWN)
+    if(ca == OGUI_CA_UNKNOWN) /* a renewal and an impostor look the same here: it warns */
         markup = g_markup_printf_escaped(
-            "This application was trusted before with another certificate. Whether the same CA "
-            "issued both cannot be told: the server sent no CA certificate.");
+            "<b>The server at %s shows a different certificate than the one you trusted.</b> "
+            "Whether the same CA issued the earlier one (fingerprint %s, valid until %s) cannot "
+            "be told: the server sent no CA certificate that issued either. Expect this only if "
+            "a self-signed certificate was renewed, if the server was set up anew, or if two "
+            "servers use the same ApplicationUri. Compare the fingerprint below with the one the "
+            "server shows; if in doubt, do not trust it.", at, old.sha1, until);
     else if(ca == OGUI_CA_SAME && newer)
         markup = g_markup_printf_escaped(
             "<b>The server at %s shows a new certificate.</b> You trusted another certificate of "
@@ -310,7 +314,7 @@ static GtkWidget *trust_banner(const char *url, GBytes *der) {
                                        "this application.", first, removed);
         g_free(first);
     }
-    GtkWidget *b = ogui_banner_new(ca == OGUI_CA_OTHER ? 1 : 0, markup);
+    GtkWidget *b = ogui_banner_new(ca == OGUI_CA_SAME ? 0 : 1, markup);
     g_free(markup);
     return b;
 }

@@ -51,6 +51,7 @@ It prints `connected`, or the error. The head of the script says what it checks 
 The client is `tools/auditor/reference/dotnet_pull_client`, built inside a checkout of UA-.NETStandard (the version in docs/auditor/client-profile.md) with a .NET SDK that builds it, as `tools/auditor/reference/run_dotnet_client.sh` does. `SDK` is the checkout:
 
 ```sh
+rm -rf $SDK/Applications/AuditorPullClient
 cp -r $REPO/tools/auditor/reference/dotnet_pull_client $SDK/Applications/AuditorPullClient
 NBGV_GitEngine=Disabled CustomTestTarget=net8.0 dotnet publish \
     $SDK/Applications/AuditorPullClient/AuditorPullClient.csproj -c Release -f net8.0 -o $PWD/client
