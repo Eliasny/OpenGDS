@@ -1698,6 +1698,7 @@ static void test_states(void) {
     /* with the whole tree closed the page stays as it is */
     ogui_nav_item_set_expanded(ogui_nav_find(nav, "server"), FALSE);
     run_for(200);
+    CHECK(!ogui_nav_is_shown(nav, "apps"));
     CHECK_EQ_INT(rows("apps"), clients);
     ogui_nav_item_set_expanded(ogui_nav_find(nav, "server"), TRUE);
     run_for(200);

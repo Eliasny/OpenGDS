@@ -36,6 +36,7 @@ typedef struct {
     gboolean loading;
     GPtrArray *checks;  /* GtkCheckButton per role, in the properties */
     GtkWidget *save, *cancel;
+    GtkWidget *disableTool; /* "Disable" or "Enable", weak */
     char *find;
 } users_page;
 
@@ -389,6 +390,12 @@ static void update_actions(OgmPage *p) {
     ogm_action_enable(p->m, "user-add", (may & OGM_MAY_ADD_USER) != 0);
     ogm_action_enable(p->m, "user-password", modify && pw && !fileUser);
     ogm_action_enable(p->m, "user-disable", modify && pw && !fileUser);
+    if(P(p)->disableTool) {
+        gboolean off = pw && (u->config & UC_DISABLED);
+        ogui_shell_set_tool(P(p)->disableTool, off ? "user-plus" : "user-x",
+                            off ? "Enable" : "Disable", "win.user-disable",
+                            "Disable or enable the user");
+    }
     ogm_action_enable(p->m, "user-remove",
                       (may & OGM_MAY_REMOVE_USER) && pw && !(u->config & UC_NO_DELETE));
     ogm_action_enable(p->m, "user-roles", TRUE);
@@ -647,8 +654,9 @@ static void activate(OgmPage *p) {
     if(!P(p)->roles) {
         ogui_shell_add_tool(m->shell, "user-plus", "Add user", "win.user-add", NULL);
         ogui_shell_add_tool(m->shell, "key-round", "Set password", "win.user-password", NULL);
-        ogui_shell_add_tool(m->shell, "user-x", "Disable", "win.user-disable",
-                            "Disable or enable the user");
+        g_set_weak_pointer(&P(p)->disableTool,
+                           ogui_shell_add_tool(m->shell, "user-x", "Disable", "win.user-disable",
+                                               "Disable or enable the user"));
         ogui_shell_add_tool(m->shell, "trash-2", "Remove", "win.user-remove", NULL);
         ogui_shell_add_tool_separator(m->shell);
     }
@@ -686,6 +694,7 @@ static void event(OgmPage *p, const OguiEvent *e) {
 }
 
 static void page_free(OgmPage *p) {
+    g_clear_weak_pointer(&P(p)->disableTool);
     if(P(p)->data)
         ogm_access_job_free(P(p)->data);
     g_ptr_array_unref(P(p)->checks);

@@ -356,10 +356,16 @@ static const struct {
 };
 
 static void on_nav(GtkWidget *nav, const char *id, gpointer data) {
-    (void)nav;
     OgmManager *m = data;
-    if(!id || !m->connected)
+    if(!m->connected)
         return;
+    if(!id) {
+        /* The selected item went with its collapsed parent, the page's own:
+         * show all of the page, not a filter nothing shows */
+        if(m->current && m->current->nav && ogui_nav_is_shown(nav, m->current->id))
+            (void)ogm_manager_open(m, m->current->id);
+        return;
+    }
     if(!ogm_manager_open(m, id) && navHook.f)
         navHook.f(m, id, navHook.data);
 }
