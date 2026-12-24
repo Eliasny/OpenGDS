@@ -220,7 +220,9 @@ static UA_StatusCode set_prop(const UA_NodeId *obj, const char *name, const void
 /* The optional children of §8.6.5 the instantiation leaves out */
 static UA_StatusCode add_children(const UA_NodeId *obj, const UA_Variant *urls) {
     UA_String empty = UA_STRING_NULL;
-    UA_StatusCode st = UA_STATUSCODE_BADWAITINGFORINITIALDATA;
+    /* kc-status-stale: Good before any connection was tried, and for good */
+    UA_StatusCode st = breaking("kc-status-stale") ? UA_STATUSCODE_GOOD
+                                                   : UA_STATUSCODE_BADWAITINGFORINITIALDATA;
     UA_Variant v;
     UA_StatusCode r = add_prop(obj, "EndpointUrls", urls, UA_ACCESSLEVELMASK_READ);
     UA_Variant_setScalar(&v, &empty, &UA_TYPES[UA_TYPES_STRING]);
@@ -460,6 +462,19 @@ static UA_StatusCode kcDelete(METHOD_ARGS) {
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
     if(breaking("kc-delete-noop"))
         return UA_STATUSCODE_GOOD;
+    if(pm_variant("kc-delete-keeps")) { /* the Object stays, without a credential */
+        UA_String none = UA_STRING_NULL;
+        UA_StatusCode off = UA_STATUSCODE_BADCONFIGURATIONERROR;
+        r = set_prop(&c->node, "CredentialId", &none, &UA_TYPES[UA_TYPES_STRING]);
+        if(r == UA_STATUSCODE_GOOD)
+            r = set_prop(&c->node, "ServiceStatus", &off, &UA_TYPES[UA_TYPES_STATUSCODE]);
+        c->url[0] = '\0';
+        if(c->secret.length)
+            OPENSSL_cleanse(c->secret.data, c->secret.length);
+        UA_ByteString_clear(&c->secret);
+        c->hasSecret = false;
+        return r;
+    }
     r = UA_Server_deleteNode(K.server, c->node, true);
     if(r == UA_STATUSCODE_GOOD)
         cred_clear(c);

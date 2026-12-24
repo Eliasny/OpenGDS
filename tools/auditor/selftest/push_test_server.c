@@ -28,7 +28,7 @@
  *       [--reverse-connect opc.tcp://host:port]...
  *       [--lose-admin kill|hang|close] [--max-sessions N] [--slow-csr SECONDS]
  *       [--stall SECONDS]
- *       [--break <mutant>] [--list-mutants]
+ *       [--variant <name>] [--break <mutant>] [--list-mutants]
  * --setup: start in the application setup state until the SecurityAdmin
  * Role has an identity (push_setup.h).
  * --reverse-connect: also open connections to a Client that listens for
@@ -45,6 +45,9 @@
  * whole process sleeps SECONDS, as a busy device may.
  * --max-sessions: refuse another Session with Bad_TooManySessions, as a
  * small device does.
+ * --variant: behaviour OPC 10000-12 allows that the target does not have
+ * otherwise (profile_server/run_variants.sh): apply-at-once, no-transactions,
+ * restarts, empty-slot, event-subtypes, kc-delete-keeps.
  */
 #include <open62541/plugin/accesscontrol_default.h>
 #include <open62541/plugin/create_certificate.h>
@@ -60,6 +63,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <utime.h>
 
 #include <openssl/crypto.h>
 
@@ -314,6 +318,57 @@ static void stall_after_removal(void) {
                                           NULL) == UA_STATUSCODE_GOOD;
 }
 
+/* The server restarts after a certificate change: once the ApplyChanges
+ * response is out the loop stops, and the process starts again after it was
+ * away for a while. */
+#define RESTART_AWAY_S 3
+static bool restarting;
+
+static void restart_due(UA_Server *server, void *data) {
+    (void)server, (void)data;
+    restarting = true;
+    if(raise(SIGINT) != 0) /* UA_Server_runUntilInterrupt stops */
+        UA_LOG_ERROR(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "cannot stop the server");
+}
+
+/* The certificate in use is the one to load after the restart. The filestore
+ * does not write one again that it already holds (an original pushed back), so
+ * its file is dated now. */
+static const char *storeDir;
+
+static void date_own_cert(void) {
+    UA_ServerConfig *cfg = UA_Server_getConfig(theServer);
+    const UA_ByteString *own = NULL;
+    for(size_t i = 0; i < cfg->securityPoliciesSize && !own; i++)
+        if(cfg->securityPolicies[i].localCertificate.length)
+            own = &cfg->securityPolicies[i].localCertificate;
+    char dir[GDS_MAX_PATH];
+    if(!own || gds_path(dir, sizeof(dir), "%s/ApplCerts/own/certs", storeDir) != GDS_OK)
+        return;
+    DIR *d = opendir(dir);
+    if(!d)
+        return;
+    struct dirent *e;
+    while((e = readdir(d))) {
+        char p[GDS_MAX_PATH];
+        gds_buf c = {0};
+        if(e->d_name[0] != '.' && gds_path(p, sizeof(p), "%s/%s", dir, e->d_name) == GDS_OK &&
+           gds_file_read(p, GDS_MAX_CERT_SIZE, &c) == GDS_OK && c.len == own->length &&
+           memcmp(c.data, own->data, c.len) == 0 && utime(p, NULL) != 0)
+            UA_LOG_ERROR(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "cannot date %s", p);
+        gds_buf_free(&c);
+    }
+    closedir(d);
+}
+
+static void restart_after_apply(void) {
+    date_own_cert();
+    UA_EventLoop *el = UA_Server_getConfig(theServer)->eventLoop;
+    if(UA_Server_addTimedCallback(theServer, restart_due, NULL,
+                                  el->dateTime_nowMonotonic(el), NULL) != UA_STATUSCODE_GOOD)
+        UA_LOG_ERROR(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "cannot restart");
+}
+
 /* closeSession with --lose-admin. The loss runs from the event loop, so the
  * CloseSession response still goes out before it. */
 static void closeSessionAndLose(UA_Server *server, UA_AccessControl *ac,
@@ -403,8 +458,8 @@ getUserExecutableOnObject(UA_Server *server, UA_AccessControl *ac, const UA_Node
  * UpdateCertificate, also when the CSR kept the key (carried patch, see
  * docs/upstream/01-filestore-key-kept-csr.md). Load the newest pair, preferring
  * a CA-issued certificate over the initial self-signed one. */
-static gds_status loadOwnFromStore(const char *pki, bool selfSignedFirst, gds_buf *certOut,
-                                   gds_buf *keyOut) {
+static gds_status loadOwnFromStore(const char *pki, bool selfSignedFirst, bool newest,
+                                   gds_buf *certOut, gds_buf *keyOut) {
     char dir[GDS_MAX_PATH];
     gds_status r;
     if((r = gds_path(dir, sizeof(dir), "%s/ApplCerts/own/certs", pki)) != GDS_OK)
@@ -433,7 +488,8 @@ static gds_status loadOwnFromStore(const char *pki, bool selfSignedFirst, gds_bu
             gds_buf_free_secret(&k);
             continue;
         }
-        bool issued = !x509_is_self_signed(&c) != selfSignedFirst; /* forget-on-restart */
+        /* newest: what was applied last, whoever signed it */
+        bool issued = !newest && !x509_is_self_signed(&c) != selfSignedFirst;
         if((!issued && bestIssued) || (issued == bestIssued && best.data && st.st_mtime < bestTime)) {
             gds_buf_free(&c);
             gds_buf_free_secret(&k);
@@ -525,7 +581,7 @@ static int usage(const char *argv0) {
             "          [--admin-cert gds.der]... [--no-anonymous] [--accept-keys] [--setup]\n"
             "          [--reverse-connect URL]... [--lose-admin kill|hang|close]\n"
             "          [--max-sessions N] [--slow-csr S] [--stall S] [--break MUTANT]\n"
-            "          [--list-mutants]\n",
+            "          [--variant NAME] [--list-mutants]\n",
             argv0);
     return 2;
 }
@@ -582,6 +638,9 @@ int main(int argc, char **argv) {
                 return 2;
             }
             mutant = v;
+        } else if(!strcmp(a, "--variant")) {
+            if(!pm_variant_set(v))
+                return usage(argv[0]);
         } else if(!strcmp(a, "--pki")) {
             pki = v;
         } else if(!strcmp(a, "--trust") && trustN < MAX_SEED) {
@@ -636,7 +695,9 @@ int main(int argc, char **argv) {
     gds_buf ownCert = {0}, ownKey = {0};
     UA_ByteString cert = UA_BYTESTRING_NULL, key = UA_BYTESTRING_NULL;
     bool forget = mutant && !strcmp(mutant, "forget-on-restart");
-    if(loadOwnFromStore(pki, forget, &ownCert, &ownKey) == GDS_OK) {
+    bool restarts = pm_variant("restarts") ||
+                    (mutant && !strcmp(mutant, "wire-no-shutdown-notice"));
+    if(loadOwnFromStore(pki, forget, restarts, &ownCert, &ownKey) == GDS_OK) {
         cert.data = ownCert.data;
         cert.length = ownCert.len;
         key.data = ownKey.data;
@@ -672,9 +733,11 @@ int main(int argc, char **argv) {
     /* the config holds its own copies now; wipe ours (the wire-old-cert
      * mutant keeps one in push_mgmt.c) */
     theServer = server;
+    storeDir = pki;
     pm_on_list_installed(reevaluateSessions);
     if(stallSec)
         pm_on_removed(stall_after_removal);
+    pm_on_restart(restart_after_apply);
     pm_store(pki);
     res |= pm_install(server, mutant, &key, sessionMode);
     if(res == UA_STATUSCODE_GOOD && setupMode)
@@ -787,8 +850,10 @@ int main(int argc, char **argv) {
     }
     for(size_t i = 0; i < adminUsersSize; i++)
         OPENSSL_cleanse(adminUsers[i].pass, sizeof(adminUsers[i].pass));
-    if(again) { /* ResetToServerDefaults: start again from the defaults */
-        printf("push_test_server: starting again after ResetToServerDefaults\n");
+    if(restarting)
+        (void)sleep(RESTART_AWAY_S);
+    if(again || restarting) { /* from the defaults, or with the pushed state */
+        printf("push_test_server: starting again\n");
         fflush(NULL);
         execv("/proc/self/exe", argv);
         perror("execv");

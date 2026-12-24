@@ -86,7 +86,6 @@ static const struct {
     {"openwithmasks-ignores", "SRV-TL-05", "OpenWithMasks returns all four lists"},
     {"close-applies", "SRV-TL-06", "Close on a write handle queues the list like CloseAndUpdate"},
     {"accept-invalid-cert", "SRV-TL-07", "CloseAndUpdate does not check certificate signatures"},
-    {"accept-expired-ca", "SRV-TL-08", "CloseAndUpdate does not check certificate validity times"},
     {"lastupdate-frozen", "SRV-TL-17", "ApplyChanges does not move LastUpdateTime"},
     {"wire-trustlist-not-loaded", "SRV-WIRE-04",
      "client certificates are checked against the trust list of the start, not the applied one"},
@@ -103,6 +102,8 @@ static const struct {
     {"addcert-issuer-allowed", "SRV-TL-10", "AddCertificate(IsTrustedCertificate FALSE) adds an issuer"},
     {"addcert-no-chain-check", "SRV-TL-11", "AddCertificate does not need the issuer in the TrustList"},
     {"addcert-while-open", "SRV-TL-12", "AddCertificate works while the TrustList is open for writing"},
+    {"addcert-while-reading", "SRV-TL-12",
+     "AddCertificate works while the TrustList is open for reading"},
     {"remove-unknown-good", "SRV-TL-13", "RemoveCertificate of an unknown thumbprint returns Good"},
     {"remove-noop", "SRV-TL-14", "RemoveCertificate returns Good and removes nothing"},
     {"remove-ca-in-use", "SRV-TL-15", "RemoveCertificate removes a CA another certificate needs"},
@@ -126,12 +127,11 @@ static const struct {
     {"update-any-type", "SRV-UPD-06", "UpdateCertificate accepts any CertificateTypeId"},
     {"update-type-mismatch", "SRV-UPD-07",
      "UpdateCertificate takes an ECC certificate into the RSA slot unchecked"},
-    {"update-accept-expired", "SRV-UPD-08", "UpdateCertificate accepts an expired certificate"},
     {"getcerts-mismatched", "SRV-UPD-11",
      "GetCertificates returns two CertificateTypeIds for one Certificate"},
     {"selfsigned-overwrite", "SRV-UPD-12",
      "CreateSelfSignedCertificate returns Good on the occupied slot"},
-    {"delete-in-use", "SRV-UPD-13", "DeleteCertificate returns Good on the certificate in use"},
+    {"delete-in-use", "SRV-UPD-13", "ApplyChanges deletes the certificate in use"},
     {"forget-on-restart", "SRV-PER-01",
      "after a restart the initial self-signed certificate is in use again"},
     {"lastupdate-reset-now", "SRV-PER-02", "after a restart LastUpdateTime is the start time"},
@@ -141,6 +141,7 @@ static const struct {
     {"rejected-not-recorded", "SRV-REJ-01", "refused client certificates are not recorded"},
     {"rejected-records-invalid", "SRV-REJ-02",
      "every refused client certificate is recorded, also one with a broken signature"},
+    {"rejected-records-expired", "SRV-REJ-02", "an expired client certificate is listed as rejected"},
     {"rejected-garbage", "SRV-REJ-03", "GetRejectedList returns an entry that is not a certificate"},
     {"group-rejected-broken", "SRV-REJ-04",
      "DefaultApplicationGroup GetRejectedList returns Bad_InternalError"},
@@ -160,7 +161,12 @@ static const struct {
      "with --accept-keys: UpdateCertificate accepts a private key and keeps the old one"},
     {"update-accept-bad-key", "SRV-UPD-10",
      "with --accept-keys: UpdateCertificate accepts a private key of another certificate"},
+    {"audit-no-trustlist-id", "SRV-AUD-01", "TrustListUpdatedAuditEventType without TrustListId"},
+    {"audit-cert-event-no-group", "SRV-AUD-02",
+     "CertificateUpdatedAuditEventType without CertificateGroup"},
     /* push_setup.c (push_test_server --setup) */
+    {"setup-status-running", "SRV-SET-01",
+     "in application setup the ServerStatus Variable says Running"},
     {"audit-no-trustlist-event", "SRV-AUD-01",
      "no TrustListUpdatedAuditEventType when a trust list is put in use"},
     {"audit-no-cert-event", "SRV-AUD-02",
@@ -223,6 +229,8 @@ static struct {
     bool hasList;
     UA_TrustListDataType list;
     bool hasCert;
+    bool hasDelete, deleted; /* deleted: only by the mutant delete-in-use */
+    bool restartDue;
     UA_ByteString cert;
     UA_NodeId certType;
     UA_ByteString certKey; /* key of the queued certificate (empty: the active key) */
@@ -252,6 +260,30 @@ void pm_on_removed(void (*fn)(void)) {
 void pm_on_applied(void (*fn)(void)) {
     onApplied = fn;
 }
+static void (*onRestart)(void);
+
+void pm_on_restart(void (*fn)(void)) {
+    onRestart = fn;
+}
+
+static const char *variant;
+
+bool pm_variant_set(const char *name) {
+    static const char *const names[] = {"apply-at-once", "no-transactions", "restarts",
+                                        "empty-slot", "event-subtypes",
+                                        "kc-delete-keeps"};
+    for(size_t i = 0; i < GDS_ARRAY_SIZE(names); i++)
+        if(strcmp(names[i], name) == 0) {
+            variant = names[i];
+            return true;
+        }
+    return false;
+}
+
+bool pm_variant(const char *name) {
+    return variant && strcmp(variant, name) == 0;
+}
+
 static UA_CertificateGroup startupPki; /* wire-trustlist-not-loaded */
 static bool hasStartupPki;
 
@@ -342,6 +374,7 @@ static void txn_clear(void) {
     UA_NodeId_clear(&P.certType);
     secret_clear(&P.certKey);
     P.hasCert = false;
+    P.hasDelete = false;
 }
 
 /* ---------------- TransactionDiagnostics (12 §7.10.17) ----------------
@@ -492,8 +525,8 @@ static void keep_masked(UA_TrustListDataType *l, UA_UInt32 masks) {
  * Bad_CertificateTimeInvalid; the whole list is then discarded. */
 #define PM_MAX_CHECK (2 * GDS_MAX_TRUSTLIST_ENTRIES)
 static UA_StatusCode one_cert(X509 *x, X509 *const *all, size_t n) {
-    if(!breaking("accept-expired-ca") && (X509_cmp_current_time(X509_get0_notBefore(x)) > 0 ||
-                                          X509_cmp_current_time(X509_get0_notAfter(x)) < 0))
+    if(X509_cmp_current_time(X509_get0_notBefore(x)) > 0 ||
+       X509_cmp_current_time(X509_get0_notAfter(x)) < 0)
         return UA_STATUSCODE_BADCERTIFICATETIMEINVALID;
     if(breaking("accept-invalid-cert"))
         return UA_STATUSCODE_GOOD;
@@ -756,6 +789,9 @@ static UA_StatusCode close_and_update(const UA_NodeId *sessionId, pm_file *f) {
     return r;
 }
 
+static UA_StatusCode apply(bool closeNow);
+static UA_StatusCode apply_done(UA_StatusCode r);
+
 static UA_StatusCode tlClose(METHOD_ARGS) {
     UNUSED_ARGS;
     UA_StatusCode sec = need_channel(sessionId, false);
@@ -787,9 +823,11 @@ static UA_StatusCode tlCloseAndUpdate(METHOD_ARGS) {
     if(f->mode != PM_MODE_WRITE_ERASE)
         return UA_STATUSCODE_BADINVALIDSTATE;
     UA_StatusCode r = close_and_update(sessionId, f);
+    if(r == UA_STATUSCODE_GOOD && pm_variant("apply-at-once"))
+        r = apply_done(apply(false));
     if(r != UA_STATUSCODE_GOOD)
         return r;
-    UA_Boolean applyRequired = !breaking("apply-required-false");
+    UA_Boolean applyRequired = !breaking("apply-required-false") && !pm_variant("apply-at-once");
     return UA_Variant_setScalarCopy(&output[0], &applyRequired, &UA_TYPES[UA_TYPES_BOOLEAN]);
 }
 
@@ -888,8 +926,14 @@ static UA_StatusCode csr_args(size_t inputSize, const UA_Variant *input) {
     const UA_NodeId rsa = ns0(UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE);
     if(!UA_NodeId_isNull(group) && !UA_NodeId_equal(group, &dag))
         return UA_STATUSCODE_BADINVALIDARGUMENT;
-    if(!UA_NodeId_equal(type, &rsa) && !breaking("csr-any-type"))
+    const UA_NodeId empty = ns0(UA_NS0ID_RSAMINAPPLICATIONCERTIFICATETYPE);
+    bool emptySlot = pm_variant("empty-slot") && UA_NodeId_equal(type, &empty);
+    if(!UA_NodeId_equal(type, &rsa) && !breaking("csr-any-type") && !emptySlot)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
+    /* a slot without a certificate has no subject and no key to reuse */
+    if(emptySlot && (((const UA_String *)input[2].data)->length == 0 ||
+                     !*(const UA_Boolean *)input[3].data))
+        return UA_STATUSCODE_BADINVALIDSTATE;
     /* "at least 32 bytes" when the key is regenerated */
     bool regen = *(const UA_Boolean *)input[3].data;
     if(regen && ((const UA_ByteString *)input[4].data)->length < 32 && !breaking("csr-short-nonce"))
@@ -926,7 +970,9 @@ static UA_StatusCode scCreateSigningRequest(METHOD_ARGS) {
           : UA_STATUSCODE_BADINTERNALERROR;
     EVP_PKEY_free(k);
     if(r == UA_STATUSCODE_GOOD) {
-        replace_new_key(&fresh, sessionId);
+        const UA_NodeId empty = ns0(UA_NS0ID_RSAMINAPPLICATIONCERTIFICATETYPE);
+        if(!UA_NodeId_equal(input[1].data, &empty) || !pm_variant("empty-slot"))
+            replace_new_key(&fresh, sessionId); /* the empty slot's key is not kept */
         r = UA_Variant_setScalarCopy(&output[0], &csr, &UA_TYPES[UA_TYPES_BYTESTRING]);
         UA_ByteString_clear(&csr);
     }
@@ -1048,7 +1094,9 @@ static UA_StatusCode scUpdateCertificate(METHOD_ARGS) {
     if(breaking("txn-persist-uncommitted"))
         persist_queued_cert();
     D.group = true;
-    UA_Boolean applyRequired = true;
+    if(pm_variant("apply-at-once") && (r = apply_done(apply(false))) != UA_STATUSCODE_GOOD)
+        return r;
+    UA_Boolean applyRequired = !pm_variant("apply-at-once");
     return UA_Variant_setScalarCopy(&output[0], &applyRequired, &UA_TYPES[UA_TYPES_BOOLEAN]);
 }
 
@@ -1079,10 +1127,10 @@ static UA_SecurityPolicy *stale_policy(void) {
 #define DAG_NODE UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP
 #define DAG_TL_NODE UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST
 
-static void audit_event(UA_UInt32 type, UA_UInt32 source, const char *what, UA_KeyValuePair *f,
+static void audit_event(UA_NodeId type, UA_UInt32 source, const char *what, UA_KeyValuePair *f,
                         size_t n) {
     UA_KeyValueMap m = {n, f};
-    UA_StatusCode r = UA_Server_createEvent(P.server, ns0(source), ns0(type), 100,
+    UA_StatusCode r = UA_Server_createEvent(P.server, ns0(source), type, 100,
                                             UA_LOCALIZEDTEXT("en", (char *)(uintptr_t)what), &m,
                                             NULL, NULL);
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "audit event: %s -> %s", what,
@@ -1102,33 +1150,94 @@ static UA_StatusCode auditing_read(UA_Server *server, const UA_NodeId *sessionId
     return UA_Variant_setScalarCopy(&value->value, &on, &UA_TYPES[UA_TYPES_BOOLEAN]);
 }
 
+/* Variant event-subtypes: subtypes of the two event types, in namespace 1 */
+#define SUB_TRUSTLIST 0x7ffe0001u
+#define SUB_CERTIFICATE 0x7ffe0002u
+
+static UA_StatusCode event_subtypes(UA_Server *server) {
+    if(!pm_variant("event-subtypes"))
+        return UA_STATUSCODE_GOOD;
+    static const struct {
+        UA_UInt32 id, parent;
+        const char *name;
+    } types[] = {{SUB_TRUSTLIST, UA_NS0ID_TRUSTLISTUPDATEDAUDITEVENTTYPE, "OwnTrustListUpdated"},
+                 {SUB_CERTIFICATE, UA_NS0ID_CERTIFICATEUPDATEDAUDITEVENTTYPE,
+                  "OwnCertificateUpdated"}};
+    UA_StatusCode r = UA_STATUSCODE_GOOD;
+    for(size_t i = 0; i < GDS_ARRAY_SIZE(types); i++) {
+        UA_ObjectTypeAttributes a = UA_ObjectTypeAttributes_default;
+        a.displayName = UA_LOCALIZEDTEXT("", (char *)(uintptr_t)types[i].name);
+        r |= UA_Server_addObjectTypeNode(
+            server, UA_NODEID_NUMERIC(1, types[i].id), ns0(types[i].parent),
+            ns0(UA_NS0ID_HASSUBTYPE),
+            UA_QUALIFIEDNAME(1, (char *)(uintptr_t)types[i].name), a, NULL, NULL);
+    }
+    return r;
+}
+
+#define AUDIT_FIELDS 9
+
+/* Status and the fields every AuditUpdateMethodEventType has (OPC 10000-5);
+ * f[0] to f[6] */
+static void audit_common(UA_KeyValuePair *f, UA_UInt32 method) {
+    static UA_Boolean ok = true;
+    static UA_NodeId id;
+    static UA_DateTime when;
+    static UA_String server = UA_STRING_STATIC("urn:opengds:test:pushserver");
+    static UA_String entry = UA_STRING_STATIC("");
+    static UA_String user = UA_STRING_STATIC("SecurityAdmin");
+    id = ns0(method);
+    when = UA_DateTime_now();
+    f[0].key = UA_QUALIFIEDNAME(0, "/Status");
+    UA_Variant_setScalar(&f[0].value, &ok, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    f[1].key = UA_QUALIFIEDNAME(0, "/MethodId");
+    UA_Variant_setScalar(&f[1].value, &id, &UA_TYPES[UA_TYPES_NODEID]);
+    f[2].key = UA_QUALIFIEDNAME(0, "/InputArguments");
+    UA_Variant_setArray(&f[2].value, UA_EMPTY_ARRAY_SENTINEL, 0, &UA_TYPES[UA_TYPES_VARIANT]);
+    f[3].key = UA_QUALIFIEDNAME(0, "/ActionTimeStamp");
+    UA_Variant_setScalar(&f[3].value, &when, &UA_TYPES[UA_TYPES_UTCTIME]);
+    f[4].key = UA_QUALIFIEDNAME(0, "/ServerId");
+    UA_Variant_setScalar(&f[4].value, &server, &UA_TYPES[UA_TYPES_STRING]);
+    f[5].key = UA_QUALIFIEDNAME(0, "/ClientAuditEntryId");
+    UA_Variant_setScalar(&f[5].value, &entry, &UA_TYPES[UA_TYPES_STRING]);
+    f[6].key = UA_QUALIFIEDNAME(0, "/ClientUserId");
+    UA_Variant_setScalar(&f[6].value, &user, &UA_TYPES[UA_TYPES_STRING]);
+}
+
 static void audit_trustlist(void) {
     if(breaking("audit-no-trustlist-event"))
         return;
-    UA_Boolean ok = true;
     UA_NodeId tl = ns0(DAG_TL_NODE);
-    UA_KeyValuePair f[2];
-    f[0].key = UA_QUALIFIEDNAME(0, "/Status");
-    UA_Variant_setScalar(&f[0].value, &ok, &UA_TYPES[UA_TYPES_BOOLEAN]);
-    f[1].key = UA_QUALIFIEDNAME(0, "/TrustListId");
-    UA_Variant_setScalar(&f[1].value, &tl, &UA_TYPES[UA_TYPES_NODEID]);
-    audit_event(UA_NS0ID_TRUSTLISTUPDATEDAUDITEVENTTYPE, DAG_TL_NODE, "TrustList updated", f, 2);
+    UA_KeyValuePair f[AUDIT_FIELDS];
+    audit_common(f, UA_NS0ID_SERVERCONFIGURATION_APPLYCHANGES);
+    size_t n = 7;
+    if(!breaking("audit-no-trustlist-id")) {
+        f[n].key = UA_QUALIFIEDNAME(0, "/TrustListId");
+        UA_Variant_setScalar(&f[n++].value, &tl, &UA_TYPES[UA_TYPES_NODEID]);
+    }
+    UA_NodeId type = pm_variant("event-subtypes")
+                         ? UA_NODEID_NUMERIC(1, SUB_TRUSTLIST)
+                         : ns0(UA_NS0ID_TRUSTLISTUPDATEDAUDITEVENTTYPE);
+    audit_event(type, DAG_TL_NODE, "TrustList updated", f, n);
 }
 
 static void audit_certificate(void) {
     if(breaking("audit-no-cert-event"))
         return;
-    UA_Boolean ok = true;
     UA_NodeId group = ns0(DAG_NODE);
-    UA_KeyValuePair f[3];
-    f[0].key = UA_QUALIFIEDNAME(0, "/Status");
-    UA_Variant_setScalar(&f[0].value, &ok, &UA_TYPES[UA_TYPES_BOOLEAN]);
-    f[1].key = UA_QUALIFIEDNAME(0, "/CertificateGroup");
-    UA_Variant_setScalar(&f[1].value, &group, &UA_TYPES[UA_TYPES_NODEID]);
-    f[2].key = UA_QUALIFIEDNAME(0, "/CertificateType");
-    UA_Variant_setScalar(&f[2].value, &P.certType, &UA_TYPES[UA_TYPES_NODEID]);
-    audit_event(UA_NS0ID_CERTIFICATEUPDATEDAUDITEVENTTYPE, UA_NS0ID_SERVERCONFIGURATION,
-                "Certificate updated", f, 3);
+    UA_KeyValuePair f[AUDIT_FIELDS];
+    audit_common(f, UA_NS0ID_SERVERCONFIGURATION_APPLYCHANGES);
+    size_t n = 7;
+    f[n].key = UA_QUALIFIEDNAME(0, "/CertificateType");
+    UA_Variant_setScalar(&f[n++].value, &P.certType, &UA_TYPES[UA_TYPES_NODEID]);
+    if(!breaking("audit-cert-event-no-group")) {
+        f[n].key = UA_QUALIFIEDNAME(0, "/CertificateGroup");
+        UA_Variant_setScalar(&f[n++].value, &group, &UA_TYPES[UA_TYPES_NODEID]);
+    }
+    UA_NodeId type = pm_variant("event-subtypes")
+                         ? UA_NODEID_NUMERIC(1, SUB_CERTIFICATE)
+                         : ns0(UA_NS0ID_CERTIFICATEUPDATEDAUDITEVENTTYPE);
+    audit_event(type, UA_NS0ID_SERVERCONFIGURATION, "Certificate updated", f, n);
 }
 
 static UA_StatusCode install_list(const UA_TrustListDataType *l) {
@@ -1233,9 +1342,12 @@ static UA_StatusCode apply(bool closeNow) {
 
 static UA_StatusCode apply_done(UA_StatusCode r) {
     bool applied = r == UA_STATUSCODE_GOOD && P.txn;
+    bool restart = applied && P.hasCert &&
+                   (pm_variant("restarts") || breaking("wire-no-shutdown-notice"));
     txn_clear();
     if(applied && onApplied)
         onApplied();
+    P.restartDue = P.restartDue || restart; /* respond_due, after the response */
     if(!breaking("diag-stale"))
         diag_end(r);
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "ApplyChanges -> %s",
@@ -1244,10 +1356,11 @@ static UA_StatusCode apply_done(UA_StatusCode r) {
 }
 
 /* ---------------- Shutdown notice (12 §7.10.9) ----------------
- * A new certificate closes the SecureChannels of its CertificateType. The
- * server first advertises that in ServerStatus SecondsTillShutdown and
- * ShutdownReason: ApplyChanges completes asynchronously after
- * PM_NOTICE_MS, its response goes out, and then the channels close. */
+ * A new certificate closes the SecureChannels of its CertificateType.
+ * ApplyChanges completes asynchronously after PM_NOTICE_MS, its response
+ * goes out, and then the channels close. A server that shuts down instead
+ * (variant restarts) advertises it first in ServerStatus
+ * SecondsTillShutdown and ShutdownReason. */
 #define PM_NOTICE_MS 1500
 
 static struct {
@@ -1310,6 +1423,9 @@ static void respond_due(UA_Server *server, void *data) {
     }
     UA_ByteString_clear(&cert);
     UA_NodeId_clear(&type);
+    if(P.restartDue && onRestart)
+        onRestart();
+    P.restartDue = false;
 }
 
 static void notice_due(UA_Server *server, void *data) {
@@ -1340,8 +1456,10 @@ static UA_StatusCode notice_start(UA_Variant *output) {
         return r;
     N.output = output;
     N.cancelled = false;
-    N.until = UA_DateTime_now() + PM_NOTICE_MS * UA_DATETIME_MSEC;
-    reason_write("The application certificate changes: SecureChannels will be closed");
+    if(pm_variant("restarts")) {
+        N.until = UA_DateTime_now() + PM_NOTICE_MS * UA_DATETIME_MSEC;
+        reason_write("The application certificate changes: the server restarts");
+    }
     return UA_STATUSCODE_GOOD;
 }
 
@@ -1389,13 +1507,17 @@ static UA_StatusCode scApplyChanges(METHOD_ARGS) {
         if(P.files[i].used && P.files[i].mode == PM_MODE_WRITE_ERASE &&
            UA_NodeId_equal(&P.files[i].session, sessionId))
             return UA_STATUSCODE_BADINVALIDSTATE; /* §7.10.9: a TrustList is still open */
-    if(P.hasCert && !breaking("apply-ignored") && !breaking("wire-no-shutdown-notice") &&
+    if(P.hasCert && !breaking("apply-ignored") &&
        !breaking("wire-keep-channels") && !breaking("wire-old-cert")) {
         if(N.output)
             return UA_STATUSCODE_BADINVALIDSTATE; /* this ApplyChanges is in progress */
         if(notice_start(output) == UA_STATUSCODE_GOOD)
             return UA_STATUSCODE_GOODCOMPLETESASYNCHRONOUSLY; /* notice_due completes it */
     }
+    /* §7.10.7: the endpoints use the certificate, so it is not deleted */
+    if(P.hasDelete && !breaking("delete-in-use"))
+        return apply_done(UA_STATUSCODE_BADINVALIDSTATE);
+    P.deleted = P.deleted || P.hasDelete;
     if(!(breaking("apply-ignored") && P.hasCert))
         r = apply(!breaking("wire-keep-channels"));
     return apply_done(r);
@@ -1454,9 +1576,17 @@ static UA_StatusCode scGetCertificates(METHOD_ARGS) {
     UA_NodeId types[2] = {ns0(UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE),
                           ns0(UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE)};
     size_t nTypes = breaking("getcerts-mismatched") ? 2 : 1;
+    UA_ByteString certs[2] = {*cur, UA_BYTESTRING_NULL};
+    size_t nCerts = P.deleted ? 0 : 1;
+    if(P.deleted)
+        nTypes = 0;
+    if(pm_variant("empty-slot")) {
+        types[1] = ns0(UA_NS0ID_RSAMINAPPLICATIONCERTIFICATETYPE);
+        nTypes = nCerts = 2;
+    }
     r = UA_Variant_setArrayCopy(&output[0], types, nTypes, &UA_TYPES[UA_TYPES_NODEID]);
     if(r == UA_STATUSCODE_GOOD)
-        r = UA_Variant_setArrayCopy(&output[1], cur, 1, &UA_TYPES[UA_TYPES_BYTESTRING]);
+        r = UA_Variant_setArrayCopy(&output[1], certs, nCerts, &UA_TYPES[UA_TYPES_BYTESTRING]);
     return r;
 }
 
@@ -1467,7 +1597,7 @@ static UA_StatusCode scCreateSelfSigned(METHOD_ARGS) {
         return r;
     if(outputSize < 1)
         return UA_STATUSCODE_BADINTERNALERROR;
-    if(!slot_args(inputSize, input, 6) || !rsa_type(inputSize, input))
+    if(!slot_args(inputSize, input, 7) || !rsa_type(inputSize, input))
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     if(!breaking("selfsigned-overwrite"))
         return UA_STATUSCODE_BADINVALIDSTATE; /* §7.10.6: the slot holds a certificate */
@@ -1485,8 +1615,12 @@ static UA_StatusCode scDeleteCertificate(METHOD_ARGS) {
         return r;
     if(!slot_args(inputSize, input, 2) || !rsa_type(inputSize, input))
         return UA_STATUSCODE_BADINVALIDARGUMENT;
-    /* §7.10.7: the endpoints use this certificate (the mutant: Good, no change) */
-    return breaking("delete-in-use") ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADINVALIDSTATE;
+    /* §7.10.7: queued; ApplyChanges decides whether it may be deleted */
+    if((r = txn_join(sessionId)) != UA_STATUSCODE_GOOD)
+        return r;
+    P.hasDelete = true;
+    D.group = true;
+    return UA_STATUSCODE_GOOD;
 }
 
 static void arg(UA_Argument *a, const char *name, UA_UInt32 type, bool array) {
@@ -1510,7 +1644,7 @@ static UA_StatusCode add_method(UA_Server *server, UA_UInt32 id, const char *nam
 }
 
 static UA_StatusCode optional_methods(UA_Server *server) {
-    UA_Argument in[6], out[2];
+    UA_Argument in[7], out[2];
     arg(&in[0], "CertificateGroupId", UA_NS0ID_NODEID, false);
     arg(&out[0], "CertificateTypeIds", UA_NS0ID_NODEID, true);
     arg(&out[1], "Certificates", UA_NS0ID_BYTESTRING, true);
@@ -1519,11 +1653,12 @@ static UA_StatusCode optional_methods(UA_Server *server) {
     arg(&in[1], "CertificateTypeId", UA_NS0ID_NODEID, false);
     arg(&in[2], "SubjectName", UA_NS0ID_STRING, false);
     arg(&in[3], "DnsNames", UA_NS0ID_STRING, true);
-    arg(&in[4], "LifetimeInDays", UA_NS0ID_UINT16, false);
-    arg(&in[5], "KeySizeInBits", UA_NS0ID_UINT16, false);
+    arg(&in[4], "IpAddresses", UA_NS0ID_STRING, true);
+    arg(&in[5], "LifetimeInDays", UA_NS0ID_UINT16, false);
+    arg(&in[6], "KeySizeInBits", UA_NS0ID_UINT16, false);
     arg(&out[0], "Certificate", UA_NS0ID_BYTESTRING, false);
     r |= add_method(server, UA_NS0ID_SERVERCONFIGURATION_CREATESELFSIGNEDCERTIFICATE,
-                    "CreateSelfSignedCertificate", scCreateSelfSigned, 6, in, 1, out);
+                    "CreateSelfSignedCertificate", scCreateSelfSigned, 7, in, 1, out);
     r |= add_method(server, UA_NS0ID_SERVERCONFIGURATION_DELETECERTIFICATE, "DeleteCertificate",
                     scDeleteCertificate, 2, in, 0, NULL);
     return r;
@@ -1569,11 +1704,23 @@ static bool signature_sound(const UA_ByteString *der) {
     return ok;
 }
 
+/* Within its validity period */
+static bool in_time(const UA_ByteString *der) {
+    gds_buf b = {der->data, der->length};
+    X509 *x = x509_parse_cert(&b);
+    bool ok = x && X509_cmp_current_time(X509_get0_notBefore(x)) < 0 &&
+              X509_cmp_current_time(X509_get0_notAfter(x)) > 0;
+    X509_free(x);
+    ERR_clear_error();
+    return ok;
+}
+
 static void reject_note(const UA_ByteString *cert, UA_StatusCode r) {
     if(r == UA_STATUSCODE_GOOD || breaking("rejected-not-recorded"))
         return;
     if(!breaking("rejected-records-invalid") &&
-       (r != UA_STATUSCODE_BADCERTIFICATEUNTRUSTED || !signature_sound(cert)))
+       (r != UA_STATUSCODE_BADCERTIFICATEUNTRUSTED || !signature_sound(cert) ||
+        (!in_time(cert) && !breaking("rejected-records-expired"))))
         return;
     for(size_t i = 0; i < R.n; i++)
         if(UA_ByteString_equal(&R.c[i], cert))
@@ -1650,8 +1797,16 @@ static UA_StatusCode group_rejected_method(UA_Server *server) {
  * open (Bad_InvalidState) or a transaction is in progress
  * (Bad_TransactionPending). */
 
+static bool any_open(void) {
+    bool write = write_open(); /* also closes what has expired */
+    for(size_t i = 0; i < PM_MAX_FILES && !breaking("addcert-while-reading"); i++)
+        if(P.files[i].used)
+            return true;
+    return write;
+}
+
 static UA_StatusCode list_change_allowed(void) {
-    if(write_open())
+    if(any_open())
         return UA_STATUSCODE_BADINVALIDSTATE;
     return P.txn && !breaking("txn-interleave") ? UA_STATUSCODE_BADTRANSACTIONPENDING
                                                 : UA_STATUSCODE_GOOD;
@@ -1788,7 +1943,7 @@ static UA_StatusCode update_checks(X509 *x, const UA_Variant *issuers, const UA_
     OPENSSL_free(der);
     if(r == UA_STATUSCODE_GOOD)
         r = chain_check(x, issuers);
-    if(r == UA_STATUSCODE_GOOD && !breaking("update-accept-expired") &&
+    if(r == UA_STATUSCODE_GOOD &&
        (X509_cmp_current_time(X509_get0_notBefore(x)) > 0 ||
         X509_cmp_current_time(X509_get0_notAfter(x)) < 0))
         r = UA_STATUSCODE_BADCERTIFICATETIMEINVALID;
@@ -1992,7 +2147,7 @@ static UA_StatusCode advertise(UA_Server *server) {
     size_t nTypes = 1;
     if(breaking("mixed-cert-types"))
         types[nTypes++] = ns0(UA_NS0ID_HTTPSCERTIFICATETYPE);
-    if(breaking("advertise-unsupported-type"))
+    if(breaking("advertise-unsupported-type") || pm_variant("empty-slot"))
         types[nTypes++] = ns0(UA_NS0ID_RSAMINAPPLICATIONCERTIFICATETYPE);
     UA_Variant v;
     UA_Variant_setArray(&v, types, nTypes, &UA_TYPES[UA_TYPES_NODEID]);
@@ -2017,7 +2172,7 @@ static UA_StatusCode advertise(UA_Server *server) {
     UA_Variant_setScalar(&v, &max, &UA_TYPES[UA_TYPES_UINT32]);
     r |= UA_Server_writeValue(server, ns0(UA_NS0ID_SERVERCONFIGURATION_MAXTRUSTLISTSIZE), v);
     /* SupportsTransactions (Optional) is not in the library's ns0 instance */
-    UA_Boolean yes = true;
+    UA_Boolean yes = !pm_variant("apply-at-once") && !pm_variant("no-transactions");
     UA_VariableAttributes va = UA_VariableAttributes_default;
     UA_Variant_setScalar(&va.value, &yes, &UA_TYPES[UA_TYPES_BOOLEAN]);
     va.dataType = UA_TYPES[UA_TYPES_BOOLEAN].typeId;
@@ -2336,7 +2491,8 @@ UA_StatusCode pm_install(UA_Server *server, const char *mutant, const UA_ByteStr
        trustlist_props(server) != UA_STATUSCODE_GOOD || diagnostics(server) != UA_STATUSCODE_GOOD ||
        shutdown_notice(server) != UA_STATUSCODE_GOOD ||
        group_rejected_method(server) != UA_STATUSCODE_GOOD || restart_state(server) != UA_STATUSCODE_GOOD ||
-       verify_mutants() != UA_STATUSCODE_GOOD)
+       verify_mutants() != UA_STATUSCODE_GOOD ||
+       event_subtypes(server) != UA_STATUSCODE_GOOD)
         return UA_STATUSCODE_BADINTERNALERROR;
     return UA_STATUSCODE_GOOD;
 }

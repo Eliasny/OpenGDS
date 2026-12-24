@@ -50,10 +50,19 @@ void pm_on_removed(void (*fn)(void));
 /* Called after an ApplyChanges that applied a transaction, with the server
  * lock held. */
 void pm_on_applied(void (*fn)(void));
+/* Called after an ApplyChanges whose new certificate the server restarts
+ * for (variant restarts, mutant wire-no-shutdown-notice), with the server
+ * lock held. */
+void pm_on_restart(void (*fn)(void));
 void pm_clear(void);
 /* The private key of the certificate in use (DER), for KeyCredential
  * secrets encrypted to it (push_kc.c). Borrowed. */
 const UA_ByteString *pm_own_key(void);
+
+/* --variant: behaviour the spec allows that differs from this target's own.
+ * The Auditor must not Fail it. Call pm_variant_set before pm_install. */
+bool pm_variant_set(const char *name);
+bool pm_variant(const char *name);
 
 bool pm_mutant_known(const char *name);
 void pm_mutant_list(void);
