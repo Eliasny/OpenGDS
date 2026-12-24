@@ -28,6 +28,7 @@ struct OgmPage {
     void (*connected)(OgmPage *p, gboolean connected);
     void (*free)(OgmPage *p);
     const char *findPlaceholder;
+    char *findText;     /* what this page is filtered by; NULL: "" */
     gpointer priv;
 };
 
@@ -116,6 +117,12 @@ OgmPage *ogm_trust_page_new(OgmManager *m);
 OgmPage *ogm_users_page_new(OgmManager *m);
 OgmPage *ogm_roles_page_new(OgmManager *m);
 OgmPage *ogm_audit_page_new(OgmManager *m);
+
+/* the trust list page's steps after a file was read (ogm_trust.c); each does
+ * nothing without a connection */
+void ogm_trust_add_cert(OgmPage *p, GBytes *der);    /* checks, then the question */
+void ogm_trust_add_chosen(OgmPage *p, GBytes *der, const ogm_tl_choice *c);
+void ogm_trust_add_crl(OgmPage *p, GBytes *der);
 
 /* the forms (ogm_forms.c) */
 typedef void (*OgmAppFormDone)(ogm_app_edit_job *edit, gpointer data);

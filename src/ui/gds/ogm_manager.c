@@ -734,6 +734,7 @@ static void manager_free(gpointer p) {
         if(pg->free)
             pg->free(pg);
         g_free(pg->title);
+        g_free(pg->findText);
         g_object_unref(pg->widget);
         g_free(pg);
     }

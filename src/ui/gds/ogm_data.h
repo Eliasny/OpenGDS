@@ -20,6 +20,7 @@
 #ifndef OPENGDS_UI_OGM_DATA_H
 #define OPENGDS_UI_OGM_DATA_H
 
+#include <gio/gio.h>
 #include <glib.h>
 #include <open62541/client.h>
 #include <open62541/types_gds_generated.h>
@@ -164,19 +165,44 @@ void ogm_respond_job_free(gpointer job);
 
 UA_NodeId ogm_trust_list_id(UA_UInt16 ns); /* Directory DefaultApplicationGroup */
 
-typedef enum { OGM_TL_ADD_CERT = 0, OGM_TL_REMOVE_CERT, OGM_TL_WRITE } ogm_tl_op;
+typedef enum {
+    OGM_TL_ADD_CERT = 0, /* AddCertificate */
+    OGM_TL_REMOVE_CERT,  /* RemoveCertificate */
+    OGM_TL_WRITE,        /* the lists of tl, by its SpecifiedLists */
+    OGM_TL_ADD_CA,       /* a CA certificate, by writing its list */
+    OGM_TL_ADD_CRL       /* a revocation list, by writing its list */
+} ogm_tl_op;
+
+/* What a job that answers Good did. */
+typedef enum { OGM_TL_WRITTEN = 0, OGM_TL_ALREADY, OGM_TL_SERVER_KEEPS } ogm_tl_result;
 
 typedef struct {
     UA_UInt16 ns;
     ogm_tl_op op;
-    GBytes *cert;           /* ADD_CERT */
+    GBytes *cert;           /* ADD_CERT, ADD_CA */
+    GBytes *crl;            /* ADD_CRL */
     char *thumbprint;       /* REMOVE_CERT: SHA-1, hex without spaces */
-    gboolean trusted;       /* ADD_CERT, REMOVE_CERT: trusted, or issuer */
-    UA_TrustListDataType tl; /* WRITE: the whole list */
+    gboolean trusted;       /* ADD_CERT, ADD_CA, REMOVE_CERT: trusted, or issuer */
+    UA_TrustListDataType tl; /* WRITE: the lists */
+    ogm_tl_result result;   /* out */
 } ogm_tl_job;
 
 UA_StatusCode ogm_job_trust_list(UA_Client *c, gpointer job);
 void ogm_tl_job_free(gpointer job);
+
+/* A way to add a certificate: the button's text and the job's op. */
+typedef struct {
+    const char *label;
+    ogm_tl_op op;
+    gboolean trusted;
+} ogm_tl_choice;
+
+/* The ways this session (OGM_MAY_*) can add the certificate: fills out and
+ * returns their number. */
+guint ogm_tl_add_choices(gboolean isCa, guint32 may, ogm_tl_choice out[2]);
+
+/* A certificate or revocation list from a file, DER or PEM, as DER. */
+GBytes *ogm_load_pki_file(GFile *f, gboolean crl, GError **err);
 
 /* ---- users and roles ---- */
 

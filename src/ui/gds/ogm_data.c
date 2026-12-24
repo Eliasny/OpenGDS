@@ -5,6 +5,8 @@
 #include <open62541/client_highlevel.h>
 #include <open62541/nodeids.h>
 #include <open62541/nodeids_gds.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
 
 #include <string.h>
 
@@ -584,6 +586,9 @@ UA_StatusCode ogm_job_trust_list(UA_Client *c, gpointer data) {
     }
     case OGM_TL_WRITE:
         return tl_write(c, j->ns, &j->tl);
+    case OGM_TL_ADD_CA:
+    case OGM_TL_ADD_CRL:
+        return UA_STATUSCODE_BADNOTIMPLEMENTED;
     default:
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     }
@@ -597,9 +602,62 @@ void ogm_tl_job_free(gpointer p) {
         return;
     if(j->cert)
         g_bytes_unref(j->cert);
+    if(j->crl)
+        g_bytes_unref(j->crl);
     g_free(j->thumbprint);
     UA_TrustListDataType_clear(&j->tl);
     g_free(j);
+}
+
+guint ogm_tl_add_choices(gboolean isCa, guint32 may, ogm_tl_choice out[2]) {
+    (void)isCa;
+    if(!(may & OGM_MAY_TL_ADD))
+        return 0;
+    out[0] = (ogm_tl_choice){"Add as issuer only", OGM_TL_ADD_CERT, FALSE};
+    out[1] = (ogm_tl_choice){"Add as trusted", OGM_TL_ADD_CERT, TRUE};
+    return 2;
+}
+
+GBytes *ogm_load_pki_file(GFile *f, gboolean crl, GError **err) {
+    char *data = NULL;
+    gsize len = 0;
+    if(!g_file_load_contents(f, NULL, &data, &len, NULL, err))
+        return NULL;
+    GBytes *out = NULL;
+    const unsigned char *p = (const unsigned char *)data;
+    if(crl) {
+        X509_CRL *x = d2i_X509_CRL(NULL, &p, (long)len);
+        if(!x) {
+            BIO *b = BIO_new_mem_buf(data, (int)len);
+            x = b ? PEM_read_bio_X509_CRL(b, NULL, NULL, NULL) : NULL;
+            BIO_free(b);
+        }
+        unsigned char *der = NULL;
+        int n = x ? i2d_X509_CRL(x, &der) : -1;
+        if(n > 0)
+            out = g_bytes_new(der, (gsize)n);
+        OPENSSL_free(der);
+        X509_CRL_free(x);
+    } else {
+        X509 *x = d2i_X509(NULL, &p, (long)len);
+        if(!x) {
+            BIO *b = BIO_new_mem_buf(data, (int)len);
+            x = b ? PEM_read_bio_X509(b, NULL, NULL, NULL) : NULL;
+            BIO_free(b);
+        }
+        unsigned char *der = NULL;
+        int n = x ? i2d_X509(x, &der) : -1;
+        if(n > 0)
+            out = g_bytes_new(der, (gsize)n);
+        OPENSSL_free(der);
+        X509_free(x);
+    }
+    g_free(data);
+    if(!out)
+        g_set_error(err, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                    crl ? "The file holds no revocation list (DER or PEM)."
+                        : "The file holds no certificate (DER or PEM).");
+    return out;
 }
 
 /* ---- users and roles ---- */

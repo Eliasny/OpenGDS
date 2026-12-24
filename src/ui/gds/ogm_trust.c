@@ -4,9 +4,6 @@
  * RemoveCertificate (§7.8.2.6-7) and, for revocation lists, a whole new
  * list with Open/Write/CloseAndUpdate (§7.8.2.2-3).
  * SPDX-License-Identifier: MPL-2.0 */
-#include <openssl/pem.h>
-#include <openssl/x509.h>
-
 #include <string.h>
 #include <time.h>
 
@@ -323,102 +320,90 @@ static void on_changed(OgmManager *m, UA_StatusCode status, gpointer job, gpoint
     reload(data);
 }
 
-/* A certificate or CRL file, DER or PEM. */
-static GBytes *load_file(GFile *f, gboolean crl, GError **err) {
-    char *data = NULL;
-    gsize len = 0;
-    if(!g_file_load_contents(f, NULL, &data, &len, NULL, err))
-        return NULL;
-    GBytes *out = NULL;
-    const unsigned char *p = (const unsigned char *)data;
-    if(crl) {
-        X509_CRL *x = d2i_X509_CRL(NULL, &p, (long)len);
-        if(!x) {
-            BIO *b = BIO_new_mem_buf(data, (int)len);
-            x = b ? PEM_read_bio_X509_CRL(b, NULL, NULL, NULL) : NULL;
-            BIO_free(b);
-        }
-        unsigned char *der = NULL;
-        int n = x ? i2d_X509_CRL(x, &der) : -1;
-        if(n > 0)
-            out = g_bytes_new(der, (gsize)n);
-        OPENSSL_free(der);
-        X509_CRL_free(x);
-    } else {
-        X509 *x = d2i_X509(NULL, &p, (long)len);
-        if(!x) {
-            BIO *b = BIO_new_mem_buf(data, (int)len);
-            x = b ? PEM_read_bio_X509(b, NULL, NULL, NULL) : NULL;
-            BIO_free(b);
-        }
-        unsigned char *der = NULL;
-        int n = x ? i2d_X509(x, &der) : -1;
-        if(n > 0)
-            out = g_bytes_new(der, (gsize)n);
-        OPENSSL_free(der);
-        X509_free(x);
-    }
-    g_free(data);
-    if(!out)
-        g_set_error(err, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
-                    crl ? "The file holds no revocation list (DER or PEM)."
-                        : "The file holds no certificate (DER or PEM).");
-    return out;
-}
-
 typedef struct {
     OgmPage *p;
     GBytes *der;
+    ogm_tl_choice choices[2];
+    guint n;
 } add_ctx;
+
+void ogm_trust_add_chosen(OgmPage *p, GBytes *der, const ogm_tl_choice *c) {
+    if(!p->m->connected)
+        return;
+    ogm_tl_job *j = g_new0(ogm_tl_job, 1);
+    j->ns = p->m->ns;
+    j->op = c->op;
+    j->cert = g_bytes_ref(der);
+    j->trusted = c->trusted;
+    ogm_run(p->m, ogm_job_trust_list, j, ogm_tl_job_free, on_changed, p);
+}
 
 static void on_add_choice(GObject *src, GAsyncResult *res, gpointer data) {
     add_ctx *c = data;
     int b = gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(src), res, NULL);
-    if(b == 1 || b == 2) {
-        ogm_tl_job *j = g_new0(ogm_tl_job, 1);
-        j->ns = c->p->m->ns;
-        j->op = OGM_TL_ADD_CERT;
-        j->cert = g_bytes_ref(c->der);
-        j->trusted = b == 2;
-        ogm_run(c->p->m, ogm_job_trust_list, j, ogm_tl_job_free, on_changed, c->p);
-    }
+    if(b >= 1 && (guint)b <= c->n)
+        ogm_trust_add_chosen(c->p, c->der, &c->choices[b - 1]);
     g_bytes_unref(c->der);
     g_free(c);
 }
 
-static void on_cert_file(GObject *src, GAsyncResult *res, gpointer data) {
-    OgmPage *p = data;
-    GFile *f = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(src), res, NULL);
-    if(!f)
+void ogm_trust_add_cert(OgmPage *p, GBytes *der) {
+    if(!p->m->connected || !P(p)->tl)
         return;
-    GError *err = NULL;
-    GBytes *der = load_file(f, FALSE, &err);
-    g_object_unref(f);
-    if(!der) {
-        ogui_show_message(ogm_window(p->m), "The certificate cannot be added", err->message);
-        g_error_free(err);
-        return;
-    }
     gsize len = 0;
     const unsigned char *d = g_bytes_get_data(der, &len);
     ogui_cert_info c;
     (void)ogui_cert_parse(d, len, &c);
+    add_ctx *ac = g_new0(add_ctx, 1);
+    ac->p = p;
+    ac->der = g_bytes_ref(der);
+    ac->n = ogm_tl_add_choices(c.isCa, p->m->may, ac->choices);
+    if(!ac->n) {
+        g_bytes_unref(ac->der);
+        g_free(ac);
+        return;
+    }
     char *title = g_strdup_printf("Add %s to DefaultApplicationGroup?", c.commonName[0] ? c.commonName : c.subject);
     GtkAlertDialog *dlg = gtk_alert_dialog_new("%s", title);
     gtk_alert_dialog_set_detail(
         dlg, c.isCa ? "Trusted: every application of the group accepts every certificate this "
                       "authority signs. Issuer only: it completes chains but vouches for nothing."
                     : "Trusted: every application of the group accepts this one certificate.");
-    const char *buttons[] = {"Cancel", "Add as issuer only", "Add as trusted", NULL};
+    const char *buttons[4] = {"Cancel"};
+    for(guint i = 0; i < ac->n; i++)
+        buttons[i + 1] = ac->choices[i].label;
     gtk_alert_dialog_set_buttons(dlg, buttons);
     gtk_alert_dialog_set_cancel_button(dlg, 0);
     gtk_alert_dialog_set_default_button(dlg, 0);
-    add_ctx *ac = g_new0(add_ctx, 1);
-    ac->p = p;
-    ac->der = der;
     gtk_alert_dialog_choose(dlg, ogm_window(p->m), p->m->gone, on_add_choice, ac);
     g_object_unref(dlg);
     g_free(title);
+}
+
+/* The bytes of the file the dialog gave, or NULL: none chosen, or the
+ * message said why. */
+static GBytes *chosen_file(OgmPage *p, GObject *src, GAsyncResult *res, gboolean crl,
+                           const char *heading) {
+    GFile *f = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(src), res, NULL);
+    if(!f)
+        return NULL;
+    GError *err = NULL;
+    GBytes *der = ogm_load_pki_file(f, crl, &err);
+    g_object_unref(f);
+    if(!der) {
+        ogui_show_message(ogm_window(p->m), heading, err->message);
+        g_error_free(err);
+    }
+    return der;
+}
+
+static void on_cert_file(GObject *src, GAsyncResult *res, gpointer data) {
+    OgmPage *p = data;
+    GBytes *der = chosen_file(p, src, res, FALSE, "The certificate cannot be added");
+    if(!der)
+        return;
+    ogm_trust_add_cert(p, der);
+    g_bytes_unref(der);
 }
 
 static GtkFileDialog *file_dialog(const char *title, const char *patterns) {
@@ -453,22 +438,9 @@ static UA_StatusCode append_bytes(UA_ByteString **arr, size_t *n, GBytes *b) {
     return UA_Array_appendCopy((void **)arr, n, &bs, &UA_TYPES[UA_TYPES_BYTESTRING]);
 }
 
-static void on_crl_file(GObject *src, GAsyncResult *res, gpointer data) {
-    OgmPage *p = data;
-    GFile *f = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(src), res, NULL);
-    if(!f || !P(p)->tl) {
-        if(f)
-            g_object_unref(f);
+void ogm_trust_add_crl(OgmPage *p, GBytes *der) {
+    if(!p->m->connected || !P(p)->tl)
         return;
-    }
-    GError *err = NULL;
-    GBytes *der = load_file(f, TRUE, &err);
-    g_object_unref(f);
-    if(!der) {
-        ogui_show_message(ogm_window(p->m), "The revocation list cannot be added", err->message);
-        g_error_free(err);
-        return;
-    }
     /* the CRL goes with its issuer: trusted part or issuer part */
     gsize len = 0;
     const unsigned char *d = g_bytes_get_data(der, &len);
@@ -484,7 +456,6 @@ static void on_crl_file(GObject *src, GAsyncResult *res, gpointer data) {
         ogui_show_message(ogm_window(p->m), "The revocation list cannot be added",
                           "No authority in this trust list signed it. Add the authority's "
                           "certificate first.");
-        g_bytes_unref(der);
         return;
     }
     ogm_tl_job *j = g_new0(ogm_tl_job, 1);
@@ -495,12 +466,20 @@ static void on_crl_file(GObject *src, GAsyncResult *res, gpointer data) {
         r = part == 0 ? append_bytes(&j->tl.trustedCrls, &j->tl.trustedCrlsSize, der)
                       : append_bytes(&j->tl.issuerCrls, &j->tl.issuerCrlsSize, der);
     j->tl.specifiedLists = UA_TRUSTLISTMASKS_ALL;
-    g_bytes_unref(der);
     if(r != UA_STATUSCODE_GOOD) {
         ogm_tl_job_free(j);
         return;
     }
     ogm_run(p->m, ogm_job_trust_list, j, ogm_tl_job_free, on_changed, p);
+}
+
+static void on_crl_file(GObject *src, GAsyncResult *res, gpointer data) {
+    OgmPage *p = data;
+    GBytes *der = chosen_file(p, src, res, TRUE, "The revocation list cannot be added");
+    if(!der)
+        return;
+    ogm_trust_add_crl(p, der);
+    g_bytes_unref(der);
 }
 
 static void on_add_crl(GSimpleAction *a, GVariant *v, gpointer data) {
