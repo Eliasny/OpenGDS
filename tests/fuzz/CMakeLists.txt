@@ -26,6 +26,7 @@ endfunction()
 
 gds_fuzz_target(fuzz_csr gds_ca)
 gds_fuzz_target(fuzz_app_record gds_server)
+gds_fuzz_target(fuzz_like gds_server)
 gds_fuzz_target(fuzz_signer_msg gds_signer)
 gds_fuzz_target(fuzz_daemon_config gds_daemon)
 gds_fuzz_target(fuzz_users gds_server)

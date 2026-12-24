@@ -368,6 +368,9 @@ GDS_MUST_CHECK UA_StatusCode gds_validate_record(const UA_ApplicationRecordDataT
 GDS_MUST_CHECK UA_StatusCode gds_load_app(gds_server *s, const UA_Guid *id,
                                           UA_ApplicationRecordDataType *out);
 
+/* Does text match the LIKE pattern (gds_like.c)? */
+bool gds_like(const UA_String *pattern, const UA_String *text);
+
 /* Method wiring, one table per file. */
 GDS_MUST_CHECK UA_StatusCode gds_directory_install(gds_server *s);
 GDS_MUST_CHECK UA_StatusCode gds_certmgr_install(gds_server *s);

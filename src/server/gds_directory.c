@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "ca_x509.h"
 #include "common/ids.h"
@@ -275,49 +276,23 @@ static GDS_METHOD(get_application) {
 
 /* ---- QueryApplications ---- */
 
-/* LIKE pattern (OPC 10000-4 FilterOperator Like): '%' any run, '_' any one
- * character, '\' escapes the next one. Greedy with one backtrack point:
- * O(pattern * text), no recursion. */
-static size_t token_len(const UA_Byte *p, size_t pn, size_t pi) {
-    return (p[pi] == '\\' && pi + 1 < pn) ? 2 : 1;
-}
-
-static bool token_matches(const UA_Byte *p, size_t pn, size_t pi, UA_Byte c) {
-    if(p[pi] == '\\' && pi + 1 < pn)
-        return p[pi + 1] == c;
-    return p[pi] == '_' || p[pi] == c;
-}
-
-static bool like(const UA_Byte *p, size_t pn, const UA_Byte *t, size_t tn) {
-    size_t pi = 0, ti = 0, star = SIZE_MAX, mark = 0;
-    while(ti < tn) {
-        if(pi < pn && p[pi] == '%') {
-            star = pi++;
-            mark = ti;
-        } else if(pi < pn && token_matches(p, pn, pi, t[ti])) {
-            pi += token_len(p, pn, pi);
-            ti++;
-        } else if(star != SIZE_MAX) {
-            pi = star + 1;
-            ti = ++mark;
-        } else {
-            return false;
-        }
-    }
-    while(pi < pn && p[pi] == '%')
-        pi++;
-    return pi == pn;
-}
-
 static bool match(const UA_String *pattern, const UA_String *text) {
-    return pattern->length == 0 || like(pattern->data, pattern->length, text->data, text->length);
+    return pattern->length == 0 || gds_like(pattern, text);
 }
 
 /* QueryApplications (§6.5.10) and QueryServers (§6.5.11) share the scan:
  * records with an identifier greater than StartingRecordId, in identifier
  * order, filters ANDed, never a record whose ServerCapabilities include NA.
  * NextRecordId (QueryApplications) is the identifier of the last record
- * returned when more match, else 0. */
+ * returned when more match, else 0.
+ *
+ * QueryServers has no NextRecordId: "Clients request records in batches by
+ * specifying the identifier for the last record received" (§6.5.11). So a
+ * record's URLs, which share its identifier, are never split over two
+ * answers: a record that does not fit comes with the next call, and the
+ * first one comes whole even if it has more URLs than MaxRecordsToReturn.
+ * And an answer is never cut silently: more than GDS_MAX_QUERY_RECORDS
+ * entries, when the caller asked for them, is Bad_ResponseTooLarge. */
 typedef enum { Q_APPS, Q_SERVERS } query_kind;
 
 typedef struct {
@@ -328,8 +303,9 @@ typedef struct {
     size_t capsN;
     const UA_String *locales; /* the Session's preferred locales */
     size_t localesN;
-    size_t max;   /* entries */
-    void *out;    /* UA_ApplicationDescription or UA_ServerOnNetwork [max] */
+    size_t max;   /* entries the caller takes */
+    void *out;    /* UA_ApplicationDescription or UA_ServerOnNetwork
+                   * [GDS_MAX_QUERY_RECORDS] */
     size_t n;
     int64_t last; /* identifier of the last record returned */
     bool more;
@@ -368,16 +344,41 @@ static bool record_matches(const query_ctx *c, const UA_ApplicationRecordDataTyp
     return true;
 }
 
-/* The name in the Session's first preferred locale that the record has, else
- * the first (the default) one (§6.5.10). */
+/* LocaleIds are compared without regard to case (RFC 5646 §2.1.1) */
+static bool same_locale(const UA_String *a, const UA_String *b) {
+    return a->length == b->length &&
+           (a->length == 0 ||
+            strncasecmp((const char *)a->data, (const char *)b->data, a->length) == 0);
+}
+
+/* "de" of "de-AT" */
+static UA_String language(const UA_String *locale) {
+    UA_String l = {0, locale->data};
+    while(l.length < locale->length && locale->data[l.length] != '-')
+        l.length++;
+    return l;
+}
+
+/* "The name that best matches the preferredLocales for the current Session"
+ * (§6.5.10, §6.5.11): the first of them that the record has a name for, else
+ * the first whose language it has a name for, else the first (the default)
+ * name. open62541 picks DisplayNames so. */
 static const UA_LocalizedText *pick_name(const query_ctx *c,
                                          const UA_ApplicationRecordDataType *rec) {
     if(rec->applicationNamesSize == 0)
         return NULL;
     for(size_t i = 0; i < c->localesN; i++)
         for(size_t j = 0; j < rec->applicationNamesSize; j++)
-            if(UA_String_equal(&c->locales[i], &rec->applicationNames[j].locale))
+            if(same_locale(&c->locales[i], &rec->applicationNames[j].locale))
                 return &rec->applicationNames[j];
+    for(size_t i = 0; i < c->localesN; i++) {
+        UA_String want = language(&c->locales[i]);
+        for(size_t j = 0; want.length > 0 && j < rec->applicationNamesSize; j++) {
+            UA_String have = language(&rec->applicationNames[j].locale);
+            if(same_locale(&want, &have))
+                return &rec->applicationNames[j];
+        }
+    }
     return &rec->applicationNames[0];
 }
 
@@ -433,13 +434,13 @@ static bool query_cb(void *p, int64_t recordId, const UA_ApplicationRecordDataTy
     size_t need = c->kind == Q_APPS ? 1 : rec->discoveryUrlsSize;
     if(need == 0)
         return true;
-    if(c->n + need > c->max) {
-        if(c->n == 0) { /* one record with more URLs than a page: what fits */
-            need = c->max;
-        } else {
-            c->more = true;
-            return false;
-        }
+    if(c->n > 0 && c->n + need > c->max) {
+        c->more = true;
+        return false;
+    }
+    if(c->n + need > GDS_MAX_QUERY_RECORDS) { /* QueryServers only */
+        c->r = UA_STATUSCODE_BADRESPONSETOOLARGE;
+        return false;
     }
     for(size_t i = 0; i < need && c->r == UA_STATUSCODE_GOOD; i++) {
         if(c->kind == Q_APPS)
@@ -473,9 +474,11 @@ static UA_StatusCode query_inputs(size_t inputSize, const UA_Variant *input, que
     UA_StatusCode r = arg_u32(&input[0], start);
     if(r == UA_STATUSCODE_GOOD)
         r = arg_u32(&input[1], &max);
-    /* 0 is "no limit"; a page is still bounded, and NextRecordId (or the
-     * last recordId of QueryServers) continues */
-    c->max = (max == 0 || max > GDS_MAX_QUERY_RECORDS) ? GDS_MAX_QUERY_RECORDS : max;
+    /* 0 is "no limit". A page of QueryApplications is still bounded, and
+     * NextRecordId continues; QueryServers cannot say that there is more. */
+    c->max = max == 0 ? SIZE_MAX : max;
+    if(c->kind == Q_APPS && c->max > GDS_MAX_QUERY_RECORDS)
+        c->max = GDS_MAX_QUERY_RECORDS;
     if(r == UA_STATUSCODE_GOOD)
         r = gds_arg_string(&input[2], GDS_MAX_STRING, &c->name);
     if(r == UA_STATUSCODE_GOOD)
@@ -518,7 +521,7 @@ static UA_StatusCode query(UA_Server *server, const UA_NodeId *sessionId, gds_se
         c.localesN = locales.arrayLength;
     }
     const UA_DataType *t = out_type(kind);
-    c.out = UA_Array_new(c.max, t);
+    c.out = UA_Array_new(GDS_MAX_QUERY_RECORDS, t);
     if(!c.out) {
         UA_Variant_clear(&locales);
         return UA_STATUSCODE_BADOUTOFMEMORY;
@@ -537,7 +540,7 @@ static UA_StatusCode query(UA_Server *server, const UA_NodeId *sessionId, gds_se
         res = 2;
     }
     if(r != UA_STATUSCODE_GOOD || c.n == 0) {
-        UA_Array_delete(c.out, c.max, t);
+        UA_Array_delete(c.out, GDS_MAX_QUERY_RECORDS, t);
         if(r == UA_STATUSCODE_GOOD)
             UA_Variant_setArray(&output[res], UA_EMPTY_ARRAY_SENTINEL, 0, t);
         return r;

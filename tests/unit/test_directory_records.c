@@ -45,6 +45,8 @@
 #define PASSWORD "records-pw-for-the-test"
 #define B256 "http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256"
 
+#define MAX_LIST 4
+
 typedef struct {
     UA_ByteString cert, key;
 } pair;
@@ -57,11 +59,10 @@ typedef struct {
     UA_Client *admin;
     UA_UInt16 ns;
     char url[64];
+    const char *const *locales; /* of the next session, NULL after the last */
 } fixture;
 
 /* ---- records ---- */
-
-#define MAX_LIST 4
 
 typedef struct {
     UA_ApplicationRecordDataType rec; /* borrows the arrays below */
@@ -126,6 +127,15 @@ static UA_Client *connect_as(fixture *f, const pair *app, const char *appUri, co
     cfg.securityPolicyUri = UA_STRING_ALLOC(B256);
     UA_String_clear(&cfg.clientDescription.applicationUri);
     cfg.clientDescription.applicationUri = UA_STRING_ALLOC(appUri);
+    size_t n = 0;
+    while(f->locales && n < MAX_LIST && f->locales[n])
+        n++;
+    if(n > 0) {
+        cfg.sessionLocaleIds = UA_Array_new(n, &UA_TYPES[UA_TYPES_STRING]);
+        cfg.sessionLocaleIdsSize = cfg.sessionLocaleIds ? n : 0;
+        for(size_t i = 0; i < cfg.sessionLocaleIdsSize; i++)
+            cfg.sessionLocaleIds[i] = UA_STRING_ALLOC(f->locales[i]);
+    }
     UA_Client *c = UA_Client_newWithConfig(&cfg);
     if(!c) {
         UA_ClientConfig_clear(&cfg);
@@ -464,6 +474,71 @@ static void test_find(fixture *f) {
     }
     CHECK(find(f, f->admin, "urn:not:registered", &v, &n) == UA_STATUSCODE_GOOD && n == 0);
     UA_Variant_clear(&v);
+}
+
+/* ---- the preferred locales ---- */
+
+/* The name QueryApplications and QueryServers give uri in a session with
+ * these locales */
+static bool named(fixture *f, const char *const *locales, const char *uri, const char *want) {
+    f->locales = locales;
+    UA_Client *c = connect_as(f, &f->stranger, ADMIN_URI, NULL);
+    f->locales = NULL;
+    if(!CHECK(c != NULL))
+        return false;
+    UA_UInt32 start = 0, max = 0, mask = 0;
+    UA_String empty = UA_STRING_NULL, u = UA_STRING((char *)(uintptr_t)uri);
+    UA_Variant in[7], v;
+    UA_Variant_setScalar(&in[0], &start, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_Variant_setScalar(&in[1], &max, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_Variant_setScalar(&in[2], &empty, &UA_TYPES[UA_TYPES_STRING]);
+    UA_Variant_setScalar(&in[3], &u, &UA_TYPES[UA_TYPES_STRING]);
+    UA_Variant_setScalar(&in[4], &mask, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_Variant_setScalar(&in[5], &empty, &UA_TYPES[UA_TYPES_STRING]);
+    UA_Variant_setArray(&in[6], UA_EMPTY_ARRAY_SENTINEL, 0, &UA_TYPES[UA_TYPES_STRING]);
+    UA_String w = UA_STRING((char *)(uintptr_t)want);
+    bool ok = CHECK_EQ_INT(directory(f, c, UA_GDSID_DIRECTORY_QUERYAPPLICATIONS, 7, in, 2, &v),
+                           UA_STATUSCODE_GOOD) &&
+              CHECK(v.arrayLength == 1) &&
+              CHECK(UA_String_equal(
+                  &((const UA_ApplicationDescription *)v.data)->applicationName.text, &w));
+    UA_Variant_clear(&v);
+    /* QueryServers has no ApplicationType */
+    in[4] = in[5];
+    in[5] = in[6];
+    ok = ok &&
+         CHECK_EQ_INT(directory(f, c, UA_GDSID_DIRECTORY_QUERYSERVERS, 6, in, 1, &v),
+                      UA_STATUSCODE_GOOD) &&
+         CHECK(v.arrayLength == 1) &&
+         CHECK(UA_String_equal(&((const UA_ServerOnNetwork *)v.data)->serverName, &w));
+    UA_Variant_clear(&v);
+    drop(c);
+    if(!ok)
+        fprintf(stderr, "locales %s: not '%s'\n", locales[0] ? locales[0] : "none", want);
+    return ok;
+}
+
+static void test_locales(fixture *f) {
+    const char *uri = TEST_URI ":locales";
+    record r;
+    make_record(&r, UA_APPLICATIONTYPE_SERVER, uri, LIST("opc.tcp://l.example:4840"), NULL);
+    r.names[0] = UA_LOCALIZEDTEXT("en", "Press");
+    r.names[1] = UA_LOCALIZEDTEXT("fr-FR", "Presse (fr)");
+    r.names[2] = UA_LOCALIZEDTEXT("de-DE", "Presse");
+    r.names[3] = UA_LOCALIZEDTEXT("de-CH", "Press'");
+    r.rec.applicationNamesSize = 4;
+    CHECK_EQ_INT(register_app(f, f->admin, &r, NULL), UA_STATUSCODE_GOOD);
+    CHECK(named(f, LIST(NULL), uri, "Press"));
+    CHECK(named(f, LIST("de-CH"), uri, "Press'"));
+    CHECK(named(f, LIST("DE-ch"), uri, "Press'"));
+    CHECK(named(f, LIST("de-AT"), uri, "Presse")); /* the first German one */
+    CHECK(named(f, LIST("de"), uri, "Presse"));
+    CHECK(named(f, LIST("fr"), uri, "Presse (fr)"));
+    CHECK(named(f, LIST("en-GB"), uri, "Press"));
+    /* an exact match of a later locale goes before a language */
+    CHECK(named(f, LIST("de-AT", "en"), uri, "Press"));
+    CHECK(named(f, LIST("ja", "fr-CA"), uri, "Presse (fr)"));
+    CHECK(named(f, LIST("ja"), uri, "Press"));
 }
 
 /* ---- the application itself (ApplicationSelfAdmin) ---- */
@@ -829,6 +904,7 @@ static void serve(fixture *f, UA_UInt16 port) {
         test_capabilities(f);
         test_uri_rules(f);
         test_find(f);
+        test_locales(f);
         test_self(f);
         test_renewals(f);
         test_open_request(f);

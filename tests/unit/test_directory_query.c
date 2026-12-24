@@ -16,6 +16,7 @@
 #include "check.h"
 #include "common/buf.h"
 #include "common/ids.h"
+#include "common/limits.h"
 #include "gds_internal.h"
 #include "gds_server.h"
 #include "store.h"
@@ -219,6 +220,156 @@ static void test_query_servers(void) {
     UA_CallMethodResult_clear(&res);
 }
 
+/* OPC 10000-4 §7.7.3 Table 120, its examples and what it leaves open
+ * (src/server/gds_like.c) */
+static void test_like(void) {
+    static const struct {
+        const char *pattern, *text;
+        bool match;
+    } t[] = {
+        /* % */
+        {"main%", "mainstreet", true}, {"%en%", "sentence", true}, {"%en%", "tree", false},
+        {"abc%", "abc", true}, {"a%b%c", "aXbYbZc", true}, {"a%b%c", "aXcYb", false},
+        /* _ */
+        {"_ould", "would", true}, {"_ould", "could", true}, {"_ould", "ould", false},
+        {"_ould", "shoulds", false},
+        /* \ */
+        {"a\\\\b", "a\\b", true}, {"a\\%", "a%", true}, {"a\\%", "ab", false},
+        {"a\\_", "a_", true}, {"a\\_", "ab", false}, {"a\\[b]", "a[b]", true},
+        /* [] */
+        {"abc[13-68]", "abc1", true}, {"abc[13-68]", "abc3", true}, {"abc[13-68]", "abc4", true},
+        {"abc[13-68]", "abc5", true}, {"abc[13-68]", "abc6", true}, {"abc[13-68]", "abc8", true},
+        {"abc[13-68]", "abc2", false}, {"abc[13-68]", "abc7", false},
+        {"abc[13-68]", "abc", false}, {"xyz[c-f]", "xyzc", true}, {"xyz[c-f]", "xyzf", true},
+        {"xyz[c-f]", "xyzg", false}, {"xyz[c-f]", "xyzD", false}, /* case sensitive */
+        /* [^] */
+        {"ABC[^13-5]", "ABC2", true}, {"ABC[^13-5]", "ABC6", true},
+        {"ABC[^13-5]", "ABC1", false}, {"ABC[^13-5]", "ABC4", false},
+        {"xyz[^dgh]", "xyza", true}, {"xyz[^dgh]", "xyzd", false}, {"xyz[^dgh]", "xyz", false},
+        /* the wildcards in a list */
+        {"5[%]", "5%", true}, {"5[%]", "56", false}, {"5[_]", "5_", true}, {"5[_]", "5a", false},
+        /* a case is a case */
+        {"Alpha", "alpha", false},
+        /* "^" special only first */
+        {"[a^]", "^", true}, {"[a^]", "b", false}, {"[^^]", "^", false}, {"[^^]", "a", true},
+        /* "-" literal at the start or end */
+        {"[-a]", "-", true}, {"[a-]", "-", true}, {"[^-a]", "-", false}, {"[--]", "-", true},
+        {"[-a]", "b", false}, {"[a-c-e]", "-", true}, {"[a-c-e]", "d", false},
+        /* "\" in a list */
+        {"[\\]]", "]", true}, {"[a\\-c]", "-", true}, {"[a\\-c]", "b", false},
+        {"[\\\\]", "\\", true},
+        /* a reversed range matches nothing */
+        {"[f-c]", "d", false}, {"[f-c]", "f", false}, {"[f-cx]", "x", true},
+        /* a list that does not end, a "\" at the end: nothing */
+        {"[abc", "a", false}, {"[abc", "[abc", false}, {"a%[", "a[", false},
+        {"abc\\", "abc", false}, {"abc\\", "abc\\", false}, {"%\\", "", false},
+        {"[a\\]", "a", false},
+        /* "]" outside a list is itself; empty lists */
+        {"a]", "a]", true}, {"a[]", "a", false}, {"a[^]", "ab", true},
+        /* one character is one code point */
+        {"M_ller", "M\xc3\xbcller", true}, {"M__ller", "M\xc3\xbcller", false},
+        {"M[\xc3\xb6\xc3\xbc]ller", "M\xc3\xbcller", true},
+        {"M[^\xc3\xbc]ller", "M\xc3\xbcller", false},
+        {"[\xc3\xa0-\xc3\xbf]", "\xc3\xa9", true}, {"%\xbc", "\xc3\xbc", false},
+        {"_", "\xf0\x9f\x8f\xad", true}, {"_", "\xff", true}, {"__", "\xc3", false},
+    };
+    for(size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        UA_String p = UA_STRING((char *)(uintptr_t)t[i].pattern);
+        UA_String s = UA_STRING((char *)(uintptr_t)t[i].text);
+        if(!CHECK(gds_like(&p, &s) == t[i].match))
+            fprintf(stderr, "LIKE '%s' on '%s'\n", t[i].pattern, t[i].text);
+    }
+    /* and in the filters */
+    app a = {UA_APPLICATIONTYPE_CLIENT, "urn:q:like:7", {"Line 7", NULL}, {NULL, NULL}, NULL};
+    (void)add(&a);
+    UA_UInt32 next = 0;
+    q_in q = {0, 0, "Line [5-8]", "urn:q:like:[^0-6]"};
+    CHECK_EQ_INT(count(&q, &next), 1);
+}
+
+/* QueryServers; the entries of the answer in *out (res owns them) */
+static size_t servers(UA_UInt32 start, UA_UInt32 max, const char *uri,
+                      const UA_ServerOnNetwork **out, UA_CallMethodResult *res,
+                      UA_StatusCode want) {
+    UA_String empty = UA_STRING_NULL, u = UA_STRING((char *)(uintptr_t)uri);
+    UA_Variant in[6];
+    UA_Variant_setScalar(&in[0], &start, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_Variant_setScalar(&in[1], &max, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_Variant_setScalar(&in[2], &empty, &UA_TYPES[UA_TYPES_STRING]);
+    UA_Variant_setScalar(&in[3], &u, &UA_TYPES[UA_TYPES_STRING]);
+    UA_Variant_setScalar(&in[4], &empty, &UA_TYPES[UA_TYPES_STRING]);
+    UA_Variant_setArray(&in[5], UA_EMPTY_ARRAY_SENTINEL, 0, &UA_TYPES[UA_TYPES_STRING]);
+    *res = call(UA_GDSID_DIRECTORY_QUERYSERVERS, in, 6);
+    *out = NULL;
+    if(!CHECK_EQ_INT(res->statusCode, want) || want != UA_STATUSCODE_GOOD ||
+       !CHECK(res->outputArgumentsSize == 2))
+        return 0;
+    *out = res->outputArguments[1].data;
+    return res->outputArguments[1].arrayLength;
+}
+
+/* §6.5.11: MaxRecordsToReturn 0 is no limit, and a record's URLs stay on one
+ * page */
+static void test_server_pages(void) {
+    app a = {UA_APPLICATIONTYPE_SERVER, "urn:q:sp:1", {"One", NULL},
+             {"opc.tcp://a.invalid:1", "opc.tcp://a.invalid:2"}, NULL};
+    (void)add(&a);
+    a.uri = "urn:q:sp:2";
+    (void)add(&a);
+    a.uri = "urn:q:sp:3";
+    a.urls[1] = NULL;
+    (void)add(&a);
+    static const struct {
+        UA_UInt32 max;
+        size_t pages[4]; /* entries, up to the first empty page */
+    } t[] = {
+        {0, {5, 0}},
+        {1, {2, 2, 1, 0}}, /* the first record comes whole */
+        {2, {2, 2, 1, 0}},
+        {3, {2, 3, 0}},    /* the second would be split */
+        {4, {4, 1, 0}},
+        {100000, {5, 0}},
+    };
+    for(size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        UA_UInt32 start = 0;
+        for(size_t k = 0; k < 4; k++) {
+            const UA_ServerOnNetwork *o = NULL;
+            UA_CallMethodResult res;
+            size_t n = servers(start, t[i].max, "urn:q:sp:%", &o, &res, UA_STATUSCODE_GOOD);
+            bool ok = CHECK_EQ_INT(n, t[i].pages[k]);
+            if(n > 0)
+                start = o[n - 1].recordId;
+            UA_CallMethodResult_clear(&res);
+            if(!ok)
+                fprintf(stderr, "MaxRecordsToReturn %u, page %zu\n", t[i].max, k);
+            if(!ok || t[i].pages[k] == 0)
+                break;
+        }
+    }
+}
+
+/* More entries than an answer may hold are never cut off silently */
+static void test_too_many(void) {
+    app a = {UA_APPLICATIONTYPE_SERVER, NULL, {"Many", NULL},
+             {"opc.tcp://m.invalid:1", "opc.tcp://m.invalid:2"}, NULL};
+    char uri[32];
+    a.uri = uri;
+    for(size_t i = 0; i < GDS_MAX_QUERY_RECORDS / 2 + 1; i++) {
+        (void)snprintf(uri, sizeof(uri), "urn:q:many:%zu", i);
+        (void)add(&a);
+    }
+    const UA_ServerOnNetwork *o = NULL;
+    UA_CallMethodResult res;
+    (void)servers(0, 0, "urn:q:many:%", &o, &res, UA_STATUSCODE_BADRESPONSETOOLARGE);
+    UA_CallMethodResult_clear(&res);
+    (void)servers(0, 5000, "urn:q:many:%", &o, &res, UA_STATUSCODE_BADRESPONSETOOLARGE);
+    UA_CallMethodResult_clear(&res);
+    CHECK_EQ_INT(servers(0, GDS_MAX_QUERY_RECORDS, "urn:q:many:%", &o, &res,
+                         UA_STATUSCODE_GOOD),
+                 GDS_MAX_QUERY_RECORDS);
+    UA_CallMethodResult_clear(&res);
+}
+
 int main(int argc, char **argv) {
     if(argc < 2) {
         fprintf(stderr, "usage: %s <dir>\n", argv[0]);
@@ -259,6 +410,9 @@ int main(int argc, char **argv) {
         test_name_and_na();
         test_paging_and_update();
         test_query_servers();
+        test_like();
+        test_server_pages();
+        test_too_many();
     }
     gds_server_delete(S);
     UA_ByteString_clear(&cert);
