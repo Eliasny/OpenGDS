@@ -1376,6 +1376,8 @@ static UA_StatusCode install_cert_quiet(void) {
 /* update-no-uri-check: says that a certificate with a wrong URI was put in
  * use, which run_faults.sh looks for */
 static void note_uri(const UA_ByteString *cert) {
+    if(!breaking("update-no-uri-check"))
+        return;
     char uri[GDS_MAX_APPLICATION_URI + 1];
     gds_buf b = {cert->data, cert->length};
     const UA_String *app = &UA_Server_getConfig(P.server)->applicationDescription.applicationUri;
@@ -1407,10 +1409,10 @@ static UA_StatusCode apply(bool closeNow) {
         if(sp && r == UA_STATUSCODE_GOOD && P.ownKey.length)
             r = sp->updateCertificate(sp, old, P.ownKey);
         UA_ByteString_clear(&old);
-        if(r == UA_STATUSCODE_GOOD && breaking("update-no-uri-check"))
+        if(r == UA_STATUSCODE_GOOD) {
             note_uri(&P.cert); /* run_faults.sh looks for it */
-        if(r == UA_STATUSCODE_GOOD)
             audit_certificate();
+        }
         if(r == UA_STATUSCODE_GOOD && P.certKey.length) { /* the new key pair is in use */
             secret_clear(&P.ownKey);
             P.ownKey = P.certKey;
