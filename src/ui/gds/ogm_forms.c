@@ -215,8 +215,7 @@ static const char *app_wrong(const char *name, const char *uri, UA_ApplicationTy
     if(!g_uri_is_valid(uri, G_URI_FLAGS_NONE, NULL) && !g_str_has_prefix(uri, "urn:"))
         return "The ApplicationUri must be a URI, such as urn:plant1:line1:plc1.";
     if(t != UA_APPLICATIONTYPE_CLIENT && !*g_strstrip(urls))
-        return "A server needs at least one discovery URL (OPC 10000-12 §6.5.5), "
-               "such as opc.tcp://plc1:4840.";
+        return "Give a server at least one discovery URL, such as opc.tcp://plc1:4840.";
     return NULL;
 }
 
