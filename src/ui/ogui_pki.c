@@ -4,6 +4,7 @@
 #include "ogui_pki.h"
 
 #include <openssl/bn.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <openssl/rsa.h>
@@ -16,8 +17,7 @@
 
 #include <glib/gstdio.h>
 
-#include "ogui_cert.h"
-
+#include "common/der_first.h"
 #include "common/banned.h"
 
 #define OWN_DAYS 730
@@ -201,18 +201,26 @@ GPtrArray *ogui_pki_issuers(void) {
 
 GPtrArray *ogui_pki_split_chain(GBytes *chain) {
     GPtrArray *a = g_ptr_array_new_with_free_func((GDestroyNotify)g_bytes_unref);
-    gsize len = 0;
+    gsize len = 0, off = 0;
     const unsigned char *d = g_bytes_get_data(chain, &len);
-    const unsigned char *p = d;
-    while(d && (gsize)(p - d) < len) {
-        const unsigned char *start = p;
-        X509 *x = d2i_X509(NULL, &p, (long)(len - (gsize)(p - d)));
+    while(d && off < len && a->len < GDS_MAX_CHAIN_LEN) {
+        const size_t n = gds_der_first_len(d + off, len - off);
+        const unsigned char *p = d + off;
+        X509 *x = n ? d2i_X509(NULL, &p, (long)n) : NULL;
         if(!x)
             break;
         X509_free(x);
-        g_ptr_array_add(a, g_bytes_new(start, (gsize)(p - start)));
+        g_ptr_array_add(a, g_bytes_new(d + off, n));
+        off += n;
     }
     return a;
+}
+
+/* A certificate of split_chain, or a file of the store */
+static X509 *x509_of(GBytes *der) {
+    gsize len = 0;
+    const unsigned char *p = g_bytes_get_data(der, &len);
+    return p && len <= GDS_MAX_CERT_SIZE ? d2i_X509(NULL, &p, (long)len) : NULL;
 }
 
 static char *thumb_name(GBytes *der) {
@@ -244,13 +252,57 @@ static gboolean store(const char *sub, GBytes *der, GError **error) {
     return ok;
 }
 
+static gboolean signed_by(X509 *x, X509 *ca) {
+    EVP_PKEY *k = X509_get0_pubkey(ca);
+    const gboolean ok = k && X509_verify(x, k) == 1;
+    ERR_clear_error();
+    return ok;
+}
+
+static gboolean holds(const GPtrArray *a, GBytes *b) {
+    for(guint i = 0; i < a->len; i++)
+        if(g_bytes_equal(a->pdata[i], b))
+            return TRUE;
+    return FALSE;
+}
+
+/* The issuers of the chain `a` that are not stored yet */
+static gboolean store_issuers(const GPtrArray *a, guint *stored, GError **error) {
+    GPtrArray *have = ogui_pki_issuers();
+    X509 *below = a->len ? x509_of(a->pdata[0]) : NULL;
+    gboolean ok = TRUE;
+    for(guint i = 1; ok && below && i < a->len; i++) {
+        X509 *ca = x509_of(a->pdata[i]);
+        const gboolean issuer = ca && X509_check_ca(ca) != 0 && signed_by(below, ca);
+        X509_free(below);
+        below = issuer ? ca : NULL;
+        if(!issuer) {
+            X509_free(ca);
+        } else if(!holds(have, a->pdata[i])) {
+            ok = store("issuers", a->pdata[i], error);
+            *stored += ok ? 1u : 0u;
+        }
+    }
+    X509_free(below);
+    g_ptr_array_unref(have);
+    return ok;
+}
+
+guint ogui_pki_add_issuers(GBytes *chain, GError **error) {
+    GPtrArray *a = ogui_pki_split_chain(chain);
+    guint stored = 0;
+    (void)store_issuers(a, &stored, error); /* a failure is in `error` */
+    g_ptr_array_unref(a);
+    return stored;
+}
+
 gboolean ogui_pki_trust(GBytes *chain, GError **error) {
     GPtrArray *a = ogui_pki_split_chain(chain);
     gboolean ok = a->len > 0;
+    guint stored = 0;
     if(!ok)
         g_set_error(error, pki_error(), 4, "not a certificate");
-    for(guint i = 0; ok && i < a->len; i++)
-        ok = store(i == 0 ? "trusted" : "issuers", a->pdata[i], error);
+    ok = ok && store("trusted", a->pdata[0], error) && store_issuers(a, &stored, error);
     g_ptr_array_unref(a);
     return ok;
 }

@@ -27,6 +27,7 @@ typedef struct {
     GtkWidget *passwordRows, *certRows;
     GtkWidget *error, *spinner, *busyLabel, *connect, *cancel;
     gboolean busy, cancelled, finished, askedTrust;
+    gboolean addedIssuers; /* since Connect was pressed: tried once only */
     gboolean certSignin; /* what the last connect signed in with */
     /* The program destroyed the window. A call to the session holds a
      * reference to it, so this struct is still there for the answer. */
@@ -148,9 +149,9 @@ static void signin_free(gpointer p) {
 /* ---- connect ---- */
 
 /* The trusted server's certificate comes from a CA that nobody sent. */
-#define NEEDS_CA                                                                               \
-    "The server's certificate is trusted, but the server did not send the certificate of the " \
-    "CA that issued it. Choose that CA certificate in the field Trust and connect again, or "  \
+#define NEEDS_CA                                                                            \
+    "The server's certificate is trusted, but the server did not send all CA certificates " \
+    "above it. Choose the missing CA certificate in the field Trust and connect again, or "  \
     "ask the server's administrator for it."
 
 /* Each thing that is missing is a sentence of its own. */
@@ -195,7 +196,7 @@ static char *address(const signin *st) {
 
 static void fetch_cert(signin *st, const char *url) {
     g_object_ref(st->win);
-    ogui_fetch_server_cert(url, 10000, on_fetched, st);
+    ogui_session_fetch_server_cert(st->session, url, 10000, on_fetched, st);
 }
 
 static gboolean finish_cancelled(gpointer data) {
@@ -263,12 +264,24 @@ static void take_cert(signin *st, GBytes *der, guint32 status) {
         return;
     }
     if(ogui_pki_is_trusted(der)) {
+        /* Trusted already, without the CA certificates the server sends: they
+         * only complete its chain, so they are taken without a question */
+        GError *e = NULL;
+        if(ogui_pki_add_issuers(der, &e) > 0 && !st->addedIssuers) {
+            st->addedIssuers = TRUE;
+            g_clear_error(&e);
+            start_connect(st);
+            return;
+        }
         /* trusted already, yet refused: something else is wrong */
-        if((st->lastStatus & 0xFFFF0000u) == 0x810D0000u)
+        if(e)
+            show_error(st, e->message);
+        else if((st->lastStatus & 0xFFFF0000u) == 0x810D0000u)
             show_error(st, NEEDS_CA);
         else
             show_error(st, "The server's certificate is trusted, but the secure connection still "
                            "failed. Check the clocks of both computers and the server's log.");
+        g_clear_error(&e);
         set_busy(st, FALSE, NULL);
         return;
     }
@@ -445,7 +458,7 @@ static void start_connect(signin *st) {
 static void on_connect(GtkButton *b, gpointer data) {
     (void)b;
     signin *st = data;
-    st->askedTrust = FALSE;
+    st->askedTrust = st->addedIssuers = FALSE;
     start_connect(st);
 }
 
@@ -643,8 +656,9 @@ void ogui_signin_dialog(GtkWindow *parent, OguiSession *session, const char *pro
     gtk_grid_attach(GTK_GRID(grid), crlr, 1, r++, 1, 1);
     GtkWidget *hint = gtk_label_new("Without a CA certificate you are shown the server's own "
                                     "certificate and asked whether to trust it. A server whose "
-                                    "certificate comes from a CA, as an OpenGDS server's does, "
-                                    "also needs that CA certificate here unless it sends it.");
+                                    "certificate comes from a CA has to send that CA's "
+                                    "certificate with its own, as an OpenGDS server does; "
+                                    "otherwise choose the CA certificate here.");
     gtk_label_set_xalign(GTK_LABEL(hint), 0);
     gtk_label_set_wrap(GTK_LABEL(hint), TRUE);
     gtk_widget_add_css_class(hint, "ogui-dim");

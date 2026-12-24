@@ -22,6 +22,8 @@
 
 #include <glib.h>
 
+#include "ogui_cert.h"
+
 G_BEGIN_DECLS
 
 /* The own certificate and key (DER), made if missing or expired.
@@ -33,12 +35,17 @@ gboolean ogui_pki_own(const char *program, GBytes **cert, GBytes **key, GError *
 GPtrArray *ogui_pki_trusted(void);
 GPtrArray *ogui_pki_issuers(void);
 /* Trust a server certificate: `chain` is its DER, optionally followed by
- * its issuers' (as servers send it). The first is trusted, the rest are
- * stored as issuers. */
+ * its issuers' (as servers send it). The first is trusted, the issuers among
+ * the rest are stored (ogui_pki_add_issuers). */
 gboolean ogui_pki_trust(GBytes *chain, GError **error);
+/* Store the issuers of `chain` that are not stored yet and return how many:
+ * each certificate after the first that is a CA and whose key verifies the one
+ * before it; the first that is not ends the chain. */
+guint ogui_pki_add_issuers(GBytes *chain, GError **error);
 /* Whether the first certificate of `chain` is trusted one by one. */
 gboolean ogui_pki_is_trusted(GBytes *chain);
-/* The certificates of a DER chain, in order (GBytes). */
+/* The certificates of a DER chain, in order (GBytes), at most 8 of at most
+ * 16 KiB each; it ends at what is no certificate. */
 GPtrArray *ogui_pki_split_chain(GBytes *chain);
 
 /* Read a certificate, key or CRL file, DER or PEM, as DER. */

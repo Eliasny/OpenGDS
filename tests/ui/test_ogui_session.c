@@ -2,7 +2,9 @@
  * (tests/ui/run_ogui_session.sh starts it, with approval = manual and a
  * pull client whose certificate request waits).
  *   1. nothing vouches for the server: refused before any traffic
- *   2. the server's certificate is fetched without trust (GetEndpoints)
+ *   2. the server's certificate is fetched without trust, with the CA
+ *      certificate it sends after it in its OpenSecureChannel answer;
+ *      ogui_fetch_server_cert still gives the certificate alone
  *   3. a wrong password is refused with a sign-in code
  *   4. the approver connects over SignAndEncrypt; the session reports the
  *      URL, user, policy and the server certificate seen in step 2
@@ -15,7 +17,7 @@
  *      Approve button will; the script checks the pull client finishes
  *   9. disconnect; a job then answers BadNotConnected
  *  10. the server certificate trusted one by one (the sign-in dialog's
- *      "Trust this server") is enough to connect, without the CA
+ *      "Trust this server") is enough to connect, without the CA file
  *  11. the end of a program: no answer is taken on the worker thread while
  *      no main loop runs, and ogui_session_shutdown ends the worker while
  *      the session is still referenced, and says so while a server's
@@ -265,9 +267,18 @@ int main(int argc, char **argv) {
     ogui_fetch_server_cert(url, 10000, on_fetched, NULL);
     wait_loop(30);
     CHECK(lastStatus == UA_STATUSCODE_GOOD && fetched);
+    GBytes *alone = g_steal_pointer(&fetched);
+    ogui_session_fetch_server_cert(s, url, 10000, on_fetched, NULL);
+    wait_loop(30);
+    CHECK(lastStatus == UA_STATUSCODE_GOOD && fetched);
+    GPtrArray *sentBy = fetched ? ogui_pki_split_chain(fetched) : g_ptr_array_new();
+    CHECK_EQ_INT(sentBy->len, 2);
+    GBytes *leaf = sentBy->len ? g_bytes_ref(sentBy->pdata[0]) : NULL;
+    g_ptr_array_unref(sentBy);
+    CHECK(leaf && alone && g_bytes_equal(leaf, alone));
     ogui_cert_info sc;
     gsize sl = 0;
-    const unsigned char *sd = fetched ? g_bytes_get_data(fetched, &sl) : NULL;
+    const unsigned char *sd = leaf ? g_bytes_get_data(leaf, &sl) : NULL;
     CHECK(sd && ogui_cert_parse(sd, sl, &sc) && strcmp(sc.applicationUri, "urn:opengds:ui-session:gds") == 0);
 
     printf("=== 3. a wrong password\n");
@@ -292,7 +303,7 @@ int main(int argc, char **argv) {
     CHECK(g_strcmp0(ogui_session_user(s), "approver") == 0);
     printf("policy %s, server %s\n", ogui_session_policy(s), ogui_session_server_name(s));
     CHECK(ogui_session_policy(s) && strlen(ogui_session_policy(s)) > 4);
-    CHECK(ogui_session_server_cert(s) && fetched && g_bytes_equal(ogui_session_server_cert(s), fetched));
+    CHECK(ogui_session_server_cert(s) && leaf && g_bytes_equal(ogui_session_server_cert(s), leaf));
     CHECK(g_strcmp0(ogui_session_server_name(s), "OpenGDS ui session") == 0);
 
     printf("=== 5. the waiting request as a DialogCondition\n");
@@ -348,21 +359,7 @@ int main(int argc, char **argv) {
     CHECK(fetched && ogui_pki_trust(fetched, NULL));
     CHECK(fetched && ogui_pki_is_trusted(fetched));
     GPtrArray *pinned = ogui_pki_trusted(), *issuers = ogui_pki_issuers();
-    GPtrArray *chain = ogui_pki_split_chain(fetched);
-    CHECK(pinned->len == 1 && issuers->len == chain->len - 1);
-    printf("the server sent %u certificate(s)\n", chain->len);
-    if(chain->len == 1) {
-        /* no chain sent (OPC 10000-6 §6.7.2 makes it optional): the pinned
-         * certificate alone cannot be checked (OPC 10000-4 §6.1.3) */
-        p = params(url, "approver", pw, NULL, NULL);
-        g_ptr_array_add(p->trust, g_bytes_ref(pinned->pdata[0]));
-        ogui_session_connect(s, p, on_done, NULL);
-        ogui_connect_params_free(p);
-        wait_loop(30);
-        printf("pinned without its issuer: %s\n", UA_StatusCode_name(lastStatus));
-        CHECK(lastStatus == UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE);
-        g_ptr_array_add(issuers, g_bytes_ref(ca));
-    }
+    CHECK(pinned->len == 1 && issuers->len == 1);
     /* the pinned certificate with its issuer, which vouches for nothing */
     p = params(url, "approver", pw, NULL, crl);
     g_ptr_array_add(p->trust, g_bytes_ref(pinned->pdata[0]));
@@ -370,7 +367,6 @@ int main(int argc, char **argv) {
         g_ptr_array_add(p->issuers, g_bytes_ref(issuers->pdata[i]));
     g_ptr_array_unref(pinned);
     g_ptr_array_unref(issuers);
-    g_ptr_array_unref(chain);
     ogui_session_connect(s, p, on_done, NULL);
     ogui_connect_params_free(p);
     wait_loop(30);
@@ -383,6 +379,10 @@ int main(int argc, char **argv) {
         ogui_event_free(dialog);
     if(fetched)
         g_bytes_unref(fetched);
+    if(alone)
+        g_bytes_unref(alone);
+    if(leaf)
+        g_bytes_unref(leaf);
     g_bytes_unref(own);
     g_bytes_unref(key);
     g_bytes_unref(ca);

@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "ogui_pki.h"
 #include "ogui_props.h"
 #include "ogui_shell.h"
 #include "ogui_style.h"
@@ -249,8 +250,11 @@ void ogui_cert_trust_dialog_unusable(GtkWindow *parent, const char *url, GBytes 
     g_object_set_data_full(G_OBJECT(w), "ogui-trust", st, trust_free);
     GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     ogui_cert_info c;
+    /* the question is about the server's certificate, not its CA's after it */
+    GPtrArray *chain = ogui_pki_split_chain(der);
+    GBytes *leaf = chain->len ? chain->pdata[0] : der;
     gsize len = 0;
-    const unsigned char *d = g_bytes_get_data(der, &len);
+    const unsigned char *d = g_bytes_get_data(leaf, &len);
     gboolean parsed = ogui_cert_parse(d, len, &c);
     char *markup = g_markup_printf_escaped(
         "<b>Nothing vouches for the server at %s yet.</b> Compare the fingerprint below with the "
@@ -274,7 +278,8 @@ void ogui_cert_trust_dialog_unusable(GtkWindow *parent, const char *url, GBytes 
         gtk_box_append(GTK_BOX(root), fp);
     }
     GtkWidget *view = ogui_certview_new();
-    ogui_certview_set(view, der);
+    ogui_certview_set(view, leaf);
+    g_ptr_array_unref(chain);
     gtk_box_append(GTK_BOX(root), view);
     GtkWidget *bar = ogui_button_bar_new();
     GtkWidget *spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);

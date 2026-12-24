@@ -48,10 +48,13 @@
 #include "check.h"
 #include "ogm.h"
 #include "ogm_data.h"
+#include "ogui_certview.h"
 #include "ogui_dialog.h"
+#include "ogui_pki.h"
 #include "ogui_props.h"
 #include "ogui_shell.h"
 #include "ogui_table.h"
+#include "ui_certs.h"
 
 #include "common/banned.h"
 
@@ -608,6 +611,71 @@ static void test_messages(void) {
     message(OGM_TL_ADD_CRL, w, UA_STATUSCODE_BADUSERACCESSDENIED, list, NULL);
 }
 
+/* ---- the server certificates trusted one by one (ogui_pki.h) ---- */
+
+#define APP_URI "urn:opengds:test:ui-shell:server"
+
+static void test_split(void) {
+    printf("=== 9. the certificates of a chain, within limits\n");
+    test_cert ca = {0}, big = {0};
+    if(CHECK(test_cert_make(&ca, "CA", NULL, NULL, -60, 0) &&
+             test_cert_make(&big, "Big", NULL, NULL, -60, 17000))) {
+        GBytes *nine = g_bytes_ref(ca.der);
+        for(int i = 1; i < 9; i++) {
+            GBytes *more = test_join(nine, ca.der);
+            g_bytes_unref(nine);
+            nine = more;
+        }
+        GPtrArray *a = ogui_pki_split_chain(nine), *b = ogui_pki_split_chain(big.der);
+        CHECK_EQ_INT(a->len, 8);
+        CHECK(g_bytes_get_size(big.der) > (gsize)16 * 1024);
+        CHECK_EQ_INT(b->len, 0);
+        g_ptr_array_unref(a);
+        g_ptr_array_unref(b);
+        g_bytes_unref(nine);
+    }
+    test_cert_free(&ca);
+    test_cert_free(&big);
+}
+
+/* Two CAs, and two certificates of the first */
+static struct {
+    test_cert ca, ca2, leaf1, leaf2;
+} P;
+
+static gboolean make_pins(void) {
+    return test_cert_make(&P.ca, "CA", NULL, NULL, -600000, 0) &&
+           test_cert_make(&P.ca2, "Other CA", NULL, NULL, -600000, 0) &&
+           test_cert_make(&P.leaf1, "server", &P.ca, APP_URI, -300000, 0) &&
+           test_cert_make(&P.leaf2, "server", &P.ca, APP_URI, -200000, 0);
+}
+
+static void trust(const test_cert *leaf, const test_cert *ca) {
+    GBytes *chain = test_join(leaf->der, ca ? ca->der : NULL);
+    CHECK(ogui_pki_trust(chain, NULL));
+    g_bytes_unref(chain);
+}
+
+static gboolean trusted(const test_cert *leaf) {
+    return ogui_pki_is_trusted(leaf->der);
+}
+
+static void test_pins(void) {
+    printf("=== 10. what \"Trust this server\" stores\n");
+    if(!CHECK(make_pins()))
+        return;
+    test_pki_empty();
+    trust(&P.leaf1, &P.ca2); /* not above the leaf */
+    CHECK_EQ_INT(test_pki("trusted", FALSE), 1);
+    CHECK_EQ_INT(test_pki("issuers", FALSE), 0);
+    test_pki_empty();
+    trust(&P.leaf1, &P.ca);
+    trust(&P.leaf2, &P.ca);
+    CHECK(trusted(&P.leaf1) && trusted(&P.leaf2));
+    CHECK_EQ_INT(test_pki("issuers", FALSE), 1);
+    test_pki_empty();
+}
+
 static void on_activate(GtkApplication *app, gpointer data) {
     (void)data;
     OguiShell *first = NULL, *second = NULL;
@@ -620,6 +688,8 @@ static void on_activate(GtkApplication *app, gpointer data) {
     test_files();
     test_range();
     test_messages();
+    test_split();
+    test_pins();
     gtk_window_destroy(ogui_shell_window(second));
     gtk_window_destroy(ogui_shell_window(first));
 }
@@ -818,6 +888,12 @@ static void on_activate_keys(GtkApplication *app, gpointer data) {
 
 int main(int argc, char **argv) {
     gboolean keys = argc > 1 && strcmp(argv[1], "--keys") == 0;
+    /* the trusted certificates of this run are removed again and again: a
+     * settings folder of its own, never the user's */
+    char *config = g_dir_make_tmp("ogui-shell-XXXXXX", NULL);
+    if(!config || !g_setenv("XDG_CONFIG_HOME", config, TRUE))
+        return 1;
+    g_free(config);
     GtkApplication *app = gtk_application_new("org.opengds.ui.ShellTest", G_APPLICATION_NON_UNIQUE);
     g_signal_connect(app, "activate", G_CALLBACK(keys ? on_activate_keys : on_activate), NULL);
     int rc = g_application_run(G_APPLICATION(app), 1, argv);
