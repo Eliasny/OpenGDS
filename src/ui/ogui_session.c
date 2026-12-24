@@ -21,6 +21,7 @@
 #include "client/gdsc_session.h"
 #include "ogui_cert.h"
 
+#include "common/no_prompt.h"
 #include "common/banned.h"
 
 #define DEFAULT_TIMEOUT_MS 10000u
@@ -237,6 +238,7 @@ static void ogui_session_init(OguiSession *s) {
 }
 
 OguiSession *ogui_session_new(GBytes *appCert, GBytes *appKey) {
+    gds_no_prompt();
     OguiSession *s = g_object_new(OGUI_TYPE_SESSION, NULL);
     s->appCert = g_bytes_ref(appCert);
     s->appKey = bytes_copy(appKey);
@@ -876,6 +878,7 @@ static void fetch_free(gpointer p) {
 }
 
 void ogui_fetch_server_cert(const char *url, guint timeoutMs, OguiCertFunc done, gpointer data) {
+    gds_no_prompt();
     fetch_job *j = g_new0(fetch_job, 1);
     j->url = g_strdup(url);
     j->timeoutMs = timeoutMs;

@@ -10,9 +10,7 @@ if(NOT TARGET ogui_gtk)
     return()
 endif()
 add_executable(gdsaudit-gui app.c win_main.c page_target.c page_tests.c page_results.c
-               page_compare.c dlg_allow_changes.c dlg_prompt.c
-               # compiled in: the GUI-only build has no gds_common
-               "${PROJECT_SOURCE_DIR}/src/common/no_prompt.c")
+               page_compare.c dlg_allow_changes.c dlg_prompt.c)
 target_include_directories(gdsaudit-gui PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(gdsaudit-gui PRIVATE gdsaudit_avm ogui_gtk PkgConfig::GDSAUDIT_GTK4 gds_hardening
                       gds_version)
