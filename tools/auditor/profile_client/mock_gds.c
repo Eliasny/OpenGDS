@@ -138,6 +138,9 @@ METHOD(registerApplication) {
     if(mock_is(MV_SERVER_NEEDS_URLS) && in->applicationType != UA_APPLICATIONTYPE_CLIENT &&
        in->discoveryUrlsSize == 0)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
+    for(size_t i = 0; i < mock.appsN; i++)
+        if(named(&mock.apps[i], &in->applicationUri))
+            return UA_STATUSCODE_BADENTRYEXISTS; /* 12 §6.5.6 */
     if(mock.appsN == MOCK_MAX_APPS)
         return UA_STATUSCODE_BADOUTOFMEMORY;
     mock_app *a = &mock.apps[mock.appsN];

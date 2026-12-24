@@ -3,7 +3,7 @@
 # the catalogue group the desktop UI files each test under. Runs at
 # configure time; CMake configures again when the catalogue changes.
 # SPDX-License-Identifier: MPL-2.0
-set(_ga_csv "${CMAKE_SOURCE_DIR}/docs/auditor/catalogue.csv")
+set(_ga_csv "${PROJECT_SOURCE_DIR}/docs/auditor/catalogue.csv")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_ga_csv}")
 # no field needs ";", which is CMake's list separator
 file(READ "${_ga_csv}" _ga_text)

@@ -41,6 +41,13 @@ typedef struct {
     void *signCtx;
     const gds_buf *issuers; /* CA chain sent with UpdateCertificate */
     size_t issuersN;
+    /* NULL, or with sign: the URL the Server is dialled by after the push.
+     * The certificate is then obtained before anything is written, and one
+     * that does not name the URL's host (OPC 10000-4 §6.1.3 Table 100) fails
+     * PUSH_STEP_SIGN with Bad_CertificateHostNameInvalid and GDS_ESTATE: the
+     * Server is left as it was. localDomain: as gdsc_cert_names_host */
+    const char *mustNameHostOf;
+    bool localDomain;
 } push_job;
 
 typedef enum {
@@ -60,7 +67,8 @@ typedef struct {
     bool applied;              /* ApplyChanges returned Good */
     bool cancelled;            /* CancelChanges was called after a failure */
     UA_StatusCode cancelCode;  /* its result (Bad_MethodInvalid: Server has no transactions) */
-    gds_buf issued;            /* the certificate sent, DER; freed by push_report_clear */
+    gds_buf issued;            /* the certificate sent, or refused for its host
+                                * names, DER; freed by push_report_clear */
     gds_buf issuers[GDS_MAX_CHAIN_LEN]; /* issuer chain from the sign callback */
     size_t issuersN;
 } push_report;

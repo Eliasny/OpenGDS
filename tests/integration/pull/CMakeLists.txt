@@ -1,7 +1,7 @@
 # OpenGDS - T1 pull tracer: gdsaudit and pull_test_client against opengdsd
 # SPDX-License-Identifier: MPL-2.0
 add_test(NAME integration_pull_vs_opengdsd
-         COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_pull_vs_opengdsd.sh" "${CMAKE_BINARY_DIR}"
+         COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_pull_vs_opengdsd.sh" "${PROJECT_BINARY_DIR}"
                  "${CMAKE_CURRENT_BINARY_DIR}/run" "${CMAKE_CURRENT_SOURCE_DIR}/expected/opengds.csv")
 set_tests_properties(integration_pull_vs_opengdsd PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE)
 
@@ -9,8 +9,24 @@ set_tests_properties(integration_pull_vs_opengdsd PROPERTIES TIMEOUT 300 RUN_SER
 # the Auditor's client profile
 if(TARGET pull_agent)
     add_test(NAME client_profile_vs_pull_agent
-             COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_client_profile_agent.sh" "${CMAKE_BINARY_DIR}"
+             COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_client_profile_agent.sh" "${PROJECT_BINARY_DIR}"
                      "${CMAKE_CURRENT_BINARY_DIR}/agent-run"
                      "${CMAKE_CURRENT_SOURCE_DIR}/expected/pull_agent.csv")
     set_tests_properties(client_profile_vs_pull_agent PROPERTIES TIMEOUT 300)
+endif()
+
+# The example again with the steps of its save counted, so that a test can stop
+# it at each one (stop_hook.h)
+if(TARGET pull_agent)
+    add_executable(pull_agent_stop "${PROJECT_SOURCE_DIR}/examples/pull_agent.c")
+    target_compile_definitions(pull_agent_stop PRIVATE PULL_AGENT_STOP_TEST)
+    target_include_directories(pull_agent_stop PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(pull_agent_stop PRIVATE gds_client)
+    # Three parts, each with a GDS of its own, so that they run side by side
+    foreach(part 1 2 3)
+        add_test(NAME integration_pull_agent_files_${part}
+                 COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_pull_agent_files.sh" "${CMAKE_BINARY_DIR}"
+                         "${CMAKE_CURRENT_BINARY_DIR}/files-run-${part}" ${part})
+        set_tests_properties(integration_pull_agent_files_${part} PROPERTIES TIMEOUT 300)
+    endforeach()
 endif()

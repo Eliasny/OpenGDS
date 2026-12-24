@@ -1197,7 +1197,7 @@ static void build_menus(Aud *a) {
     const struct {
         const char *label;
         const char *const *list;
-    } menus[] = {{"_Target", target}, {"_Test", test}, {"_Report", report}};
+    } menus[] = {{"_Target", target}, {"Te_st", test}, {"_Report", report}};
     for(size_t i = 0; i < G_N_ELEMENTS(menus); i++) {
         GMenu *x = items(menus[i].list);
         ogui_shell_insert_menu(a->shell, menus[i].label, G_MENU_MODEL(x));
@@ -1365,6 +1365,58 @@ GtkWindow *win_main_new(GtkApplication *app) {
     return a->win;
 }
 
+/* ---- the letters of Alt ---- */
+
+/* The letter after "_" in each label of the menu bar, into set; FALSE when
+ * two menus share one. */
+static gboolean bar_letters(Aud *a, GHashTable *set) {
+    GMenuModel *bar = G_MENU_MODEL(ogui_shell_menu(a->shell));
+    gboolean ok = TRUE;
+    for(int i = 0; i < g_menu_model_get_n_items(bar); i++) {
+        char *label = NULL;
+        if(!g_menu_model_get_item_attribute(bar, i, G_MENU_ATTRIBUTE_LABEL, "s", &label))
+            continue;
+        const char *u = strchr(label, '_');
+        guint key = u ? gdk_keyval_to_lower(gdk_unicode_to_keyval(g_utf8_get_char(u + 1)))
+                      : GDK_KEY_VoidSymbol;
+        if(!u || !g_hash_table_add(set, GUINT_TO_POINTER(key))) {
+            g_printerr("menu %s: no letter of its own\n", label);
+            ok = FALSE;
+        }
+        g_free(label);
+    }
+    return ok;
+}
+
+/* Alt and a letter has to reach one thing: no label under root takes a
+ * letter of the menu bar, nor one that another label there takes. */
+gboolean win_main_check_letters(GtkWindow *win, GtkWidget *root) {
+    Aud *a = aud_from_window(win);
+    if(!a)
+        return FALSE;
+    GHashTable *taken = g_hash_table_new(NULL, NULL);
+    gboolean ok = bar_letters(a, taken);
+    GQueue todo = G_QUEUE_INIT;
+    g_queue_push_tail(&todo, root);
+    GtkWidget *w;
+    while((w = g_queue_pop_head(&todo)) != NULL) {
+        for(GtkWidget *c = gtk_widget_get_first_child(w); c; c = gtk_widget_get_next_sibling(c))
+            g_queue_push_tail(&todo, c);
+        if(!GTK_IS_LABEL(w))
+            continue;
+        guint key = gtk_label_get_mnemonic_keyval(GTK_LABEL(w));
+        /* 0 or VoidSymbol: none; a capital is the same key */
+        if(key && key != GDK_KEY_VoidSymbol &&
+           !g_hash_table_add(taken, GUINT_TO_POINTER(gdk_keyval_to_lower(key)))) {
+            g_printerr("label \"%s\": Alt+%s is taken\n", gtk_label_get_label(GTK_LABEL(w)),
+                       gdk_keyval_name(gdk_keyval_to_lower(key)));
+            ok = FALSE;
+        }
+    }
+    g_hash_table_unref(taken);
+    return ok;
+}
+
 gboolean win_main_check(GtkWindow *win) {
     Aud *a = aud_from_window(win);
     if(!a || !a->shell || !a->log || !a->navTargets || !a->navPlan || !a->navRuns)
@@ -1375,8 +1427,11 @@ gboolean win_main_check(GtkWindow *win) {
     GtkNotebook *nb = ogui_shell_tabs(a->shell);
     if(gtk_notebook_get_n_pages(nb) != AUD_TAB_COUNT)
         return FALSE;
-    for(int i = 0; i < AUD_TAB_COUNT; i++)
+    gboolean letters = TRUE;
+    for(int i = 0; i < AUD_TAB_COUNT; i++) {
         gtk_notebook_set_current_page(nb, i); /* every tab once */
+        letters = win_main_check_letters(win, a->page[i]) && letters;
+    }
     gtk_notebook_set_current_page(nb, AUD_TAB_TARGET);
     gboolean keys = key_reaches(a, "<Control>o", "open-plan");
     keys = key_reaches(a, "<Control>s", "save-plan") && keys;
@@ -1384,7 +1439,7 @@ gboolean win_main_check(GtkWindow *win) {
     keys = key_reaches(a, "<Control>q", "quit") && keys;
     keys = key_reaches(a, "<Control>f", "find") && keys;
     /* nothing is allowed to change a target until the person says so */
-    return keys && a->tests != NULL &&
+    return keys && letters && a->tests != NULL &&
            (a->plan.preset != AVM_PRESET_QUICK || !a->plan.allowChanges);
 }
 

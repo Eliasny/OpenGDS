@@ -18,15 +18,8 @@ static void not_installed(cli_profile *p, ga_ctx *ctx, fault_id fault, const cha
         return;
     }
     /* the client connects with what it has now; then the faulty cycle */
-    cli_probe_result before;
-    if(!cli_probe(p, FG_CA_MAIN, ctx, &before))
+    if(!cli_probe_before(p, ctx))
         return;
-    bool worked = before.connected;
-    cli_probe_clear(&before);
-    if(!worked) {
-        ga_not_tested(ctx, "the client does not connect to the probe server even before the fault");
-        return;
-    }
     cli_cycle c;
     if(!cli_cycle_for(p, fault, ctx, &c))
         return;
@@ -44,8 +37,8 @@ static void not_installed(cli_profile *p, ga_ctx *ctx, fault_id fault, const cha
     if(!cli_probe(p, FG_CA_MAIN, ctx, &pr))
         return;
     if(!pr.connected)
-        ga_fail(ctx, "after it was offered the %s certificate the client no longer connects with "
-                     "its own (it was installed or broke the old one)", what);
+        ga_fail(ctx, "after it was offered the %s certificate the client no longer connects, as "
+                     "it did before (two tries)", what);
     else if(cli_cert_is(&pr.cert, &bad->issued) && suppressible)
         ga_warn(ctx, "the client installed the %s certificate (the check can be suppressed, "
                      "Part 4 Table 100)", what);
@@ -84,8 +77,8 @@ static bool still_good(cli_profile *p, const cli_cycle *c, const fg_event *good,
         return false;
     bool ok = false;
     if(!pr.connected)
-        ga_fail(ctx, "after %s the client no longer connects as before (its trust list or "
-                     "certificate was replaced)", what);
+        ga_fail(ctx, "after %s the client no longer connects to a server from the GDS CA, as it "
+                     "did before (two tries)", what);
     else if(good && !cli_cert_is(&pr.cert, &good->issued))
         ga_fail(ctx, "after %s the client presents another certificate", what);
     else
@@ -98,9 +91,11 @@ static const fg_event *baseline(cli_profile *p, ga_ctx *ctx) {
     if(!cli_base_cycle(p, ctx))
         return NULL;
     const fg_event *good = cli_last_issued();
-    if(!good)
+    if(!good) {
         ga_not_tested(ctx, "the client holds no certificate from the GDS yet");
-    return good;
+        return NULL;
+    }
+    return cli_probe_before(p, ctx) ? good : NULL;
 }
 
 static void t_flt_garbage(ga_ctx *ctx, void *profile) {

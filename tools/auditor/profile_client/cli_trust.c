@@ -39,6 +39,8 @@ static void t_tru_nothing_installed(ga_ctx *ctx, void *profile) {
         ga_not_tested(ctx, "the client holds no certificate from the GDS yet");
         return;
     }
+    if(!cli_probe_before(p, ctx))
+        return;
     cli_cycle c;
     if(!cli_cycle_for(p, FAULT_GDS_ROGUE, ctx, &c))
         return;
@@ -61,7 +63,8 @@ static void t_tru_nothing_installed(ga_ctx *ctx, void *profile) {
     if(!cli_probe(p, FG_CA_MAIN, ctx, &pr))
         return;
     if(!pr.connected)
-        ga_fail(ctx, "after the rogue cycle the client no longer connects with its certificate");
+        ga_fail(ctx, "after the rogue cycle the client no longer connects to a server from the "
+                     "GDS CA, as it did before (two tries)");
     else if(rogue && cli_cert_is(&pr.cert, &rogue->issued))
         ga_fail(ctx, "the client installed the certificate the rogue GDS issued");
     else if(cli_cert_is(&pr.cert, &good->issued))

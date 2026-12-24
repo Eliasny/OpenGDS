@@ -255,6 +255,7 @@ typedef struct {
     UA_Guid app;
     UA_UInt32 type;
     const UA_ByteString *csr;
+    bool held; /* refused because issuance to the application is held */
 } sign_input;
 
 static gds_status sign_checks(gds_server *s, const char *actor, const UA_NodeId *appId,
@@ -273,8 +274,10 @@ static gds_status sign_checks(gds_server *s, const char *actor, const UA_NodeId 
     st = gds_store_app_get(s->store, &in->app, &rec);
     gds_unlock(s);
     UA_ApplicationRecordDataType_clear(&rec);
-    if(st == GDS_OK && gds_issuance_held(s, &in->app))
+    if(st == GDS_OK && gds_issuance_held(s, &in->app)) {
+        in->held = true;
         st = GDS_EDENIED;
+    }
     return st;
 }
 
@@ -300,6 +303,16 @@ static gds_status deliver(gds_server *s, const gds_request *q, UA_ByteString *ce
     return GDS_OK;
 }
 
+/* CertificateRequested of gds_server_sign_request. */
+static void audit_requested(gds_server *s, const char *actor, UA_UInt32 certType,
+                            const UA_Variant args[4], bool ok) {
+    gds_status a = gds_cert_audit(s, actor, UA_GDSID_CERTIFICATEREQUESTEDAUDITEVENTTYPE,
+                                  UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST, certType, args, 4, ok,
+                                  NULL);
+    if(a != GDS_OK)
+        fprintf(stderr, "opengds: audit of a signing request: %s\n", gds_status_name(a));
+}
+
 gds_status gds_server_sign_request(gds_server *s, const char *actor, const UA_NodeId *appId,
                                    const UA_NodeId *groupId, const UA_NodeId *typeId,
                                    const UA_ByteString *csr, uint32_t timeoutMs,
@@ -310,9 +323,9 @@ gds_status gds_server_sign_request(gds_server *s, const char *actor, const UA_No
     *cert = UA_BYTESTRING_NULL;
     *issuers = NULL;
     *nIssuers = 0;
-    sign_input in;
+    sign_input in = {.held = false};
     gds_status st = sign_checks(s, actor, appId, groupId, typeId, csr, &in);
-    if(st != GDS_OK)
+    if(st != GDS_OK && !in.held)
         return st;
     gds_request q;
     memset(&q, 0, sizeof(q));
@@ -324,37 +337,47 @@ gds_status gds_server_sign_request(gds_server *s, const char *actor, const UA_No
     q.state = GDS_REQ_RECEIVED; /* approved: the embedder is the approver */
     q.csr.data = csr->data;     /* borrowed for the insert */
     q.csr.len = csr->length;
-    gds_lock(s);
-    st = gds_store_req_insert(s->store, &q);
-    gds_unlock(s);
     UA_Variant args[4];
     UA_NodeId group = UA_NODEID_NUMERIC(s->ns, q.groupId), type = UA_NODEID_NUMERIC(0, q.certType);
     UA_Variant_setScalar(&args[0], (void *)(uintptr_t)appId, &UA_TYPES[UA_TYPES_NODEID]);
     UA_Variant_setScalar(&args[1], &group, &UA_TYPES[UA_TYPES_NODEID]);
     UA_Variant_setScalar(&args[2], &type, &UA_TYPES[UA_TYPES_NODEID]);
     UA_Variant_setScalar(&args[3], (void *)(uintptr_t)csr, &UA_TYPES[UA_TYPES_BYTESTRING]);
-    gds_status a = gds_cert_audit(s, actor, UA_GDSID_CERTIFICATEREQUESTEDAUDITEVENTTYPE,
-                              UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST, q.certType, args, 4,
-                              st == GDS_OK, NULL);
-    if(a != GDS_OK)
-        fprintf(stderr, "opengds: audit of a signing request: %s\n", gds_status_name(a));
-    if(st != GDS_OK)
+    if(in.held) { /* rejected (§7.9.12), as StartSigningRequest records it */
+        audit_requested(s, actor, q.certType, args, false);
         return st;
+    }
+    gds_lock(s);
+    st = gds_store_req_insert(s->store, &q);
+    gds_unlock(s);
+    if(st != GDS_OK) {
+        if(st != GDS_ENOTLEADER) /* a refused commit leaves no record */
+            audit_requested(s, actor, q.certType, args, false);
+        return st;
+    }
+    /* accepted (§7.9.12): recorded now, so that a stop of the store or of
+     * the process during the wait cannot lose it */
+    audit_requested(s, actor, q.certType, args, true);
     gds_worker_kick(s);
     gds_request done;
     memset(&done, 0, sizeof(done));
     st = wait_signed(s, &q.id, timeoutMs, &done);
-    if(st == GDS_OK && done.state == GDS_REQ_ISSUED)
+    /* Failed: the signer or a hold refused it */
+    bool rejected = st == GDS_OK && done.state != GDS_REQ_ISSUED;
+    if(rejected) {
+        audit_requested(s, actor, q.certType, args, false);
+        st = GDS_EDENIED;
+    } else if(st == GDS_OK) {
         st = deliver(s, &done, cert, issuers, nIssuers);
-    else if(st == GDS_OK)
-        st = GDS_EDENIED; /* Failed: the signer or a hold refused it */
+    }
     UA_NodeId rid = UA_NODEID_GUID(s->ns, q.id);
     UA_Variant fin[2];
     UA_Variant_setScalar(&fin[0], (void *)(uintptr_t)appId, &UA_TYPES[UA_TYPES_NODEID]);
     UA_Variant_setScalar(&fin[1], &rid, &UA_TYPES[UA_TYPES_NODEID]);
-    if(st != GDS_EREMOTE) {
-        a = gds_cert_audit(s, actor, UA_GDSID_CERTIFICATEDELIVEREDAUDITEVENTTYPE,
-                       UA_GDSID_DIRECTORY_FINISHREQUEST, q.certType, fin, 2, st == GDS_OK, NULL);
+    if(st == GDS_OK) { /* only a certificate that went out (§7.9.13) */
+        gds_status a = gds_cert_audit(s, actor, UA_GDSID_CERTIFICATEDELIVEREDAUDITEVENTTYPE,
+                                      UA_GDSID_DIRECTORY_FINISHREQUEST, q.certType, fin, 2, true,
+                                      NULL);
         if(a != GDS_OK)
             fprintf(stderr, "opengds: audit of a delivery: %s\n", gds_status_name(a));
     }

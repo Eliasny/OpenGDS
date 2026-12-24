@@ -137,7 +137,8 @@ bool cli_cycle_for(cli_profile *p, fault_id fault, ga_ctx *ctx, cli_cycle *out) 
 }
 
 /* Have the client connect to the started probe server; record the result */
-static bool probe_run(cli_profile *p, const char *label, ga_ctx *ctx, cli_probe_result *out) {
+static bool probe_run(cli_profile *p, const char *label, bool again, ga_ctx *ctx,
+                      cli_probe_result *out) {
     p->trig.action = "probe";
     p->trig.probeUrl = probe_url();
     printf("#   probe connection (%s)\n", label);
@@ -155,35 +156,59 @@ static bool probe_run(cli_profile *p, const char *label, ga_ctx *ctx, cli_probe_
         cli_probe_clear(out);
         return false;
     }
-    ga_note(ctx, "probe (%s): %s (trigger exit %d)", label,
-            out->connected ? "connected" : "no session", out->run.exitStatus);
+    ga_note(ctx, "probe (%s): %s (trigger exit %d)%s", label,
+            out->connected ? "connected" : "no session", out->run.exitStatus,
+            again && !out->connected ? ", trying once more" : "");
+    return true;
+}
+
+/* One attempt that ends without a session shows nothing: on a busy computer
+ * a good client can time out. So there is a second one, which counts. A new
+ * identity from `issuer` for each attempt, or `cert` and `key` if given. */
+static bool probe_twice(cli_profile *p, fg_ca_id issuer, const gds_buf *cert, const gds_buf *key,
+                        const char *label, ga_ctx *ctx, cli_probe_result *out) {
+    for(unsigned attempt = 1; attempt <= 2; attempt++) {
+        cli_probe_clear(out);
+        gds_status r = cert ? probe_start_identity(p->probePort, cert, key)
+                            : probe_start(p->probePort, issuer);
+        if(r != GDS_OK) {
+            ga_not_tested(ctx, "probe server on port %ld: %s", p->probePort, gds_status_name(r));
+            return false;
+        }
+        if(!probe_run(p, label, attempt == 1, ctx, out))
+            return false;
+        if(out->connected)
+            break;
+    }
     return true;
 }
 
 bool cli_probe(cli_profile *p, fg_ca_id issuer, ga_ctx *ctx, cli_probe_result *out) {
     memset(out, 0, sizeof(*out));
-    gds_status r = probe_start(p->probePort, issuer);
-    if(r != GDS_OK) {
-        ga_not_tested(ctx, "probe server on port %ld: %s", p->probePort, gds_status_name(r));
-        return false;
-    }
-    return probe_run(p,
-                     issuer == FG_CA_MAIN    ? "GDS CA"
-                     : issuer == FG_CA_X     ? "CA X"
-                     : issuer == FG_CA_ROGUE ? "ca-rogue"
-                                             : "CA Y",
-                     ctx, out);
+    return probe_twice(p, issuer, NULL, NULL,
+                       issuer == FG_CA_MAIN    ? "GDS CA"
+                       : issuer == FG_CA_X     ? "CA X"
+                       : issuer == FG_CA_ROGUE ? "ca-rogue"
+                                               : "CA Y",
+                       ctx, out);
 }
 
 bool cli_probe_identity(cli_profile *p, const gds_buf *cert, const gds_buf *key, const char *label,
                         ga_ctx *ctx, cli_probe_result *out) {
     memset(out, 0, sizeof(*out));
-    gds_status r = probe_start_identity(p->probePort, cert, key);
-    if(r != GDS_OK) {
-        ga_not_tested(ctx, "probe server on port %ld: %s", p->probePort, gds_status_name(r));
+    return probe_twice(p, FG_CA_MAIN, cert, key, label, ctx, out);
+}
+
+bool cli_probe_before(cli_profile *p, ga_ctx *ctx) {
+    cli_probe_result pr;
+    if(!cli_probe(p, FG_CA_MAIN, ctx, &pr))
         return false;
-    }
-    return probe_run(p, label, ctx, out);
+    bool connected = pr.connected;
+    cli_probe_clear(&pr);
+    if(!connected)
+        ga_not_tested(ctx, "the client does not connect to a server from the GDS CA even before "
+                           "this step (does its trigger hook answer GDSAUDIT_ACTION=probe?)");
+    return connected;
 }
 
 bool cli_run_for(cli_profile *p, fault_id fault, long seconds, ga_ctx *ctx, cli_cycle *out) {

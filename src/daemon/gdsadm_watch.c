@@ -15,7 +15,8 @@
  * that user receive: the Roles of `--user` decide (docs/opengdsd.md).
  *
  * Output: one line per event, as text (UTC time, severity, EventType,
- * SourceName, Message, then the Condition and audit fields the event has)
+ * SourceName, Message, then the Condition and audit fields the event has,
+ * for the answer to a dialog its SelectedResponse and Comment)
  * or with --json one JSON object per line (JSON Lines). Text is printed
  * with control characters escaped, so a GDS cannot drive the terminal.
  * Stops after --count events, after --seconds, or on SIGINT/SIGTERM
@@ -33,6 +34,7 @@
 #include "common/buf.h"
 #include "common/limits.h"
 #include "common/safeint.h"
+#include "common/url_host.h"
 #include "common/banned.h"
 
 #define MAX_FILES 8
@@ -53,6 +55,10 @@ static size_t utf8_len(const unsigned char *p, size_t n) {
     for(size_t i = 1; i < len; i++)
         if((p[i] & 0xc0) != 0x80)
             return 0;
+    /* overlong forms, surrogates and beyond U+10FFFF (RFC 3629 §4) */
+    if((c == 0xe0 && p[1] < 0xa0) || (c == 0xed && p[1] > 0x9f) ||
+       (c == 0xf0 && p[1] < 0x90) || (c == 0xf4 && p[1] > 0x8f))
+        return 0;
     return len;
 }
 
@@ -179,6 +185,26 @@ static void json_node_field(json_obj *j, const char *k, const UA_Variant *v) {
     UA_String_clear(&s);
 }
 
+/* The answer an AuditConditionRespondEventType records (OPC 10000-9
+ * §5.10.5): SelectedResponse, and the Comment of Respond2, which is the
+ * call's second argument (§5.6.4). NULL where there is none. */
+static const UA_UInt32 *answer_of(const UA_Variant *f, const UA_String **comment) {
+    UA_NodeId respond = UA_NODEID_NUMERIC(0, UA_NS0ID_AUDITCONDITIONRESPONDEVENTTYPE);
+    *comment = NULL;
+    if(!UA_Variant_hasScalarType(&f[GW_EVENT_TYPE], &UA_TYPES[UA_TYPES_NODEID]) ||
+       !UA_NodeId_equal(f[GW_EVENT_TYPE].data, &respond))
+        return NULL;
+    const UA_Variant *args = &f[GW_ARGUMENTS];
+    if(args->type == &UA_TYPES[UA_TYPES_VARIANT] && args->arrayLength == 2) {
+        const UA_String *c = as_string(&((const UA_Variant *)args->data)[1]);
+        if(c && c->length)
+            *comment = c;
+    }
+    return UA_Variant_hasScalarType(&f[GW_RESPONSE], &UA_TYPES[UA_TYPES_UINT32])
+               ? f[GW_RESPONSE].data
+               : NULL;
+}
+
 static void print_json(FILE *o, const UA_Variant *f, const char *typeName, bool refresh) {
     json_obj j = {o, true};
     fputc('{', o);
@@ -212,6 +238,13 @@ static void print_json(FILE *o, const UA_Variant *f, const char *typeName, bool 
     if(user && user->length) /* open62541 gives "" to events without the field */
         json_string_field(&j, "clientUserId", user);
     json_bool_field(&j, "status", &f[GW_STATUS]);
+    const UA_String *comment;
+    const UA_UInt32 *response = answer_of(f, &comment);
+    if(response) {
+        key(&j, "selectedResponse");
+        fprintf(o, "%u", (unsigned)*response);
+    }
+    json_string_field(&j, "comment", comment);
     key(&j, "refresh");
     fputs(refresh ? "true" : "false", o);
     fputs("}\n", o);
@@ -268,6 +301,14 @@ static void print_text(FILE *o, const UA_Variant *f, const char *typeName, bool 
     bool ok;
     if(as_bool(&f[GW_STATUS], &ok))
         fprintf(o, "  status=%s", ok ? "ok" : "failed");
+    const UA_String *comment;
+    const UA_UInt32 *response = answer_of(f, &comment);
+    if(response)
+        fprintf(o, "  response=%u", (unsigned)*response);
+    if(comment) {
+        fputs("  comment=", o);
+        gdsadm_put_text(o, comment->data, comment->length);
+    }
     if(refresh)
         fputs("  (refresh)", o);
     fputc('\n', o);
@@ -357,6 +398,10 @@ static UA_StatusCode subscribe(UA_Client *c, event_queue *eq, UA_UInt32 *subId) 
         [GW_ACTIVE] = {"ActiveState", "Id", UA_NS0ID_ALARMCONDITIONTYPE, UA_ATTRIBUTEID_VALUE},
         [GW_CLIENT_USER] = {"ClientUserId", NULL, UA_NS0ID_AUDITEVENTTYPE, UA_ATTRIBUTEID_VALUE},
         [GW_STATUS] = {"Status", NULL, UA_NS0ID_AUDITEVENTTYPE, UA_ATTRIBUTEID_VALUE},
+        [GW_ARGUMENTS] = {"InputArguments", NULL, UA_NS0ID_AUDITUPDATEMETHODEVENTTYPE,
+                          UA_ATTRIBUTEID_VALUE},
+        [GW_RESPONSE] = {"SelectedResponse", NULL, UA_NS0ID_AUDITCONDITIONRESPONDEVENTTYPE,
+                         UA_ATTRIBUTEID_VALUE},
     };
     UA_SimpleAttributeOperand sel[GW_NFIELDS];
     UA_QualifiedName paths[GW_NFIELDS][2];
@@ -440,6 +485,22 @@ static bool is_type(const UA_Variant *v, UA_UInt32 ns0) {
            UA_NodeId_equal(v->data, &want);
 }
 
+void gdsadm_report_host(const char *who, const char *url, const gds_buf *cert, UA_StatusCode r,
+                        const char *option) {
+    char names[512];
+    gds_cert_host_list(cert->data, cert->len, names, sizeof(names));
+    bool refused = r == UA_STATUSCODE_BADCERTIFICATEHOSTNAMEINVALID;
+    fprintf(stderr, "gdsadm: %sthe certificate of the %s does not name the host of %s (it names: "
+                    "%s)", refused ? "" : "warning: ", who, url,
+            names[0] ? names : "no host");
+    if(refused)
+        fprintf(stderr, "\ngdsadm: use one of these names, have the %s's certificate name this "
+                        "address%s, or pass %s\n", who,
+                strcmp(who, "GDS") == 0 ? " (opengdsd: hostname in opengds.conf)" : "", option);
+    else
+        fprintf(stderr, "; let pass because of %s\n", option);
+}
+
 /* ---- the command ---- */
 
 static volatile sig_atomic_t stopRequested;
@@ -450,7 +511,8 @@ static void on_stop(int sig) {
 }
 
 typedef struct {
-    const char *url, *user, *passwordFile;
+    const char *url, *user, *passwordFile, *gdsUri;
+    bool suppressHost;
     const char *trust[MAX_FILES], *crl[MAX_FILES];
     size_t trustN, crlN;
     bool json;
@@ -460,7 +522,8 @@ typedef struct {
 static int usage(void) {
     fprintf(stderr, "usage: gdsadm watch --url URL --user NAME --password-file FILE "
                     "--trust CA.der [--trust DER]... [--crl DER]...\n"
-                    "                    [--json] [--count N] [--seconds N]\n");
+                    "                    [--gds-uri URI] [--suppress-hostname-invalid] "
+                    "[--json] [--count N] [--seconds N]\n");
     return 2;
 }
 
@@ -481,7 +544,10 @@ static bool parse_opt(watch_args *a, const char *k, const char *v) {
     const struct {
         const char *name;
         const char **field;
-    } single[] = {{"--url", &a->url}, {"--user", &a->user}, {"--password-file", &a->passwordFile}};
+    } single[] = {{"--url", &a->url},
+                  {"--user", &a->user},
+                  {"--password-file", &a->passwordFile},
+                  {"--gds-uri", &a->gdsUri}};
     for(size_t i = 0; i < sizeof(single) / sizeof(single[0]); i++) {
         if(strcmp(k, single[i].name) == 0 && !*single[i].field) {
             *single[i].field = v;
@@ -496,6 +562,10 @@ static bool parse(int argc, char **argv, watch_args *a) {
     for(int i = 2; i < argc; i++) {
         if(strcmp(argv[i], "--json") == 0 && !a->json) {
             a->json = true;
+            continue;
+        }
+        if(strcmp(argv[i], "--suppress-hostname-invalid") == 0 && !a->suppressHost) {
+            a->suppressHost = true;
             continue;
         }
         if(i + 1 >= argc || !parse_opt(a, argv[i], argv[i + 1]))
@@ -584,15 +654,29 @@ int gdsadm_watch(int argc, char **argv) {
         files_clear(&f);
         return 1;
     }
-    gdsc_admin_cfg cfg = {a.url, a.user, &f.password, f.trust, f.trustN,
-                          f.crlN ? f.crl : NULL, f.crlN, 0};
+    gds_buf other = {0};
+    gdsc_admin_cfg cfg = {a.url,
+                          a.user,
+                          &f.password,
+                          f.trust,
+                          f.trustN,
+                          f.crlN ? f.crl : NULL,
+                          f.crlN,
+                          0,
+                          a.gdsUri,
+                          a.suppressHost ? GDSC_HOST_SUPPRESS : GDSC_HOST_ENFORCE,
+                          &other};
     UA_Client *c = NULL;
     UA_StatusCode r = gdsc_admin_connect(&cfg, &c);
     files_clear(&f);
-    if(r != UA_STATUSCODE_GOOD) {
+    if(r != UA_STATUSCODE_GOOD)
         fprintf(stderr, "gdsadm: connecting to %s: %s\n", a.url, UA_StatusCode_name(r));
+    if(other.len)
+        gdsadm_report_host("GDS", a.url, &other, r, "--suppress-hostname-invalid");
+    gds_buf_free(&other);
+    if(r != UA_STATUSCODE_GOOD)
         return 1;
-    }
+
     static event_queue eq;
     static type_cache tc;
     UA_UInt32 subId = 0;

@@ -14,6 +14,7 @@
 
 #include "common/limits.h"
 #include "common/no_prompt.h"
+#include "common/url_host.h"
 #include "gdsc_log.h"
 #include "common/banned.h"
 
@@ -22,15 +23,23 @@
 #define POLICY_PREFIX "http://opcfoundation.org/UA/SecurityPolicy#"
 
 /* The Server certificate as the client verified it on the SecureChannel.
- * open62541 1.5 checks the chain but not that the certificate names the
- * Server's ApplicationUri, which OPC 10000-4 §6.1.3 (Table 100, "URI": "This
- * error may not be suppressed") and §5.7.2.1 require of a Client. So the
- * session wraps the client's CertificateGroup to record the certificate, and
- * gdsc_session_open checks the URI itself (docs/upstream/05-client-server-
- * applicationuri.md). Owned by the client config: freed by its clear. */
+ * open62541 1.5 checks the chain and leaves the rest to its caller: neither
+ * the host name nor the ApplicationUri is compared (OPC 10000-4 §6.1.3 Table
+ * 100; docs/upstream/05-client-server-applicationuri.md). So the session
+ * wraps the client's CertificateGroup. Its verifyCertificate runs before the
+ * OpenSecureChannel request of every connect and reconnect, so nothing has
+ * been sent to a Server that is refused there. Owned by the client config:
+ * freed by its clear. */
 typedef struct {
     UA_CertificateGroup inner;
     UA_ByteString seen;
+    char host[GDS_MAX_HOST + 1]; /* "": no host name to compare */
+    bool enforceHost, localDomain, hostMismatch;
+    UA_String uri; /* expected ApplicationUri; empty: not known yet */
+    bool hold;     /* Reverse Connect: see reverse_round */
+    UA_StatusCode verdict;
+    UA_Client *opened; /* set once gdsc_session_open has succeeded */
+    bool said;
 } cert_tap;
 
 struct gdsc_session {
@@ -202,12 +211,37 @@ static cert_tap *tap_of(UA_CertificateGroup *cg) {
     return (cert_tap *)cg->context;
 }
 
+/* Table 100's "Host Name" and "URI" steps, after the chain */
+static UA_StatusCode check_names(cert_tap *t, const UA_ByteString *cert) {
+    if(t->host[0] &&
+       !gds_cert_names_host(cert->data, cert->length, t->host, t->localDomain)) {
+        t->hostMismatch = true;
+        if(t->enforceHost)
+            return UA_STATUSCODE_BADCERTIFICATEHOSTNAMEINVALID;
+        /* a later SecureChannel: the open's caller cannot be told */
+        if(t->opened && !t->said) {
+            t->said = true;
+            UA_LOG_ERROR(UA_Client_getConfig(t->opened)->logging, UA_LOGCATEGORY_SECURECHANNEL,
+                         "The Server certificate does not name the host %s; let pass, as the "
+                         "host name check is suppressed", t->host);
+        }
+    }
+    if(t->uri.length &&
+       UA_CertificateUtils_verifyApplicationUri(cert, &t->uri) != UA_STATUSCODE_GOOD)
+        return UA_STATUSCODE_BADCERTIFICATEURIINVALID;
+    return UA_STATUSCODE_GOOD;
+}
+
 static UA_StatusCode tap_verify(UA_CertificateGroup *cg, const UA_ByteString *cert) {
     cert_tap *t = tap_of(cg);
     UA_ByteString_clear(&t->seen);
-    if(UA_ByteString_copy(cert, &t->seen) != UA_STATUSCODE_GOOD)
-        return UA_STATUSCODE_BADOUTOFMEMORY;
-    return t->inner.verifyCertificate(&t->inner, cert);
+    UA_StatusCode r = UA_ByteString_copy(cert, &t->seen);
+    if(r == UA_STATUSCODE_GOOD)
+        r = t->inner.verifyCertificate(&t->inner, cert);
+    if(r == UA_STATUSCODE_GOOD)
+        r = check_names(t, cert);
+    t->verdict = r;
+    return t->hold ? UA_STATUSCODE_GOOD : r;
 }
 
 static UA_StatusCode tap_get_trust(UA_CertificateGroup *cg, UA_TrustListDataType *tl) {
@@ -255,6 +289,7 @@ static void tap_clear(UA_CertificateGroup *cg) {
     if(t->inner.clear)
         t->inner.clear(&t->inner);
     UA_ByteString_clear(&t->seen);
+    UA_String_clear(&t->uri);
     free(t);
     cg->context = NULL;
 }
@@ -377,8 +412,27 @@ gds_status gdsc_cert_uri(const gds_buf *certDer, char *out, size_t outLen) {
     return s;
 }
 
+bool gdsc_cert_names_host(const gds_buf *certDer, const char *endpointUrl, bool localDomain) {
+    if(!certDer || !certDer->data || !endpointUrl)
+        return false;
+    char host[GDS_MAX_HOST + 1];
+    bool isIp = false;
+    const UA_String url = UA_STRING((char *)(uintptr_t)endpointUrl);
+    return gds_url_host(&url, host, sizeof(host), &isIp) == GDS_OK &&
+           gds_cert_names_host(certDer->data, certDer->len, host, localDomain);
+}
+
+/* A URL is used to connect, or a Server calls: never a check left out by
+ * accident */
+static bool host_check_valid(const gdsc_session_cfg *pc) {
+    if(pc->reversePort)
+        return pc->hostCheck == GDSC_HOST_NONE;
+    return pc->hostCheck == GDSC_HOST_ENFORCE || pc->hostCheck == GDSC_HOST_SUPPRESS ||
+           pc->hostCheck == GDSC_HOST_ENFORCE_LOCAL;
+}
+
 static bool cfg_valid(const gdsc_session_cfg *pc) {
-    return pc && (pc->endpointUrl || pc->reversePort) && pc->cert && pc->cert->data && pc->key &&
+    return pc && host_check_valid(pc) && (pc->endpointUrl || pc->reversePort) && pc->cert && pc->cert->data && pc->key &&
            pc->key->data && (pc->reversePort == 0 || pc->serverUri) &&
            (pc->trustN == 0 || pc->trust) && (pc->crlN == 0 || pc->crls) && (pc->issuerN == 0 || pc->issuers) &&
            (!pc->applicationUri || strlen(pc->applicationUri) < GDS_MAX_APPLICATION_URI) &&
@@ -397,7 +451,8 @@ static bool server_uri_matches(const UA_EndpointDescription *e, const char *serv
 }
 
 /* GetEndpoints over the discovery channel and choose one (no session) */
-static UA_StatusCode choose_policy(UA_Client *c, const gdsc_session_cfg *pc, UA_String *policy) {
+static UA_StatusCode choose_policy(UA_Client *c, const gdsc_session_cfg *pc, UA_String *policy,
+                                   UA_String *uri) {
     size_t n = 0, idx = 0;
     UA_EndpointDescription *eps = NULL;
     UA_StatusCode r = UA_Client_getEndpoints(c, pc->endpointUrl, &n, &eps);
@@ -416,6 +471,10 @@ static UA_StatusCode choose_policy(UA_Client *c, const gdsc_session_cfg *pc, UA_
         r = UA_STATUSCODE_BADSERVERURIINVALID;
     if(r == UA_STATUSCODE_GOOD)
         r = UA_String_copy(&eps[idx].securityPolicyUri, policy);
+    if(r == UA_STATUSCODE_GOOD && eps[idx].server.applicationUri.length == 0)
+        r = UA_STATUSCODE_BADCERTIFICATEURIINVALID; /* nothing to compare with */
+    if(r == UA_STATUSCODE_GOOD)
+        r = UA_String_copy(&eps[idx].server.applicationUri, uri);
     free(usable);
     UA_Array_delete(eps, n, &UA_TYPES[UA_TYPES_ENDPOINTDESCRIPTION]);
     UA_Client_disconnect(c);
@@ -459,10 +518,25 @@ static UA_UInt64 now_ms(void) {
  * the session is activated (Good), the channel closes after GetEndpoints
  * chose an encrypted endpoint (Bad_ConnectionClosed: listen again), or the
  * wait ends (Bad_Timeout). */
-static UA_StatusCode reverse_round(UA_Client *c, const gdsc_session_cfg *pc) {
+static UA_StatusCode listen_checked(UA_Client *c, cert_tap *tap, const gdsc_session_cfg *pc) {
     UA_String host = UA_STRING((char *)(uintptr_t)(pc->reverseHost ? pc->reverseHost : ""));
+    /* On the second connection open62541 verifies the certificate inside
+     * this call, and returns from a refusal there with its locks held. So the
+     * verdict is only recorded here, and acted on before anything is sent */
+    tap->verdict = UA_STATUSCODE_GOOD;
+    tap->hold = true;
     UA_StatusCode r = UA_Client_startListeningForReverseConnect(
         c, pc->reverseHost ? &host : NULL, pc->reverseHost ? 1 : 0, pc->reversePort);
+    tap->hold = false;
+    if(r == UA_STATUSCODE_GOOD && tap->verdict != UA_STATUSCODE_GOOD) {
+        UA_Client_disconnect(c);
+        r = tap->verdict;
+    }
+    return r;
+}
+
+static UA_StatusCode reverse_round(UA_Client *c, cert_tap *tap, const gdsc_session_cfg *pc) {
+    UA_StatusCode r = listen_checked(c, tap, pc);
     if(r != UA_STATUSCODE_GOOD)
         return r;
     const UA_UInt64 deadline =
@@ -500,11 +574,21 @@ static UA_StatusCode reverse_open(gdsc_session *s, const gdsc_session_cfg *pc) {
     /* the first connection leaves the port in TIME_WAIT when we close it */
     cc->tcpReuseAddr = true;
     UA_ByteString_clear(&s->tap->seen);
-    UA_StatusCode r = reverse_round(s->client, pc);
+    UA_String want = UA_STRING((char *)(uintptr_t)pc->serverUri);
+    UA_StatusCode r = UA_String_copy(&want, &s->tap->uri);
+    if(r == UA_STATUSCODE_GOOD)
+        r = reverse_round(s->client, s->tap, pc);
     if(r == UA_STATUSCODE_BADCONNECTIONCLOSED) {
-        /* The first connection was the discovery channel */
+        /* The first connection was the discovery channel. A Server that
+         * describes itself as another one gets no second one */
+        UA_ApplicationDescription ad; /* borrowed from the client */
+        if(UA_Client_getConnectionAttribute_scalar(
+               s->client, UA_QUALIFIEDNAME(0, "serverDescription"),
+               &UA_TYPES[UA_TYPES_APPLICATIONDESCRIPTION], &ad) == UA_STATUSCODE_GOOD &&
+           ad.applicationUri.length && !UA_String_equal(&want, &ad.applicationUri))
+            return UA_STATUSCODE_BADSERVERURIINVALID;
         UA_ByteString_clear(&s->tap->seen);
-        r = reverse_round(s->client, pc);
+        r = reverse_round(s->client, s->tap, pc);
     }
     if(r != UA_STATUSCODE_GOOD)
         return r;
@@ -524,6 +608,45 @@ static UA_StatusCode reverse_open(gdsc_session *s, const gdsc_session_cfg *pc) {
     return r;
 }
 
+static UA_StatusCode direct_open(gdsc_session *s, const gdsc_session_cfg *pc) {
+    UA_String uri = UA_STRING_NULL;
+    UA_StatusCode r = choose_policy(s->client, pc, &s->policy, &uri);
+    if(r == UA_STATUSCODE_GOOD) {
+        UA_ClientConfig *cc = UA_Client_getConfig(s->client);
+        UA_String_clear(&cc->securityPolicyUri);
+        r = UA_String_copy(&s->policy, &cc->securityPolicyUri);
+    }
+    if(r == UA_STATUSCODE_GOOD) {
+        /* armed only now: a Server that describes itself with another URI
+         * than serverUri stays Bad_ServerUriInvalid (choose_policy) */
+        s->tap->uri = uri;
+        uri = UA_STRING_NULL;
+        UA_ByteString_clear(&s->tap->seen);
+        r = UA_Client_connect(s->client, pc->endpointUrl);
+    }
+    UA_String_clear(&uri);
+    return r;
+}
+
+/* The session of a client that is configured for it */
+static UA_StatusCode connect_checked(gdsc_session *s, const gdsc_session_cfg *pc) {
+    UA_StatusCode r = pc->reversePort ? reverse_open(s, pc) : direct_open(s, pc);
+    /* the name of the refusal, whatever open62541 made of it */
+    if(r != UA_STATUSCODE_GOOD &&
+       (s->tap->verdict == UA_STATUSCODE_BADCERTIFICATEHOSTNAMEINVALID ||
+        s->tap->verdict == UA_STATUSCODE_BADCERTIFICATEURIINVALID))
+        r = s->tap->verdict;
+    if(r == UA_STATUSCODE_GOOD)
+        r = check_server_identity(s, pc);
+    if(s->tap->hostMismatch && pc->hostMismatch) {
+        gds_buf_free(pc->hostMismatch);
+        if(gds_buf_dup(s->tap->seen.data, s->tap->seen.length, pc->hostMismatch) != GDS_OK &&
+           r == UA_STATUSCODE_GOOD)
+            r = UA_STATUSCODE_BADOUTOFMEMORY; /* it could not be reported */
+    }
+    return r;
+}
+
 UA_StatusCode gdsc_session_open(const gdsc_session_cfg *pc, gdsc_session **out) {
     *out = NULL;
     if(!cfg_valid(pc))
@@ -532,45 +655,45 @@ UA_StatusCode gdsc_session_open(const gdsc_session_cfg *pc, gdsc_session **out) 
      * "accept every certificate", and a password would go to any Server. */
     if(pc->trustN == 0)
         return UA_STATUSCODE_BADCERTIFICATEUNTRUSTED;
+    char host[GDS_MAX_HOST + 1] = "";
+    bool isIp = false;
+    if(pc->hostCheck != GDSC_HOST_NONE) {
+        /* a URL whose host cannot be read is not dialled: no check is no option */
+        const UA_String url = UA_STRING((char *)(uintptr_t)pc->endpointUrl);
+        if(gds_url_host(&url, host, sizeof(host), &isIp) != GDS_OK)
+            return UA_STATUSCODE_BADTCPENDPOINTURLINVALID;
+    }
     gdsc_session *s = calloc(1, sizeof(*s));
     if(!s)
         return UA_STATUSCODE_BADOUTOFMEMORY;
     UA_StatusCode r = UA_STATUSCODE_BADOUTOFMEMORY;
     s->client = client_new(pc, &s->tap);
-    if(s->client && pc->reversePort) {
-        r = reverse_open(s, pc);
-        if(r == UA_STATUSCODE_GOOD)
-            r = check_server_identity(s, pc);
-        if(r != UA_STATUSCODE_GOOD) {
-            gdsc_session_close(s);
-            return r;
-        }
-        *out = s;
-        return UA_STATUSCODE_GOOD;
+    if(s->client) {
+        memcpy(s->tap->host, host, sizeof(host));
+        s->tap->enforceHost = pc->hostCheck != GDSC_HOST_SUPPRESS;
+        s->tap->localDomain = pc->hostCheck == GDSC_HOST_ENFORCE_LOCAL;
+        r = connect_checked(s, pc);
     }
-    if(s->client)
-        r = choose_policy(s->client, pc, &s->policy);
-    if(r == UA_STATUSCODE_GOOD) {
-        UA_ClientConfig *cc = UA_Client_getConfig(s->client);
-        UA_String_clear(&cc->securityPolicyUri);
-        r = UA_String_copy(&s->policy, &cc->securityPolicyUri);
-    }
-    if(r == UA_STATUSCODE_GOOD) {
-        UA_ByteString_clear(&s->tap->seen);
-        r = UA_Client_connect(s->client, pc->endpointUrl);
-    }
-    if(r == UA_STATUSCODE_GOOD)
-        r = check_server_identity(s, pc);
     if(r != UA_STATUSCODE_GOOD) {
         gdsc_session_close(s);
         return r;
     }
+    s->tap->opened = s->client;
     *out = s;
     return UA_STATUSCODE_GOOD;
 }
 
 UA_Client *gdsc_session_client(gdsc_session *s) {
     return s ? s->client : NULL;
+}
+
+UA_Client *gdsc_session_release(gdsc_session *s) {
+    if(!s)
+        return NULL;
+    UA_Client *c = s->client;
+    UA_String_clear(&s->policy);
+    free(s);
+    return c;
 }
 
 const UA_String *gdsc_session_policy(const gdsc_session *s) {

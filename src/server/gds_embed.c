@@ -565,16 +565,26 @@ gds_status gds_role_bits(const gds_server *s, const UA_NodeId *roles, size_t n, 
     return GDS_OK;
 }
 
+/* GDS_METHOD_BROWSENAME_NS sets a bit and the index above it. */
+#define NAME_NS_SET GDS_METHOD_BROWSENAME_NS(0)
+#define NAME_NS_SHIFT 16
+
+static bool flags_ok(uint32_t f) {
+    bool nameNs = (f & NAME_NS_SET) != 0;
+    uint32_t known = GDS_METHOD_READ_ONLY | NAME_NS_SET;
+    return (f & UINT16_MAX & ~known) == 0 && (nameNs || (f >> NAME_NS_SHIFT) == 0);
+}
+
 static gds_status new_binding(gds_server *s, const gds_method_def *d, gds_binding **out) {
     *out = NULL;
     if(!s || !d || d->abi_major != GDS_PLUGIN_ABI_MAJOR ||
        d->struct_size < offsetof(gds_method_def, ctx) + sizeof(d->ctx) || !d->fn ||
        d->privilegesSize > GDS_MAX_PRIVILEGES || (d->privilegesSize && !d->privileges) ||
        d->minSecurityMode > GDS_SECURITY_MODE_SIGN_AND_ENCRYPT ||
-       (d->flags & ~GDS_METHOD_READ_ONLY) != 0 || UA_NodeId_isNull(&d->methodId))
+       !flags_ok(d->flags) || UA_NodeId_isNull(&d->methodId))
         return GDS_EINVAL;
-    if(d->methodId.namespaceIndex == s->ns)
-        return GDS_EDENIED; /* the GDS's own methods */
+    if(gds_node_owned(s, &d->methodId))
+        return GDS_EDENIED; /* OpenGDS's own methods */
     gds_binding *b = calloc(1, sizeof(*b));
     if(!b)
         return GDS_ENOMEM;
@@ -631,11 +641,104 @@ static bool args_ok(const UA_Argument *a, size_t n) {
     return n <= GDS_MAX_METHOD_ARGS && (n == 0 || a);
 }
 
+/* Is this a method of a type: does an ObjectType have it, directly or in an
+ * object the type is made of? open62541 references the Mandatory ones from
+ * every new instance. */
+static UA_StatusCode is_type_method(UA_Server *ua, const UA_NodeId *object,
+                                    const UA_NodeId *method, bool *yes) {
+    *yes = false;
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = *method;
+    bd.browseDirection = UA_BROWSEDIRECTION_INVERSE;
+    bd.referenceTypeId = UA_NS0ID(HASCOMPONENT);
+    bd.includeSubtypes = true;
+    /* one that only this object has is the object's own */
+    UA_BrowseResult br = UA_Server_browse(ua, 0, &bd);
+    bool shared = false;
+    for(size_t i = 0; i < br.referencesSize; i++)
+        if(!UA_NodeId_equal(&br.references[i].nodeId.nodeId, object))
+            shared = true;
+    UA_StatusCode r = br.statusCode;
+    UA_BrowseResult_clear(&br);
+    if(r != UA_STATUSCODE_GOOD || !shared)
+        return r;
+    size_t n = 0;
+    UA_ExpandedNodeId *types = NULL;
+    bd.referenceTypeId = UA_NS0ID(AGGREGATES);
+    bd.nodeClassMask = UA_NODECLASS_OBJECTTYPE;
+    r = UA_Server_browseRecursive(ua, &bd, &n, &types);
+    *yes = r == UA_STATUSCODE_GOOD && n > 0;
+    UA_Array_delete(types, n, &UA_TYPES[UA_TYPES_EXPANDEDNODEID]);
+    return r;
+}
+
+/* An object of its own: no type, and no part of a type's declaration. */
+static UA_StatusCode is_instance(UA_Server *ua, const UA_NodeId *id, bool *yes) {
+    *yes = false;
+    UA_NodeClass nc = UA_NODECLASS_UNSPECIFIED;
+    UA_StatusCode r = UA_Server_readNodeClass(ua, *id, &nc);
+    if(r != UA_STATUSCODE_GOOD || nc != UA_NODECLASS_OBJECT)
+        return r;
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = *id;
+    bd.browseDirection = UA_BROWSEDIRECTION_INVERSE;
+    bd.referenceTypeId = UA_NS0ID(AGGREGATES);
+    bd.includeSubtypes = true;
+    bd.nodeClassMask = UA_NODECLASS_OBJECTTYPE | UA_NODECLASS_VARIABLETYPE;
+    size_t n = 0;
+    UA_ExpandedNodeId *types = NULL;
+    r = UA_Server_browseRecursive(ua, &bd, &n, &types);
+    *yes = r == UA_STATUSCODE_GOOD && n == 0;
+    UA_Array_delete(types, n, &UA_TYPES[UA_TYPES_EXPANDEDNODEID]);
+    return r;
+}
+
+/* The embedder's method takes the place of the type's one with the same
+ * BrowseName. open62541 runs the first method of that BrowseName that the
+ * object references, also when the client names the type's method, as it
+ * may (OPC 10000-4 §5.12.2): so only one of them may be there. */
+static UA_StatusCode replace_type_method(UA_Server *ua, const UA_NodeId *object,
+                                         const UA_NodeId *own, const UA_QualifiedName *name) {
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = *object;
+    bd.browseDirection = UA_BROWSEDIRECTION_FORWARD;
+    bd.referenceTypeId = UA_NS0ID(HASCOMPONENT);
+    bd.includeSubtypes = true;
+    bd.nodeClassMask = UA_NODECLASS_METHOD;
+    bd.resultMask = UA_BROWSERESULTMASK_BROWSENAME | UA_BROWSERESULTMASK_REFERENCETYPEID;
+    UA_BrowseResult br = UA_Server_browse(ua, 0, &bd);
+    UA_StatusCode r = br.statusCode;
+    for(size_t i = 0; i < br.referencesSize && r == UA_STATUSCODE_GOOD; i++) {
+        const UA_ReferenceDescription *rd = &br.references[i];
+        if(!UA_QualifiedName_equal(&rd->browseName, name) ||
+           UA_NodeId_equal(&rd->nodeId.nodeId, own))
+            continue;
+        bool ofType = false;
+        r = is_type_method(ua, object, &rd->nodeId.nodeId, &ofType);
+        if(r == UA_STATUSCODE_GOOD && ofType)
+            r = UA_Server_deleteReference(ua, *object, rd->referenceTypeId, true, rd->nodeId, true);
+    }
+    UA_BrowseResult_clear(&br);
+    return r;
+}
+
 gds_status gds_server_add_method(gds_server *s, const gds_method_def *d) {
-    if(!d || !name_ok(d->browseName) || (d->displayName && !name_ok(d->displayName)) ||
+    if(!s || !d || !name_ok(d->browseName) || (d->displayName && !name_ok(d->displayName)) ||
        !args_ok(d->inputArguments, d->inputArgumentsSize) ||
        !args_ok(d->outputArguments, d->outputArgumentsSize))
         return GDS_EINVAL;
+    UA_UInt16 nameNs = d->flags & NAME_NS_SET ? (UA_UInt16)(d->flags >> NAME_NS_SHIFT)
+                                              : d->methodId.namespaceIndex;
+    if((d->flags & NAME_NS_SET) && !gds_namespace_exists(s, nameNs))
+        return GDS_EINVAL;
+    UA_QualifiedName bn = UA_QUALIFIEDNAME(nameNs, (char *)(uintptr_t)d->browseName);
+    /* in its place nothing could be called: a plugin trust list takes only
+     * its own methods (gds_access.c) */
+    if(gds_node_owned(s, &d->parentId) || gds_ptl_list_method(s, &d->parentId, &bn))
+        return GDS_EDENIED;
     gds_binding *b = NULL;
     gds_status st = new_binding(s, d, &b);
     if(st != GDS_OK)
@@ -645,12 +748,19 @@ gds_status gds_server_add_method(gds_server *s, const gds_method_def *d) {
                                                                              : d->browseName));
     ma.executable = true;
     ma.userExecutable = true;
-    UA_QualifiedName bn = UA_QUALIFIEDNAME(d->methodId.namespaceIndex,
-                                           (char *)(uintptr_t)d->browseName);
     UA_StatusCode r = UA_Server_addMethodNode(
         s->ua, d->methodId, d->parentId, UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT), bn, ma,
         call_cb, d->inputArgumentsSize, d->inputArguments, d->outputArgumentsSize,
         d->outputArguments, b, NULL);
+    if(r == UA_STATUSCODE_GOOD) {
+        /* a type keeps its methods: every later instance gets them */
+        bool instance = false;
+        r = is_instance(s->ua, &d->parentId, &instance);
+        if(r == UA_STATUSCODE_GOOD && instance)
+            r = replace_type_method(s->ua, &d->parentId, &d->methodId, &bn);
+        if(r != UA_STATUSCODE_GOOD)
+            (void)UA_Server_deleteNode(s->ua, d->methodId, true);
+    }
     if(r != UA_STATUSCODE_GOOD) {
         bind_remove(s, &d->methodId);
         return gds_ua_status(r);
@@ -704,6 +814,8 @@ gds_status gds_server_add_object(gds_server *s, const UA_NodeId *nodeId, const U
                                  const char *browseName, const UA_NodeId *typeDefinition) {
     if(!s || !nodeId || !parentId || !name_ok(browseName) || nodeId->namespaceIndex == s->ns)
         return GDS_EINVAL;
+    if(gds_node_owned(s, nodeId) || gds_node_owned(s, parentId))
+        return GDS_EDENIED;
     UA_ObjectAttributes oa = UA_ObjectAttributes_default;
     oa.displayName = UA_LOCALIZEDTEXT("", (char *)(uintptr_t)browseName);
     UA_NodeId objects = UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER);
@@ -713,8 +825,14 @@ gds_status gds_server_add_object(gds_server *s, const UA_NodeId *nodeId, const U
                          ? *typeDefinition
                          : UA_NODEID_NUMERIC(0, UA_NS0ID_BASEOBJECTTYPE);
     UA_QualifiedName bn = UA_QUALIFIEDNAME(nodeId->namespaceIndex, (char *)(uintptr_t)browseName);
-    return gds_ua_status(
+    gds_status st = gds_ua_status(
         UA_Server_addObjectNode(s->ua, *nodeId, *parentId, ref, bn, type, oa, NULL, NULL));
+    if(st != GDS_OK || nodeId->namespaceIndex != 0)
+        return st;
+    st = gds_ns0_object_add(s, nodeId); /* it may get Properties */
+    if(st != GDS_OK)
+        (void)UA_Server_deleteNode(s->ua, *nodeId, true);
+    return st;
 }
 
 /* ---- CertificateManager rights (UASM ask A14, issue #87) ---- */

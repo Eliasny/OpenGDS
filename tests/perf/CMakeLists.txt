@@ -25,7 +25,7 @@ add_executable(load_push load_push.c)
 target_link_libraries(load_push PRIVATE gds_perf_common gds_push)
 
 add_custom_target(perf
-    COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_perf.sh" "${CMAKE_BINARY_DIR}"
+    COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_perf.sh" "${PROJECT_BINARY_DIR}"
             "${CMAKE_CURRENT_BINARY_DIR}/run"
     DEPENDS bench_sign bench_register load_pull load_push opengdsd opengds-signer gdsadm
             pull_test_client push_test_server

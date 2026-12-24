@@ -129,12 +129,12 @@ GtkWindow *dlg_prompt_present(GtkWindow *parent, size_t seq, const char *testId,
     gtk_box_append(GTK_BOX(box), body);
 
     GtkWidget *row = ogui_button_bar_new();
-    GtkWidget *skip = button(NULL, "_Skip", FALSE, G_CALLBACK(on_skip), p);
+    GtkWidget *skip = button(NULL, "S_kip", FALSE, G_CALLBACK(on_skip), p);
     gtk_box_append(GTK_BOX(row), skip);
     GtkWidget *sp = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_widget_set_hexpand(sp, TRUE);
     gtk_box_append(GTK_BOX(row), sp);
-    p->failBtn = button(NULL, "It _failed", FALSE, G_CALLBACK(on_fail), p);
+    p->failBtn = button(NULL, "It f_ailed", FALSE, G_CALLBACK(on_fail), p);
     gtk_widget_set_sensitive(p->failBtn, FALSE);
     gtk_widget_set_tooltip_text(p->failBtn, "Write in the note what went wrong first.");
     GtkWidget *ok = button(NULL, "_Done", TRUE, G_CALLBACK(on_done), p);

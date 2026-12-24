@@ -95,6 +95,7 @@ static UA_StatusCode push_one(shared *sh, UA_Client *gds, UA_UInt16 ns, device *
         c.crlN = sh->g->crl.data ? 1 : 0;
         c.identity = GDSC_IDENTITY_APP_CERT; /* Annex G.3 */
         c.timeoutMs = 60000;
+        c.hostCheck = GDSC_HOST_ENFORCE;
         r = gdsc_session_open(&c, &dev);
     }
     if(r == UA_STATUSCODE_GOOD) {

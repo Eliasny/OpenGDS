@@ -6,6 +6,11 @@
  *   opengds-manager --connect URL --user NAME --password-file FILE
  *                   [--trust CA.der]... [--crl CA.crl]...
  *                                         sign in at once (tests, kiosks)
+ *   --suppress-hostname-invalid
+ *                      with --connect: connect also when the server's
+ *                      certificate does not name the host of URL, and say so
+ *                      (screenshots and test set-ups). The sign-in dialog has
+ *                      no such way
  *   --lost             with --connect: wait until the server goes away, exit.
  *                      Like --smoke it checks the shortcuts, and that the
  *                      Connect/Disconnect tool and the File menu follow the
@@ -41,7 +46,7 @@ typedef struct {
     GtkLabel *clock;
     char *url, *user, *passwordFile, *shotDir;
     GPtrArray *trust, *crls;
-    gboolean smoke, lost;
+    gboolean smoke, lost, suppressHost;
     int step, waits;
     int rc;
 } prog;
@@ -88,6 +93,16 @@ static void act_about(GSimpleAction *a, GVariant *v, gpointer data) {
 static void on_direct(OguiSession *s, guint32 status, gpointer data) {
     (void)s;
     prog *p = data;
+    const char *names = ogui_session_host_names(p->session);
+    /* with names and any other status the mismatch was let pass */
+    const gboolean refused = status == UA_STATUSCODE_BADCERTIFICATEHOSTNAMEINVALID;
+    if(names)
+        g_printerr("opengds-manager: %sthe server's certificate does not name the host of %s (it "
+                   "names: %s)%s\n", refused ? "" : "warning: ", p->url,
+                   *names ? names : "no host",
+                   refused ? "; use one of these names, have the certificate name this "
+                             "address, or pass --suppress-hostname-invalid"
+                           : "; let pass because of --suppress-hostname-invalid");
     if(status != 0) {
         char line[512];
         ogui_status_line(status, "Signing in", line, sizeof(line));
@@ -123,6 +138,7 @@ static gboolean connect_direct(prog *p) {
     cp->user = g_strdup(p->user);
     cp->password = p->passwordFile ? read_password(p->passwordFile) : NULL;
     cp->events = TRUE;
+    cp->suppressHostNameInvalid = p->suppressHost;
     GPtrArray *pinned = ogui_pki_trusted();
     for(guint i = 0; i < pinned->len; i++)
         g_ptr_array_add(cp->trust, g_bytes_ref(g_ptr_array_index(pinned, i)));
@@ -594,6 +610,8 @@ static const GOptionEntry options[] = {
     {"smoke", 0, 0, G_OPTION_ARG_NONE, NULL, "With --connect: open every page once, exit", NULL},
     {"lost", 0, 0, G_OPTION_ARG_NONE, NULL,
      "With --connect: wait until the server goes away, exit", NULL},
+    {"suppress-hostname-invalid", 0, 0, G_OPTION_ARG_NONE, NULL,
+     "With --connect: accept a server certificate that does not name the host of URL", NULL},
     {"version", 0, 0, G_OPTION_ARG_NONE, NULL, "Print the program's name and version, exit", NULL},
     G_OPTION_ENTRY_NULL,
 };
@@ -625,6 +643,8 @@ int main(int argc, char **argv) {
             p.smoke = TRUE;
         else if(strcmp(argv[i], "--lost") == 0)
             p.lost = TRUE;
+        else if(strcmp(argv[i], "--suppress-hostname-invalid") == 0)
+            p.suppressHost = TRUE;
         else if(option_value(argc, argv, &i, "--screenshot", &v))
             p.shotDir = v;
         else if(option_value(argc, argv, &i, "--connect", &v))

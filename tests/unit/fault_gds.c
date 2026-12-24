@@ -367,9 +367,10 @@ static bool wait_listening(void) {
 
 static bool make_identity(void) {
     UA_String subject[] = {UA_STRING_STATIC("CN=OpenGDS fault GDS"), UA_STRING_STATIC("O=OpenGDS")};
-    UA_String san[] = {UA_STRING_STATIC("URI:" FAULT_GDS_URI), UA_STRING_STATIC("DNS:localhost")};
+    UA_String san[] = {UA_STRING_STATIC("URI:" FAULT_GDS_URI), UA_STRING_STATIC("DNS:localhost"),
+                       UA_STRING_STATIC("IP:127.0.0.1")};
     UA_ByteString key = UA_BYTESTRING_NULL, cert = UA_BYTESTRING_NULL;
-    bool ok = UA_CreateCertificate(UA_Log_Stdout, subject, 2, san, 2, UA_CERTIFICATEFORMAT_DER,
+    bool ok = UA_CreateCertificate(UA_Log_Stdout, subject, 2, san, 3, UA_CERTIFICATEFORMAT_DER,
                                    NULL, &key, &cert) == UA_STATUSCODE_GOOD &&
               gds_buf_dup(cert.data, cert.length, &G.cert) == GDS_OK &&
               gds_buf_dup(key.data, key.length, &G.key) == GDS_OK;

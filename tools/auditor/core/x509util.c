@@ -139,6 +139,36 @@ void x509_describe(const gds_buf *certDer, char *out, size_t outLen) {
     X509_free(x);
 }
 
+static gds_status day_of(const ASN1_TIME *t, char out[11]) {
+    struct tm tm;
+    if(ASN1_TIME_to_tm(t, &tm) != 1)
+        return GDS_ECRYPTO;
+    return gds_path(out, 11, "%04d-%02d-%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+}
+
+gds_status x509_validity(const gds_buf *certDer, x509_period *out) {
+    memset(out, 0, sizeof(*out));
+    X509 *x = x509_parse_cert(certDer);
+    if(!x)
+        return GDS_EINVAL;
+    const ASN1_TIME *from = X509_get0_notBefore(x), *to = X509_get0_notAfter(x);
+    int days = 0, secs = 0, fromDays = 0, fromSecs = 0;
+    gds_status r = GDS_ECRYPTO;
+    /* NULL is now; both parts of a difference have the same sign */
+    if(ASN1_TIME_diff(&days, &secs, NULL, to) == 1 &&
+       ASN1_TIME_diff(&fromDays, &fromSecs, NULL, from) == 1) {
+        out->early = fromDays > 0 || fromSecs > 0;
+        out->expired = days < 0 || secs < 0;
+        out->daysLeft = days;
+        r = day_of(from, out->notBefore);
+        if(r == GDS_OK)
+            r = day_of(to, out->notAfter);
+    }
+    X509_free(x);
+    ERR_clear_error();
+    return r;
+}
+
 gds_status x509_make_csr(const gds_buf *keyDer, const char *commonName,
                          const char *applicationUri, const char *dnsName, gds_buf *csrOut) {
     gds_status ret = GDS_ECRYPTO;

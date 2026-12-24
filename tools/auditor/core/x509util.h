@@ -24,6 +24,13 @@ bool x509_is_self_signed(const gds_buf *certDer);
 /* One line: subject | issuer | notAfter. Never fails; prints a marker if unparsable. */
 void x509_describe(const gds_buf *certDer, char *out, size_t outLen);
 
+typedef struct {
+    bool early, expired; /* now is before notBefore, or after notAfter */
+    int daysLeft;        /* whole days until notAfter */
+    char notBefore[11], notAfter[11]; /* "2026-12-01", UTC */
+} x509_period;
+GDS_MUST_CHECK gds_status x509_validity(const gds_buf *certDer, x509_period *out);
+
 /* PKCS#10 CSR signed with keyDer. SAN = URI:<applicationUri>[,DNS:<dnsName>],
  * or IP:<dnsName> when that is an IP address. */
 GDS_MUST_CHECK gds_status x509_make_csr(const gds_buf *keyDer, const char *commonName,

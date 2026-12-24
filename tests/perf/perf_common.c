@@ -209,6 +209,7 @@ UA_StatusCode perf_gds_open(const perf_gds *g, gdsc_session **out, UA_UInt16 *ns
     c.userName = g->user;
     c.password = &g->password;
     c.timeoutMs = 60000;
+    c.hostCheck = GDSC_HOST_ENFORCE;
     UA_StatusCode r = gdsc_session_open(&c, out);
     if(r != UA_STATUSCODE_GOOD)
         return r;

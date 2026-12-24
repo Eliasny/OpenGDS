@@ -21,7 +21,10 @@
  *      ApplicationId (§7.9.3) and the GDS builds the certificate from the
  *      registered record (decision G5).
  *   3. Push the trust list and the certificate, then ApplyChanges
- *      (push_run, §7.7.2).
+ *      (push_run, §7.7.2). Where steps 4 and 5 will compare the host of the
+ *      URL with the certificate, one that does not name it is not pushed:
+ *      step 3 fails with Bad_CertificateHostNameInvalid and the device is as
+ *      it was (push_job.mustNameHostOf).
  *   4. Connect again, now trusting the device through the GDS CA, and
  *      configure the SecurityAdmin Role: add our ApplicationUri
  *      (OPC 10000-18 §4.4.3 Application rule, AddIdentity §4.4.5) and remove

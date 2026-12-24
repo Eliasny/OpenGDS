@@ -11,6 +11,13 @@
  *     to a self-signed device is `gdsadm push now --server-cert`, and a
  *     Server in the application setup state (Annex G.2) gets nothing until
  *     `gdsadm push setup` took it out of it;
+ *   - compares the host of the endpoint with the names in the Server's
+ *     certificate (OPC 10000-4 §6.1.3 Table 100, "Host Name"). The
+ *     ApplicationUri is pinned and nothing secret is sent, so by default a
+ *     mismatch does not stop the renewals of a working plant: the engine
+ *     connects, logs it and raises AuditCertificateDataMismatchEventType
+ *     ("Suppressed validation errors are always reported via auditing"). With
+ *     enforceHostName it does not connect;
  *   - renews the Server's certificate (CreateSigningRequest, signed by the
  *     GDS CA through gds_server_sign_request, UpdateCertificate,
  *     ApplyChanges, §7.7.2, §7.7.4) when a third of its lifetime is left,
@@ -61,6 +68,7 @@ typedef struct {
     uint32_t timeoutMs;         /* per request on the Server; 0: 10 s */
     uint32_t signTimeoutMs;     /* gds_server_sign_request; 0: 60 s */
     uint32_t presentTimeoutMs;  /* new certificate on the endpoints; 0: 30 s */
+    bool enforceHostName;       /* false: connect and report a wrong host name */
 } push_engine_cfg;
 
 typedef struct push_engine push_engine;

@@ -6,6 +6,9 @@
  *                  ogui_props.h ogui_alarm.h ogui_dialog.h ogui_certview.h
  *                  ogui_pki.h
  *   ogui_net       ogui_session.h ogui_signin.h   (open62541, libgdsclient)
+ * The base's readers of certificates and CRLs, ogui_session_new and
+ * ogui_fetch_server_cert keep OpenSSL from asking for a pass phrase at the
+ * terminal from then on (common/no_prompt.h).
  * SPDX-License-Identifier: MPL-2.0 */
 #ifndef OPENGDS_UI_OGUI_H
 #define OPENGDS_UI_OGUI_H

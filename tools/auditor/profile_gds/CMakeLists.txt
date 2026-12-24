@@ -51,6 +51,15 @@ add_executable(test_gds_units test_gds_units.c)
 target_link_libraries(test_gds_units PRIVATE gdsaudit_profile_gds)
 add_test(NAME auditor_gds_units COMMAND test_gds_units)
 
+# The mock GDS keeps one record for an ApplicationUri (§6.5.6)
+add_executable(test_mock_records test_mock_records.c)
+target_link_libraries(test_mock_records PRIVATE gdsaudit_profile_gds)
+add_test(NAME auditor_mock_gds_records
+         COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_mock_records.sh"
+                 "$<TARGET_FILE_DIR:mock_gds>" "$<TARGET_FILE:test_mock_records>"
+                 "${CMAKE_CURRENT_BINARY_DIR}/mock-records" 6252)
+set_tests_properties(auditor_mock_gds_records PROPERTIES TIMEOUT 60)
+
 # The spec tests against the mock GDS. The expected verdicts are pinned in
 # expected/mock_gds.csv: a verdict that changes (also to Pass) fails CI.
 add_test(NAME gds_spec_vs_mock_gds

@@ -170,7 +170,9 @@ static UA_StatusCode set_listen_url(UA_ServerConfig *c, const gds_server_config 
     if(!host)
         return UA_STATUSCODE_GOOD; /* opc.tcp://:<port>, all interfaces */
     char url[URL_MAX];
-    int n = snprintf(url, sizeof(url), "opc.tcp://%s:%u", host, (unsigned)cfg->port);
+    const bool six = strchr(host, ':') && host[0] != '['; /* an IPv6 literal: in brackets */
+    int n = snprintf(url, sizeof(url), "opc.tcp://%s%s%s:%u", six ? "[" : "", host, six ? "]" : "",
+                     (unsigned)cfg->port);
     if(n < 0 || (size_t)n >= sizeof(url))
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     UA_Array_delete(c->serverUrls, c->serverUrlsSize, &UA_TYPES[UA_TYPES_STRING]);

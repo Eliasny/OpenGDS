@@ -30,6 +30,11 @@ add_library(ogui_core STATIC ogui_cert.c ogui_trustdiff.c ogui_text.c)
 target_include_directories(ogui_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/src")
 target_compile_definitions(ogui_core PUBLIC _DEFAULT_SOURCE)
 target_link_libraries(ogui_core PUBLIC OpenSSL::Crypto PRIVATE gds_hardening)
+if(TARGET gds_common)
+    target_link_libraries(ogui_core PRIVATE gds_common)
+else() # the Auditor's GUI-only build
+    target_sources(ogui_core PRIVATE "${PROJECT_SOURCE_DIR}/src/common/no_prompt.c")
+endif()
 
 # The style sheet and the icons as GResources (/org/opengds/ui).
 file(GLOB _ogui_icons RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" CONFIGURE_DEPENDS

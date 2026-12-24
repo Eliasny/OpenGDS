@@ -88,11 +88,12 @@ static void t_tl_skip_unchanged(ga_ctx *ctx, void *profile) {
         ga_pass(ctx, "LastUpdateTime unchanged: no download");
 }
 
-/* A cycle with a changed list (fault), then a probe from `issuer` */
+/* A cycle with a changed list (fault), then a probe from `issuer`; the
+ * client connects before the cycle */
 static bool cycle_then_probe(cli_profile *p, fault_id fault, fg_ca_id issuer, ga_ctx *ctx,
                              cli_probe_result *pr) {
     cli_cycle c;
-    if(!cli_base_cycle(p, ctx) || !cli_cycle_for(p, fault, ctx, &c))
+    if(!cli_base_cycle(p, ctx) || !cli_probe_before(p, ctx) || !cli_cycle_for(p, fault, ctx, &c))
         return false;
     if(cli_count(&c, FG_M_TL_OPEN) == 0) {
         ga_not_tested(ctx, "the client did not download the changed trust list");
@@ -121,7 +122,8 @@ static void t_tl_trusted(ga_ctx *ctx, void *profile) {
     if(s == 2)
         ga_pass(ctx, "the probe with a certificate from CA X (now in TrustedCertificates) was accepted");
     else if(s == 1)
-        ga_fail(ctx, "the probe with a certificate from CA X was refused: the new trust list is not in use");
+        ga_fail(ctx, "a server with a certificate from CA X was refused (two tries), although "
+                     "CA X is in TrustedCertificates now");
 }
 
 static void t_tl_replace(ga_ctx *ctx, void *profile) {
@@ -139,7 +141,7 @@ static void t_tl_replace(ga_ctx *ctx, void *profile) {
     if(pr.connected)
         ga_fail(ctx, "CA X is still trusted after the list without it was installed (merged, not replaced)");
     else
-        ga_pass(ctx, "CA X is no longer trusted once the list without it is installed");
+        ga_pass(ctx, "CA X is no longer trusted once the list without it is installed (two tries)");
     cli_probe_clear(&pr);
 }
 
@@ -150,24 +152,16 @@ static void t_tl_issuers(ga_ctx *ctx, void *profile) {
     if(pr.connected)
         ga_fail(ctx, "a leaf from CA Y, which is only in IssuerCertificates, was accepted");
     else
-        ga_pass(ctx, "a leaf from an issuer-only CA was refused");
+        ga_pass(ctx, "a leaf from an issuer-only CA was refused (two tries)");
     cli_probe_clear(&pr);
 }
 
 /* CLI-TL-04: a CRL in the trust list revokes the probe's certificate */
 static void t_tl_crl(ga_ctx *ctx, void *profile) {
     cli_profile *p = profile;
-    if(!cli_base_cycle(p, ctx))
+    if(!cli_base_cycle(p, ctx) || !cli_probe_before(p, ctx))
         return;
     cli_probe_result pr;
-    if(!cli_probe(p, FG_CA_MAIN, ctx, &pr))
-        return;
-    bool worked = pr.connected;
-    cli_probe_clear(&pr);
-    if(!worked) {
-        ga_not_tested(ctx, "the client does not connect to a probe from the GDS CA at all");
-        return;
-    }
     gds_buf cert = {0}, key = {0};
     if(testca_issue(fg_ca(FG_CA_MAIN), "OpenGDS Auditor TEST revoked probe", "urn:opengds:auditor:probe",
                     "localhost", 1, &cert, &key) != GDS_OK ||
@@ -186,7 +180,8 @@ static void t_tl_crl(ga_ctx *ctx, void *profile) {
                 ga_fail(ctx, "the client connected to a server whose certificate the trust "
                              "list's CRL revokes");
             else
-                ga_pass(ctx, "the client refused the probe revoked by the CRL in the trust list");
+                ga_pass(ctx, "the client refused the probe revoked by the CRL in the trust list "
+                             "(two tries)");
             cli_probe_clear(&pr);
         }
     }

@@ -21,9 +21,11 @@ mkdir -p "$W"
 chmod 700 "$W"
 W=$(cd "$W" && pwd)
 PID=""
+PID2=""
 cleanup() {
     # a stopped server takes no SIGTERM
     [ -n "$PID" ] && { kill -CONT "$PID" 2>/dev/null; kill "$PID" 2>/dev/null; }
+    [ -n "$PID2" ] && kill "$PID2" 2>/dev/null
     true
 }
 trap cleanup EXIT INT TERM
@@ -61,6 +63,21 @@ until listening "$W/gds.log"; do
     sleep 0.1
 done
 
+# a second server on the port an address without one means, 4840
+if [ -z "$PART" ]; then
+    sed -e 's/^port = .*/port = 4840/' -e "s|^data_dir = .*|data_dir = $W/data2|" \
+        -e "s|^ca_dir = .*|ca_dir = $W/ca2|" "$W/opengds.conf" > "$W/second.conf"
+    "$GDSD" --config "$W/second.conf" > "$W/second.log" 2>&1 &
+    PID2=$!
+    i=0
+    until listening "$W/second.log"; do
+        i=$((i + 1))
+        kill -0 "$PID2" 2>/dev/null || fail "the second opengdsd exited during start"
+        [ $i -gt 300 ] && fail "the second opengdsd did not start in 30 s"
+        sleep 0.1
+    done
+fi
+
 XDG_CONFIG_HOME="$W/config" "$TEST" "$URL" "$W/ca/ca.der" "$W/ca/ca.crl" "$W/admin.pw" "$PID" \
     ${PART:+"$PART"} > "$W/test.log" 2>&1
 RC=$?
@@ -69,4 +86,9 @@ cat "$W/test.log"
 kill -TERM "$PID"
 wait "$PID" || fail "opengdsd did not exit cleanly"
 PID=""
+if [ -n "$PID2" ]; then
+    kill -TERM "$PID2"
+    wait "$PID2" || fail "the second opengdsd did not exit cleanly"
+    PID2=""
+fi
 echo "UI SIGNIN TEST PASSED"

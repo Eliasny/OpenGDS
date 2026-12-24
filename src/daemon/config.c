@@ -7,12 +7,13 @@
 #include "disc_mdns.h"
 #include "common/buf.h"
 #include "common/safeint.h"
+#include "common/url_host.h"
 #include "common/banned.h"
 
 #define MAX_CONFIG_FILE ((size_t)64 * 1024)
 #define DEFAULT_PORT 58810
 
-typedef enum { T_STR, T_PATH, T_BOOL, T_PORT, T_APPROVAL, T_U32 } kind;
+typedef enum { T_STR, T_PATH, T_BOOL, T_PORT, T_APPROVAL, T_U32, T_HOSTS, T_CHECK } kind;
 
 typedef struct {
     const char *key;
@@ -33,7 +34,7 @@ static const field fields[] = {
     F("application_uri", applicationUri, T_STR, true),
     F("application_name", applicationName, T_STR, false),
     F("product_uri", productUri, T_STR, false),
-    F("hostname", hostname, T_STR, false),
+    F("hostname", hostname, T_HOSTS, false),
     F("data_dir", dataDir, T_PATH, true),
     F("users_file", usersFile, T_PATH, true),
     F("organization", organization, T_STR, false),
@@ -45,6 +46,7 @@ static const field fields[] = {
     F("loopback_only", loopbackOnly, T_BOOL, false),
     F("approval", approval, T_APPROVAL, false),
     F("push", push, T_BOOL, false),
+    F("push_hostname_check", pushEnforceHostname, T_CHECK, false),
     U("push_interval", pushIntervalS, 1, DAY),
     U("push_concurrency", pushConcurrency, 1, 64),
     U("max_sessions", maxSessions, 1, 1000),
@@ -112,6 +114,78 @@ static bool set_approval(const char *v, char *dst) {
     return false;
 }
 
+/* true: enforce, false: report */
+static bool set_check(const char *v, char *dst) {
+    bool b = strcmp(v, "enforce") == 0;
+    if(!b && strcmp(v, "report") != 0)
+        return false;
+    memcpy(dst, &b, sizeof(b));
+    return true;
+}
+
+/* No label of s is empty, or begins or ends with '-'. One dot at the end is
+ * dropped */
+static bool host_name(char *s) {
+    size_t n = strlen(s);
+    if(n > 1 && s[n - 1] == '.')
+        s[--n] = '\0';
+    for(size_t i = 0, start = 0; i <= n; i++) {
+        if(i < n && s[i] != '.')
+            continue;
+        if(i == start || s[start] == '-' || s[i - 1] == '-')
+            return false;
+        start = i + 1;
+    }
+    return true;
+}
+
+/* A name or an IP literal that can stand in a URL; an IPv6 literal may be
+ * written in brackets. out gets it without them */
+static bool host_entry(const char *b, const char *e, char out[GDS_MAX_HOST + 1]) {
+    if(e - b >= 2 && *b == '[' && e[-1] == ']') {
+        b++;
+        e--;
+    }
+    const size_t n = (size_t)(e - b);
+    if(n == 0 || n > GDS_MAX_HOST)
+        return false;
+    memcpy(out, b, n);
+    out[n] = '\0';
+    char url[GDS_MAX_HOST + 16], host[GDS_MAX_HOST + 1];
+    const bool v6 = strchr(out, ':') != NULL;
+    if(gds_path(url, sizeof(url), v6 ? "opc.tcp://[%s]" : "opc.tcp://%s", out) != GDS_OK)
+        return false;
+    const UA_String u = UA_STRING(url);
+    bool isIp = false;
+    return gds_url_host(&u, host, sizeof(host), &isIp) == GDS_OK && strcmp(host, out) == 0 &&
+           (isIp || host_name(out));
+}
+
+/* hostname = <name or address>[, ...] */
+static bool set_hosts(const char *v, gdsd_config *c) {
+    const char *end = v + strlen(v);
+    for(size_t i = 0; i < GDSD_MAX_HOSTS; i++) {
+        const char *comma = memchr(v, ',', (size_t)(end - v));
+        const char *b = v, *e = comma ? comma : end;
+        trim(&b, &e);
+        char host[GDS_MAX_HOST + 1];
+        if(!host_entry(b, e, host)) {
+            const size_t n = (size_t)(e - b) < GDS_MAX_HOST ? (size_t)(e - b) : GDS_MAX_HOST;
+            memcpy(c->refusedHost, b, n); /* zeroed by defaults() */
+            c->hostRefused = true;
+            return false;
+        }
+        if(i == 0)
+            memcpy(c->hostname, host, strlen(host) + 1);
+        else
+            memcpy(c->moreHosts[c->nMoreHosts++], host, strlen(host) + 1);
+        if(!comma)
+            return true;
+        v = comma + 1;
+    }
+    return false; /* too many */
+}
+
 static bool set_u32(const field *f, const char *v, char *dst) {
     long n = 0;
     if(!gds_parse_long(v, f->min, f->max, &n))
@@ -148,6 +222,10 @@ static bool set_value(const field *f, const char *v, size_t n, gdsd_config *c) {
     case T_APPROVAL:
         GDS_ASSERT(f->size == sizeof(uint8_t));
         return set_approval(tmp, dst);
+    case T_HOSTS:
+        return set_hosts(tmp, c);
+    case T_CHECK:
+        return set_check(tmp, dst);
     case T_U32:
         GDS_ASSERT(f->size == sizeof(uint32_t));
         return set_u32(f, tmp, dst);

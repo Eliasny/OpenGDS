@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "common/no_prompt.h"
 #include "common/banned.h"
 
 /* ---- small text helpers ---- */
@@ -192,6 +193,7 @@ static void san_text(X509 *x, ogui_cert_info *c) {
 }
 
 static X509 *load_cert(const unsigned char *data, size_t len) {
+    gds_no_prompt(); /* the PEM reader below has no callback */
     if(!data || !len || len > 1024 * 1024)
         return NULL;
     const unsigned char *p = data;
@@ -206,6 +208,7 @@ static X509 *load_cert(const unsigned char *data, size_t len) {
 }
 
 static X509_CRL *load_crl(const unsigned char *data, size_t len) {
+    gds_no_prompt();
     if(!data || !len || len > 64 * 1024 * 1024)
         return NULL;
     const unsigned char *p = data;

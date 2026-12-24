@@ -18,6 +18,6 @@ set_tests_properties(spec_annex_g PROPERTIES TIMEOUT 240 FIXTURES_REQUIRED annex
 if(TARGET pull_agent)
     add_test(NAME spec_annex_g_vs_opengdsd
              COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_annex_g_vs_opengdsd.sh"
-                     "${CMAKE_BINARY_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/opengdsd-run")
+                     "${PROJECT_BINARY_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/opengdsd-run")
     set_tests_properties(spec_annex_g_vs_opengdsd PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE)
 endif()

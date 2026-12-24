@@ -106,6 +106,7 @@ gds_status gds_file_read(const char *path, size_t maxLen, gds_buf *out) {
         ret = GDS_ENOMEM;
         goto cleanup;
     }
+    out->len = n; /* so that a part that was read is wiped on failure */
     size_t got = 0;
     while(got < n) {
         ssize_t r = read(fd, out->data + got, GDS_IO_CHUNK(n - got));
@@ -115,12 +116,11 @@ gds_status gds_file_read(const char *path, size_t maxLen, gds_buf *out) {
             goto cleanup;
         got += (size_t)r;
     }
-    out->len = n;
     ret = GDS_OK;
 cleanup:
     close(fd);
     if(ret != GDS_OK)
-        gds_buf_free(out);
+        gds_buf_free_secret(out); /* the file may hold a key */
     return ret;
 }
 

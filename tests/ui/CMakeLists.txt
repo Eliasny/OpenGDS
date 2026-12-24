@@ -23,7 +23,7 @@ if(TARGET ogui_net)
     target_link_libraries(test_ogui_session PRIVATE ogui_net)
     if(OPENGDS_BUILD_AUDITOR)
         add_test(NAME integration_ui_session
-                 COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_ogui_session.sh" "${CMAKE_BINARY_DIR}"
+                 COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_ogui_session.sh" "${PROJECT_BINARY_DIR}"
                          "${CMAKE_CURRENT_BINARY_DIR}/session-run")
         set_tests_properties(integration_ui_session PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE)
     endif()
@@ -107,7 +107,7 @@ if(TARGET ogui_net)
 
         add_test(NAME integration_ui_signin
                  COMMAND "${XVFB_RUN}" -a -s "-screen 0 1600x1000x24"
-                         sh "${CMAKE_CURRENT_SOURCE_DIR}/run_ogui_signin.sh" "${CMAKE_BINARY_DIR}"
+                         sh "${CMAKE_CURRENT_SOURCE_DIR}/run_ogui_signin.sh" "${PROJECT_BINARY_DIR}"
                          "${CMAKE_CURRENT_BINARY_DIR}/signin-run")
         set_tests_properties(integration_ui_signin PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE
                              ENVIRONMENT "${_ogui_env}"
@@ -115,7 +115,7 @@ if(TARGET ogui_net)
         # windows and sign-ins that go before their answers; the same server
         add_test(NAME integration_ui_close
                  COMMAND "${XVFB_RUN}" -a -s "-screen 0 1600x1000x24"
-                         sh "${CMAKE_CURRENT_SOURCE_DIR}/run_ogui_signin.sh" "${CMAKE_BINARY_DIR}"
+                         sh "${CMAKE_CURRENT_SOURCE_DIR}/run_ogui_signin.sh" "${PROJECT_BINARY_DIR}"
                          "${CMAKE_CURRENT_BINARY_DIR}/close-run" close)
         set_tests_properties(integration_ui_close PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE
                              ENVIRONMENT "${_ogui_env}"
@@ -126,14 +126,14 @@ if(TARGET ogui_net)
         if(TARGET opengds-manager AND OPENGDS_BUILD_AUDITOR)
             add_test(NAME integration_ui_manager
                      COMMAND "${XVFB_RUN}" -a -s "-screen 0 1600x1000x24"
-                             sh "${CMAKE_CURRENT_SOURCE_DIR}/run_manager.sh" "${CMAKE_BINARY_DIR}"
+                             sh "${CMAKE_CURRENT_SOURCE_DIR}/run_manager.sh" "${PROJECT_BINARY_DIR}"
                              "${CMAKE_CURRENT_BINARY_DIR}/manager-run" "${CMAKE_CURRENT_BINARY_DIR}/manager-shots")
             set_tests_properties(integration_ui_manager PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE
                                  ENVIRONMENT "LSAN_OPTIONS=suppressions=${PROJECT_SOURCE_DIR}/tools/auditor/ui/lsan.supp:print_suppressions=0"
                                  PASS_REGULAR_EXPRESSION "MANAGER TEST PASSED")
             add_test(NAME integration_ui_pages
                      COMMAND "${XVFB_RUN}" -a -s "-screen 0 1600x1000x24"
-                             sh "${CMAKE_CURRENT_SOURCE_DIR}/run_ogm_pages.sh" "${CMAKE_BINARY_DIR}"
+                             sh "${CMAKE_CURRENT_SOURCE_DIR}/run_ogm_pages.sh" "${PROJECT_BINARY_DIR}"
                              "${CMAKE_CURRENT_BINARY_DIR}/pages-run")
             set_tests_properties(integration_ui_pages PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE
                                  ENVIRONMENT "${_ogui_env}"
@@ -148,7 +148,7 @@ if(TARGET ogui_net)
             target_compile_definitions(atexit_threads PRIVATE _DEFAULT_SOURCE)
             add_test(NAME integration_ui_quit
                      COMMAND "${XVFB_RUN}" -a -s "-screen 0 1600x1000x24"
-                             sh "${CMAKE_CURRENT_SOURCE_DIR}/run_ogui_quit.sh" "${CMAKE_BINARY_DIR}"
+                             sh "${CMAKE_CURRENT_SOURCE_DIR}/run_ogui_quit.sh" "${PROJECT_BINARY_DIR}"
                              "${CMAKE_CURRENT_BINARY_DIR}/quit-run" "$<TARGET_FILE:atexit_threads>")
             set_tests_properties(integration_ui_quit PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE
                                  ENVIRONMENT "${_ogui_env}"

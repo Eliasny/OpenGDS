@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Elias=20Nyk=C3=A4nen?=
+ <61413159+Eliasny@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 12:00:00 +0000
+Subject: [PATCH] fix(server): Browse lists no target the session may not
+ browse
+
+Browse asks allowBrowseNode for the node that is browsed only. A node the
+session may not browse is still listed among the references of its parent,
+of its type and of every other node, with its NodeId and BrowseName.
+TranslateBrowsePathsToNodeIds already leaves such a node out.
+
+Ask allowBrowseNode for each target as well.
+---
+ src/server/ua_services_view.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/src/server/ua_services_view.c b/src/server/ua_services_view.c
+--- a/src/server/ua_services_view.c
++++ b/src/server/ua_services_view.c
+@@ -685,6 +685,17 @@
+         return NULL;
+     }
+     
++    /* A target the session may not browse is not listed, as in
++     * TranslateBrowsePathsToNodeIds */
++    UA_AccessControl *ac = &bc->server->config.accessControl;
++    if(bc->session != &bc->server->adminSession &&
++       !ac->allowBrowseNode(bc->server, ac, &bc->session->sessionId,
++                            bc->session->context, &target->head.nodeId,
++                            target->head.context)) {
++        UA_NODESTORE_RELEASE(bc->server, target);
++        return NULL;
++    }
++
+     /* Reached maxrefs. Return the "abort" signal. */
+     if(bc->rr.size >= cp->maxReferences) {
+         UA_NODESTORE_RELEASE(bc->server, target);
+-- 
+2.43.0
+

@@ -78,6 +78,8 @@ One image runs as two containers: the signer, which alone gets the passphrase an
 mkdir etc
 # etc/opengds.conf from packaging/opengds.conf.example, with
 #   signer_socket = /run/opengds/signer.sock   (and no `signer =` line)
+#   hostname = the name clients use (give the opengdsd service that name with
+#   `hostname:` in compose.yaml), then any other name or address they use
 # etc/users as above
 printf '%s' 'the CA key passphrase' > ca-passphrase
 sudo chown 10002:10001 ca-passphrase && sudo chmod 0400 ca-passphrase   # only the signer reads it

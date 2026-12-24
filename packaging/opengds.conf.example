@@ -1,6 +1,8 @@
 # opengdsd configuration (all keys: src/daemon/config.h)
 application_uri = urn:example.com:opengds
 application_name = OpenGDS
+# every name and address the GDS is reached at, comma separated: they all go
+# into its certificate, and a client refuses an address it does not name
 hostname = gds.example.com
 port = 58810
 data_dir = /var/lib/opengds
@@ -23,6 +25,9 @@ approval = renewals
 # scheduled pushes to the targets set with "gdsctl push-targets" (docs/push.md)
 # push = true
 # push_jitter = 300
+# a device certificate that does not name the host of its endpoint: report
+# (default: push and raise an audit event) or enforce (do not push)
+# push_hostname_check = report
 # announce the GDS on the local subnet by mDNS (OPC 10000-12 Annex C); off by
 # default, as Part 12 §5.2 advises where hosts can be impersonated
 # mdns = true

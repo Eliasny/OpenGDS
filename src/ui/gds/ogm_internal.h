@@ -59,6 +59,7 @@ struct _OgmManager {
     /* OGM_MAY_*: what the server lets this session call. 0 until the
      * server answered, after a disconnect and when it did not answer. */
     guint32 may;
+    gboolean rightsRead; /* may is the server's answer, not a failed read's 0 */
     char *serverName;
     GPtrArray *pages;           /* OgmPage */
     OgmPage *current;
@@ -66,6 +67,7 @@ struct _OgmManager {
     UA_StatusCode appsStatus;
     gboolean appsLoading;
     GHashTable *pending;        /* conditionId -> ogm_pending */
+    GHashTable *listed;         /* ConditionIds the Events panel has listed on this connection */
     GPtrArray *listeners;       /* OgmPage, told when apps or requests change */
     gulong eventHandler, lostHandler, replacedHandler;
     guint generation;           /* bumped on every connect: late job results are dropped */
@@ -107,6 +109,9 @@ void ogm_run_owned(OgmManager *m, OguiJobFunc job, gpointer jobData, GDestroyNot
 void ogm_set_job_observer(OgmManager *m, OgmJobObserver f, gpointer data); /* NULL: none */
 void ogm_reload_apps(OgmManager *m);
 void ogm_changed(OgmManager *m);         /* apps or requests: tell the pages */
+/* Is it known what waits? The GDS sends the requests' dialogs only to
+ * RegistrationAuthorityAdmin and SecurityAdmin (docs/opengdsd.md). */
+gboolean ogm_knows_requests(const OgmManager *m);
 const ogm_app *ogm_app_by_id(OgmManager *m, const UA_NodeId *id);
 const ogm_app *ogm_app_by_uri(OgmManager *m, const char *uri);
 /* A short date-and-time "22.12.2026 10:14", and a time-of-day today. */

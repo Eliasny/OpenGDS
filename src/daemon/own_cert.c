@@ -4,7 +4,9 @@
  * its own CA through the same path as every application (record -> request
  * -> CA slot), so the signer's rule "sign only what the store holds" has
  * no exception. The key is generated here and never leaves data_dir/own/.
- * Renewed at start when it is due (common/renew.h, renew_before_days).
+ * Renewed at start when it is due (common/renew.h, renew_before_days), and
+ * when the configuration has a host that it does not name (OPC 10000-4
+ * §5.5.1).
  * SPDX-License-Identifier: MPL-2.0 */
 #include "own_cert.h"
 
@@ -16,6 +18,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -72,42 +75,124 @@ static gds_status make_key_csr(gds_buf *keyDer, gds_buf *csrDer) {
     return r;
 }
 
-/* The GDS's record, registered on first start. */
+#define MAX_OWN_HOSTS (GDSD_MAX_HOSTS + 2) /* and localhost, 127.0.0.1 */
+#define OWN_URL_MAX (GDS_MAX_HOST + 32)
+
+/* The hosts the GDS is reached at, host first, each once */
+typedef struct {
+    const char *host[MAX_OWN_HOSTS];
+    size_t n;
+} host_list;
+
+static void add_host(host_list *l, const char *h) {
+    for(size_t i = 0; i < l->n; i++)
+        if(strcasecmp(l->host[i], h) == 0)
+            return;
+    if(l->n < MAX_OWN_HOSTS)
+        l->host[l->n++] = h;
+}
+
+static void own_hosts(const gdsd_own_params *p, host_list *l) {
+    l->n = 0;
+    add_host(l, p->host);
+    for(size_t i = 0; i < p->moreHostsN && i < GDSD_MAX_HOSTS - 1; i++)
+        add_host(l, p->moreHosts[i]);
+    if(p->loopbackOnly) {
+        add_host(l, "localhost");
+        add_host(l, "127.0.0.1");
+    }
+}
+
+/* The DiscoveryUrls of the record; the same strings every time */
+static gds_status own_urls(const gdsd_own_params *p, char url[MAX_OWN_HOSTS][OWN_URL_MAX],
+                           UA_String urls[MAX_OWN_HOSTS], size_t *n) {
+    host_list l;
+    own_hosts(p, &l);
+    for(size_t i = 0; i < l.n; i++) {
+        const bool six = strchr(l.host[i], ':') && l.host[i][0] != '['; /* bracketed */
+        if(gds_path(url[i], OWN_URL_MAX, "opc.tcp://%s%s%s:%u", six ? "[" : "", l.host[i],
+                    six ? "]" : "", (unsigned)p->port) != GDS_OK)
+            return GDS_ETOOBIG;
+        urls[i] = UA_STRING(url[i]);
+    }
+    *n = l.n;
+    return GDS_OK;
+}
+
+static bool same_urls(const UA_ApplicationRecordDataType *rec, const UA_String *urls, size_t n) {
+    if(rec->discoveryUrlsSize != n)
+        return false;
+    for(size_t i = 0; i < n; i++)
+        if(!UA_String_equal(&rec->discoveryUrls[i], &urls[i]))
+            return false;
+    return true;
+}
+
+/* The GDS's record, registered on first start. Its DiscoveryUrls are those of
+ * the configuration. */
 static gds_status own_record(const gdsd_own_params *p, gds_store *st, UA_Guid *id) {
+    char url[MAX_OWN_HOSTS][OWN_URL_MAX];
+    UA_String urls[MAX_OWN_HOSTS];
+    size_t urlsN = 0;
+    gds_status r = own_urls(p, url, urls, &urlsN);
+    if(r != GDS_OK)
+        return r;
     UA_String uri = UA_STRING((char *)(uintptr_t)p->applicationUri);
     UA_ApplicationRecordDataType *found = NULL;
     size_t n = 0;
-    gds_status r = gds_store_app_find_uri(st, &uri, 1, &found, &n);
+    r = gds_store_app_find_uri(st, &uri, 1, &found, &n);
     if(r == GDS_OK && n == 1) {
         *id = found[0].applicationId.identifier.guid;
+        if(!same_urls(&found[0], urls, urlsN)) {
+            UA_ApplicationRecordDataType rec = found[0]; /* borrowed */
+            rec.discoveryUrls = urls;
+            rec.discoveryUrlsSize = urlsN;
+            r = gds_store_app_update(st, id, &rec);
+            if(r == GDS_ENOTLEADER)
+                r = GDS_OK; /* the primary's to write */
+        }
         UA_Array_delete(found, n, &UA_TYPES_GDS[UA_TYPES_GDS_APPLICATIONRECORDDATATYPE]);
-        return GDS_OK;
+        return r;
     }
     UA_Array_delete(found, n, &UA_TYPES_GDS[UA_TYPES_GDS_APPLICATIONRECORDDATATYPE]);
     if(r != GDS_OK && r != GDS_ENOTFOUND)
         return r;
 
-    char url[GDS_MAX_PATH];
-    if(gds_path(url, sizeof(url), "opc.tcp://%s:%u", p->host, (unsigned)p->port) != GDS_OK)
-        return GDS_ETOOBIG;
     UA_ApplicationRecordDataType rec;
     UA_ApplicationRecordDataType_init(&rec);
     UA_LocalizedText name = UA_LOCALIZEDTEXT("", (char *)(uintptr_t)p->applicationName);
-    UA_String durl = UA_STRING(url);
     UA_String cap = UA_STRING("GDS");
     rec.applicationUri = uri;
     rec.applicationType = UA_APPLICATIONTYPE_DISCOVERYSERVER;
     rec.applicationNames = &name;
     rec.applicationNamesSize = 1;
     rec.productUri = UA_STRING((char *)(uintptr_t)p->productUri);
-    rec.discoveryUrls = &durl;
-    rec.discoveryUrlsSize = 1;
+    rec.discoveryUrls = urls;
+    rec.discoveryUrlsSize = urlsN;
     rec.serverCapabilities = &cap;
     rec.serverCapabilitiesSize = 1;
     r = gds_guid_random(id);
     if(r == GDS_OK)
         r = gds_store_app_insert(st, id, &rec);
     return r;
+}
+
+/* Does the certificate name every host? One that no certificate can name (a
+ * host name of the machine that is none in a URL) does not count. */
+static bool names_all(const gds_buf *cert, const gdsd_own_params *p) {
+    char url[MAX_OWN_HOSTS][OWN_URL_MAX];
+    UA_String urls[MAX_OWN_HOSTS];
+    size_t n = 0;
+    if(own_urls(p, url, urls, &n) != GDS_OK)
+        return true;
+    for(size_t i = 0; i < n; i++) {
+        char host[GDS_MAX_HOST + 1];
+        bool isIp = false;
+        if(gds_url_host(&urls[i], host, sizeof(host), &isIp) == GDS_OK &&
+           !gds_cert_names_host(cert->data, cert->len, host, false))
+            return false;
+    }
+    return true;
 }
 
 static gds_status issue(const gdsd_own_params *p, gds_store *st, gds_ca *ca, gds_buf *cert,
@@ -167,8 +252,20 @@ gds_status gdsd_own_cert(const gdsd_own_params *p, gds_store *st, gds_ca *ca, gd
         return r;
     if(gds_file_read(certPath, GDS_MAX_CERT_SIZE, cert) == GDS_OK) {
         if(still_valid(cert, p->renewBeforeDays) &&
-           gds_file_read(keyPath, GDS_MAX_CERT_SIZE, key) == GDS_OK)
-            return GDS_OK;
+           gds_file_read(keyPath, GDS_MAX_CERT_SIZE, key) == GDS_OK) {
+            UA_Guid id;
+            r = own_record(p, st, &id);
+            if(r != GDS_OK) {
+                gds_buf_free(cert);
+                gds_buf_free_secret(key);
+                return r;
+            }
+            if(names_all(cert, p))
+                return GDS_OK;
+            fprintf(stderr, "opengdsd: the GDS's own certificate does not name every host of "
+                            "the configuration\n");
+            gds_buf_free_secret(key);
+        }
         gds_buf_free(cert);
     }
     fprintf(stderr, "opengdsd: issuing the GDS's own certificate\n");

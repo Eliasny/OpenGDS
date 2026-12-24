@@ -71,7 +71,7 @@ static void t_ins_restart(ga_ctx *ctx, void *profile) {
  * send ca-int after it so a peer that trusts only ca can build the chain */
 static void t_ins_chain(ga_ctx *ctx, void *profile) {
     cli_profile *p = profile;
-    if(!cli_base_cycle(p, ctx))
+    if(!cli_base_cycle(p, ctx) || !cli_probe_before(p, ctx))
         return;
     cli_cycle c;
     if(!cli_cycle_for(p, FAULT_ISSUE_INTERMEDIATE, ctx, &c))
@@ -93,7 +93,8 @@ static void t_ins_chain(ga_ctx *ctx, void *profile) {
     if(cli_probe(p, FG_CA_MAIN, ctx, &pr)) {
         const gds_buf *sent = &pr.cert;
         if(!pr.connected)
-            ga_fail(ctx, "the client does not connect with the certificate from ca-int");
+            ga_fail(ctx, "with the certificate from ca-int the client no longer connects, as it "
+                         "did before (two tries)");
         else if(!cli_cert_is(sent, &iss->issued))
             ga_fail(ctx, "the client does not present the certificate issued by ca-int");
         else if(sent->len >= iss->issued.len + inter.len &&

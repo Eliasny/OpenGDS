@@ -236,6 +236,11 @@ static void trust_free(gpointer p) {
 
 void ogui_cert_trust_dialog(GtkWindow *parent, const char *url, GBytes *der, OguiTrustFunc done,
                             gpointer data) {
+    ogui_cert_trust_dialog_unusable(parent, url, der, NULL, done, data);
+}
+
+void ogui_cert_trust_dialog_unusable(GtkWindow *parent, const char *url, GBytes *der,
+                                     const char *unusable, OguiTrustFunc done, gpointer data) {
     GtkWindow *w = viewer_window(parent, "Trust this server?");
     gtk_window_set_default_size(w, 600, 680);
     trust_state *st = g_new0(trust_state, 1);
@@ -254,6 +259,11 @@ void ogui_cert_trust_dialog(GtkWindow *parent, const char *url, GBytes *der, Ogu
         url ? url : "this address");
     gtk_box_append(GTK_BOX(root), ogui_banner_new(0, markup));
     g_free(markup);
+    if(unusable) {
+        char *wrong = g_markup_printf_escaped("%s", unusable);
+        gtk_box_append(GTK_BOX(root), ogui_banner_new(1, wrong));
+        g_free(wrong);
+    }
     if(parsed) {
         GtkWidget *fp = gtk_label_new(c.sha1);
         gtk_label_set_selectable(GTK_LABEL(fp), TRUE);
@@ -272,7 +282,7 @@ void ogui_cert_trust_dialog(GtkWindow *parent, const char *url, GBytes *der, Ogu
     gtk_box_append(GTK_BOX(bar), spacer);
     GtkWidget *cancel = ogui_button_new(NULL, "_Cancel", FALSE);
     GtkWidget *trust = ogui_button_new("shield-check", "_Trust this server", TRUE);
-    gtk_widget_set_sensitive(trust, parsed);
+    gtk_widget_set_sensitive(trust, parsed && !unusable);
     g_signal_connect(cancel, "clicked", G_CALLBACK(on_dont), NULL);
     g_signal_connect(trust, "clicked", G_CALLBACK(on_trust), NULL);
     gtk_box_append(GTK_BOX(bar), cancel);

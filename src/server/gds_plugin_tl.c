@@ -803,6 +803,22 @@ static GDS_METHOD(ptl_call) {
     }
 }
 
+bool gds_ptl_list_method(gds_server *s, const UA_NodeId *objectId, const UA_QualifiedName *name) {
+    UA_String n = name->name;
+    bool named = false;
+    for(size_t i = 0; i < N_METHODS && name->namespaceIndex == 0 && !named; i++) {
+        UA_String m = UA_STRING((char *)(uintptr_t)METHOD_NAMES[i]);
+        named = UA_String_equal(&n, &m);
+    }
+    return named && gds_ptl_is_list(s, objectId, NULL);
+}
+
+bool gds_ptl_bound(gds_server *s, const UA_NodeId *methodId) {
+    UA_MethodCallback cb = NULL;
+    return UA_Server_getMethodNodeCallback(s->ua, *methodId, &cb) == UA_STATUSCODE_GOOD &&
+           cb == ptl_call;
+}
+
 /* ---- creation ---- */
 
 static UA_NodeId child_of(UA_Server *ua, const UA_NodeId *parent, UA_UInt16 ns, const char *name) {
@@ -920,7 +936,7 @@ gds_status gds_server_add_trust_list(gds_server *s, const gds_trust_list_def *de
     if(!s || !def_ok(def))
         return GDS_EINVAL;
     if(def->groupId.namespaceIndex == 0 || def->groupId.namespaceIndex == s->ns ||
-       def->parentId.namespaceIndex == s->ns)
+       gds_node_owned(s, &def->parentId))
         return GDS_EDENIED;
     pthread_mutex_lock(&s->ptlLock);
     bool full = s->nPtls == GDS_MAX_PLUGIN_TRUST_LISTS;

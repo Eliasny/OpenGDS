@@ -4,9 +4,12 @@
 
 #include <openssl/x509v3.h>
 
+#include <arpa/inet.h>
+#include <stdio.h>
 #include <string.h>
 #include <strings.h>
 
+#include "limits.h"
 #include "banned.h"
 
 static bool is_host_char(unsigned char c, bool bracketed) {
@@ -14,7 +17,7 @@ static bool is_host_char(unsigned char c, bool bracketed) {
         return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') ||
                c == ':' || c == '.';
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-           c == '-' || c == '.';
+           c == '-' || c == '.' || c == '_';
 }
 
 static size_t scheme_len(const UA_String *url) {
@@ -42,6 +45,10 @@ gds_status gds_url_host(const UA_String *url, char *host, size_t hostLen, bool *
     if(n == 0 || n > GDS_MAX_HOST || n >= hostLen)
         return GDS_EINVAL;
     if(bracketed) {
+        /* the zone of a link-local address names an interface of ours */
+        if(pos < url->length && url->data[pos] == '%')
+            while(pos < url->length && url->data[pos] != ']' && url->data[pos] != '/')
+                pos++;
         if(pos >= url->length || url->data[pos] != ']')
             return GDS_EINVAL;
         pos++;
@@ -56,4 +63,125 @@ gds_status gds_url_host(const UA_String *url, char *host, size_t hostLen, bool *
     if(bracketed && !*isIp)
         return GDS_EINVAL;
     return GDS_OK;
+}
+
+/* The subjectAltName of the leaf; free with GENERAL_NAMES_free */
+static GENERAL_NAMES *names_of(const uint8_t *der, size_t len) {
+    if(!der || len == 0 || len > (size_t)GDS_MAX_CERT_SIZE * GDS_MAX_CHAIN_LEN)
+        return NULL;
+    const unsigned char *p = der;
+    X509 *x = d2i_X509(NULL, &p, (long)len);
+    GENERAL_NAMES *names = x ? X509_get_ext_d2i(x, NID_subject_alt_name, NULL, NULL) : NULL;
+    X509_free(x);
+    return names;
+}
+
+/* "10.0.0.7" or "2001:db8::7" as bytes: how many, 0 if it is not an address */
+static size_t address(const char *s, unsigned char out[16]) {
+    if(inet_pton(AF_INET, s, out) == 1)
+        return 4;
+    return inet_pton(AF_INET6, s, out) == 1 ? 16 : 0;
+}
+
+static unsigned char lower(unsigned char c) {
+    return c >= 'A' && c <= 'Z' ? (unsigned char)(c - 'A' + 'a') : c;
+}
+
+static bool same_name(const unsigned char *a, const unsigned char *b, size_t n) {
+    for(size_t i = 0; i < n; i++)
+        if(lower(a[i]) != lower(b[i]))
+            return false;
+    return true;
+}
+
+/* The length that counts: without one trailing dot, and ".local" if asked */
+static size_t name_len(const unsigned char *s, size_t n, bool ignoreLocal) {
+    static const unsigned char local[] = ".local";
+    const size_t l = sizeof(local) - 1;
+    if(n > 0 && s[n - 1] == '.')
+        n--;
+    if(ignoreLocal && n > l && same_name(s + n - l, local, l))
+        n -= l;
+    return n;
+}
+
+/* A dNSName entry that spells the address ip */
+static bool spells(const unsigned char *d, size_t n, const unsigned char *ip, size_t ipLen) {
+    char text[INET6_ADDRSTRLEN];
+    unsigned char got[16];
+    n = name_len(d, n, false);
+    if(n == 0 || n >= sizeof(text) || memchr(d, '\0', n))
+        return false;
+    memcpy(text, d, n);
+    text[n] = '\0';
+    return address(text, got) == ipLen && memcmp(got, ip, ipLen) == 0;
+}
+
+static bool names_it(const GENERAL_NAME *g, const char *host, bool ignoreLocal) {
+    unsigned char ip[16];
+    const size_t ipLen = address(host, ip);
+    if(g->type == GEN_IPADD)
+        return ipLen && (size_t)ASN1_STRING_length(g->d.iPAddress) == ipLen &&
+               memcmp(ASN1_STRING_get0_data(g->d.iPAddress), ip, ipLen) == 0;
+    if(g->type != GEN_DNS)
+        return false;
+    const unsigned char *d = ASN1_STRING_get0_data(g->d.dNSName);
+    const size_t n = (size_t)ASN1_STRING_length(g->d.dNSName);
+    if(ipLen)
+        return spells(d, n, ip, ipLen);
+    const unsigned char *h = (const unsigned char *)host;
+    const size_t want = name_len(h, strlen(host), ignoreLocal);
+    return want > 0 && name_len(d, n, ignoreLocal) == want && same_name(d, h, want);
+}
+
+bool gds_cert_names_host(const uint8_t *der, size_t len, const char *host, bool ignoreLocal) {
+    GENERAL_NAMES *names = names_of(der, len);
+    bool found = false;
+    for(int i = 0; names && !found && i < sk_GENERAL_NAME_num(names); i++)
+        found = names_it(sk_GENERAL_NAME_value(names, i), host, ignoreLocal);
+    GENERAL_NAMES_free(names);
+    return found;
+}
+
+/* One entry as text into out; false: not a host name entry */
+static bool entry_text(const GENERAL_NAME *g, char *out, size_t outLen) {
+    if(g->type == GEN_IPADD) {
+        const int n = ASN1_STRING_length(g->d.iPAddress);
+        return (n == 4 || n == 16) &&
+               inet_ntop(n == 4 ? AF_INET : AF_INET6, ASN1_STRING_get0_data(g->d.iPAddress), out,
+                         (socklen_t)outLen) != NULL;
+    }
+    if(g->type != GEN_DNS)
+        return false;
+    const unsigned char *d = ASN1_STRING_get0_data(g->d.dNSName);
+    const size_t n = (size_t)ASN1_STRING_length(g->d.dNSName);
+    size_t i = 0;
+    for(; i < n && i + 1 < outLen; i++)
+        out[i] = d[i] > 0x20 && d[i] < 0x7f && d[i] != ',' ? (char)d[i] : '?';
+    out[i] = '\0';
+    return i > 0;
+}
+
+void gds_cert_host_list(const uint8_t *der, size_t len, char *out, size_t outLen) {
+    static const char more[] = ", ...";
+    if(outLen == 0)
+        return;
+    out[0] = '\0';
+    GENERAL_NAMES *names = names_of(der, len);
+    size_t at = 0;
+    for(int i = 0; names && i < sk_GENERAL_NAME_num(names); i++) {
+        char one[GDS_MAX_HOST + 1];
+        if(!entry_text(sk_GENERAL_NAME_value(names, i), one, sizeof(one)))
+            continue;
+        const size_t sep = at ? 2 : 0, n = strlen(one);
+        if(at + sep + n + sizeof(more) > outLen) {
+            if(at + sizeof(more) <= outLen)
+                memcpy(out + at, at ? more : more + 2, at ? sizeof(more) : sizeof(more) - 2);
+            break;
+        }
+        memcpy(out + at, ", ", sep);
+        memcpy(out + at + sep, one, n + 1);
+        at += sep + n;
+    }
+    GENERAL_NAMES_free(names);
 }

@@ -117,6 +117,7 @@ static UA_StatusCode run(app *a, gdsc_pull_result *res) {
     c.finishRepeat = a->repeat ? a->repeat : 200; /* wait for the certificate, 10 s */
     c.finishDelayMs = 50;
     c.timeoutMs = a->timeoutMs ? a->timeoutMs : CLIENT_TIMEOUT_MS;
+    c.hostCheck = GDSC_HOST_ENFORCE;
     c.persist = persist;
     c.persistCtx = a;
     a->persisted = 0;
@@ -358,6 +359,7 @@ static UA_StatusCode session_open(const app *a, gdsc_identity identity, gdsc_ses
     c.userName = FAULT_GDS_USER;
     c.password = &password;
     c.timeoutMs = CLIENT_TIMEOUT_MS;
+    c.hostCheck = GDSC_HOST_ENFORCE;
     UA_StatusCode r = gdsc_session_open(&c, s);
     if(r == UA_STATUSCODE_GOOD)
         r = gdsc_gds_bind(gdsc_session_client(*s), ns);
@@ -685,6 +687,27 @@ static void case_other_key(void) {
     gdsc_pull_state_clear(&a.disk);
 }
 
+/* A certificate and a key belong together when the certificate carries the
+ * key's public key */
+static void case_pair_fits(void) {
+    printf("a certificate and its key\n");
+    app a;
+    if(!app_new(&a, "urn:opengds:test:pair", UA_APPLICATIONTYPE_CLIENT))
+        return;
+    CHECK(gdsc_pull_pair_fits(&a.disk.cert, &a.disk.key));
+    gds_buf key = {0}, csr = {0};
+    const UA_NodeId type = UA_NODEID_NUMERIC(0, UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE);
+    if(CHECK(gdsc_make_csr(&type, a.uri, "Other key", &key, &csr) == GDS_OK))
+        CHECK(!gdsc_pull_pair_fits(&a.disk.cert, &key));
+    static uint8_t noise[16] = {0x30, 0x82, 0xff, 0xff, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    const gds_buf none = {0}, junk = {noise, sizeof(noise)};
+    CHECK(!gdsc_pull_pair_fits(&a.disk.cert, &none) && !gdsc_pull_pair_fits(&none, &a.disk.key));
+    CHECK(!gdsc_pull_pair_fits(&a.disk.cert, &junk) && !gdsc_pull_pair_fits(&junk, &a.disk.key));
+    gds_buf_free_secret(&key);
+    gds_buf_free(&csr);
+    gdsc_pull_state_clear(&a.disk);
+}
+
 /* LastUpdateTime (§7.8.2.1): DateTime.MinValue says nothing, so the list is
  * read in every run, but stored only when it is another one. With a time, it
  * is read when the time moved. */
@@ -1005,6 +1028,7 @@ int main(int argc, char **argv) {
         case_no_chain();
         case_other_key();
         case_list_time();
+        case_pair_fits();
         case_reads();
         case_csr();
         case_refused_new_request();
