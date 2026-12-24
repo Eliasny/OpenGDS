@@ -591,13 +591,13 @@ static GtkWidget *labelled(const char *label, GtkWidget *value) {
 
 OgmPage *ogm_requests_page_new(OgmManager *m) {
     static const ogui_column cols[] = {
-        {"Waiting since", 170, OGUI_COL_TEXT, R_RECEIVED}, {"Application", 150, OGUI_COL_TEXT, R_APP},
-        {"Application URI", 0, OGUI_COL_MONO, R_URI}, {"Kind", 140, OGUI_COL_TEXT, R_KIND},
-        {"Certificate group", 200, OGUI_COL_TEXT, R_GROUP}, {"Waiting", 90, OGUI_COL_TEXT, R_WAITING},
+        {"Waiting since", 150, OGUI_COL_TEXT, R_RECEIVED}, {"Application", 150, OGUI_COL_TEXT, R_APP},
+        {"Application URI", 0, OGUI_COL_URI, R_URI}, {"Kind", 120, OGUI_COL_TEXT, R_KIND},
+        {"Certificate group", 180, OGUI_COL_TEXT, R_GROUP}, {"Waiting", 80, OGUI_COL_TEXT, R_WAITING},
     };
     static const ogui_column cmpCols[] = {
-        {"Field", 190, OGUI_COL_TEXT, F_FIELD}, {"Registration", 0, OGUI_COL_MONO, F_REG},
-        {"Device sent", 0, OGUI_COL_MONO, F_SENT}, {"Result", 200, OGUI_COL_TEXT, F_RESULT},
+        {"Field", 190, OGUI_COL_TEXT, F_FIELD}, {"Registration", 0, OGUI_COL_URI, F_REG},
+        {"Device sent", 0, OGUI_COL_URI, F_SENT}, {"Result", 200, OGUI_COL_TEXT, F_RESULT},
     };
     OgmPage *p = g_new0(OgmPage, 1);
     req_page *rp = g_new0(req_page, 1);
