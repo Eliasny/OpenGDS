@@ -32,7 +32,8 @@ typedef struct {
     AvmProfile profile;
     AvmPreset preset;
     gboolean allowChanges; /* set from the preset, the user can change it */
-    gboolean slow;         /* server: run the tests flagged slow; set from the preset */
+    gboolean slow;         /* server: run the tests flagged slow; set from the preset,
+                              and what a plan file or saved target says stays */
     char *workDir;
     /* server and gds */
     char *url;

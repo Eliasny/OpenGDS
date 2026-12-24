@@ -546,7 +546,7 @@ static void test_two_crls(void) {
     g_free(s);
     same_run(&p, path); /* saved, and opened again */
     avm_plan_init(&q);
-    g_assert_true(avm_plan_load_file(&q, path, &e));
+    g_assert_true(avm_plan_load(&q, path, &e));
     s = plan_part(&q);
     g_assert_nonnull(strstr(s, want));
     g_free(s);
@@ -576,6 +576,66 @@ static void test_two_crls(void) {
     g_free(dir);
 }
 
+/* What p runs stays as it is through a saved target. */
+static void same_target_run(const AvmPlan *p, const char *ini) {
+    GError *e = NULL;
+    g_assert_true(avm_target_save(ini, "again", p, &e));
+    AvmPlan q;
+    avm_plan_init(&q);
+    g_assert_true(avm_target_load(ini, "again", &q, &e));
+    g_assert_no_error(e);
+    char *was = plan_part(p);
+    char *now = plan_part(&q);
+    eq_str(now, was);
+    g_free(was);
+    g_free(now);
+    avm_plan_clear(&q);
+}
+
+/* The slow tests run only where the plan says so, also after a save. */
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): flat checks
+static void test_slow(void) {
+    char *dir = g_dir_make_tmp("avm-slow-XXXXXX", NULL);
+    char *path = g_build_filename(dir, "plan.toml", NULL);
+    char *ini = g_build_filename(dir, "targets.ini", NULL);
+    /* targets of the version before, which kept no slow setting */
+    g_assert_true(g_file_set_contents(ini, "[A]\nprofile=server\npreset=0\nallow_changes=true\n\n"
+                                           "[B]\nprofile=server\npreset=1\nallow_changes=false\n",
+                                      -1, NULL));
+    GError *e = NULL;
+    AvmPlan p;
+    avm_plan_init(&p);
+    g_assert_true(avm_target_load(ini, "A", &p, &e));
+    g_assert_true(p.preset == AVM_PRESET_FULL && p.allowChanges && !p.slow);
+    same_target_run(&p, ini);
+    avm_plan_clear(&p);
+    /* preset 1 means slow; without the permission it is the quick check,
+     * and what it runs keeps --slow: both slow tests need changes */
+    avm_plan_init(&p);
+    g_assert_true(avm_target_load(ini, "B", &p, &e));
+    g_assert_true(p.preset == AVM_PRESET_QUICK && !p.allowChanges && p.slow);
+    same_target_run(&p, ini);
+    avm_plan_clear(&p);
+    avm_plan_init(&p);
+    load_text(&p, path, "profile = \"server\"\npreset = \"quick\"\n[tests]\nallow_changes = true\n");
+    char *was = plan_part(&p);
+    g_assert_null(strstr(was, "--slow"));
+    same_run(&p, path);
+    g_assert_true(avm_plan_load_file(&p, path, &e));
+    char *now = plan_part(&p);
+    eq_str(now, was);
+    g_free(was);
+    g_free(now);
+    same_target_run(&p, ini);
+    avm_plan_clear(&p);
+    g_unlink(ini);
+    g_unlink(path);
+    g_rmdir(dir);
+    g_free(ini);
+    g_free(path);
+    g_free(dir);
+}
+
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/avm/plan/presets", test_presets);
@@ -589,5 +649,6 @@ int main(int argc, char **argv) {
     g_test_add_func("/avm/plan/target-name", test_target_name);
     g_test_add_func("/avm/plan/two-crls", test_two_crls);
     g_test_add_func("/avm/plan/preset-of-file", test_preset_of_file);
+    g_test_add_func("/avm/plan/slow", test_slow);
     return g_test_run();
 }

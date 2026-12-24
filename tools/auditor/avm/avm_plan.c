@@ -217,6 +217,7 @@ void avm_plan_to_keyfile(const AvmPlan *p, GKeyFile *k, const char *group) {
     g_key_file_set_string(k, group, "profile", avm_profile_name(p->profile));
     g_key_file_set_integer(k, group, "preset", (gint)p->preset);
     g_key_file_set_boolean(k, group, "allow_changes", p->allowChanges);
+    g_key_file_set_boolean(k, group, "slow", p->slow);
     g_key_file_set_boolean(k, group, "tofu", p->tofu);
     g_key_file_set_integer(k, group, "listen_port", (gint)p->listenPort);
 #define SAVE(key, member) g_key_file_set_string(k, group, key, p->member ? p->member : "");
@@ -253,6 +254,10 @@ static void load_numbers(AvmPlan *p, GKeyFile *k, const char *group) {
     gboolean b = g_key_file_get_boolean(k, group, "allow_changes", &e);
     if(!e)
         p->allowChanges = b;
+    g_clear_error(&e);
+    b = g_key_file_get_boolean(k, group, "slow", &e);
+    if(!e) /* without the key, what the stored preset means */
+        p->slow = b;
     g_clear_error(&e);
     b = g_key_file_get_boolean(k, group, "tofu", &e);
     if(!e)
