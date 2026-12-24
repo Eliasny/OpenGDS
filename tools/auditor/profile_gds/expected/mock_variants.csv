@@ -175,6 +175,10 @@ gds.sec.anonymous_register,pass
 gds.acc.unregister_other,pass
 gds.acc.revoke_needs_ca_admin,pass
 
+# The outsider's signing request is held for an administrator (§7.3, G.1)
+@ visitor-queued
+gds.acc.sign_other,warn
+
 # ---- faults: each must be caught ----
 
 @ none-register query-endless issuer-wrong trustlist-garbage check-any kc-broken az-other-cert visitor-may

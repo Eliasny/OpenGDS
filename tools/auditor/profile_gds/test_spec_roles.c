@@ -61,11 +61,19 @@ static void victim_clear(victim *v) {
     gds_buf_free(&v->issuer);
 }
 
+/* The outsider's call, with what it returned (freed by the caller) */
+static UA_StatusCode out_call_get(victim *v, UA_UInt32 method, size_t inN, const UA_Variant *in,
+                                  size_t *outN, UA_Variant **out) {
+    *outN = 0;
+    *out = NULL;
+    return UA_Client_call(v->out, UA_NODEID_NUMERIC(v->ns, UA_GDSID_DIRECTORY),
+                          UA_NODEID_NUMERIC(v->ns, method), inN, in, outN, out);
+}
+
 static UA_StatusCode out_call(victim *v, UA_UInt32 method, size_t inN, const UA_Variant *in) {
     size_t outN = 0;
     UA_Variant *out = NULL;
-    UA_StatusCode r = UA_Client_call(v->out, UA_NODEID_NUMERIC(v->ns, UA_GDSID_DIRECTORY),
-                                     UA_NODEID_NUMERIC(v->ns, method), inN, in, &outN, &out);
+    UA_StatusCode r = out_call_get(v, method, inN, in, &outN, &out);
     gt_free_out(out, outN);
     return r;
 }
@@ -114,6 +122,29 @@ static void t_update_other(ga_ctx *ctx, void *p) {
     victim_clear(&v);
 }
 
+/* The outsider's request was accepted. A GDS may hold it until an
+ * administrator has reviewed it (§7.3, Annex G.1), so only a certificate is a
+ * Fail. FinishRequest is called once. */
+static void sign_accepted(ga_ctx *ctx, victim *v, const UA_NodeId *request) {
+    UA_Variant in[2], *out;
+    UA_Variant_setScalar(&in[0], &v->id, &UA_TYPES[UA_TYPES_NODEID]);
+    UA_Variant_setScalar(&in[1], (void *)(uintptr_t)request, &UA_TYPES[UA_TYPES_NODEID]);
+    size_t outN;
+    UA_StatusCode r = out_call_get(v, UA_GDSID_DIRECTORY_FINISHREQUEST, 2, in, &outN, &out);
+    const UA_ByteString *cert =
+        r == UA_STATUSCODE_GOOD ? uac_out_scalar(out, outN, 0, &UA_TYPES[UA_TYPES_BYTESTRING])
+                                : NULL;
+    if(cert && cert->length > 0)
+        ga_fail(ctx, "a Session without the Role or Privilege got a certificate for another "
+                     "application" GT_CERT_RIGHTS);
+    else
+        ga_warn(ctx, "StartSigningRequest for another application was accepted, FinishRequest "
+                     "gave no certificate (%s): 12 §7.9.3 asks for a Role or Privilege; §7.3 and "
+                     "Annex G.1 let a CertificateManager hold a request for an administrator to "
+                     "review", UA_StatusCode_name(r));
+    gt_free_out(out, outN);
+}
+
 /* ApplicationSelfAdmin covers only the application's own certificate (§7.2) */
 static void t_sign_other(ga_ctx *ctx, void *p) {
     gds_target *t = p;
@@ -132,8 +163,22 @@ static void t_sign_other(ga_ctx *ctx, void *p) {
             UA_Variant_setScalar(&in[1], &group, &UA_TYPES[UA_TYPES_NODEID]);
             UA_Variant_setScalar(&in[2], &type, &UA_TYPES[UA_TYPES_NODEID]);
             UA_Variant_setScalar(&in[3], &cb, &UA_TYPES[UA_TYPES_BYTESTRING]);
-            judge(ctx, out_call(&v, UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST, 4, in), false,
-                  "StartSigningRequest for another application");
+            size_t outN;
+            UA_Variant *out;
+            UA_StatusCode r =
+                out_call_get(&v, UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST, 4, in, &outN, &out);
+            const UA_NodeId *request =
+                r == UA_STATUSCODE_GOOD
+                    ? uac_out_scalar(out, outN, 0, &UA_TYPES[UA_TYPES_NODEID])
+                    : NULL;
+            if(request)
+                sign_accepted(ctx, &v, request);
+            else if(r == UA_STATUSCODE_GOOD)
+                ga_warn(ctx, "StartSigningRequest for another application was accepted, but "
+                             "returned no RequestId (12 §7.9.3)");
+            else
+                judge(ctx, r, false, "StartSigningRequest for another application");
+            gt_free_out(out, outN);
         }
         gds_buf_free_secret(&key);
         gds_buf_free(&csr);
@@ -279,7 +324,7 @@ const ga_test spec_roles_tests[] = {
      true, false, t_unregister_other},
     {"gds.acc.update_other", "12 §6.2, §6.5.7", "UpdateApplication of another application needs DiscoveryAdmin",
      true, false, t_update_other},
-    {"gds.acc.sign_other", "12 §7.2, §7.9.3", "ApplicationSelfAdmin does not cover another application's certificate",
+    {"gds.acc.sign_other", "12 §7.2, §7.3, §7.9.3, Annex G.1", "ApplicationSelfAdmin does not cover another application's certificate",
      true, false, t_sign_other},
     {"gds.acc.get_certificates_other", "12 §7.2, §7.9.8", "GetCertificates of another application is refused",
      true, false, t_get_certificates_other},

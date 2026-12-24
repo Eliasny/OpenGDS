@@ -209,6 +209,9 @@ Prepare three things in the GDS:
   refusal. Without the option they use an Anonymous Session. They are Not
   tested when the GDS refuses that Session, and when there is no `--user`
   either: the administrator would then be the same Anonymous user.
+  A GDS may hold such a user's signing request until an administrator has
+  reviewed it, so `gds.acc.sign_other` calls FinishRequest once when the
+  request is accepted: a certificate is a Fail, anything else a Warn.
 
 The AccessToken tests (`gds.az.token_*`, `gds.az.audit_*`) request a token as
 an application they have registered, with the certificate the GDS issued to

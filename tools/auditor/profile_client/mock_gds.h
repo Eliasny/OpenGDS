@@ -35,6 +35,7 @@ typedef enum {
     /* the user of --visitor */
     MV_VISITOR_MAY,    /* may call everything */
     MV_VISITOR_HIDDEN, /* may register; the record is held back (§6.4 Table 3) */
+    MV_VISITOR_QUEUED, /* may ask for a certificate; no administrator approves it */
     /* the Directory */
     MV_PLAIN_DIRECTORY,   /* a DirectoryType: no CertificateManager (§3.1.8) */
     MV_NO_STATUS_METHOD,  /* a CertificateDirectoryType without GetCertificateStatus */

@@ -98,7 +98,7 @@ static const char *const mutants[] = {
     "pending-stuck-invalid", "no-call-timeout", "install-no-chain", "install-in-ram",
     "pending-forget",     "register-bad-url",    "no-cycle-jitter",    "ignore-update-frequency",
     "no-expiry-renewal",  "persist-prompted-creds", "keep-connection-open", "csr-second-url-missing",
-    "reverse-no-cap",     "reverse-plain-url",
+    "reverse-no-cap",     "reverse-plain-url",   "register-invalid-again", "register-new-uri",
     /* not wrong: behaviour the spec allows, which must not get a Fail */
     "tool-registers",     "register-as-server",  "reverse-client",     "reverse-client-no-dns",
     "also-reverse",       "csr-null-group",      "find-over-sign"};
@@ -1328,7 +1328,10 @@ int main(int argc, char **argv) {
 
     UA_NodeId appId = UA_NODEID_NULL;
     UA_String uri = UA_STRING((char *)(uintptr_t)appUri);
-    if(!is_mutant("register-every-run")) {
+    /* MUTANTS: with a certificate held, register without looking first */
+    bool again = !x509_is_self_signed(&cert) &&
+                 (is_mutant("register-invalid-again") || is_mutant("register-new-uri"));
+    if(!is_mutant("register-every-run") && !again) {
         uac_step("FindApplications(\"%s\")", appUri);
         UA_Variant_setScalar(&in[0], &uri, &UA_TYPES[UA_TYPES_STRING]);
         r = uac_call(client, "FindApplications", dir,
@@ -1358,6 +1361,10 @@ int main(int argc, char **argv) {
         UA_ApplicationRecordDataType rec;
         UA_ApplicationRecordDataType_init(&rec);
         rec.applicationUri = is_mutant("register-wrong-uri") ? UA_STRING("urn:opengds:test:not-this-client") : uri;
+        if(again) /* a record the GDS refuses, or a second one for this application */
+            rec.applicationUri = is_mutant("register-new-uri")
+                                     ? UA_STRING("urn:opengds:test:pullclient-again")
+                                     : UA_STRING_NULL;
         rec.applicationType = discoveryUrl ? UA_APPLICATIONTYPE_CLIENTANDSERVER : UA_APPLICATIONTYPE_CLIENT;
         if(is_mutant("register-wrong-type") || is_mutant("register-as-server"))
             rec.applicationType = UA_APPLICATIONTYPE_SERVER;

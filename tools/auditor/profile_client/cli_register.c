@@ -148,10 +148,31 @@ static void t_reg_again(ga_ctx *ctx, void *profile) {
             ga_warn(ctx, "the cycle stopped on Bad_EntryExists from RegisterApplication");
         return;
     }
-    if(cli_count(c, FG_M_REGISTER) == 0)
+    if(cli_count(c, FG_M_REGISTER) == 0) {
         ga_pass(ctx, "no second registration (%zu FindApplications)", cli_count(c, FG_M_FIND));
-    else
-        ga_pass(ctx, "registered again without an error");
+        return;
+    }
+    for(size_t i = 0;; i++) {
+        const fg_event *ev = cli_find(c, FG_M_REGISTER, i);
+        if(!ev)
+            break;
+        if(ev->result != UA_STATUSCODE_GOOD) {
+            ga_warn(ctx, "RegisterApplication -> %s", UA_StatusCode_name(ev->result));
+            return;
+        }
+    }
+    /* The GDS refuses a second record for one URI (12 §6.5.6), so a Good
+     * answer after an earlier record is a record under another one. */
+    const fg_event *again = cli_find(c, FG_M_REGISTER, 0);
+    for(size_t i = 0; i < c->first; i++) {
+        const fg_event *ev = fg_event_at(i);
+        if(ev->method == FG_M_REGISTER && ev->result == UA_STATUSCODE_GOOD) {
+            ga_warn(ctx, "a second record: %s was registered beside %s; 12 §6.4 has the client "
+                         "look for its record first", again->appUri, ev->appUri);
+            return;
+        }
+    }
+    ga_pass(ctx, "registered, with no record before it");
 }
 
 /* GetEndpoints on one DiscoveryUrl: the ApplicationUri the Server states

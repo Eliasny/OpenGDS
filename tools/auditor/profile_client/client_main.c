@@ -102,7 +102,7 @@ static void await_disconnect(const cli_cycle *c) {
         const fg_event *last = fg_event_count() ? fg_event_at(fg_event_count() - 1) : NULL;
         if(cli_now_ms() - (last ? last->tMs : c->tEnd) > CLI_DISCONNECT_MS)
             return;
-        fg_iterate();
+        fg_iterate(true);
     }
 }
 

@@ -17,6 +17,7 @@ static const char *const names[MV_COUNT] = {
     [MV_NONE_TRUSTLIST] = "none-trustlist",
     [MV_VISITOR_MAY] = "visitor-may",
     [MV_VISITOR_HIDDEN] = "visitor-hidden",
+    [MV_VISITOR_QUEUED] = "visitor-queued",
     [MV_PLAIN_DIRECTORY] = "plain-directory",
     [MV_NO_STATUS_METHOD] = "no-status-method",
     [MV_SERVER_NEEDS_URLS] = "server-needs-urls",
@@ -295,7 +296,7 @@ static size_t make_args(const char *letters, UA_Argument out[MAX_ARGS]) {
     static char argNames[MAX_ARGS][8] = {"Arg1", "Arg2", "Arg3", "Arg4",
                                          "Arg5", "Arg6", "Arg7", "Arg8"};
     size_t n = 0;
-    for(; letters[n] && n < MAX_ARGS; n++) {
+    for(; n < MAX_ARGS && letters[n]; n++) {
         bool array = false;
         UA_Argument_init(&out[n]);
         out[n].name = UA_STRING(argNames[n]);

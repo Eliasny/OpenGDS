@@ -276,6 +276,9 @@ METHOD(finishRequest) {
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     if(q->done)
         return UA_STATUSCODE_BADINVALIDSTATE;
+    const mock_session *who = sessionContext;
+    if(mock_is(MV_VISITOR_QUEUED) && who && who->visitor)
+        return UA_STATUSCODE_BADNOTHINGTODO; /* no administrator approves it */
     if(q->polls < approveAfter) {
         q->polls++;
         return UA_STATUSCODE_BADNOTHINGTODO;
@@ -440,7 +443,12 @@ static UA_Boolean may_call(UA_Server *server, UA_AccessControl *ac, const UA_Nod
     if(!s || !s->visitor || mock_is(MV_VISITOR_MAY))
         return true;
     const UA_NodeId find = mock_node(UA_GDSID_DIRECTORY_FINDAPPLICATIONS),
-                    reg = mock_node(UA_GDSID_DIRECTORY_REGISTERAPPLICATION);
+                    reg = mock_node(UA_GDSID_DIRECTORY_REGISTERAPPLICATION),
+                    sign = mock_node(UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST),
+                    finish = mock_node(UA_GDSID_DIRECTORY_FINISHREQUEST);
+    if(mock_is(MV_VISITOR_QUEUED) &&
+       (UA_NodeId_equal(methodId, &sign) || UA_NodeId_equal(methodId, &finish)))
+        return true;
     return UA_NodeId_equal(methodId, &find) ||
            (mock_is(MV_VISITOR_HIDDEN) && UA_NodeId_equal(methodId, &reg));
 }
@@ -485,8 +493,10 @@ static bool parse_options(int argc, char **argv, options *o) {
             o->listenAny = true;
         else if(!strcmp(a, "--anonymous"))
             o->anonymous = true;
-        else if(i + 1 >= argc || !take_option(o, a, argv[++i]))
+        else if(i + 1 >= argc || !take_option(o, a, argv[i + 1]))
             return false;
+        else
+            i++;
     }
     return true;
 }

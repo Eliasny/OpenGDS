@@ -47,7 +47,8 @@ static void urls(void) {
     static char big[DISC_URL_MAX + 32];
     disc_url u;
     memset(big, 'a', sizeof(big));
-    memcpy(big, "opc.tcp://", 10);
+    for(size_t i = 0; i < 10; i++)
+        big[i] = "opc.tcp://"[i];
     check(!disc_url_parse(big, sizeof(big), &u), "parse", "a URL that is too long");
     check(!disc_url_parse("opc.tcp://a\0b", 13, &u), "parse", "a URL with a NUL");
     check(!disc_url_parse(NULL, 0, &u), "parse", "NULL");
