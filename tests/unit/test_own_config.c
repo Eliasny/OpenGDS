@@ -25,6 +25,7 @@
 
 #include "ca.h"
 #include "check.h"
+#include "client_timeout.h"
 #include "common/buf.h"
 #include "gds_access.h"
 #include "gds_server.h"
@@ -34,7 +35,6 @@
 #define TEST_URI "urn:opengds:test:ownconfig"
 #define CLIENT_URI "urn:opengds:test:ownconfig:client"
 #define PASSWORD "own-config-pw-for-the-test"
-#define TIMEOUT_MS 30000 /* the library's 5 s are short on a busy machine */
 
 #define SC UA_NS0ID_SERVERCONFIGURATION
 #define USER_GROUP UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTUSERTOKENGROUP
@@ -90,7 +90,7 @@ static UA_StatusCode sign_in(const char *url, const char *user, const pair *user
         UA_ClientConfig_clear(&cfg);
         return r;
     }
-    cfg.timeout = TIMEOUT_MS;
+    cfg.timeout = CLIENT_TIMEOUT_MS;
     cfg.securityMode = UA_MESSAGESECURITYMODE_SIGNANDENCRYPT;
     UA_String_clear(&cfg.securityPolicyUri);
     cfg.securityPolicyUri =
@@ -132,7 +132,7 @@ static bool shows_own(const char *url, const fixture *f) {
     UA_EndpointDescription *e = NULL;
     UA_ClientConfig *cfg = UA_Client_getConfig(c);
     bool ok = UA_ClientConfig_setDefault(cfg) == UA_STATUSCODE_GOOD;
-    cfg->timeout = TIMEOUT_MS;
+    cfg->timeout = CLIENT_TIMEOUT_MS;
     ok = ok && UA_Client_getEndpoints(c, url, &n, &e) == UA_STATUSCODE_GOOD && n > 0;
     for(size_t i = 0; ok && i < n; i++)
         ok = UA_ByteString_equal(&e[i].serverCertificate, &f->own.cert);

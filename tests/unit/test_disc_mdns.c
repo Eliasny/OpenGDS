@@ -19,6 +19,7 @@
 
 #include "ca.h"
 #include "check.h"
+#include "client_timeout.h"
 #include "common/buf.h"
 #include "disc_mdns.h"
 #include "gds_server.h"
@@ -106,6 +107,7 @@ static bool check_record(const UA_ServerOnNetwork *son, const char *url) {
     size_t fn = 0;
     UA_Client *c = UA_Client_new();
     UA_ClientConfig_setDefault(UA_Client_getConfig(c));
+    UA_Client_getConfig(c)->timeout = CLIENT_TIMEOUT_MS;
     CHECK(UA_Client_findServersOnNetwork(c, url, 0, 0, 1, &caps, &fn, &f) == UA_STATUSCODE_GOOD &&
           fn >= 1);
     UA_Array_delete(f, fn, &UA_TYPES[UA_TYPES_SERVERONNETWORK]);
@@ -126,6 +128,7 @@ static int test_announced(gds_server *s, UA_UInt16 port) {
         n = 0;
         UA_Client *c = UA_Client_new();
         UA_ClientConfig_setDefault(UA_Client_getConfig(c));
+        UA_Client_getConfig(c)->timeout = CLIENT_TIMEOUT_MS;
         r = UA_Client_findServersOnNetwork(c, url, 0, 0, 0, NULL, &n, &son);
         UA_Client_delete(c);
         if(r != UA_STATUSCODE_GOOD || n == 0)

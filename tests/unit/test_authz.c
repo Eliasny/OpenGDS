@@ -27,6 +27,7 @@
 
 #include "ca.h"
 #include "check.h"
+#include "client_timeout.h"
 #include "common/buf.h"
 #include "common/ids.h"
 #include "gds_internal.h"
@@ -278,6 +279,7 @@ static UA_Client *connect_as(fixture *f, const pair *app, const char *appUri, bo
         UA_ClientConfig_clear(&cfg);
         return NULL;
     }
+    cfg.timeout = CLIENT_TIMEOUT_MS;
     cfg.securityMode = UA_MESSAGESECURITYMODE_SIGNANDENCRYPT;
     UA_String_clear(&cfg.securityPolicyUri);
     cfg.securityPolicyUri = UA_STRING_ALLOC(B256);

@@ -24,6 +24,7 @@
 
 #include "ca.h"
 #include "check.h"
+#include "client_timeout.h"
 #include "common/buf.h"
 #include "gds_internal.h"
 #include "gds_plugin.h"
@@ -144,6 +145,7 @@ static UA_Client *connect_as(const char *user, const char *url, UA_ByteString *s
        UA_ClientConfig_setDefault(&cfg) == UA_STATUSCODE_GOOD &&
        UA_ClientConfig_setDefaultEncryption(&cfg, cert, key, serverCert, 1, NULL, 0) ==
            UA_STATUSCODE_GOOD) {
+        cfg.timeout = CLIENT_TIMEOUT_MS;
         cfg.securityMode = UA_MESSAGESECURITYMODE_SIGNANDENCRYPT;
         UA_String_clear(&cfg.securityPolicyUri);
         cfg.securityPolicyUri =
