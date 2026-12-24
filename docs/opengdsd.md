@@ -267,7 +267,7 @@ The report has one tab-separated line per record: the line number in the file (o
 
 **One client application.** After five refused identity checks, opengdsd locks the client out for five minutes (OPC 10000-4 §7.40.2.1). A check is a user name and password or a user certificate, at sign-in (ActivateSession) or in FinishRequestToken. Only a check that succeeds clears the count; signing in Anonymous does not.
 
-While locked out, every password and user certificate from that client is refused with the answer a wrong password gets, without being looked at, and trying does not make the time longer. Anonymous sign-in still works, so an application can still renew its certificate, and sessions that are already open go on. AccessTokens are refused to a locked-out client.
+While locked out, every password and user certificate from that client is refused with the answer a wrong password gets, without being looked at, and trying does not make the time longer. Anonymous sign-in still works, so an application can still renew its certificate, and sessions that are already open go on. FinishRequestToken refuses a locked-out client, also with `opengds-session`; RefreshToken, which checks no password or user certificate, does not.
 
 A client is the certificate of its SecureChannel. Several people at one program therefore share one count, and each program needs a certificate of its own. The log names the ApplicationUri (or the SHA-256 of the certificate) that is locked out. User names are not logged.
 
