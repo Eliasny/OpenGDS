@@ -25,6 +25,9 @@ typedef struct {
     GtkWidget *passwordRows, *certRows;
     GtkWidget *error, *spinner, *busyLabel, *connect, *cancel;
     gboolean busy, cancelled, finished, askedTrust;
+    /* The program destroyed the window. A call to the session holds a
+     * reference to it, so this struct is still there for the answer. */
+    gboolean destroyed;
     guint32 lastStatus; /* of the last connect */
 } signin;
 
@@ -159,9 +162,41 @@ static void add_files(GPtrArray *out, const char *list, GString *err) {
 }
 
 static void start_connect(signin *st);
+static void on_connected(OguiSession *s, guint32 status, gpointer data);
+static void on_fetched(GBytes *der, guint32 status, gpointer data);
+
+/* "destroy" waits for the last reference; a destroyed window unrealizes at
+ * once (set_visible FALSE does not). */
+static void on_unrealize(GtkWidget *w, gpointer data) {
+    (void)w;
+    ((signin *)data)->destroyed = TRUE;
+}
+
+static void fetch_cert(signin *st, const char *url) {
+    g_object_ref(st->win);
+    ogui_fetch_server_cert(url, 10000, on_fetched, st);
+}
+
+static gboolean finish_cancelled(gpointer data) {
+    signin *st = data;
+    GtkWindow *w = st->win;
+    if(!st->destroyed)
+        finish(st, FALSE);
+    g_object_unref(w);
+    return G_SOURCE_REMOVE;
+}
 
 static void on_trust_answer(gboolean trust, gpointer data) {
     signin *st = data;
+    if(st->destroyed)
+        return;
+    if(st->cancelled) { /* cancelled under the question: no trust, no sign-in */
+        /* not from in here: the question is a child of the window, and
+         * closes itself after this call */
+        g_object_ref(st->win);
+        g_idle_add(finish_cancelled, st);
+        return;
+    }
     GBytes *der = g_object_steal_data(G_OBJECT(st->win), "ogui-fetched");
     if(trust && der) {
         GError *e = NULL;
@@ -180,8 +215,7 @@ static void on_trust_answer(gboolean trust, gpointer data) {
         g_bytes_unref(der);
 }
 
-static void on_fetched(GBytes *der, guint32 status, gpointer data) {
-    signin *st = data;
+static void take_cert(signin *st, GBytes *der, guint32 status) {
     if(st->cancelled) {
         finish(st, FALSE);
         return;
@@ -214,6 +248,14 @@ static void on_fetched(GBytes *der, guint32 status, gpointer data) {
                            on_trust_answer, st);
 }
 
+static void on_fetched(GBytes *der, guint32 status, gpointer data) {
+    signin *st = data;
+    GtkWindow *w = st->win;
+    if(!st->destroyed)
+        take_cert(st, der, status);
+    g_object_unref(w);
+}
+
 static gboolean untrusted(guint32 status) {
     switch(status & 0xFFFF0000u) {
     case 0x801A0000u: /* BadCertificateUntrusted */
@@ -226,15 +268,17 @@ static gboolean untrusted(guint32 status) {
     }
 }
 
-static void on_connected(OguiSession *s, guint32 status, gpointer data) {
-    (void)s;
-    signin *st = data;
+/* The answer to a sign-in nobody waits for. Every dialog shares the
+ * session. After a newer sign-in this answer comes with status 0 although
+ * the session is not connected, and a disconnect would close the newer one. */
+static void drop_session(signin *st, guint32 status) {
+    if(status == 0 && ogui_session_is_connected(st->session))
+        ogui_session_disconnect(st->session);
+}
+
+static void take_answer(signin *st, guint32 status) {
     if(st->cancelled) {
-        /* Every dialog shares the session. After a newer sign-in this answer
-         * comes with status 0 although the session is not connected, and a
-         * disconnect would close the newer one. */
-        if(status == 0 && ogui_session_is_connected(st->session))
-            ogui_session_disconnect(st->session);
+        drop_session(st, status);
         finish(st, FALSE);
         return;
     }
@@ -247,13 +291,24 @@ static void on_connected(OguiSession *s, guint32 status, gpointer data) {
     st->lastStatus = status;
     if(untrusted(status) && !st->askedTrust) {
         set_busy(st, TRUE, "Reading the server's certificate…");
-        ogui_fetch_server_cert(gtk_editable_get_text(GTK_EDITABLE(st->url)), 10000, on_fetched, st);
+        fetch_cert(st, gtk_editable_get_text(GTK_EDITABLE(st->url)));
         return;
     }
     char line[512];
     ogui_status_line(status, "Connecting", line, sizeof(line));
     show_error(st, line);
     set_busy(st, FALSE, NULL);
+}
+
+static void on_connected(OguiSession *s, guint32 status, gpointer data) {
+    (void)s;
+    signin *st = data;
+    GtkWindow *w = st->win;
+    if(st->destroyed)
+        drop_session(st, status); /* without `done`: its data may be gone too */
+    else
+        take_answer(st, status);
+    g_object_unref(w);
 }
 
 static void start_connect(signin *st) {
@@ -303,9 +358,10 @@ static void start_connect(signin *st) {
     } else if(p->trust->len == 0 && !st->askedTrust) {
         /* nothing vouches for any server yet: ask about this one */
         set_busy(st, TRUE, "Reading the server's certificate…");
-        ogui_fetch_server_cert(url, 10000, on_fetched, st);
+        fetch_cert(st, url);
     } else {
         set_busy(st, TRUE, "Connecting…");
+        g_object_ref(st->win);
         ogui_session_connect(st->session, p, on_connected, st);
     }
     g_string_free(err, TRUE);
@@ -455,6 +511,7 @@ void ogui_signin_dialog(GtkWindow *parent, OguiSession *session, const char *pro
     gtk_window_set_default_size(st->win, 620, -1);
     g_object_set_data_full(G_OBJECT(st->win), "ogui-signin", st, signin_free);
     g_signal_connect(st->win, "close-request", G_CALLBACK(on_close_request), st);
+    g_signal_connect(st->win, "unrealize", G_CALLBACK(on_unrealize), st);
 
     GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     GtkWidget *grid = gtk_grid_new();

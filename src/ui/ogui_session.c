@@ -28,6 +28,7 @@
 #define PUBLISH_MS 500.0
 #define EVENT_QUEUE_MAX 1000u
 #define TYPE_CACHE 64
+#define QUIT_CALL_MS 1000u /* CloseSession when the worker ends */
 
 /* ---- params ---- */
 
@@ -131,6 +132,9 @@ struct _OguiSession {
     GMainContext *main;
     GThread *thread;
     GAsyncQueue *queue;
+    GMutex endLock;
+    GCond ended;
+    gboolean workerEnded; /* under endLock */
     /* main thread */
     gboolean connected;
     guint generation; /* bumps on every connect and disconnect */
@@ -168,8 +172,15 @@ static void cmd_free(cmd *c) {
     g_free(c);
 }
 
+/* Attached for the main loop, never run from here: g_main_context_invoke
+ * runs `f` on the calling thread while nobody runs the context, so on the
+ * worker once the program's main loop has ended. */
 static void post(OguiSession *s, GSourceFunc f, gpointer data) {
-    g_main_context_invoke_full(s->main, G_PRIORITY_DEFAULT, f, data, NULL);
+    GSource *src = g_idle_source_new();
+    g_source_set_priority(src, G_PRIORITY_DEFAULT);
+    g_source_set_callback(src, f, data, NULL);
+    (void)g_source_attach(src, s->main);
+    g_source_unref(src);
 }
 
 static void ogui_session_dispose(GObject *o) {
@@ -187,6 +198,8 @@ static void ogui_session_dispose(GObject *o) {
 static void ogui_session_finalize(GObject *o) {
     OguiSession *s = OGUI_SESSION(o);
     g_async_queue_unref(s->queue);
+    g_mutex_clear(&s->endLock);
+    g_cond_clear(&s->ended);
     if(s->appCert)
         g_bytes_unref(s->appCert);
     wipe_bytes(s->appKey);
@@ -218,6 +231,8 @@ static void ogui_session_class_init(OguiSessionClass *k) {
 
 static void ogui_session_init(OguiSession *s) {
     s->queue = g_async_queue_new();
+    g_mutex_init(&s->endLock);
+    g_cond_init(&s->ended);
     g_queue_init(&s->raw);
 }
 
@@ -632,6 +647,17 @@ static gboolean run_done(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 
+/* The worker's last act: close the connection and say so. */
+static void end_worker(OguiSession *s) {
+    if(s->client) /* a server that is gone must not hold the end up */
+        UA_Client_getConfig(s->client)->timeout = QUIT_CALL_MS;
+    close_client(s);
+    g_mutex_lock(&s->endLock);
+    s->workerEnded = TRUE;
+    g_cond_signal(&s->ended);
+    g_mutex_unlock(&s->endLock);
+}
+
 static gpointer worker(gpointer data) {
     OguiSession *s = data;
     for(;;) {
@@ -640,8 +666,8 @@ static gpointer worker(gpointer data) {
         if(c) {
             switch(c->kind) {
             case CMD_QUIT:
-                close_client(s);
                 g_free(c);
+                end_worker(s);
                 return NULL;
             case CMD_CONNECT:
                 do_connect(s, c);
@@ -703,6 +729,34 @@ void ogui_session_disconnect(OguiSession *s) {
      * reference there would join the worker from itself. Dispose queues
      * its quit behind this command, so the session outlives it. */
     g_async_queue_push(s->queue, c);
+}
+
+/* Threads of ogui_fetch_server_cert that still use the library (atomic).
+ * They belong to no session. */
+static gint fetching;
+
+gboolean ogui_session_shutdown(OguiSession *s, guint timeoutMs) {
+    s->connected = FALSE;
+    s->generation++;
+    if(!s->thread)
+        return !g_atomic_int_get(&fetching);
+    cmd *q = g_new0(cmd, 1);
+    q->kind = CMD_QUIT;
+    g_async_queue_push_front(s->queue, q); /* what still waits is not run */
+    gint64 end = g_get_monotonic_time() + (gint64)timeoutMs * G_TIME_SPAN_MILLISECOND;
+    g_mutex_lock(&s->endLock);
+    while(!s->workerEnded && g_cond_wait_until(&s->ended, &s->endLock, end)) {
+    }
+    gboolean ended = s->workerEnded;
+    g_mutex_unlock(&s->endLock);
+    if(!ended)
+        return FALSE;
+    g_thread_join(s->thread);
+    s->thread = NULL;
+    cmd *c;
+    while((c = g_async_queue_try_pop(s->queue)))
+        cmd_free(c);
+    return !g_atomic_int_get(&fetching);
 }
 
 gboolean ogui_session_is_connected(OguiSession *s) {
@@ -798,6 +852,7 @@ static void fetch_thread(GTask *t, gpointer src, gpointer data, GCancellable *ca
     UA_Array_delete(eps, n, &UA_TYPES[UA_TYPES_ENDPOINTDESCRIPTION]);
     if(c)
         UA_Client_delete(c);
+    (void)g_atomic_int_dec_and_test(&fetching);
     g_task_return_boolean(t, TRUE);
 }
 
@@ -824,6 +879,7 @@ void ogui_fetch_server_cert(const char *url, guint timeoutMs, OguiCertFunc done,
     j->data = data;
     GTask *t = g_task_new(NULL, NULL, fetch_ready, NULL);
     g_task_set_task_data(t, j, fetch_free);
+    g_atomic_int_inc(&fetching);
     g_task_run_in_thread(t, fetch_thread);
     g_object_unref(t);
 }

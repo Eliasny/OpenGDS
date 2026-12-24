@@ -70,6 +70,15 @@ typedef void (*OguiDoneFunc)(OguiSession *s, guint32 status, gpointer data);
 void ogui_session_connect(OguiSession *s, const OguiConnectParams *params, OguiDoneFunc done,
                           gpointer data);
 void ogui_session_disconnect(OguiSession *s);
+
+/* For the end of a program, after its main loop: end the worker thread,
+ * whoever still holds a reference to the session, and wait at most
+ * `timeoutMs` for it. Nothing of the session runs afterwards. FALSE: the
+ * worker is still in a call to a server that does not answer, or an
+ * ogui_fetch_server_cert is (that one is not waited for). The program must
+ * then leave with _exit: exit and a return from main take down state,
+ * OpenSSL's for one, that the call still uses. */
+gboolean ogui_session_shutdown(OguiSession *s, guint timeoutMs);
 gboolean ogui_session_is_connected(OguiSession *s);
 
 /* Facts of the connected session, for the status bar (NULL when not

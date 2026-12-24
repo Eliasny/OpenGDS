@@ -395,6 +395,18 @@ void ogui_shell_add_status_widget(OguiShell *s, GtkWidget *w, gboolean right) {
     gtk_box_append(GTK_BOX(status_segment(s, right)), w);
 }
 
+void ogui_shell_hide_all(void) {
+    GListModel *tops = gtk_window_get_toplevels();
+    for(guint i = 0; i < g_list_model_get_n_items(tops); i++) {
+        GtkWidget *w = g_list_model_get_item(tops, i);
+        gtk_widget_set_visible(w, FALSE);
+        g_object_unref(w);
+    }
+    GdkDisplay *d = gdk_display_get_default();
+    if(d)
+        gdk_display_sync(d);
+}
+
 void ogui_shell_set_context(OguiShell *s, const char *context) {
     if(context && *context) {
         char *t = g_strdup_printf("%s - %s", context, s->product);

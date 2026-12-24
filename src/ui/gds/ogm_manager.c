@@ -45,32 +45,46 @@ char *ogm_thumb_short(const char *thumb) {
 /* ---- jobs ---- */
 
 typedef struct {
-    OgmManager *m;
+    OgmManager *m; /* freed once `gone` is cancelled */
+    GCancellable *gone;
     guint generation;
     OgmDone done;
     gpointer data;
+    GDestroyNotify freeData;
     gpointer job;
 } run_ctx;
 
 static void on_job_done(OguiSession *s, guint32 status, gpointer data) {
     (void)s;
     run_ctx *c = data;
-    c->m->busy--;
-    if(c->m->generation == c->generation && c->done)
-        c->done(c->m, status, c->job, c->data);
+    if(!g_cancellable_is_cancelled(c->gone)) {
+        c->m->busy--;
+        if(c->m->generation == c->generation && c->done)
+            c->done(c->m, status, c->job, c->data);
+    }
+    if(c->freeData)
+        c->freeData(c->data);
+    g_object_unref(c->gone);
     g_free(c);
+}
+
+void ogm_run_owned(OgmManager *m, OguiJobFunc job, gpointer jobData, GDestroyNotify freeJob,
+                   OgmDone done, gpointer data, GDestroyNotify freeData) {
+    run_ctx *c = g_new0(run_ctx, 1);
+    c->m = m;
+    c->gone = g_object_ref(m->gone);
+    c->generation = m->generation;
+    c->done = done;
+    c->data = data;
+    c->freeData = freeData;
+    c->job = jobData;
+    m->busy++;
+    ogui_session_run(m->session, job, jobData, freeJob, on_job_done, c);
 }
 
 void ogm_run(OgmManager *m, OguiJobFunc job, gpointer jobData, GDestroyNotify freeJob, OgmDone done,
              gpointer data) {
-    run_ctx *c = g_new0(run_ctx, 1);
-    c->m = m;
-    c->generation = m->generation;
-    c->done = done;
-    c->data = data;
-    c->job = jobData;
-    m->busy++;
-    ogui_session_run(m->session, job, jobData, freeJob, on_job_done, c);
+    ogm_run_owned(m, job, jobData, freeJob, done, data, NULL);
 }
 
 /* ---- pages, tools, properties ---- */
@@ -475,9 +489,7 @@ static void pending_free(gpointer p) {
 }
 
 static void on_request_detail(OgmManager *m, UA_StatusCode status, gpointer job, gpointer data) {
-    char *cid = data;
-    ogm_pending *q = g_hash_table_lookup(m->pending, cid);
-    g_free(cid);
+    ogm_pending *q = g_hash_table_lookup(m->pending, data);
     if(!q)
         return; /* decided meanwhile */
     q->detailStatus = status;
@@ -499,7 +511,8 @@ static void fetch_detail(OgmManager *m, ogm_pending *q) {
         g_free(j);
         return;
     }
-    ogm_run(m, ogm_job_request, j, ogm_request_job_free, on_request_detail, g_strdup(q->conditionId));
+    ogm_run_owned(m, ogm_job_request, j, ogm_request_job_free, on_request_detail,
+                  g_strdup(q->conditionId), g_free);
 }
 
 static gboolean is_request_dialog(const OguiEvent *e) {
@@ -701,6 +714,7 @@ gboolean ogm_manager_select(OgmManager *m, const char *rowId) {
 
 static void manager_free(gpointer p) {
     OgmManager *m = p;
+    g_cancellable_cancel(m->gone); /* first: late answers, open file dialogs */
     g_clear_weak_pointer(&m->sessionTool);
     if(m->eventHandler)
         g_signal_handler_disconnect(m->session, m->eventHandler);
@@ -722,6 +736,7 @@ static void manager_free(gpointer p) {
     g_hash_table_unref(m->pending);
     g_free(m->serverName);
     g_object_unref(m->session);
+    g_object_unref(m->gone);
     g_free(m);
 }
 
@@ -730,6 +745,7 @@ static OgmManager *manager_alloc(GtkApplication *app, OguiShell *shell, OguiSess
     m->app = app;
     m->shell = shell;
     m->session = g_object_ref(session);
+    m->gone = g_cancellable_new();
     m->pages = g_ptr_array_new();
     m->pending = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, pending_free);
     g_object_set_data_full(G_OBJECT(ogui_shell_window(shell)), "ogm-manager", m, manager_free);

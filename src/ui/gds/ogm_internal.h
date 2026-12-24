@@ -63,6 +63,11 @@ struct _OgmManager {
     gulong eventHandler, lostHandler, replacedHandler;
     guint generation;           /* bumped on every connect: late job results are dropped */
     guint busy;                 /* server calls not yet answered (ogm_manager_idle) */
+    /* Cancelled when the manager is freed, with the shell's window. The
+     * session and GTK's dialogs answer later: whatever waits for them holds
+     * a reference and, once it is cancelled, touches neither the manager
+     * nor its pages. */
+    GCancellable *gone;
     GtkWidget *sessionTool;     /* the first tool, Connect or Disconnect; NULL when embedded */
 };
 
@@ -78,10 +83,14 @@ GSimpleAction *ogm_action(OgmManager *m, const char *name, GCallback cb, gpointe
 void ogm_action_enable(OgmManager *m, const char *name, gboolean enabled);
 /* The property panel's title and grid. */
 void ogm_props_begin(OgmManager *m, const char *title);
-/* Run a job; `done` runs only if the session is still the same connection. */
+/* Run a job; `done` runs only if the manager still lives and the session is
+ * still the same connection. The session frees jobData with freeJob either
+ * way. What `data` owns is freed by ogm_run_owned's freeData, not by `done`. */
 typedef void (*OgmDone)(OgmManager *m, UA_StatusCode status, gpointer job, gpointer data);
 void ogm_run(OgmManager *m, OguiJobFunc job, gpointer jobData, GDestroyNotify freeJob, OgmDone done,
              gpointer data);
+void ogm_run_owned(OgmManager *m, OguiJobFunc job, gpointer jobData, GDestroyNotify freeJob,
+                   OgmDone done, gpointer data, GDestroyNotify freeData);
 void ogm_reload_apps(OgmManager *m);
 void ogm_changed(OgmManager *m);         /* apps or requests: tell the pages */
 const ogm_app *ogm_app_by_id(OgmManager *m, const UA_NodeId *id);

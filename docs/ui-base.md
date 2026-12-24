@@ -190,6 +190,14 @@ connection that has since been closed. Its signals are `event` (an
 `OguiEvent`), `connection-lost` and `connection-replaced` (another sign-in
 closes the connected session).
 
+At its end a program calls `ogui_session_shutdown` after the main loop. It
+ends the worker thread, whoever still holds a reference to the session,
+and waits for it at most as long as the program says (the OpenGDS Manager:
+3 s). If the thread is still in a call to a server that does not answer, or
+a server's certificate is being read for the sign-in dialog, the program
+leaves with `_exit`: a normal exit would free state, OpenSSL's for one, that
+the call still uses.
+
 ## Certificates of the program
 
 Each frontend has its own ApplicationInstance certificate per user and
@@ -225,11 +233,13 @@ reads a TrustList object with Open, Read and Close (OPC 10000-12 §7.8.2.2).
 | Test | What |
 |------|------|
 | `ui_core` | certificate and CRL facts, comparison cases, StatusCode names against open62541, priority bands |
-| `integration_ui_session` | `OguiSession` against a real `opengdsd`: no trust, server certificate fetch, wrong password, sign-in, a waiting request as a DialogCondition with ConditionRefresh, a job, the DefaultApplicationGroup trust list, Respond2 approval (the pull client then finishes), disconnect, pinned certificate with and without its issuer |
+| `integration_ui_session` | `OguiSession` against a real `opengdsd`: no trust, server certificate fetch, wrong password, sign-in, a waiting request as a DialogCondition with ConditionRefresh, a job, the DefaultApplicationGroup trust list, Respond2 approval (the pull client then finishes), disconnect, pinned certificate with and without its issuer, and `ogui_session_shutdown` |
 | `ui_trust_list` | `ogui_session_read_trust_list` against a GDS whose Reads return less than asked for (the same list), or more (Bad_UnexpectedError), or whose last one is a Null Variant |
 | `ui_smoke` | every part on a display (xvfb-run) |
 | `ui_screenshots` | the gallery pictures |
 | `integration_ui_signin` | the sign-in dialog in a window with the Manager's pages against a real `opengdsd`, which is stopped for a moment to hold an answer back: a sign-in cancelled while it runs, then a second one; a failed sign-in while the program signs in by itself; the text of the page Applications while and after a reading (display needed) |
 | `ui_shell` | the shortcuts and tools of the window, on a display (xvfb-run); the first tool of the OpenGDS Manager's pages in a window of their own and embedded |
 | `ui_shell_keys` | real key presses (`xdotool`; left out without it): Ctrl+C in a text field, a property and a table, typing around Ctrl+F, F5 and Ctrl+Q from a text field, and the keys in a dialog |
+| `integration_ui_close` | the same window and server: a form that goes with its window; the pages' window and the sign-in dialog destroyed before their answers; a sign-in cancelled, also under the trust question (display needed; the memory faults show under ASan) |
+| `integration_ui_quit` | the OpenGDS Manager is quit with Ctrl+Q while the server answers, while it is stopped, and while a call is not answered: gone soon, with no session thread left for the exit handlers (display, `xdotool`, Linux) |
 | `integration_ui_manager` | the OpenGDS Manager against a real `opengdsd` (`docs/opengds-manager.md`) |

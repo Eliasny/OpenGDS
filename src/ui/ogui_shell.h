@@ -35,6 +35,10 @@ OguiShell *ogui_shell_new(GtkApplication *app, const char *product);
 GtkWindow *ogui_shell_window(OguiShell *s);
 OguiShell *ogui_shell_from_window(GtkWindow *w);
 
+/* Take every window of the program off the screen at once, before an end
+ * that may take a moment (ogui_session_shutdown). Nothing is destroyed. */
+void ogui_shell_hide_all(void);
+
 /* Window title "<context> - <product>", or the product alone for NULL. */
 void ogui_shell_set_context(OguiShell *s, const char *context);
 
