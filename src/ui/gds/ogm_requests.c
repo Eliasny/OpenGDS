@@ -469,6 +469,8 @@ static void on_goto(GSimpleAction *a, GVariant *v, gpointer data) {
     if(!q || !q->detail)
         return;
     const ogm_app *app = ogm_app_by_id(p->m, &q->detail->appId);
+    /* the application must be in the list */
+    ogm_page_set_find(ogm_find_page(p->m, "apps"), "");
     ogm_manager_open(p->m, "apps");
     if(app)
         ogm_manager_select(p->m, app->idText);

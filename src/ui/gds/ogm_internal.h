@@ -83,6 +83,9 @@ struct _OgmManager {
 void ogm_add_page(OgmManager *m, OgmPage *p);
 OgmPage *ogm_find_page(OgmManager *m, const char *id);
 void ogm_open_page(OgmManager *m, OgmPage *p);
+/* Filter the page by text (kept in findText). The search field is not
+ * touched: it shows the page's text when the page becomes current. */
+void ogm_page_set_find(OgmPage *p, const char *text);
 /* Tools of the current page: the session's tool and Refresh come first.
  * The session's tool is Connect while there is no session and Disconnect
  * while there is one; an embedder's is always its own Disconnect. */

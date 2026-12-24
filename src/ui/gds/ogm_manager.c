@@ -181,11 +181,42 @@ OgmPage *ogm_find_page(OgmManager *m, const char *id) {
     return NULL;
 }
 
+/* ---- the search field: each page keeps what it is filtered by ---- */
+
+static const char *find_text(const OgmPage *p) {
+    return p && p->findText ? p->findText : "";
+}
+
+void ogm_page_set_find(OgmPage *p, const char *text) {
+    char *own = g_strdup(text); /* text may be the old findText or the entry's own */
+    g_free(p->findText);
+    p->findText = own;
+    if(p->find)
+        p->find(p, p->findText);
+}
+
+/* What the field holds goes to the page that is open. "search-changed" comes
+ * a moment after the last key, so this also runs before the page changes. */
+static void keep_typed(OgmManager *m) {
+    if(!m->current || !m->current->find)
+        return;
+    const char *typed = gtk_editable_get_text(GTK_EDITABLE(ogui_shell_search(m->shell, NULL)));
+    /* NULL: the window is being destroyed */
+    if(typed && strcmp(typed, find_text(m->current)) != 0)
+        ogm_page_set_find(m->current, typed);
+}
+
 static void activate_page(OgmManager *m, OgmPage *p) {
+    keep_typed(m);
     m->current = p;
     ogm_tools_begin(m);
     GtkSearchEntry *e = ogui_shell_search(m->shell, p && p->findPlaceholder ? p->findPlaceholder : "Find");
-    gtk_editable_set_text(GTK_EDITABLE(e), "");
+    /* set only when it differs: typing goes on where the cursor is */
+    if(g_strcmp0(gtk_editable_get_text(GTK_EDITABLE(e)), find_text(p)) != 0) {
+        char *text = g_strdup(find_text(p)); /* setting it reports an empty field first */
+        gtk_editable_set_text(GTK_EDITABLE(e), text);
+        g_free(text);
+    }
     ogm_props_begin(m, "Properties");
     for(GtkWidget *c = gtk_widget_get_first_child(m->propsFooter); c; c = gtk_widget_get_next_sibling(c))
         gtk_widget_set_visible(c, FALSE);
@@ -211,6 +242,7 @@ static void on_switch_page(GtkNotebook *nb, GtkWidget *w, guint n, gpointer data
     OgmManager *m = data;
     OgmPage *p = g_object_get_data(G_OBJECT(w), "ogm-page");
     if(!p && m->embedded) {
+        keep_typed(m);
         m->current = NULL; /* the embedder's own tab: its tools, its properties */
         return;
     }
@@ -218,9 +250,8 @@ static void on_switch_page(GtkNotebook *nb, GtkWidget *w, guint n, gpointer data
 }
 
 static void on_search(GtkSearchEntry *e, gpointer data) {
-    OgmManager *m = data;
-    if(m->current && m->current->find)
-        m->current->find(m->current, gtk_editable_get_text(GTK_EDITABLE(e)));
+    (void)e;
+    keep_typed(data);
 }
 
 static void set_user_text(OgmManager *m);
