@@ -13,9 +13,13 @@
  *      failed, and no longer once a new reading starts (the failure is set
  *      by hand)
  * In 1 the page must never have said so.
- *   10. what the dialog says: each missing thing in a sentence of its own, a
+ *   10. an address the certificate does not name: the dialog refuses it and
+ *       says which names the certificate has, the question about an unknown
+ *       certificate offers no trust for it, and --connect connects only
+ *       with --suppress-hostname-invalid
+ *   11. what the dialog says: each missing thing in a sentence of its own, a
  *       wrong password, and a server that is trusted but did not send its
- *       CA's certificate
+ *       CA's certificate (last: its trust stays in this run's settings)
  * With "close" as the last argument, instead:
  *   5. a form open over the manager's pages goes with their window
  *   6. the window of embedded pages is destroyed while their calls are not

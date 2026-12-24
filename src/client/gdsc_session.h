@@ -106,7 +106,9 @@ typedef struct {
     gdsc_host_check hostCheck;
     /* NULL, or zeroed by the caller: gdsc_session_open puts the Server's
      * certificate here when it does not name the host of endpointUrl, whether
-     * it was refused or not. gds_buf_free it */
+     * it was refused for that or not. The name is compared only after the
+     * certificate has passed the trust checks: an untrusted certificate leaves
+     * this empty. gds_buf_free it */
     gds_buf *hostMismatch;
 } gdsc_session_cfg;
 
