@@ -66,6 +66,7 @@ static struct {
     bool emptySent; /* emptyList: the content went out, the end is next */
     bool cut;       /* the relay drops the connection at the GDS's next byte */
     bool stop;      /* the relay ends */
+    UA_DateTime listTime; /* fault_gds_list_time */
 } S = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
 static bool fail(const char *what) {
@@ -504,10 +505,28 @@ bool fault_gds_last_csr(gds_buf *out) {
     return s == GDS_OK && out->len > 0;
 }
 
+static UA_StatusCode read_list_time(UA_Server *server, const UA_NodeId *sessionId,
+                                    void *sessionContext, const UA_NodeId *nodeId,
+                                    void *nodeContext, UA_Boolean includeSourceTimeStamp,
+                                    const UA_NumericRange *range, UA_DataValue *value) {
+    (void)server, (void)sessionId, (void)sessionContext, (void)nodeId, (void)nodeContext;
+    (void)includeSourceTimeStamp, (void)range;
+    pthread_mutex_lock(&S.lock);
+    UA_DateTime t = S.listTime;
+    pthread_mutex_unlock(&S.lock);
+    UA_StatusCode r = UA_Variant_setScalarCopy(&value->value, &t, &UA_TYPES[UA_TYPES_DATETIME]);
+    value->hasValue = r == UA_STATUSCODE_GOOD;
+    return r;
+}
+
+/* The GDS works the time out at every read (gds_trustlist.c) and takes no
+ * other one, so the first call puts this source in place of the GDS's. */
 bool fault_gds_list_time(UA_DateTime t) {
-    UA_Variant v;
-    UA_Variant_setScalar(&v, &t, &UA_TYPES[UA_TYPES_DATETIME]);
-    return UA_Server_writeValue(gds_server_ua(G.server),
-                                UA_NODEID_NUMERIC(G.ns, TL(_LASTUPDATETIME)), v) ==
+    pthread_mutex_lock(&S.lock);
+    S.listTime = t;
+    pthread_mutex_unlock(&S.lock);
+    UA_CallbackValueSource src = {read_list_time, NULL};
+    return UA_Server_setVariableNode_callbackValueSource(
+               gds_server_ua(G.server), UA_NODEID_NUMERIC(G.ns, TL(_LASTUPDATETIME)), src) ==
            UA_STATUSCODE_GOOD;
 }
