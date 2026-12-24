@@ -1,0 +1,7 @@
+# push_test_server --variant expired-at-once (run_variants.sh)
+# Behaviour that OPC 10000-12 allows: no Fail.
+SRV-TL-02,pass
+SRV-UPD-01,pass
+SRV-UPD-08,warn
+SRV-TXN-03,pass
+SRV-RESTORE,pass

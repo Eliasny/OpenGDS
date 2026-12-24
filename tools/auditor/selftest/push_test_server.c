@@ -50,7 +50,8 @@
  * --variant: behaviour OPC 10000-12 allows that the target does not have
  * otherwise (profile_server/run_variants.sh): apply-at-once, no-transactions,
  * restarts, empty-slot, event-subtypes, kc-delete-keeps, lists-at-once,
- * no-delete, audit-late, kc-other-profile, expired-time-invalid.
+ * no-delete, audit-late, kc-other-profile, expired-time-invalid,
+ *     expired-at-once.
  */
 #include <open62541/plugin/accesscontrol_default.h>
 #include <open62541/plugin/create_certificate.h>

@@ -51,7 +51,8 @@ static const struct {
 } mutants[] = {
     {"drop-last-chunk", "SRV-TL-02", "TrustList Write drops the last chunk before CloseAndUpdate"},
     {"update-refuse-valid", "SRV-UPD-01", "UpdateCertificate refuses every certificate"},
-    {"addcert-silent", "SRV-TL-09", "AddCertificate is never answered"},
+    {"addcert-silent", "SRV-TL-09",
+     "AddCertificate is never answered (the test is Not tested, not Fail)"},
     {"delete-drops-endpoint", "SRV-UPD-13",
      "ApplyChanges deletes the certificate in use: the endpoints have none"},
     {"apply-ignored", "SRV-TXN-03",
@@ -276,7 +277,8 @@ bool pm_variant_set(const char *name) {
                                         "empty-slot", "event-subtypes",
                                         "kc-delete-keeps",
                                         "lists-at-once", "no-delete", "audit-late",
-                                        "kc-other-profile", "expired-time-invalid"};
+                                        "kc-other-profile", "expired-time-invalid",
+                                        "expired-at-once"};
     for(size_t i = 0; i < GDS_ARRAY_SIZE(names); i++)
         if(strcmp(names[i], name) == 0) {
             variant = names[i];
@@ -286,7 +288,11 @@ bool pm_variant_set(const char *name) {
 }
 
 bool pm_variant(const char *name) {
-    return variant && strcmp(variant, name) == 0;
+    if(!variant)
+        return false;
+    /* expired-at-once is apply-at-once and takes an expired certificate */
+    return strcmp(variant, name) == 0 ||
+           (strcmp(variant, "expired-at-once") == 0 && strcmp(name, "apply-at-once") == 0);
 }
 
 static UA_CertificateGroup startupPki; /* wire-trustlist-not-loaded */
@@ -1367,6 +1373,18 @@ static UA_StatusCode install_cert_quiet(void) {
 
 /* closeNow: UA_Server_updateCertificate, which closes the SecureChannels of
  * the CertificateType right away; else install_cert_quiet. */
+/* update-no-uri-check: says that a certificate with a wrong URI was put in
+ * use, which run_faults.sh looks for */
+static void note_uri(const UA_ByteString *cert) {
+    char uri[GDS_MAX_APPLICATION_URI + 1];
+    gds_buf b = {cert->data, cert->length};
+    const UA_String *app = &UA_Server_getConfig(P.server)->applicationDescription.applicationUri;
+    if(x509_san_uri(&b, uri, sizeof(uri)) != GDS_OK || strlen(uri) != app->length ||
+       memcmp(uri, app->data, app->length) != 0)
+        UA_LOG_WARNING(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND,
+                       "put in use a certificate with another ApplicationUri");
+}
+
 static UA_StatusCode apply(bool closeNow) {
     UA_StatusCode r = UA_STATUSCODE_GOOD;
     if(P.hasList) {
@@ -1389,6 +1407,8 @@ static UA_StatusCode apply(bool closeNow) {
         if(sp && r == UA_STATUSCODE_GOOD && P.ownKey.length)
             r = sp->updateCertificate(sp, old, P.ownKey);
         UA_ByteString_clear(&old);
+        if(r == UA_STATUSCODE_GOOD && breaking("update-no-uri-check"))
+            note_uri(&P.cert); /* run_faults.sh looks for it */
         if(r == UA_STATUSCODE_GOOD)
             audit_certificate();
         if(r == UA_STATUSCODE_GOOD && P.certKey.length) { /* the new key pair is in use */
@@ -2054,7 +2074,7 @@ static UA_StatusCode update_checks(X509 *x, const UA_Variant *issuers, const UA_
     OPENSSL_free(der);
     if(r == UA_STATUSCODE_GOOD)
         r = chain_check(x, issuers);
-    if(r == UA_STATUSCODE_GOOD &&
+    if(r == UA_STATUSCODE_GOOD && !pm_variant("expired-at-once") &&
        (X509_cmp_current_time(X509_get0_notBefore(x)) > 0 ||
         X509_cmp_current_time(X509_get0_notAfter(x)) < 0))
         r = UA_STATUSCODE_BADCERTIFICATETIMEINVALID;
@@ -2518,6 +2538,9 @@ static UA_StatusCode verify_mutants(void) {
 
 /* The mutants that remove a node or a reference (SRV-CAP-01, -02, -08). */
 static UA_StatusCode structure_mutants(UA_Server *server) {
+    /* Optional without transactions (§7.10.3) */
+    if(pm_variant("no-transactions"))
+        return UA_Server_deleteNode(server, ns0(UA_NS0ID_SERVERCONFIGURATION_CANCELCHANGES), true);
     if(breaking("no-rejected-list-method"))
         return UA_Server_deleteNode(server, ns0(UA_NS0ID_SERVERCONFIGURATION_GETREJECTEDLIST), true);
     if(breaking("transactions-no-cancel"))

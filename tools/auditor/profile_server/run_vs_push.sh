@@ -197,8 +197,12 @@ while IFS=, read -r mutant test want; do
     SRV-SET-*)
         start_server "$mutant" --setup --break "$mutant"
         PIN=pki
+        # these mutants never do what their test waits for: it waits the
+        # whole settle timeout, a short one here
+        set --
+        [ "$mutant" = reset-no-shutdown ] && set -- --settle-timeout 10
         audit "$mutant" $SETUP_ARGS --setup-cmd "$(hook_cmd "$mutant" fresh)" \
-            --stop-after "$test"
+            --stop-after "$test" "$@"
         PIN=tofu
         ;;
     *)
@@ -211,7 +215,13 @@ while IFS=, read -r mutant test want; do
             # the tests after the one that must catch the mutant are not run
             case " $SLOW_TESTS " in
             *" $test "*) audit "$mutant" --slow --stop-after "$test" ;;
-            *) audit "$mutant" --stop-after "$test" ;;
+            *)
+                set --
+                case "$mutant" in
+                audit-no-trustlist-event | audit-no-cert-event) set -- --settle-timeout 10 ;;
+                esac
+                audit "$mutant" --stop-after "$test" "$@"
+                ;;
             esac
         fi
         ;;

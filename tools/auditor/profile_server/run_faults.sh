@@ -4,6 +4,10 @@
 # are pinned (expected/fault_<name>.csv).
 #   accepted-uri         a change in use at once, and a wrong URI accepted:
 #                        SRV-UPD-03 fails, the right certificate is put back
+#   queued-uri           no transactions, no CancelChanges, and a wrong URI
+#                        queued: SRV-UPD-03 fails, and it is never applied
+#   kept-crl-session     a revoked certificate's session stays, and idle
+#                        sessions are closed after 6 s: still a Fail
 #   delete-noop          an Object that never showed its credential: not a
 #                        Pass of SRV-KC-09
 #   no-endpoint-cert     the certificate in use is deleted: a Fail, and the
@@ -13,7 +17,8 @@
 #   idle-handle          an idle file handle stays, and idle sessions are
 #                        closed after 6 s: still a Fail
 #   silent-add           AddCertificate is never answered: Not tested
-#   one-session-restore  one Session: the restore waits for it and passes
+#   one-session-restore  one Session: the Auditor holds one at a time, and
+#                        the restore passes
 #   lost-restore         the admin session is lost for good: the restore fails
 #   long-away            a restart of 35 s: the time counts from the response
 #   one-session-at-once  one Session, and the change closes its channel:
@@ -104,6 +109,18 @@ fault lost-restore 1 "$CHANGE,SRV-WIRE-04,SRV-RESTORE" "--request-timeout 5 --se
 fault long-away 0 "$CHANGE" "--settle-timeout 90" --variant restarts --away 35
 fault one-session-at-once 0 "SRV-TL-02,SRV-UPD-01" "--settle-timeout 20" \
     --variant apply-at-once --max-sessions 1 --session-timeout 10000
+
+# the ports from 6297: 6291 to 6296 are run_variants.sh's
+PORT=$((PORT + 6))
+fault queued-uri 0 "SRV-TL-02,SRV-UPD-01,SRV-UPD-03,SRV-TXN-03,SRV-RESTORE" \
+    "--settle-timeout 20" --variant no-transactions --break update-no-uri-check
+if { [ -z "$ONLY" ] || [ "$ONLY" = queued-uri ]; } &&
+    grep -q "put in use a certificate with another ApplicationUri" "$W/server-queued-uri.log"; then
+    echo "FAILED: queued-uri: the wrong certificate was applied"
+    RC=1
+fi
+fault kept-crl-session 0 "$CHANGE,SRV-WIRE-08" "--settle-timeout 15" \
+    --break wire-crl-no-reeval --session-timeout 6000
 
 [ $RC -eq 0 ] && echo "the pinned verdicts"
 exit $RC
