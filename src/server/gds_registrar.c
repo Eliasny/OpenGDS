@@ -348,19 +348,21 @@ gds_status gds_server_sign_request(gds_server *s, const char *actor, const UA_No
             audit_requested(s, actor, q.certType, args, false);
         return st;
     }
+    /* accepted (§7.9.12): recorded now, so that a stop of the store or of
+     * the process during the wait cannot lose it */
+    audit_requested(s, actor, q.certType, args, true);
     gds_worker_kick(s);
     gds_request done;
     memset(&done, 0, sizeof(done));
     st = wait_signed(s, &q.id, timeoutMs, &done);
     /* Failed: the signer or a hold refused it */
     bool rejected = st == GDS_OK && done.state != GDS_REQ_ISSUED;
-    if(rejected)
+    if(rejected) {
+        audit_requested(s, actor, q.certType, args, false);
         st = GDS_EDENIED;
-    else if(st == GDS_OK)
+    } else if(st == GDS_OK) {
         st = deliver(s, &done, cert, issuers, nIssuers);
-    /* one per request, accepted or rejected (§7.9.12), so not before the
-     * signer has had its say */
-    audit_requested(s, actor, q.certType, args, !rejected);
+    }
     UA_NodeId rid = UA_NODEID_GUID(s->ns, q.id);
     UA_Variant fin[2];
     UA_Variant_setScalar(&fin[0], (void *)(uintptr_t)appId, &UA_TYPES[UA_TYPES_NODEID]);

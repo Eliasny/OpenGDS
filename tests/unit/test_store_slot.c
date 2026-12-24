@@ -39,6 +39,7 @@ typedef struct {
     bool refuse;      /* every write */
     bool refuseIssue; /* the signing worker's writes only */
     bool refuseDelivery; /* the commit that marks a request delivered */
+    bool stopAtIssue;    /* from the worker's commit on, every write */
     int refused, closed;
 } refusing;
 
@@ -96,8 +97,15 @@ static gds_status rf_req_get(void *ctx, const UA_Guid *id, gds_request *out) {
 static gds_status rf_req_next(void *ctx, gds_request *out) {
     return gds_store_req_next_received(R(ctx)->inner, out);
 }
+/* The store stops taking writes when the signing worker comes to commit. */
+static void stop_if_issuing(refusing *r) {
+    if(flag(&r->stopAtIssue))
+        set_flag(&r->refuse, true);
+}
 static gds_status rf_req_set_state(void *ctx, const UA_Guid *id, gds_req_state st,
                                    const gds_buf *cert, UA_StatusCode err) {
+    if(st == GDS_REQ_ISSUED)
+        stop_if_issuing(R(ctx));
     return flag(&R(ctx)->refuse) || flag(&R(ctx)->refuseIssue) ||
                    (st == GDS_REQ_DELIVERED && flag(&R(ctx)->refuseDelivery))
                ? no(R(ctx))
@@ -105,6 +113,7 @@ static gds_status rf_req_set_state(void *ctx, const UA_Guid *id, gds_req_state s
 }
 static gds_status rf_cert_add(void *ctx, const UA_Guid *appId, uint32_t g, uint32_t t,
                               const gds_buf *serial, const gds_buf *der, int64_t nb, int64_t na) {
+    stop_if_issuing(R(ctx));
     return flag(&R(ctx)->refuse) || flag(&R(ctx)->refuseIssue)
                ? no(R(ctx))
                : gds_store_cert_add(R(ctx)->inner, appId, g, t, serial, der, nb, na);
@@ -150,8 +159,12 @@ static const gds_store_backend refusingBackend = {
 
 /* What refusingBackend leaves out: an audit log, whose records it always
  * takes, the trust lists, and the OPC 10000-18 rules and users. */
+/* Takes records while the other writes are refused, so that one the core
+ * should not have written shows up; not once the whole store has stopped. */
 static gds_status rf_audit_append(void *ctx, int64_t time, const gds_buf *body, int64_t *seq) {
-    return gds_store_audit_append(R(ctx)->inner, time, body, seq);
+    return flag(&R(ctx)->stopAtIssue) && flag(&R(ctx)->refuse)
+               ? no(R(ctx))
+               : gds_store_audit_append(R(ctx)->inner, time, body, seq);
 }
 static gds_status rf_audit_scan(void *ctx, int64_t from, gds_audit_scan_cb cb, void *cbCtx) {
     return gds_store_audit_scan(R(ctx)->inner, from, cb, cbCtx);
@@ -444,11 +457,12 @@ static void test_standby_directory(gds_server *s, refusing *rf, const UA_NodeId 
 #define ACTOR "slot-embedder"
 #define USER_PW "a-long-enough-password"
 
-/* The last row's event type (its number) and Status. */
+/* The last row's event type (its number) and Status, and those of the row
+ * before it. */
 typedef struct {
     int rows;
-    UA_UInt32 type;
-    bool status;
+    UA_UInt32 type, prevType;
+    bool status, prevStatus;
 } audit_tail;
 
 static bool tail_cb(void *ctx, const gds_audit_row *row) {
@@ -457,6 +471,8 @@ static bool tail_cb(void *ctx, const gds_audit_row *row) {
     UA_Variant v;
     UA_Variant_init(&v);
     t->rows++;
+    t->prevType = t->type;
+    t->prevStatus = t->status;
     t->type = 0;
     if(CHECK(UA_decodeBinary(&body, &v, &UA_TYPES[UA_TYPES_VARIANT], NULL) == UA_STATUSCODE_GOOD) &&
        CHECK(v.type == &UA_TYPES[UA_TYPES_VARIANT] && v.arrayLength > 4)) {
@@ -472,7 +488,7 @@ static bool tail_cb(void *ctx, const gds_audit_row *row) {
 }
 
 static audit_tail audit_log(const refusing *rf) {
-    audit_tail t = {0, 0, false};
+    audit_tail t = {0, 0, 0, false, false};
     CHECK(gds_store_audit_scan(rf->inner, 0, tail_cb, &t) == GDS_OK);
     return t;
 }
@@ -639,7 +655,8 @@ static void audit_requests(gds_server *s, refusing *rf, const UA_NodeId *appId) 
     gds_buf_free(&csr);
 }
 
-/* gds_server_sign_request: one CertificateRequested event per request and
+/* gds_server_sign_request: CertificateRequested when the request is
+ * accepted, a second one when it is refused afterwards, and
  * CertificateDelivered only for a certificate that went out. */
 static void audit_sign_request(gds_server *s, refusing *rf, const UA_NodeId *appId) {
     gds_buf csr = {0}, weak = {0};
@@ -653,16 +670,21 @@ static void audit_sign_request(gds_server *s, refusing *rf, const UA_NodeId *app
         bool *refuse;
         gds_status want;
         int rows;
-        UA_UInt32 type;
+        UA_UInt32 type; /* of the last row */
         bool status;
+        uint32_t timeoutMs;
     } c[] = {
-        {"the request's commit refused", &csr, &rf->refuse, GDS_ENOTLEADER, 0, 0, false},
-        {"the signer refuses", &weak, NULL, GDS_EDENIED, 1,
-         UA_GDSID_CERTIFICATEREQUESTEDAUDITEVENTTYPE, false},
+        {"the request's commit refused", &csr, &rf->refuse, GDS_ENOTLEADER, 0, 0, false, 30000},
+        {"the signer refuses", &weak, NULL, GDS_EDENIED, 2,
+         UA_GDSID_CERTIFICATEREQUESTEDAUDITEVENTTYPE, false, 30000},
         /* accepted, and that is all there is to record */
         {"the delivery's commit refused", &csr, &rf->refuseDelivery, GDS_ENOTLEADER, 1,
-         UA_GDSID_CERTIFICATEREQUESTEDAUDITEVENTTYPE, true},
-        {"delivered", &csr, NULL, GDS_OK, 2, UA_GDSID_CERTIFICATEDELIVEREDAUDITEVENTTYPE, true},
+         UA_GDSID_CERTIFICATEREQUESTEDAUDITEVENTTYPE, true, 30000},
+        {"delivered", &csr, NULL, GDS_OK, 2, UA_GDSID_CERTIFICATEDELIVEREDAUDITEVENTTYPE, true,
+         30000},
+        /* last: its request stays Received for a later pass of the worker */
+        {"the store stops during the wait", &csr, &rf->stopAtIssue, GDS_EREMOTE, 1,
+         UA_GDSID_CERTIFICATEREQUESTEDAUDITEVENTTYPE, true, 2000},
     };
     for(size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
         int before = check_failures;
@@ -670,16 +692,23 @@ static void audit_sign_request(gds_server *s, refusing *rf, const UA_NodeId *app
         UA_ByteString req = {c[i].csr->len, c[i].csr->data};
         if(c[i].refuse)
             set_flag(c[i].refuse, true);
-        CHECK_EQ_INT(gds_server_sign_request(s, ACTOR, appId, NULL, NULL, &req, 30000, &cert,
-                                             &issuers, &n),
+        CHECK_EQ_INT(gds_server_sign_request(s, ACTOR, appId, NULL, NULL, &req, c[i].timeoutMs,
+                                             &cert, &issuers, &n),
                      c[i].want);
         if(c[i].refuse)
             set_flag(c[i].refuse, false);
+        if(c[i].refuse == &rf->stopAtIssue) {
+            CHECK(flag(&rf->refuse)); /* it did stop */
+            set_flag(&rf->refuse, false);
+        }
         CHECK((cert.length > 0) == (c[i].want == GDS_OK));
         audit_tail t = audit_log(rf);
         CHECK_EQ_INT(t.rows, rows + c[i].rows);
         if(c[i].rows)
             CHECK(t.type == c[i].type && t.status == c[i].status);
+        /* what came before a second record: the request as accepted */
+        if(c[i].rows == 2)
+            CHECK(t.prevType == UA_GDSID_CERTIFICATEREQUESTEDAUDITEVENTTYPE && t.prevStatus);
         if(check_failures != before)
             fprintf(stderr, "  ... on %s\n", c[i].what);
         UA_ByteString_clear(&cert);
