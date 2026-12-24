@@ -25,6 +25,9 @@
  *          and FinishRequest on the GDS as CertificateAuthorityAdmin (§7.9.3,
  *          §7.9.5), which ends the session with the GDS (§6.3)
  *          -> UpdateCertificate, then ApplyChanges (§7.7.2)
+ *          Where the host check is enforced on a URL, the certificate is
+ *          obtained before the TrustList is written, and one that does not
+ *          name the URL's host stops the push with the device unchanged
  *       5. check the device now presents the issued certificate
  *
  *   gdsadm push now ... --reverse-port PORT
@@ -611,6 +614,24 @@ static void print_report(const push_report *rep, const char *url) {
         printf("pushed to %s\n", url);
 }
 
+/* If the push stopped before writing because the new certificate would not
+ * name the host of url (push_job.mustNameHostOf), says so */
+static void print_host_advice(const push_report *rep, const char *url) {
+    if(rep->failedStep != PUSH_STEP_SIGN ||
+       rep->failedCode != UA_STATUSCODE_BADCERTIFICATEHOSTNAMEINVALID)
+        return;
+    char host[GDS_MAX_HOST + 1] = "", names[512];
+    bool isIp = false;
+    const UA_String u = UA_STRING((char *)(uintptr_t)url);
+    if(gds_url_host(&u, host, sizeof(host), &isIp) != GDS_OK)
+        host[0] = '\0'; /* the session refuses such a URL */
+    gds_cert_host_list(rep->issued.data, rep->issued.len, names, sizeof(names));
+    fprintf(stderr, "gdsadm: the device was not changed: its record names %s, and the URL used "
+                    "for the device has the host %s\n", names[0] ? names : "no host", host);
+    fprintf(stderr, "gdsadm: use a URL whose host the record names, have the record name this "
+                    "address, or pass --suppress-device-hostname-invalid\n");
+}
+
 /* Over Reverse Connect the device cannot be reached for GetEndpoints: wait
  * for its next connection, trusting only the GDS CA, and compare the
  * certificate it presents on the channel */
@@ -748,10 +769,17 @@ static int push_to_device(const adm_args *a, adm_files *f, sign_ctx *sc, const c
     job.trustList = tl;
     job.sign = sign_via_gds;
     job.signCtx = sc;
+    /* url is dialled again after the push: as in push setup, a certificate
+     * the next command would refuse for its host names is not pushed */
+    if(c.hostCheck == GDSC_HOST_ENFORCE || c.hostCheck == GDSC_HOST_ENFORCE_LOCAL) {
+        job.mustNameHostOf = url;
+        job.localDomain = c.hostCheck == GDSC_HOST_ENFORCE_LOCAL;
+    }
     push_report rep;
     gds_status s = push_run(gdsc_session_client(dev), &job, &rep);
     gdsc_session_close(dev);
     print_report(&rep, url);
+    print_host_advice(&rep, url);
     int rc = s == GDS_OK ? 0 : 1;
     if(rc == 0 && rep.certificateUpdated && a->reversePort) {
         r = reverse_presents(&c, f, &rep.issued);
@@ -1132,28 +1160,12 @@ static gds_status enroll_via_gds(void *ctx, const UA_ApplicationDescription *ad,
     return check_own_cert(ec->f, tl) == 0 ? GDS_OK : GDS_ESTATE;
 }
 
-/* push setup stopped before writing: the new certificate would not name the
- * host of url */
-static void print_host_advice(const push_report *rep, const char *url) {
-    char host[GDS_MAX_HOST + 1] = "", names[512];
-    bool isIp = false;
-    const UA_String u = UA_STRING((char *)(uintptr_t)url);
-    if(gds_url_host(&u, host, sizeof(host), &isIp) != GDS_OK)
-        host[0] = '\0'; /* the session refuses such a URL */
-    gds_cert_host_list(rep->issued.data, rep->issued.len, names, sizeof(names));
-    fprintf(stderr, "gdsadm: the device was not changed: its record names %s, and --server-url "
-                    "has the host %s\n", names[0] ? names : "no host", host);
-    fprintf(stderr, "gdsadm: use a URL the device advertises, have the record name this address, "
-                    "or pass --suppress-device-hostname-invalid\n");
-}
-
 static void print_setup_failure(const push_setup_report *rep, gds_status s, const char *uri,
                                 const char *url) {
-    if(rep->failedStep == PUSH_SETUP_STEP_PUSH)
+    if(rep->failedStep == PUSH_SETUP_STEP_PUSH) {
         print_report(&rep->push, uri);
-    if(rep->failedStep == PUSH_SETUP_STEP_PUSH && rep->push.failedStep == PUSH_STEP_SIGN &&
-       rep->push.failedCode == UA_STATUSCODE_BADCERTIFICATEHOSTNAMEINVALID)
         print_host_advice(&rep->push, url);
+    }
     if(rep->failedStep == PUSH_SETUP_STEP_ENROLL && s == GDS_ESTATE) { /* enroll_via_gds */
         fprintf(stderr, "gdsadm: push setup stopped because of --cert; %s stays registered with "
                         "the GDS, and the next push setup uses that record\n", uri);

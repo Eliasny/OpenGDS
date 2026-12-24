@@ -32,6 +32,9 @@
 #   13. gdsadm push setup by an address the device's record lacks: the
 #       certificate would not name it, so the device is left as it is; with
 #       --suppress-device-hostname-invalid the setup completes
+#   14. gdsadm push now the same way: by an address the device's certificate
+#       names and its record lacks, stopped before anything is written; by an
+#       address the record names, pushed
 # Usage: run_push_vs_opengdsd.sh <build-dir> <work-dir>
 # SPDX-License-Identifier: MPL-2.0
 set -u
@@ -459,9 +462,9 @@ push_setup > "$W/setup1.txt" 2>&1 && { cat "$W/setup1.txt"; fail "push setup lef
 cat "$W/setup1.txt"
 expect "failed at sign: BadCertificateHostNameInvalid" "$W/setup1.txt"
 expect "trust list unchanged, certificate unchanged, ApplyChanges not called" "$W/setup1.txt"
-expect "the device was not changed: its record names press.invalid, and --server-url has the host 127.0.0.1$" \
+expect "the device was not changed: its record names press.invalid, and the URL used for the device has the host 127.0.0.1$" \
     "$W/setup1.txt"
-expect "use a URL the device advertises, .* or pass --suppress-device-hostname-invalid" "$W/setup1.txt"
+expect "use a URL whose host the record names, .* or pass --suppress-device-hostname-invalid" "$W/setup1.txt"
 setup_state > "$W/state2.txt"
 cmp "$W/state1.txt" "$W/state2.txt" || fail "the refused setup changed the device"
 # it is still in the setup state: the setup runs, and completes
@@ -470,4 +473,45 @@ push_setup --suppress-device-hostname-invalid > "$W/setup2.txt" 2>&1 \
 cat "$W/setup2.txt"
 expect "let pass because of --suppress-device-hostname-invalid" "$W/setup2.txt"
 expect "after: State Running; the device left the application setup state" "$W/setup2.txt"
+
+echo "=============== 14. push now by an address the record lacks ==============="
+kill "$DPID" && wait "$DPID" 2>/dev/null
+# the record names localhost alone; the new device's self-signed certificate
+# names 127.0.0.1 too, so it can be connected to by that
+# shellcheck disable=SC2046
+"$GDSADM" apps unregister "$DEV_URI" $(conn admin "$W/admin.pw") > "$W/unreg2.txt" 2>&1 \
+    || { cat "$W/unreg2.txt"; fail "apps unregister"; }
+# shellcheck disable=SC2046
+"$GDSADM" apps register --uri "$DEV_URI" --name "OpenGDS push test server" --type Server \
+    --discovery-url "opc.tcp://localhost:$DEV_PORT" $(conn admin "$W/admin.pw") \
+    > "$W/register4.txt" 2>&1 || { cat "$W/register4.txt"; fail "apps register"; }
+"$DEV" --port "$DEV_PORT" --pki "$W/pki-now" --trust "$W/ca/ca.der" --crl "$W/ca/ca.crl" \
+    --admin-cert "$ADM_CERT" > "$W/now-device.log" 2>&1 &
+DPID=$!
+wait_log "$DPID" "$W/now-device.log" push_test_server
+NOW_CERT=$(ls "$W"/pki-now/ApplCerts/own/certs/selfsigned*.der 2>/dev/null | head -1)
+[ -n "$NOW_CERT" ] || fail "device has no self-signed certificate"
+now_state() { # the device's certificates, keys and lists
+    (cd "$W/pki-now/ApplCerts" && find . -type f -exec sha256sum {} + 2>/dev/null | grep -v rejected | sort)
+}
+push_now() { # push_now <host>
+    # shellcheck disable=SC2046
+    "$GDSADM" push now "$DEV_URI" --server-url "opc.tcp://$1:$DEV_PORT" --server-cert "$NOW_CERT" \
+        $(conn admin "$W/admin.pw")
+}
+now_state > "$W/state3.txt"
+push_now 127.0.0.1 > "$W/now1.txt" 2>&1 \
+    && { cat "$W/now1.txt"; fail "push now left the device with a certificate that lacks its address"; }
+cat "$W/now1.txt"
+expect "failed at sign: BadCertificateHostNameInvalid" "$W/now1.txt"
+expect "trust list unchanged, certificate unchanged, ApplyChanges not called" "$W/now1.txt"
+expect "the device was not changed: its record names localhost, and the URL used for the device has the host 127.0.0.1$" \
+    "$W/now1.txt"
+expect "use a URL whose host the record names, .* or pass --suppress-device-hostname-invalid" "$W/now1.txt"
+now_state > "$W/state4.txt"
+cmp "$W/state3.txt" "$W/state4.txt" || fail "the refused push changed the device"
+push_now localhost > "$W/now2.txt" 2>&1 || { cat "$W/now2.txt"; fail "push now by the record's address"; }
+cat "$W/now2.txt"
+expect "trust list updated, certificate updated, ApplyChanges done" "$W/now2.txt"
+expect "the device presents the issued certificate" "$W/now2.txt"
 echo "PUSH TRACER PASSED"
