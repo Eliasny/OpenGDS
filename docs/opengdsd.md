@@ -154,7 +154,7 @@ Both queries give the application name that fits the session's locales best: the
 | Checked | Otherwise |
 |---|---|
 | the request is PKCS #10 in DER, at most 16 KiB, and its signature proves the key | Bad_InvalidArgument |
-| its key and signature algorithm are ones the CertificateType allows, for RSA 2048, 3072 or 4096 bits | Bad_NotSupported |
+| its key is one the CertificateType allows, for RSA 2048, 3072 or 4096 bits, and OpenSSL knows its signature algorithm | Bad_NotSupported |
 | its subjectAltName holds exactly one URI, byte for byte the ApplicationUri of the registration | Bad_CertificateUriInvalid |
 
 A refused request is not stored, so nobody has to approve it. The other names in the request are ignored: the certificate is always made from the registration (decision G5).
@@ -165,12 +165,12 @@ FinishRequest (§7.9.5) answers:
 |---|---|
 | Good | the certificate, for StartNewKeyPairRequest with the private key. A client that lost the answer to a signing request may ask again; a key pair is handed over once |
 | Bad_NothingToDo | not approved or not signed yet: ask again later |
-| Bad_RequestNotAllowed | an administrator or the signer refused the request |
+| Bad_RequestNotAllowed | the request was refused (by an administrator, the signer or an issuance hold), or the password or private key of a key pair request is gone |
 | Bad_InvalidArgument | no such request of this application, or a key pair that was handed over before: start a new one |
 | Bad_UserAccessDenied | the caller has no right to the application, or uses another client certificate than the one that started the request |
 | Bad_NotFound | the application is not registered |
 
-The client certificate has to be the same for both calls, also for a CertificateAuthorityAdmin who asks for an application (§7.9.5). The store keeps its SHA-256 with the request (schema 7). Requests that waited before the update to schema 7, requests that a program that embeds OpenGDS makes in process, and requests in a store backend that cannot keep it (before store ABI minor 10) have none and are not checked.
+The client certificate has to be the same for both calls, also for a CertificateAuthorityAdmin who asks for an application (§7.9.5). The store keeps its SHA-256 with the request (schema 7). The update changes the store to schema 7, and an older `opengdsd` does not open it: take a backup before updating (see Backup and restore). Requests that waited before the update to schema 7, requests that a program that embeds OpenGDS makes in process, and requests in a store backend that cannot keep it (before store ABI minor 10) have none and are not checked.
 
 GetCertificateGroups (§7.9.7) is for a CertificateAuthorityAdmin and for the application itself; a DiscoveryAdmin gets Bad_UserAccessDenied.
 
@@ -290,7 +290,7 @@ Every change is validated first (structure, signatures, validity period, revocat
 | Event | Raised by |
 |---|---|
 | ApplicationRegistrationChangedAuditEventType (§6.5.12) | RegisterApplication, UpdateApplication, UnregisterApplication |
-| CertificateRequestedAuditEventType (§7.9.12) | StartSigningRequest, StartNewKeyPairRequest, accepted or refused; never with the PrivateKeyPassword. A second one, with Status FALSE, when a request that was accepted is refused later (by the signer, an issuance hold, or a key password lost in a restart); it names no user, unless a program that embeds OpenGDS waits for that request |
+| CertificateRequestedAuditEventType (§7.9.12) | StartSigningRequest, StartNewKeyPairRequest, accepted or refused; never with the PrivateKeyPassword. A second one, with Status FALSE, when a request that was accepted is rejected later: by the signer, an issuance hold or an administrator, because the GDS's own certificate was not signed in time, or because the password or the private key of a key pair request is gone. It names the administrator who rejected it, or the actor of a program that embeds OpenGDS and waits for the request, and otherwise no user |
 | CertificateDeliveredAuditEventType (§7.9.13) | FinishRequest that returns a certificate |
 | CertificateRevokedAuditEventType (§7.9.14) | RevokeCertificate that succeeded; a failed call is recorded as a plain AuditUpdateMethodEventType |
 | TrustListUpdatedAuditEventType (§7.8.2.1) | CloseAndUpdate, AddCertificate, RemoveCertificate |
