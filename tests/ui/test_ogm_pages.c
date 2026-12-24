@@ -1326,6 +1326,13 @@ static void on_activate(GtkApplication *app, gpointer data) {
     }
 
     UA_TrustListDataType_clear(&seen);
+    /* One tab is left first: a window destroyed with more of them switches
+     * pages over widgets that are gone, and crashes. */
+    (void)ogm_manager_open(T.m, "apps");
+    GtkNotebook *tabs = ogui_shell_tabs(T.shell);
+    for(int i = gtk_notebook_get_n_pages(tabs) - 1; i >= 0; i--)
+        if(i != gtk_notebook_get_current_page(tabs))
+            gtk_notebook_remove_page(tabs, i);
     gtk_window_destroy(main_window());
     g_object_unref(T.session);
     g_object_unref(T.second);

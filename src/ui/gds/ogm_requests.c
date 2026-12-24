@@ -25,6 +25,9 @@ enum { F_FIELD = 0, F_REG, F_SENT, F_RESULT, F_N };
 typedef struct {
     GtkWidget *table, *detail, *header, *cmp, *certType, *comment, *empty, *stack, *bar;
     char *find;
+    char *shownId;        /* the request whose comment the entry holds; NULL: none */
+    gulong commentChanged;
+    gboolean filling;     /* the table is being filled: its selection means nothing */
 } req_page;
 
 static req_page *P(OgmPage *p) {
@@ -242,6 +245,7 @@ static void fill(OgmPage *p) {
     OguiRow *sel = ogui_table_selected(rp->table);
     char *keep = sel ? g_strdup(ogui_row_get_id(sel)) : NULL;
     GListStore *st = ogui_table_store(rp->table);
+    rp->filling = TRUE;
     g_list_store_remove_all(st);
     GPtrArray *list = g_hash_table_get_values_as_ptr_array(m->pending);
     g_ptr_array_sort(list, by_time);
@@ -264,6 +268,7 @@ static void fill(OgmPage *p) {
                 GTK_SELECTION_MODEL(gtk_column_view_get_model(ogui_table_view(rp->table))), 0, TRUE);
     }
     g_free(keep);
+    rp->filling = FALSE;
     show_detail(p);
 }
 
@@ -289,10 +294,34 @@ static void update_actions(OgmPage *p) {
     ogm_action_enable(p->m, "req-goto-app", q && q->detail && q->detail->hasRec);
 }
 
+/* The comment belongs to the request: another one brings its own. The same
+ * one again leaves the entry, and its cursor, alone. */
+static void show_comment(OgmPage *p, const ogm_pending *q) {
+    req_page *rp = P(p);
+    const char *id = q ? q->conditionId : NULL;
+    if(g_strcmp0(id, rp->shownId) == 0)
+        return;
+    g_free(rp->shownId);
+    rp->shownId = g_strdup(id);
+    g_signal_handler_block(rp->comment, rp->commentChanged);
+    gtk_editable_set_text(GTK_EDITABLE(rp->comment), q && q->comment ? q->comment : "");
+    g_signal_handler_unblock(rp->comment, rp->commentChanged);
+}
+
+static void on_comment(GtkEditable *e, gpointer data) {
+    OgmPage *p = data;
+    ogm_pending *q = P(p)->shownId ? g_hash_table_lookup(p->m->pending, P(p)->shownId) : NULL;
+    if(!q)
+        return;
+    g_free(q->comment);
+    q->comment = g_strdup(gtk_editable_get_text(e));
+}
+
 static void show_detail(OgmPage *p) {
     req_page *rp = P(p);
     OgmManager *m = p->m;
     ogm_pending *q = selected(p);
+    show_comment(p, q);
     update_actions(p);
     GListStore *st = ogui_table_store(rp->cmp);
     g_list_store_remove_all(st);
@@ -365,7 +394,8 @@ static void show_detail(OgmPage *p) {
 
 static void on_select(GtkWidget *t, OguiRow *r, gpointer data) {
     (void)t, (void)r;
-    show_detail(data);
+    if(!P((OgmPage *)data)->filling)
+        show_detail(data);
 }
 
 /* ---- actions ---- */
@@ -381,7 +411,7 @@ static void on_responded(OgmManager *m, UA_StatusCode status, gpointer job, gpoi
 typedef struct {
     OgmPage *p;
     char *cid;
-    UA_Int32 response;
+    char *comment; /* copied: the request can go while the dialog is open */
 } answer_ctx;
 
 static void answer(OgmPage *p, const char *cid, UA_Int32 response, const char *comment) {
@@ -393,13 +423,14 @@ static void answer(OgmPage *p, const char *cid, UA_Int32 response, const char *c
     j->response = response;
     j->comment = g_strdup(comment);
     ogm_run(p->m, ogm_job_respond, j, ogm_respond_job_free, on_responded, NULL);
-    gtk_editable_set_text(GTK_EDITABLE(P(p)->comment), "");
 }
 
-static void reject_confirmed(gboolean ok, const char *comment, gpointer data) {
+static void reject_confirmed(gboolean ok, const char *unused, gpointer data) {
+    (void)unused; /* the dialog has no comment field: the page's is sent */
     answer_ctx *c = data;
     if(ok)
-        answer(c->p, c->cid, 1, comment);
+        answer(c->p, c->cid, 1, c->comment);
+    g_free(c->comment);
     g_free(c->cid);
     g_free(c);
 }
@@ -409,7 +440,7 @@ static void on_approve(GSimpleAction *a, GVariant *v, gpointer data) {
     OgmPage *p = data;
     ogm_pending *q = selected(p);
     if(q)
-        answer(p, q->conditionId, 0, gtk_editable_get_text(GTK_EDITABLE(P(p)->comment)));
+        answer(p, q->conditionId, 0, q->comment ? q->comment : "");
 }
 
 static void on_reject(GSimpleAction *a, GVariant *v, gpointer data) {
@@ -420,17 +451,24 @@ static void on_reject(GSimpleAction *a, GVariant *v, gpointer data) {
         return;
     char *name = q->detail && q->detail->hasRec ? rec_name(&q->detail->rec) : g_strdup("this application");
     char *title = g_strdup_printf("Reject the request of %s?", name);
-    ogui_confirm_spec spec = {
-        .title = title,
-        .body = "The application gets no certificate: its next FinishRequest answers "
-                "Bad_RequestNotAllowed. It can send a new request.",
-        .confirm = "Reject",
-        .confirmIcon = "ban",
-        .comment = OGUI_COMMENT_OPTIONAL};
+    const char *comment = q->comment ? q->comment : "";
+    char *body = g_markup_printf_escaped(
+        "The application gets no certificate: its next FinishRequest answers "
+        "Bad_RequestNotAllowed. It can send a new request.\n\n%s%s",
+        *comment ? "Comment for the audit log: " : "No comment.", comment);
+    /* cannotUndo: no default button, so Enter does not reject */
+    ogui_confirm_spec spec = {.title = title,
+                              .body = body,
+                              .confirm = "Reject",
+                              .confirmIcon = "ban",
+                              .cannotUndo = TRUE,
+                              .comment = OGUI_COMMENT_NONE};
     answer_ctx *c = g_new0(answer_ctx, 1);
     c->p = p;
     c->cid = g_strdup(q->conditionId);
+    c->comment = g_strdup(comment);
     ogui_confirm(ogm_window(p->m), &spec, reject_confirmed, c);
+    g_free(body);
     g_free(title);
     g_free(name);
 }
@@ -505,6 +543,7 @@ static void connected(OgmPage *p, gboolean on) {
 
 static void page_free(OgmPage *p) {
     g_free(P(p)->find);
+    g_free(P(p)->shownId);
     g_free(P(p));
 }
 
@@ -574,6 +613,7 @@ OgmPage *ogm_requests_page_new(OgmManager *m) {
     rp->comment = gtk_entry_new();
     gtk_entry_set_placeholder_text(GTK_ENTRY(rp->comment), "Written to the audit log");
     gtk_entry_set_max_length(GTK_ENTRY(rp->comment), 1024);
+    rp->commentChanged = g_signal_connect(rp->comment, "changed", G_CALLBACK(on_comment), p);
     gtk_box_append(GTK_BOX(detail), labelled("Comment", rp->comment));
     GtkWidget *spacer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_set_vexpand(spacer, TRUE);

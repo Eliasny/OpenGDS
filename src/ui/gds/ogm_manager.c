@@ -523,6 +523,7 @@ static void pending_free(gpointer p) {
     g_free(q->conditionId);
     g_free(q->message);
     ogm_request_job_free(q->detail);
+    g_free(q->comment);
     g_free(q);
 }
 

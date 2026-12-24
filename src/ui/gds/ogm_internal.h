@@ -39,6 +39,7 @@ typedef struct {
     char *message;
     ogm_request_job *detail; /* GetCertificateRequest result, or NULL while it loads */
     UA_StatusCode detailStatus;
+    char *comment;         /* typed for Approve or Reject; NULL: none */
 } ogm_pending;
 
 /* Sees every job of ogm_run on the main thread before it starts. Only tests
