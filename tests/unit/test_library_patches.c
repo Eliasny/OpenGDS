@@ -1,9 +1,11 @@
-/* OpenGDS unit test: the carried open62541 patches 0009 to 0012
- * (docs/upstream/README.md), on a plain open62541 server:
+/* OpenGDS unit test: the carried open62541 patches 0009 to 0013
+ * (docs/upstream/README.md), 0009 to 0012 on a plain open62541 server, 0013
+ * on a certificate group alone:
  * 0009 a certificate exchange with channels that are not open yet;
  * 0010 the exchange of an ECC certificate;
  * 0011 the issuer certificates in OpenSecureChannel (OPC 10000-6 6.7.2.3);
- * 0012 empty Variants as null Method arguments (OPC 10000-6 5.1.9).
+ * 0012 empty Variants as null Method arguments (OPC 10000-6 5.1.9);
+ * 0013 issuer certificates with one subject name (OPC 10000-4 6.1.3).
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/client_config_default.h>
 #include <open62541/client_highlevel_async.h>
@@ -85,12 +87,12 @@ static bool add_ext(X509 *x, X509 *issuer, int nid, const char *value) {
     return ok;
 }
 
-/* A certificate for key, issued by issuer (NULL: a self-signed CA). */
-static X509 *issue(const char *cn, EVP_PKEY *key, X509 *issuer, EVP_PKEY *issuerKey) {
+/* A CA or server certificate for key, issued by issuer (NULL: self-signed). */
+static X509 *issue(const char *cn, EVP_PKEY *key, X509 *issuer, EVP_PKEY *issuerKey, bool ca) {
     X509 *x = X509_new();
     X509_NAME *name = x ? X509_get_subject_name(x) : NULL;
     bool ok = name && X509_set_version(x, 2) == 1 &&
-              ASN1_INTEGER_set(X509_get_serialNumber(x), issuer ? 2 : 1) == 1 &&
+              ASN1_INTEGER_set(X509_get_serialNumber(x), ca ? 1 : 2) == 1 &&
               X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const unsigned char *)cn, -1,
                                          -1, 0) == 1 &&
               X509_set_issuer_name(x, issuer ? X509_get_subject_name(issuer) : name) == 1 &&
@@ -100,7 +102,7 @@ static X509 *issue(const char *cn, EVP_PKEY *key, X509 *issuer, EVP_PKEY *issuer
     X509 *from = issuer ? issuer : x;
     ok = ok && add_ext(x, from, NID_subject_key_identifier, "hash") &&
          add_ext(x, from, NID_authority_key_identifier, "keyid:always");
-    if(issuer)
+    if(!ca)
         ok = ok && add_ext(x, from, NID_basic_constraints, "critical,CA:FALSE") &&
              add_ext(x, from, NID_key_usage,
                      "critical,digitalSignature,nonRepudiation,keyEncipherment,dataEncipherment") &&
@@ -123,7 +125,17 @@ static bool to_bytes(const unsigned char *der, int len, UA_ByteString *out) {
     return true;
 }
 
-static bool empty_crl(X509 *ca, EVP_PKEY *caKey, UA_ByteString *out) {
+static bool add_revoked(X509_CRL *crl, X509 *cert, ASN1_TIME *when) {
+    X509_REVOKED *r = X509_REVOKED_new();
+    if(r && X509_REVOKED_set_serialNumber(r, X509_get_serialNumber(cert)) == 1 &&
+       X509_REVOKED_set_revocationDate(r, when) == 1 && X509_CRL_add0_revoked(crl, r) == 1)
+        return true;
+    X509_REVOKED_free(r);
+    return false;
+}
+
+/* The CA's CRL; it revokes revoked, or nothing when that is NULL. */
+static bool make_crl(X509 *ca, EVP_PKEY *caKey, X509 *revoked, UA_ByteString *out) {
     X509_CRL *crl = X509_CRL_new();
     ASN1_TIME *now = X509_gmtime_adj(NULL, -3600);
     ASN1_TIME *next = X509_gmtime_adj(NULL, 86400);
@@ -132,6 +144,7 @@ static bool empty_crl(X509 *ca, EVP_PKEY *caKey, UA_ByteString *out) {
     if(crl && now && next && X509_CRL_set_version(crl, 1) == 1 &&
        X509_CRL_set_issuer_name(crl, X509_get_subject_name(ca)) == 1 &&
        X509_CRL_set1_lastUpdate(crl, now) == 1 && X509_CRL_set1_nextUpdate(crl, next) == 1 &&
+       (!revoked || add_revoked(crl, revoked, now)) &&
        X509_CRL_sign(crl, caKey, EVP_sha256()) > 0)
         len = i2d_X509_CRL(crl, &der);
     bool ok = to_bytes(der, len, out);
@@ -145,15 +158,15 @@ static bool empty_crl(X509 *ca, EVP_PKEY *caKey, UA_ByteString *out) {
 /* A CA, its CRL, and a server certificate with key that the CA issued. */
 static bool make_chain(UA_ByteString *ca, UA_ByteString *crl, pair *server) {
     EVP_PKEY *caKey = EVP_RSA_gen(2048), *key = EVP_RSA_gen(2048);
-    X509 *caCert = caKey ? issue("library test CA", caKey, NULL, caKey) : NULL;
-    X509 *leaf = caCert && key ? issue("library test server", key, caCert, caKey) : NULL;
+    X509 *caCert = caKey ? issue("library test CA", caKey, NULL, caKey, true) : NULL;
+    X509 *leaf = caCert && key ? issue("library test server", key, caCert, caKey, false) : NULL;
     unsigned char *a = NULL, *b = NULL, *k = NULL;
     bool ok = leaf != NULL;
     int alen = ok ? i2d_X509(caCert, &a) : 0;
     int blen = ok ? i2d_X509(leaf, &b) : 0;
     int klen = ok ? i2d_PrivateKey(key, &k) : 0;
     ok = ok && to_bytes(a, alen, ca) && to_bytes(b, blen, &server->cert) &&
-         to_bytes(k, klen, &server->key) && empty_crl(caCert, caKey, crl);
+         to_bytes(k, klen, &server->key) && make_crl(caCert, caKey, NULL, crl);
     OPENSSL_free(a);
     OPENSSL_free(b);
     OPENSSL_clear_free(k, klen > 0 ? (size_t)klen : 0);
@@ -162,6 +175,165 @@ static bool make_chain(UA_ByteString *ca, UA_ByteString *crl, pair *server) {
     EVP_PKEY_free(caKey);
     EVP_PKEY_free(key);
     return CHECK(ok);
+}
+
+/* ---- 0013: issuer certificates with one subject name ---- */
+
+/* A, B and E are CAs of one subject name, E with an EC key; A2 is A renewed.
+ * X and Y issued each other. L is a server certificate of A, LX one of X. N and
+ * the eight after it are CAs of other names. 0 ends a list. */
+enum { A = 1, B, E, A2, OTHER, X, Y, L, LX, N, CERTS = N + 9 };
+enum { CRL_A = 1, CRL_A_REVOKES_L, CRL_OTHER, CRL_X, CRL_Y, CRLS };
+enum { KEY_A, KEY_B, KEY_E, KEY_OTHER, KEY_X, KEY_Y, KEY_LEAF, KEYS };
+
+#define SENT_MAX 11
+
+typedef struct {
+    const char *name;
+    int trusted[3], issuers[3], crls[3];
+    int sent[SENT_MAX + 1];
+    UA_StatusCode expected;
+} issuer_case;
+
+static const issuer_case issuer_cases[] = {
+    {"pinned", {L, B}, {A}, {CRL_A}, {L}, UA_STATUSCODE_GOOD},
+    {"pinned, other order", {B, L}, {A}, {CRL_A}, {L}, UA_STATUSCODE_GOOD},
+    {"not pinned", {B}, {A}, {CRL_A}, {L}, UA_STATUSCODE_BADCERTIFICATEUNTRUSTED},
+    {"revoked", {A, B}, {0}, {CRL_A_REVOKES_L}, {L}, UA_STATUSCODE_BADCERTIFICATEREVOKED},
+    {"pinned and revoked", {L, B}, {A}, {CRL_A_REVOKES_L}, {L},
+     UA_STATUSCODE_BADCERTIFICATEREVOKED},
+    {"other key type first", {E, A}, {0}, {CRL_A}, {L}, UA_STATUSCODE_GOOD},
+    {"other key type only", {E}, {0}, {CRL_A}, {L}, UA_STATUSCODE_BADCERTIFICATEINVALID},
+    {"only the wrong CA", {B}, {0}, {CRL_A}, {L}, UA_STATUSCODE_BADCERTIFICATEINVALID},
+    {"the right CA first", {A, B}, {0}, {CRL_A}, {L}, UA_STATUSCODE_GOOD},
+    {"the right CA last", {B, A}, {0}, {CRL_A}, {L}, UA_STATUSCODE_GOOD},
+    {"no CA of that name", {OTHER}, {0}, {CRL_OTHER, CRL_A}, {L},
+     UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE},
+    {"a renewed CA of the same key", {L}, {A, A2}, {CRL_A}, {L}, UA_STATUSCODE_GOOD},
+    {"CAs that issued each other", {0}, {X, Y}, {CRL_X, CRL_Y}, {LX},
+     UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE},
+    {"ten certificates", {A}, {0}, {CRL_A},
+     {L, A, N, N + 1, N + 2, N + 3, N + 4, N + 5, N + 6, N + 7}, UA_STATUSCODE_GOOD},
+    {"eleven certificates", {A}, {0}, {CRL_A},
+     {L, A, N, N + 1, N + 2, N + 3, N + 4, N + 5, N + 6, N + 7, N + 8},
+     UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE},
+};
+
+static bool issuer_certs(EVP_PKEY **k, X509 **x) {
+    static const char *const same = "library test CA";
+    for(int i = 0; i < KEYS; i++) {
+        k[i] = i == KEY_E ? EVP_EC_gen("P-256") : EVP_RSA_gen(2048);
+        if(!k[i])
+            return false;
+    }
+    x[A] = issue(same, k[KEY_A], NULL, k[KEY_A], true);
+    x[B] = issue(same, k[KEY_B], NULL, k[KEY_B], true);
+    x[E] = issue(same, k[KEY_E], NULL, k[KEY_E], true);
+    x[A2] = issue(same, k[KEY_A], NULL, k[KEY_A], true);
+    if(!x[A] || !x[A2] || ASN1_INTEGER_set(X509_get_serialNumber(x[A2]), 3) != 1 ||
+       X509_sign(x[A2], k[KEY_A], EVP_sha256()) <= 0)
+        return false;
+    x[OTHER] = issue("library other CA", k[KEY_OTHER], NULL, k[KEY_OTHER], true);
+    for(int i = 0; i < CERTS - N; i++) {
+        char name[32];
+        (void)snprintf(name, sizeof(name), "library CA %d", i);
+        x[N + i] = issue(name, k[KEY_OTHER], NULL, k[KEY_OTHER], true);
+    }
+    /* the self-signed Y only gives X the name of its issuer */
+    X509 *first = issue("library CA Y", k[KEY_Y], NULL, k[KEY_Y], true);
+    x[X] = first ? issue("library CA X", k[KEY_X], first, k[KEY_Y], true) : NULL;
+    X509_free(first);
+    x[Y] = x[X] ? issue("library CA Y", k[KEY_Y], x[X], k[KEY_X], true) : NULL;
+    x[L] = x[A] ? issue("library test server", k[KEY_LEAF], x[A], k[KEY_A], false) : NULL;
+    x[LX] = x[X] ? issue("library test server", k[KEY_LEAF], x[X], k[KEY_X], false) : NULL;
+    for(int i = 1; i < CERTS; i++)
+        if(!x[i])
+            return false;
+    return true;
+}
+
+static bool issuer_encode(EVP_PKEY *const *k, X509 *const *x, UA_ByteString *cert,
+                          UA_ByteString *crl) {
+    for(int i = 1; i < CERTS; i++) {
+        unsigned char *der = NULL;
+        int len = i2d_X509(x[i], &der);
+        bool ok = to_bytes(der, len, &cert[i]);
+        OPENSSL_free(der);
+        if(!ok)
+            return false;
+    }
+    return make_crl(x[A], k[KEY_A], NULL, &crl[CRL_A]) &&
+           make_crl(x[A], k[KEY_A], x[L], &crl[CRL_A_REVOKES_L]) &&
+           make_crl(x[OTHER], k[KEY_OTHER], NULL, &crl[CRL_OTHER]) &&
+           make_crl(x[X], k[KEY_X], NULL, &crl[CRL_X]) &&
+           make_crl(x[Y], k[KEY_Y], NULL, &crl[CRL_Y]);
+}
+
+/* The entries that list names; the bytes stay with all. */
+static size_t pick(const int *list, const UA_ByteString *all, UA_ByteString *out) {
+    size_t n = 0;
+    for(; list[n]; n++)
+        out[n] = all[list[n]];
+    return n;
+}
+
+static void run_issuer_case(const issuer_case *t, const UA_ByteString *cert,
+                            const UA_ByteString *crl) {
+    UA_ByteString trusted[2], issuers[2], crls[2];
+    UA_TrustListDataType trust;
+    UA_TrustListDataType_init(&trust);
+    trust.specifiedLists = UA_TRUSTLISTMASKS_ALL;
+    trust.trustedCertificates = trusted;
+    trust.trustedCertificatesSize = pick(t->trusted, cert, trusted);
+    trust.issuerCertificates = issuers;
+    trust.issuerCertificatesSize = pick(t->issuers, cert, issuers);
+    trust.trustedCrls = crls;
+    trust.trustedCrlsSize = pick(t->crls, crl, crls);
+
+    /* what the peer sends: its certificate, then the others */
+    unsigned char bytes[SENT_MAX * 2048];
+    UA_ByteString sent = {0, bytes};
+    for(size_t i = 0; t->sent[i]; i++) {
+        const UA_ByteString *c = &cert[t->sent[i]];
+        if(!CHECK(c->length <= sizeof(bytes) - sent.length))
+            return;
+        memcpy(bytes + sent.length, c->data, c->length);
+        sent.length += c->length;
+    }
+
+    UA_CertificateGroup group;
+    memset(&group, 0, sizeof(group));
+    UA_NodeId id = UA_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
+    UA_StatusCode r =
+        UA_CertificateGroup_Memorystore(&group, &id, &trust, UA_Log_Stdout, NULL);
+    if(CHECK(r == UA_STATUSCODE_GOOD)) {
+        r = group.verifyCertificate(&group, &sent);
+        printf("%s: %s\n", t->name, UA_StatusCode_name(r));
+        if(!CHECK(r == t->expected))
+            fprintf(stderr, "  case \"%s\": expected %s\n", t->name,
+                    UA_StatusCode_name(t->expected));
+    }
+    if(group.clear)
+        group.clear(&group);
+}
+
+static void test_issuer_names(void) {
+    EVP_PKEY *k[KEYS] = {0};
+    X509 *x[CERTS] = {0};
+    UA_ByteString cert[CERTS], crl[CRLS];
+    memset(cert, 0, sizeof(cert));
+    memset(crl, 0, sizeof(crl));
+    if(CHECK(issuer_certs(k, x) && issuer_encode(k, x, cert, crl)))
+        for(size_t i = 0; i < sizeof(issuer_cases) / sizeof(issuer_cases[0]); i++)
+            run_issuer_case(&issuer_cases[i], cert, crl);
+    for(int i = 0; i < CERTS; i++) {
+        X509_free(x[i]);
+        UA_ByteString_clear(&cert[i]);
+    }
+    for(int i = 0; i < CRLS; i++)
+        UA_ByteString_clear(&crl[i]);
+    for(int i = 0; i < KEYS; i++)
+        EVP_PKEY_free(k[i]);
 }
 
 /* ---- the server ---- */
@@ -1142,6 +1314,7 @@ int main(void) {
     port = (UA_UInt16)(8000 + (getpid() % 1000));
     (void)snprintf(url, sizeof(url), "opc.tcp://127.0.0.1:%u", port);
     pair client = {0};
+    test_issuer_names();
     if(make_cert("CN=client", "URI:" CLIENT_URI, false, &client)) {
         test_exchange_unopened(&client);
         test_exchange_ecc(&client);
