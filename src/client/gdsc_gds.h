@@ -24,7 +24,7 @@
 
 GDS_MUST_CHECK UA_StatusCode gdsc_gds_bind(UA_Client *c, UA_UInt16 *ns);
 
-/* DefaultApplicationGroup of the GDS (12 §7.9.4, in the GDS namespace) */
+/* DefaultApplicationGroup of the GDS (12 §7.9.2, in the GDS namespace) */
 UA_NodeId gdsc_gds_default_group(UA_UInt16 ns);
 
 /* FindApplications (12 §6.5.4). *recs: UA_Array_delete with the GDS
@@ -34,7 +34,7 @@ GDS_MUST_CHECK UA_StatusCode gdsc_find_applications(UA_Client *c, UA_UInt16 ns,
                                                     UA_ApplicationRecordDataType **recs,
                                                     size_t *n);
 
-/* RegisterApplication (12 §6.5.5) */
+/* RegisterApplication (12 §6.5.6) */
 GDS_MUST_CHECK UA_StatusCode gdsc_register_application(UA_Client *c, UA_UInt16 ns,
                                                        const UA_ApplicationRecordDataType *rec,
                                                        UA_NodeId *applicationId);
@@ -50,7 +50,7 @@ GDS_MUST_CHECK UA_StatusCode gdsc_revoke_certificate(UA_Client *c, UA_UInt16 ns,
                                                      const UA_NodeId *applicationId,
                                                      const gds_buf *cert);
 
-/* StartSigningRequest (12 §7.9.4) then FinishRequest (§7.9.6) until the
+/* StartSigningRequest (12 §7.9.3) then FinishRequest (§7.9.5) until the
  * request completes or pollSeconds pass (Bad_NothingToDo while pending).
  * certOut: the issued certificate; issuersOut[GDS_MAX_CHAIN_LEN]: its issuer
  * chain. A private key in the answer is refused: a CSR was sent. */
@@ -112,7 +112,7 @@ GDS_MUST_CHECK UA_StatusCode gdsc_get_trust_list_id(UA_Client *c, UA_UInt16 ns,
                                                     const UA_NodeId *appId,
                                                     const UA_NodeId *group, UA_NodeId *tl);
 
-/* GetTrustList (12 §7.9.8) and read that TrustList (§7.8.2). */
+/* GetTrustList (12 §7.9.9) and read that TrustList (§7.8.2). */
 GDS_MUST_CHECK UA_StatusCode gdsc_get_trust_list(UA_Client *c, UA_UInt16 ns,
                                                  const UA_NodeId *appId, const UA_NodeId *group,
                                                  UA_TrustListDataType *out);
@@ -127,7 +127,7 @@ GDS_MUST_CHECK UA_StatusCode gdsc_query_applications(UA_Client *c, UA_UInt16 ns,
                                                      UA_ApplicationDescription **apps, size_t *n,
                                                      UA_UInt32 *next);
 
-/* UpdateApplication (12 §6.5.6): rec->applicationId names the record. */
+/* UpdateApplication (12 §6.5.7): rec->applicationId names the record. */
 GDS_MUST_CHECK UA_StatusCode gdsc_update_application(UA_Client *c, UA_UInt16 ns,
                                                      const UA_ApplicationRecordDataType *rec);
 

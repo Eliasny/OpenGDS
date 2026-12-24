@@ -147,13 +147,15 @@ if command -v systemd-socket-activate > /dev/null 2>&1; then
     expect "PULL WORKFLOW COMPLETE" "$W/pull3.log"
     stop_gds
     kill "$ACT" 2>/dev/null
+    ACT="" # gone: the trap below must not signal its number again
 else
     echo "SKIPPED: systemd-socket-activate not installed"
 fi
 echo "=============== 6. listening signer (--listen) ==============="
 LDIR=$(mktemp -d /tmp/ogs-listen.XXXXXX)
 LSOCK="$LDIR/signer.sock"
-trap 'cleanup; kill "$LST" 2>/dev/null; rm -rf "$LDIR"; true' EXIT INT TERM
+# the one trap, so it also removes what step 5 made
+trap 'cleanup; kill "$LST" ${ACT:-} 2>/dev/null; rm -rf "$LDIR" ${SOCKDIR:-}; true' EXIT INT TERM
 LST=""
 # data-listen does not exist yet: opengdsd creates the store after the
 # signer starts. As root, the signer runs the production way: its own uid
