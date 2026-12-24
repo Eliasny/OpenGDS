@@ -570,6 +570,12 @@ static void fetch_details(OgmManager *m) {
 
 /* ---- connection ---- */
 
+/* A form belongs to the connection it was opened on. */
+static void close_form(OgmManager *m) {
+    if(m->form)
+        gtk_window_destroy(GTK_WINDOW(m->form));
+}
+
 /* The status bar's user (an embedder has its own status bar). */
 static void set_user_text(OgmManager *m) {
     if(!m->stUser)
@@ -647,6 +653,7 @@ void ogm_manager_connected(OgmManager *m) {
     if(!m->embedded && !ogui_session_is_connected(m->session))
         return;
     m->generation++;
+    close_form(m);
     session_changed(m);
     m->ns = 0;
     m->appsStatus = UA_STATUSCODE_GOOD;
@@ -661,6 +668,7 @@ void ogm_manager_connected(OgmManager *m) {
 
 void ogm_manager_disconnected(OgmManager *m) {
     m->generation++;
+    close_form(m);
     m->may = 0;
     set_connected(m, FALSE);
     session_changed(m);
@@ -722,6 +730,8 @@ gboolean ogm_manager_select(OgmManager *m, const char *rowId) {
 static void manager_free(gpointer p) {
     OgmManager *m = p;
     g_cancellable_cancel(m->gone); /* first: late answers, open file dialogs */
+    close_form(m);
+    g_clear_weak_pointer(&m->form);
     g_clear_weak_pointer(&m->sessionTool);
     if(m->eventHandler)
         g_signal_handler_disconnect(m->session, m->eventHandler);

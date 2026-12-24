@@ -450,6 +450,61 @@ static void fill_register(const char *name, const char *uri) {
 
 /* ---- T1 ---- */
 
+#define PASSWORD_REFUSED "The server refused the password: it is too short or too long."
+
+/* The other forms: a server whose PasswordLength is not known, a password,
+ * and a registration that is changed. */
+static void more_forms(void) {
+    ogm_user_form(T.m, 0, 0, NULL, NULL);
+    CHECK(!shows(form(), "At least 15 characters."));
+    add_user(form(), "jo2", "");
+    CHECK_EQ_INT(T.jobs, 0);
+    CHECK(strcmp(hint_text(form()), "Enter a password.") == 0);
+    add_user(form(), "jo2", "abc");
+    check_refused(PASSWORD_REFUSED);
+    close_extras();
+
+    open_page("access.users");
+    CHECK(ogm_manager_select(T.m, "1:jo"));
+    run_for(100);
+    act("user-password");
+    set_entry(form(), is_password, 0, "123456789");
+    set_entry(form(), is_password, 1, "123456789");
+    T.jobs = 0;
+    ok(form());
+    CHECK_EQ_INT(T.jobs, 0);
+    CHECK(strcmp(hint_text(form()), "Use a password of 15 characters or more.") == 0);
+    set_entry(form(), is_password, 0, PW16);
+    set_entry(form(), is_password, 1, PW16);
+    ok(form());
+    (void)settle();
+    CHECK_EQ_INT(extras(), 0);
+    close_extras();
+    ogm_password_form(T.m, "jo", 0, 0, NULL, NULL);
+    set_entry(form(), is_password, 0, "abc");
+    set_entry(form(), is_password, 1, "abc");
+    ok(form());
+    check_refused(PASSWORD_REFUSED);
+    close_extras();
+
+    open_page("apps");
+    GListModel *st = G_LIST_MODEL(ogui_table_store(table_of("apps")));
+    for(guint i = 0; i < g_list_model_get_n_items(st); i++) {
+        OguiRow *r = g_list_model_get_item(st, i);
+        if(strcmp(ogui_row_get_text(r, C_NAME), "Pump station 7") == 0)
+            CHECK(ogui_table_select(table_of("apps"), ogui_row_get_id(r)));
+        g_object_unref(r);
+    }
+    run_for(100);
+    act("app-edit");
+    set_entry(form(), is_entry, 0, "  Pump station 9  ");
+    ok(form());
+    (void)settle();
+    CHECK_EQ_INT(extras(), 0);
+    CHECK(has_text("apps", C_NAME, "Pump station 9"));
+    close_extras();
+}
+
 static void test_forms(void) {
     printf("=== T1. forms\n");
     open_page("access.users");
@@ -507,6 +562,7 @@ static void test_forms(void) {
         CHECK(has_text("apps", C_NAME, "Pump station 7"));
     }
     close_extras();
+    more_forms();
 }
 
 /* ---- T2 ---- */

@@ -19,6 +19,7 @@
  *      Disconnect (run_manager.sh checks the first case with a session)
  *   6. the Manager's trust list: the ways a certificate goes in, by whether
  *      it is a CA and by what the session may call, and the files it takes
+ *   7. the PasswordLength values a form names
  *
  * With --keys the window waits for real key presses, which
  * run_ogui_keys.sh sends with xdotool. The program has a win.copy, a
@@ -39,6 +40,7 @@
 #include <openssl/pem.h>
 #include <openssl/x509.h>
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -518,6 +520,31 @@ static void test_files(void) {
     EVP_PKEY_free(key);
 }
 
+/* ---- 7. PasswordLength ---- */
+
+static void range(double low, double high, gboolean want) {
+    UA_Range r = {low, high};
+    guint l = 7, h = 7;
+    if(!CHECK_EQ_INT(ogm_pw_range(&r, &l, &h), want))
+        printf("%f to %f\n", low, high);
+    CHECK(want ? l == (guint)low && h == (guint)high : l == 7 && h == 7);
+}
+
+static void test_range(void) {
+    printf("=== 7. the server's PasswordLength\n");
+    range(15, 256, TRUE);
+    range(0, 1, TRUE);
+    range(8, 4096, TRUE);
+    range(8, 4097, FALSE);
+    range(0, 0, FALSE);
+    range(9, 8, FALSE);
+    range(-1, 8, FALSE);
+    range(8.5, 16, FALSE);
+    range(8, 16.5, FALSE);
+    range((double)NAN, 16, FALSE);
+    range(8, (double)INFINITY, FALSE);
+}
+
 static void on_activate(GtkApplication *app, gpointer data) {
     (void)data;
     OguiShell *first = NULL, *second = NULL;
@@ -528,6 +555,7 @@ static void on_activate(GtkApplication *app, gpointer data) {
     test_pages(app);
     test_choices();
     test_files();
+    test_range();
     gtk_window_destroy(ogui_shell_window(second));
     gtk_window_destroy(ogui_shell_window(first));
 }

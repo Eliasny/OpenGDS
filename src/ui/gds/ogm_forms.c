@@ -1,7 +1,8 @@
 /* OpenGDS Manager pages - the forms: an application's registration and a
  * user. Modal dialogs in the base's style: a title, labelled fields, a
  * hint under a field that is wrong, and a button bar whose primary button
- * repeats the verb.
+ * repeats the verb. A form stays open until the server has accepted what it
+ * holds (ogm_internal.h says who owns what).
  * SPDX-License-Identifier: MPL-2.0 */
 #include <string.h>
 
@@ -99,6 +100,86 @@ static const char *text_of(GtkWidget *e) {
     return gtk_editable_get_text(GTK_EDITABLE(e));
 }
 
+/* ---- the call a form waits for ---- */
+
+/* A form's own sentence for a refusal; a table ends with a NULL text. */
+typedef struct {
+    UA_StatusCode code;
+    const char *text;
+} form_text;
+
+typedef struct {
+    GtkWidget *win; /* weak: f is there while this is */
+    form *f;
+    OguiJobFunc job;
+    gpointer jobData;
+    GDestroyNotify freeJob;
+    const char *action;
+    const form_text *texts;
+    OgmFormAfter after;
+    gpointer data;
+} form_call;
+
+static UA_StatusCode form_job(UA_Client *c, gpointer data) {
+    form_call *call = data;
+    return call->job(c, call->jobData);
+}
+
+/* The session calls it once, on the main thread, for every job. */
+static void form_call_free(gpointer p) {
+    form_call *call = p;
+    g_clear_weak_pointer(&call->win);
+    call->freeJob(call->jobData);
+    g_free(call);
+}
+
+static void waiting(form *f, gboolean on) {
+    gtk_widget_set_sensitive(f->grid, !on);
+    gtk_widget_set_sensitive(f->ok, !on);
+}
+
+static void on_form_answer(OgmManager *m, UA_StatusCode status, gpointer job, gpointer data) {
+    (void)data;
+    const form_call *call = job;
+    if(call->win && status == UA_STATUSCODE_GOOD) {
+        gtk_window_destroy(GTK_WINDOW(call->win));
+    } else if(call->win) {
+        const form_text *t = call->texts;
+        while(t && t->text && t->code != status)
+            t++;
+        char line[512];
+        if(!t || !t->text)
+            ogui_status_line(status, call->action, line, sizeof(line));
+        waiting(call->f, FALSE);
+        hint(call->f, t && t->text ? t->text : line);
+    }
+    if(call->after)
+        call->after(m, status, call->data);
+}
+
+static void form_submit(form *f, OgmManager *m, OguiJobFunc job, gpointer jobData,
+                        GDestroyNotify freeJob, const char *action, const form_text *texts,
+                        OgmFormAfter after, gpointer data) {
+    form_call *call = g_new0(form_call, 1);
+    g_set_weak_pointer(&call->win, f->win);
+    call->f = f;
+    call->job = job;
+    call->jobData = jobData;
+    call->freeJob = freeJob;
+    call->action = action;
+    call->texts = texts;
+    call->after = after;
+    call->data = data;
+    gtk_widget_set_visible(f->hint, FALSE);
+    waiting(f, TRUE);
+    ogm_run(m, form_job, call, form_call_free, on_form_answer, call);
+}
+
+static void present(OgmManager *m, form *f) {
+    g_set_weak_pointer(&m->form, f->win);
+    gtk_window_present(GTK_WINDOW(f->win));
+}
+
 /* ---- application ---- */
 
 typedef struct {
@@ -106,9 +187,8 @@ typedef struct {
     OgmManager *m;
     GtkWidget *name, *uri, *type, *product, *urls, *caps;
     UA_NodeId id; /* null: a new registration */
-    OgmAppFormDone done;
+    OgmFormAfter after;
     gpointer data;
-    gboolean answered;
 } app_form;
 
 static const UA_ApplicationType formTypes[] = {UA_APPLICATIONTYPE_SERVER, UA_APPLICATIONTYPE_CLIENT,
@@ -124,8 +204,6 @@ static char *view_text(GtkWidget *tv) {
 
 static void app_form_free(gpointer p) {
     app_form *a = p;
-    if(!a->answered && a->done)
-        a->done(NULL, a->data);
     UA_NodeId_clear(&a->id);
     g_free(a);
 }
@@ -133,44 +211,45 @@ static void app_form_free(gpointer p) {
 static void on_app_ok(GtkButton *b, gpointer data) {
     (void)b;
     app_form *a = data;
-    const char *name = text_of(a->name), *uri = text_of(a->uri);
+    /* copies: an entry's own text must not be stripped under it */
+    char *name = g_strstrip(g_strdup(text_of(a->name)));
+    char *uri = g_strstrip(g_strdup(text_of(a->uri)));
     UA_ApplicationType t = formTypes[gtk_drop_down_get_selected(GTK_DROP_DOWN(a->type))];
     char *urls = view_text(a->urls);
-    if(!*g_strstrip((char *)(uintptr_t)name) || !*uri) {
-        hint(&a->f, "Give the application a name and its ApplicationUri.");
-        g_free(urls);
-        return;
+    const char *wrong = NULL;
+    ogm_app_edit_job *j = NULL;
+    if(!*name || !*uri)
+        wrong = "Give the application a name and its ApplicationUri.";
+    else if(!g_uri_is_valid(uri, G_URI_FLAGS_NONE, NULL) && !g_str_has_prefix(uri, "urn:"))
+        wrong = "The ApplicationUri must be a URI, such as urn:plant1:line1:plc1.";
+    else if(t != UA_APPLICATIONTYPE_CLIENT && !*g_strstrip(urls))
+        wrong = "A server needs at least one discovery URL (OPC 10000-12 §6.5.5), "
+                "such as opc.tcp://plc1:4840.";
+    if(wrong) {
+        hint(&a->f, wrong);
+    } else {
+        j = ogm_app_edit_job_new(a->m->ns, UA_NodeId_isNull(&a->id) ? OGM_APP_REGISTER
+                                                                    : OGM_APP_UPDATE);
+        (void)UA_NodeId_copy(&a->id, &j->rec.applicationId);
+        if(!ogm_app_edit_set(j, name, uri, text_of(a->product), t, urls, text_of(a->caps))) {
+            ogm_app_edit_job_free(j);
+            j = NULL;
+        }
     }
-    if(!g_uri_is_valid(uri, G_URI_FLAGS_NONE, NULL) && !g_str_has_prefix(uri, "urn:")) {
-        hint(&a->f, "The ApplicationUri must be a URI, such as urn:plant1:line1:plc1.");
-        g_free(urls);
-        return;
-    }
-    gboolean server = t != UA_APPLICATIONTYPE_CLIENT;
-    if(server && !*g_strstrip(urls)) {
-        hint(&a->f, "A server needs at least one discovery URL (OPC 10000-12 §6.5.5), "
-                    "such as opc.tcp://plc1:4840.");
-        g_free(urls);
-        return;
-    }
-    ogm_app_edit_job *j = ogm_app_edit_job_new(a->m->ns, UA_NodeId_isNull(&a->id) ? OGM_APP_REGISTER
-                                                                                 : OGM_APP_UPDATE);
-    (void)UA_NodeId_copy(&a->id, &j->rec.applicationId);
-    if(!ogm_app_edit_set(j, name, uri, text_of(a->product), t, urls, text_of(a->caps))) {
-        ogm_app_edit_job_free(j);
-        g_free(urls);
-        return;
-    }
+    g_free(name);
+    g_free(uri);
     g_free(urls);
-    a->answered = TRUE;
-    a->done(j, a->data);
-    gtk_window_destroy(GTK_WINDOW(a->f.win));
+    if(j)
+        form_submit(&a->f, a->m, ogm_job_app_edit, j, ogm_app_edit_job_free,
+                    j->op == OGM_APP_REGISTER ? "Registering the application"
+                                              : "Saving the application",
+                    NULL, a->after, a->data);
 }
 
-void ogm_app_form(OgmManager *m, const ogm_app *app, OgmAppFormDone done, gpointer data) {
+void ogm_app_form(OgmManager *m, const ogm_app *app, OgmFormAfter after, gpointer data) {
     app_form *a = g_new0(app_form, 1);
     a->m = m;
-    a->done = done;
+    a->after = after;
     a->data = data;
     if(app)
         (void)UA_NodeId_copy(&app->id, &a->id);
@@ -206,83 +285,119 @@ void ogm_app_form(OgmManager *m, const ogm_app *app, OgmAppFormDone done, gpoint
     g_free(caps);
     g_signal_connect(a->f.ok, "clicked", G_CALLBACK(on_app_ok), a);
     g_object_set_data_full(G_OBJECT(a->f.win), "ogm-form", a, app_form_free);
-    gtk_window_present(GTK_WINDOW(a->f.win));
+    present(m, &a->f);
 }
 
 /* ---- users ---- */
 
 typedef struct {
     form f;
+    OgmManager *m;
     GtkWidget *name, *pw, *pw2, *desc;
-    char *user; /* a password form: the user */
-    OgmUserFormDone userDone;
-    OgmPasswordDone pwDone;
+    char *user;         /* a password form: the user; NULL: a new one */
+    guint pwMin, pwMax; /* the server's PasswordLength; 0, 0: not known */
+    OgmFormAfter after;
     gpointer data;
-    gboolean answered;
 } user_form;
+
+#define PASSWORD_REFUSED "The server refused the password: it is too short or too long."
+
+static const form_text addTexts[] = {
+    {UA_STATUSCODE_BADALREADYEXISTS, "A user with this name exists already."},
+    {UA_STATUSCODE_BADINVALIDARGUMENT,
+     "The server refused the user name or the description. OpenGDS allows letters, digits and "
+     ". _ - @ in a name, at most 64 characters."},
+    {UA_STATUSCODE_BADOUTOFRANGE, PASSWORD_REFUSED},
+    {0, NULL}};
+
+static const form_text passwordTexts[] = {{UA_STATUSCODE_BADOUTOFRANGE, PASSWORD_REFUSED},
+                                          {0, NULL}};
 
 static void user_form_free(gpointer p) {
     user_form *u = p;
-    if(!u->answered) {
-        if(u->userDone)
-            u->userDone(NULL, NULL, NULL, u->data);
-        if(u->pwDone)
-            u->pwDone(NULL, u->data);
-    }
     g_free(u->user);
     g_free(u);
 }
 
+/* The server counts characters, not bytes (OPC 10000-18 §5.2.1). */
 static gboolean password_ok(user_form *u) {
     const char *a = text_of(u->pw), *b = text_of(u->pw2);
-    if(strlen(a) < 8) {
-        hint(&u->f, "Use a password of 8 characters or more.");
-        return FALSE;
+    glong n = g_utf8_strlen(a, -1);
+    char line[96] = "";
+    if(!u->pwMax) {
+        if(n == 0)
+            (void)g_strlcpy(line, "Enter a password.", sizeof(line));
+    } else if(n < (glong)u->pwMin) {
+        (void)g_snprintf(line, sizeof(line), "Use a password of %u characters or more.", u->pwMin);
+    } else if(n > (glong)u->pwMax) {
+        (void)g_snprintf(line, sizeof(line), "Use a password of at most %u characters.", u->pwMax);
     }
-    if(strcmp(a, b) != 0) {
-        hint(&u->f, "The two passwords differ.");
-        return FALSE;
-    }
-    return TRUE;
+    if(!*line && strcmp(a, b) != 0)
+        (void)g_strlcpy(line, "The two passwords differ.", sizeof(line));
+    if(*line)
+        hint(&u->f, line);
+    return !*line;
 }
 
 static void on_user_ok(GtkButton *b, gpointer data) {
     (void)b;
     user_form *u = data;
-    if(u->userDone) {
-        const char *n = text_of(u->name);
-        if(!*n || strpbrk(n, " \t\r\n")) {
+    const char *name = u->user;
+    if(!name) {
+        name = text_of(u->name);
+        if(!*name || strpbrk(name, " \t\r\n")) {
             hint(&u->f, "Give a user name without spaces.");
             return;
         }
-        if(!password_ok(u))
-            return;
-        u->answered = TRUE;
-        u->userDone(n, text_of(u->pw), text_of(u->desc), u->data);
-    } else {
-        if(!password_ok(u))
-            return;
-        u->answered = TRUE;
-        u->pwDone(text_of(u->pw), u->data);
     }
-    gtk_window_destroy(GTK_WINDOW(u->f.win));
+    if(!password_ok(u))
+        return;
+    ogm_user_job *j = ogm_user_job_new(u->user ? OGM_USER_MODIFY : OGM_USER_ADD, name);
+    j->password = g_strdup(text_of(u->pw));
+    if(u->user)
+        j->setPassword = TRUE;
+    else
+        j->description = g_strdup(text_of(u->desc));
+    form_submit(&u->f, u->m, ogm_job_user, j, ogm_user_job_free,
+                u->user ? "Setting the password" : "Adding the user",
+                u->user ? passwordTexts : addTexts, u->after, u->data);
 }
 
-static GtkWidget *password_entry(form *f, const char *label) {
+static GtkWidget *password_entry(form *f, const char *label, guint pwMin) {
     GtkWidget *e = gtk_password_entry_new();
     gtk_password_entry_set_show_peek_icon(GTK_PASSWORD_ENTRY(e), TRUE);
     g_object_set(e, "activates-default", TRUE, NULL);
-    return field(f, label, e, NULL);
+    char help[64] = "";
+    if(pwMin)
+        (void)g_snprintf(help, sizeof(help), "At least %u character%s.", pwMin,
+                         pwMin == 1 ? "" : "s");
+    return field(f, label, e, *help ? help : NULL);
 }
 
-void ogm_user_form(OgmManager *m, OgmUserFormDone done, gpointer data) {
+static user_form *user_form_new(OgmManager *m, guint pwMin, guint pwMax, OgmFormAfter after,
+                                gpointer data) {
     user_form *u = g_new0(user_form, 1);
-    u->userDone = done;
+    u->m = m;
+    u->pwMin = pwMin;
+    u->pwMax = pwMax;
+    u->after = after;
     u->data = data;
+    return u;
+}
+
+static void user_form_show(user_form *u) {
+    g_signal_connect(u->f.ok, "clicked", G_CALLBACK(on_user_ok), u);
+    g_object_set_data_full(G_OBJECT(u->f.win), "ogm-form", u, user_form_free);
+    present(u->m, &u->f);
+}
+
+void ogm_user_form(OgmManager *m, guint pwMin, guint pwMax, OgmFormAfter after, gpointer data) {
+    user_form *u = user_form_new(m, pwMin, pwMax, after, data);
     form_new(&u->f, ogm_window(m), "Add a user", "Add user");
-    u->name = entry(&u->f, "_User name", NULL, NULL);
-    u->pw = password_entry(&u->f, "_Password");
-    u->pw2 = password_entry(&u->f, "_Repeat");
+    u->name = entry(&u->f, "_User name", NULL,
+                    "Letters, digits and . _ - @, at most 64 characters.");
+    u->pw = password_entry(&u->f, "_Password", pwMin);
+    u->pw2 = password_entry(&u->f, "_Repeat", 0);
     u->desc = entry(&u->f, "_Description", NULL, NULL);
     GtkWidget *note = gtk_label_new("The new user has no Role yet: give it Roles in the "
                                     "properties panel after it is added.");
@@ -290,22 +405,17 @@ void ogm_user_form(OgmManager *m, OgmUserFormDone done, gpointer data) {
     gtk_label_set_xalign(GTK_LABEL(note), 0);
     gtk_widget_add_css_class(note, "ogui-dim");
     gtk_grid_attach(GTK_GRID(u->f.grid), note, 1, u->f.rows++, 1, 1);
-    g_signal_connect(u->f.ok, "clicked", G_CALLBACK(on_user_ok), u);
-    g_object_set_data_full(G_OBJECT(u->f.win), "ogm-form", u, user_form_free);
-    gtk_window_present(GTK_WINDOW(u->f.win));
+    user_form_show(u);
 }
 
-void ogm_password_form(OgmManager *m, const char *user, OgmPasswordDone done, gpointer data) {
-    user_form *u = g_new0(user_form, 1);
-    u->pwDone = done;
-    u->data = data;
+void ogm_password_form(OgmManager *m, const char *user, guint pwMin, guint pwMax,
+                       OgmFormAfter after, gpointer data) {
+    user_form *u = user_form_new(m, pwMin, pwMax, after, data);
     u->user = g_strdup(user);
     char *title = g_strdup_printf("Set the password of %s", user);
     form_new(&u->f, ogm_window(m), title, "Set password");
     g_free(title);
-    u->pw = password_entry(&u->f, "_New password");
-    u->pw2 = password_entry(&u->f, "_Repeat");
-    g_signal_connect(u->f.ok, "clicked", G_CALLBACK(on_user_ok), u);
-    g_object_set_data_full(G_OBJECT(u->f.win), "ogm-form", u, user_form_free);
-    gtk_window_present(GTK_WINDOW(u->f.win));
+    u->pw = password_entry(&u->f, "_New password", pwMin);
+    u->pw2 = password_entry(&u->f, "_Repeat", 0);
+    user_form_show(u);
 }

@@ -318,17 +318,21 @@ typedef struct {
     const char *what;
 } change_ctx;
 
-static void on_changed(OgmManager *m, UA_StatusCode status, gpointer job, gpointer data) {
-    (void)job;
-    change_ctx *c = data;
-    if(status != UA_STATUSCODE_GOOD)
-        ogm_error(m, c->what, status);
-    /* both tabs show the same data */
+/* both tabs show the same data */
+static void reload_both(OgmManager *m) {
     OgmPage *u = ogm_find_page(m, "access.users"), *r = ogm_find_page(m, "access.roles");
     if(u)
         reload(u);
     if(r)
         reload(r);
+}
+
+static void on_changed(OgmManager *m, UA_StatusCode status, gpointer job, gpointer data) {
+    (void)job;
+    change_ctx *c = data;
+    if(status != UA_STATUSCODE_GOOD)
+        ogm_error(m, c->what, status);
+    reload_both(m);
 }
 
 static void run_changes(OgmPage *p, GPtrArray *jobs, const char *what) {
@@ -514,49 +518,28 @@ static void on_cancel(GtkButton *b, gpointer data) {
 
 /* ---- actions ---- */
 
-typedef struct {
-    OgmPage *p;
-} form_ctx;
-
-static void user_form_done(const char *name, const char *password, const char *description,
-                           gpointer data) {
-    OgmPage *p = data;
-    if(!name)
-        return;
-    GPtrArray *jobs = job_list();
-    ogm_user_job *j = ogm_user_job_new(OGM_USER_ADD, name);
-    j->password = g_strdup(password);
-    j->description = g_strdup(description);
-    g_ptr_array_add(jobs, j);
-    run_changes(p, jobs, "Adding the user");
+/* whatever the server answered to a form, the lists show what it has now */
+static void form_answered(OgmManager *m, UA_StatusCode status, gpointer data) {
+    (void)status, (void)data;
+    reload_both(m);
 }
 
 static void on_add(GSimpleAction *a, GVariant *v, gpointer data) {
     (void)a, (void)v;
-    ogm_user_form(((OgmPage *)data)->m, user_form_done, data);
-}
-
-static void password_done(const char *password, gpointer data) {
     OgmPage *p = data;
-    if(!password) /* also when the form goes with its window: p is on its way out */
-        return;
-    ident *u = selected_ident(p);
-    if(!u)
-        return;
-    GPtrArray *jobs = job_list();
-    ogm_user_job *j = ogm_user_job_new(OGM_USER_MODIFY, u->criteria);
-    j->setPassword = TRUE;
-    j->password = g_strdup(password);
-    g_ptr_array_add(jobs, j);
-    run_changes(p, jobs, "Setting the password");
+    const ogm_access_job *d = P(p)->data;
+    ogm_user_form(p->m, d && d->pwKnown ? d->pwMin : 0, d && d->pwKnown ? d->pwMax : 0,
+                  form_answered, NULL);
 }
 
 static void on_password(GSimpleAction *a, GVariant *v, gpointer data) {
     (void)a, (void)v;
     OgmPage *p = data;
+    const ogm_access_job *d = P(p)->data;
     ident *u = selected_ident(p);
     if(u)
-        ogm_password_form(p->m, u->criteria, password_done, p);
+        ogm_password_form(p->m, u->criteria, d && d->pwKnown ? d->pwMin : 0,
+                          d && d->pwKnown ? d->pwMax : 0, form_answered, NULL);
 }
 
 typedef struct {

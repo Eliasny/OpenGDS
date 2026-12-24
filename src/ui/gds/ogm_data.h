@@ -224,7 +224,14 @@ typedef struct {
     size_t usersN;
     UA_StatusCode usersStatus;
     GPtrArray *roles; /* ogm_role */
+    /* the server's PasswordLength (ogm_pw_range) */
+    gboolean pwKnown;
+    guint pwMin, pwMax;
 } ogm_access_job;
+
+/* The bounds of a PasswordLength (OPC 10000-18 §5.2.1) a form can name:
+ * whole numbers, 0 <= low <= high, 1 <= high <= 4096. */
+gboolean ogm_pw_range(const UA_Range *r, guint *low, guint *high);
 
 UA_StatusCode ogm_job_load_access(UA_Client *c, gpointer job);
 void ogm_access_job_free(gpointer job);

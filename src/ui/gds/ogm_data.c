@@ -781,6 +781,28 @@ static gint role_order(gconstpointer a, gconstpointer b) {
     return g_strcmp0((*(ogm_role *const *)a)->name, (*(ogm_role *const *)b)->name);
 }
 
+gboolean ogm_pw_range(const UA_Range *r, guint *low, guint *high) {
+    /* a NaN fails every comparison */
+    if(!(r->low >= 0 && r->low <= r->high && r->high >= 1 && r->high <= 4096))
+        return FALSE;
+    guint l = (guint)r->low, h = (guint)r->high;
+    if(r->low > (double)l || r->high > (double)h)
+        return FALSE;
+    *low = l;
+    *high = h;
+    return TRUE;
+}
+
+static void read_password_length(UA_Client *c, ogm_access_job *j) {
+    UA_Variant v;
+    UA_Variant_init(&v);
+    if(UA_Client_readValueAttribute(c, UA_NODEID_NUMERIC(0, UA_NS0ID_USERMANAGEMENT_PASSWORDLENGTH),
+                                    &v) == UA_STATUSCODE_GOOD &&
+       UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_RANGE]))
+        j->pwKnown = ogm_pw_range(v.data, &j->pwMin, &j->pwMax);
+    UA_Variant_clear(&v);
+}
+
 UA_StatusCode ogm_job_load_access(UA_Client *c, gpointer data) {
     ogm_access_job *j = data;
     j->roles = g_ptr_array_new_with_free_func(ogm_role_free);
@@ -798,6 +820,7 @@ UA_StatusCode ogm_job_load_access(UA_Client *c, gpointer data) {
         }
     }
     UA_Variant_clear(&v);
+    read_password_length(c, j);
 
     /* the Roles: components of ServerCapabilities/RoleSet (OPC 10000-18 §4.2) */
     UA_BrowseRequest br;

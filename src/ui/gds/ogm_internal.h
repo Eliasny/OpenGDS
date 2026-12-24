@@ -74,6 +74,7 @@ struct _OgmManager {
      * nor its pages. */
     GCancellable *gone;
     GtkWidget *sessionTool;     /* the first tool, Connect or Disconnect; NULL when embedded */
+    GtkWidget *form;            /* the open form (ogm_forms.c), weak; NULL: none */
     OgmJobObserver observer;    /* NULL: none */
     gpointer observerData;
 };
@@ -124,14 +125,18 @@ void ogm_trust_add_cert(OgmPage *p, GBytes *der);    /* checks, then the questio
 void ogm_trust_add_chosen(OgmPage *p, GBytes *der, const ogm_tl_choice *c);
 void ogm_trust_add_crl(OgmPage *p, GBytes *der);
 
-/* the forms (ogm_forms.c) */
-typedef void (*OgmAppFormDone)(ogm_app_edit_job *edit, gpointer data);
-void ogm_app_form(OgmManager *m, const ogm_app *app, OgmAppFormDone done, gpointer data);
-typedef void (*OgmUserFormDone)(const char *name, const char *password, const char *description,
-                                gpointer data);
-void ogm_user_form(OgmManager *m, OgmUserFormDone done, gpointer data);
-typedef void (*OgmPasswordDone)(const char *password, gpointer data);
-void ogm_password_form(OgmManager *m, const char *user, OgmPasswordDone done, gpointer data);
+/* the forms (ogm_forms.c). A form builds and runs its own job and stays open
+ * until the server has accepted it. Its window owns what it holds; the call
+ * it waits for owns only itself and a weak pointer to the window, never the
+ * manager. A form closed while it waits shows nothing of the answer. The
+ * manager closes the form of a connection that ends (m->form). `after` (NULL:
+ * none) runs after every answer of the same connection, to read the list
+ * again. pwMin, pwMax: the server's PasswordLength, 0 and 0 if not known. */
+typedef void (*OgmFormAfter)(OgmManager *m, UA_StatusCode status, gpointer data);
+void ogm_app_form(OgmManager *m, const ogm_app *app, OgmFormAfter after, gpointer data);
+void ogm_user_form(OgmManager *m, guint pwMin, guint pwMax, OgmFormAfter after, gpointer data);
+void ogm_password_form(OgmManager *m, const char *user, guint pwMin, guint pwMax,
+                       OgmFormAfter after, gpointer data);
 
 /* Status texts of an application's certificate, as in the list. */
 void ogm_app_status(OgmManager *m, const ogm_app *a, ogui_cert_info *ci, gboolean *hasCert,
