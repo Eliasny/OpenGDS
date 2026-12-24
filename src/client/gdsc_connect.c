@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "common/limits.h"
+#include "common/no_prompt.h"
 #include "gdsc_log.h"
 #include "common/banned.h"
 
@@ -38,6 +39,7 @@ static UA_StatusCode channel_cert(UA_ByteString *cert, UA_ByteString *key) {
 }
 
 static UA_Client *client_new(const gdsc_admin_cfg *ac) {
+    gds_no_prompt();
     UA_ClientConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.logging = gdsc_log_stderr();

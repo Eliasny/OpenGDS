@@ -44,6 +44,7 @@
 #include "ca_seal.h"
 #include "common/buf.h"
 #include "common/limits.h"
+#include "common/no_prompt.h"
 #include "common/safeint.h"
 #include "common/sandbox.h"
 #include "signer.h"
@@ -327,6 +328,7 @@ static gds_status sandbox(const options *o) {
 }
 
 int gds_signer_main(int argc, char **argv, const gds_signer_hooks *hooks) {
+    gds_no_prompt();
     options o;
     memset(&o, 0, sizeof(o));
     if(!hooks_ok(hooks)) {

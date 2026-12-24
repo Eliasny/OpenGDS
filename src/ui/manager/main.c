@@ -26,6 +26,7 @@
 
 #include "ogm.h"
 #include "ogui.h"
+#include "common/no_prompt.h"
 
 #include "common/banned.h"
 
@@ -613,6 +614,7 @@ static int on_local_options(GApplication *app, GVariantDict *found, gpointer dat
 }
 
 int main(int argc, char **argv) {
+    gds_no_prompt();
     prog p = {0};
     p.trust = g_ptr_array_new();
     p.crls = g_ptr_array_new();

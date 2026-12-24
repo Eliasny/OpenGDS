@@ -5,6 +5,7 @@
 #include <open62541/nodeids.h>
 #include <open62541/plugin/create_certificate.h>
 #include <open62541/plugin/log_stdout.h>
+#include <openssl/ui.h>
 
 #include <string.h>
 #include <unistd.h>
@@ -263,7 +264,11 @@ int main(int argc, char **argv) {
     gds_server *s = NULL;
     gds_server_config bad = cfg;
     bad.ca = NULL;
+    /* a program that embeds the server need not call gds_no_prompt(): the
+     * first call does it, also one that is refused */
+    CHECK(UI_get_default_method() == UI_OpenSSL());
     CHECK(gds_server_new(&bad, &s) == GDS_EINVAL && !s);
+    CHECK(UI_get_default_method() != UI_OpenSSL());
     bad = cfg;
     bad.maxSessions = GDS_MAX_SESSIONS + 1;
     CHECK(gds_server_new(&bad, &s) == GDS_EINVAL && !s);

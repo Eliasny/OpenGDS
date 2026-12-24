@@ -169,6 +169,7 @@ Every value from the network is untrusted until checked, even after open62541 ha
 ### Cryptography and secrets
 
 - All cryptography goes through OpenSSL 3 EVP APIs. No algorithm, padding, random number generator or constant-time comparison of our own. The plan's rule stands: cryptographic code is never AI-generated without a line-by-line review against OpenSSL's documentation.
+- OpenSSL never asks for a pass phrase at the terminal (`src/common/no_prompt.c`): an encrypted PEM block that nobody gave a pass phrase for is an error.
 - Randomness only from `RAND_bytes` (return value checked; failure refuses the operation). Certificate serials are 128 random bits (positive, non-zero).
 - Comparisons of secrets, MACs and password hashes use `CRYPTO_memcmp`.
 - Passwords are hashed with Argon2id (OpenSSL `KDF` "ARGON2ID", 3.2+) with parameters stored per hash, so they can be raised later.

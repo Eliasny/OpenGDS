@@ -27,6 +27,7 @@
 #include "own_cert.h"
 #include "push_engine.h"
 #include "store.h"
+#include "common/no_prompt.h"
 #include "common/sandbox.h"
 #include "common/banned.h"
 
@@ -366,6 +367,7 @@ static gds_status sandbox(const daemon_state *d, const char *configPath) {
 }
 
 int main(int argc, char **argv) {
+    gds_no_prompt();
     if(argc >= 2 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)) {
         print_usage(stdout);
         return 0;

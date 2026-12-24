@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "gds_internal.h"
+#include "common/no_prompt.h"
 #include "common/banned.h"
 
 #define URL_MAX 600
@@ -411,6 +412,7 @@ static gds_status install(gds_server *s, const gds_authz_config *authz,
 }
 
 gds_status gds_server_new(const gds_server_config *cfg, gds_server **out) {
+    gds_no_prompt();
     *out = NULL;
     if(!config_ok(cfg))
         return GDS_EINVAL;

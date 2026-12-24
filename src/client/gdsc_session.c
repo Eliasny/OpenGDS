@@ -13,6 +13,7 @@
 #include <time.h>
 
 #include "common/limits.h"
+#include "common/no_prompt.h"
 #include "gdsc_log.h"
 #include "common/banned.h"
 
@@ -297,6 +298,7 @@ static UA_StatusCode add_issuers(UA_CertificateGroup *cg, const gds_buf *is, siz
 
 /* Client with our certificate, the explicit trust list and SignAndEncrypt */
 static UA_Client *client_new(const gdsc_session_cfg *pc, cert_tap **tap) {
+    gds_no_prompt();
     char uriBuf[GDS_MAX_APPLICATION_URI];
     const char *appUri = pc->applicationUri;
     if(!appUri) {
@@ -608,6 +610,7 @@ void gdsc_session_close(gdsc_session *s) {
  * OPC 10000-4 §7.10) */
 static UA_StatusCode endpoints_present(const char *url, const UA_NodeId *certType,
                                        const gds_buf *cert) {
+    gds_no_prompt();
     UA_ClientConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.logging = gdsc_log_stderr();

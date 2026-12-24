@@ -41,6 +41,7 @@
 #include <unistd.h>
 
 #include "common/limits.h"
+#include "common/no_prompt.h"
 #include "common/safeint.h"
 #include "client/gdsc_connect.h"
 #include "gds_access.h"
@@ -356,6 +357,7 @@ static const struct {
 };
 
 int main(int argc, char **argv) {
+    gds_no_prompt();
     if(argc >= 2 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)) {
         print_usage(stdout);
         return 0;
