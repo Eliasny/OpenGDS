@@ -13,6 +13,7 @@
  *   expired     the same signer and an expired certificate: no start
  * Usage: test_own_renew <opengdsd> <opengds-signer> <work-dir> <port>
  * SPDX-License-Identifier: MPL-2.0 */
+#include <open62541/client_config_default.h>
 #include <open62541/client_highlevel.h>
 #include <open62541/nodeids_gds.h>
 #include <open62541/plugin/create_certificate.h>
@@ -123,12 +124,17 @@ static bool alive(void) {
 
 /* The certificate of the endpoints */
 static bool presented(gds_buf *out) {
-    UA_Client *c = UA_Client_new();
-    if(!c)
+    /* the logger first: one that replaces the default's leaves that one behind */
+    UA_ClientConfig cc;
+    memset(&cc, 0, sizeof(cc));
+    cc.logging = UA_Log_Stdout_new(UA_LOGLEVEL_FATAL);
+    UA_Client *c = NULL;
+    if(UA_ClientConfig_setDefault(&cc) == UA_STATUSCODE_GOOD)
+        c = UA_Client_newWithConfig(&cc);
+    if(!c) {
+        UA_ClientConfig_clear(&cc);
         return false;
-    UA_ClientConfig *cc = UA_Client_getConfig(c);
-    UA_Logger quiet = UA_Log_Stdout_withLevel(UA_LOGLEVEL_FATAL);
-    *cc->logging = quiet;
+    }
     size_t n = 0;
     UA_EndpointDescription *eps = NULL;
     bool ok = UA_Client_getEndpoints(c, F.url, &n, &eps) == UA_STATUSCODE_GOOD && n > 0 &&
