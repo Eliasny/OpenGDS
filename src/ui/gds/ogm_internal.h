@@ -119,6 +119,8 @@ char *ogm_time_text(gint64 unixUsec, gboolean withDate);
 char *ogm_thumb_short(const char *thumb); /* "4F 1A 9C 72 E0 …" */
 GtkWindow *ogm_window(OgmManager *m);
 void ogm_error(OgmManager *m, const char *action, UA_StatusCode status);
+/* Ask where to, and write bytes there (ogui_save_bytes). Takes bytes. */
+void ogm_save_as(OgmManager *m, const char *title, const char *name, GBytes *bytes);
 
 /* ---- the pages ---- */
 OgmPage *ogm_apps_page_new(OgmManager *m);

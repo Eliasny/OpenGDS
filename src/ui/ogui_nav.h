@@ -32,6 +32,8 @@ void ogui_nav_item_set_expanded(OguiNavItem *it, gboolean expanded); /* default 
 /* Select by id (and expand its parents). FALSE if there is no such item. */
 gboolean ogui_nav_select(GtkWidget *nav, const char *id);
 const char *ogui_nav_selected(GtkWidget *nav);
+/* Does the item have a row now, no parent of it collapsed? Expands nothing. */
+gboolean ogui_nav_is_shown(GtkWidget *nav, const char *id);
 typedef void (*OguiNavFunc)(GtkWidget *nav, const char *id, gpointer data);
 void ogui_nav_on_select(GtkWidget *nav, OguiNavFunc f, gpointer data);
 

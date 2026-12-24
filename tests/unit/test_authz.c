@@ -2,7 +2,9 @@
  * JWT AccessTokens (OPC 10000-6 §6.5.2). Real clients over SignAndEncrypt
  * call StartRequestToken, FinishRequestToken and RefreshToken for each
  * UserTokenPolicy; the tokens are decoded and their signature checked with
- * the ServiceCertificate.
+ * the ServiceCertificate. Then: the Roles of every kind of identity, the
+ * Applications lists, a user certificate that ends, the audit
+ * events, the ServiceCertificate check and the type's references.
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/client_config_default.h>
 #include <open62541/client_highlevel.h>
@@ -42,6 +44,9 @@
 #define CLIENT3_URI "urn:opengds:test:authz:client3"
 #define RESOURCE    "urn:opengds:test:authz:target"
 #define CLIENTONLY  "urn:opengds:test:authz:only-a-client"
+/* a Server whose ApplicationUri contains the client's */
+#define NEIGHBOUR   CLIENT_URI ":server"
+#define BRIEF_S     20 /* how long the certificate of user "brief" lasts */
 #define PASSWORD    "authz-test-pw"
 #define B256        "http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256"
 
@@ -56,7 +61,7 @@ typedef struct {
 typedef struct {
     gds_store *store;
     gds_ca *ca;
-    pair own, svc, app, app2, app3, stranger, admin;
+    pair own, svc, app, app2, app3, stranger, admin, ruled;
     char url[64];
     UA_UInt16 ns;
 } fixture;
@@ -803,6 +808,866 @@ static void test_served(fixture *f, const char *dir) {
     gds_jwt_key_free(k);
 }
 
+/* ---- Roles of every identity, audit events, SupportedRoles ---- */
+
+typedef struct {
+    gds_server *s;
+    pthread_t loop;
+    UA_UInt16 port;
+    bool up;
+} bench;
+
+static UA_UInt16 test_port(void) {
+    return (UA_UInt16)(30000 + getpid() % 1000);
+}
+
+static void base_config(fixture *f, gds_server_config *cfg, const gds_users *users,
+                        const gds_authz_config *az) {
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->port = test_port();
+    cfg->loopbackOnly = true;
+    cfg->applicationUri = TEST_URI;
+    cfg->productUri = "urn:opengds:test";
+    cfg->applicationName = "OpenGDS AuthorizationService test";
+    cfg->ownCert = (gds_buf){f->own.cert.data, f->own.cert.length};
+    cfg->ownKey = (gds_buf){f->own.key.data, f->own.key.length};
+    cfg->store = f->store;
+    cfg->ca = f->ca;
+    cfg->users = users;
+    cfg->approval = GDS_APPROVE_ALL;
+    cfg->authz = az;
+}
+
+static bool run_bench(fixture *f, bench *b) {
+    running = true;
+    (void)snprintf(f->url, sizeof(f->url), "opc.tcp://127.0.0.1:%u", (unsigned)test_port());
+    b->up = CHECK(pthread_create(&b->loop, NULL, loop_main, b->s) == 0) &&
+            CHECK(wait_listening(test_port()));
+    return b->up;
+}
+
+static void stop_bench(bench *b) {
+    if(b->up) {
+        (void)UA_Server_addTimedCallback(gds_server_ua(b->s), stop_cb, &running,
+                                         UA_DateTime_nowMonotonic(), NULL);
+        (void)pthread_join(b->loop, NULL);
+    }
+    gds_server_delete(b->s);
+    b->s = NULL;
+    b->up = false;
+}
+
+static UA_Client *connect_named(fixture *f, const pair *app, const char *appUri,
+                                const char *name) {
+    UA_Client *c = connect_as(f, app, appUri, false);
+    if(!c)
+        return NULL;
+    /* the same channel, now with a user */
+    (void)UA_Client_disconnect(c);
+    UA_StatusCode r = UA_Client_connectUsername(c, f->url, name, PASSWORD);
+    if(r != UA_STATUSCODE_GOOD) {
+        fprintf(stderr, "connect: %s\n", UA_StatusCode_name(r));
+        UA_Client_delete(c);
+        return NULL;
+    }
+    return c;
+}
+
+static UA_StatusCode session_token(fixture *f, UA_Client *c, tokens *t) {
+    UA_Guid id;
+    memset(t, 0, sizeof(*t));
+    UA_StatusCode r = start(f, c, RESOURCE, "opengds-session", NULL, &id, NULL);
+    return r == UA_STATUSCODE_GOOD ? finish(f, c, &id, NULL, 0, NULL, NULL, NULL, t) : r;
+}
+
+static UA_StatusCode name_token_for(fixture *f, UA_Client *c, const char *res, const char *name,
+                                    tokens *t) {
+    UA_UserNameIdentityToken u;
+    UA_UserNameIdentityToken_init(&u);
+    u.policyId = UA_STRING("opengds-username");
+    u.userName = UA_STRING((char *)(uintptr_t)name);
+    u.password = UA_BYTESTRING(PASSWORD);
+    UA_Guid id;
+    memset(t, 0, sizeof(*t));
+    UA_StatusCode r = start(f, c, res, "opengds-username", NULL, &id, NULL);
+    return r == UA_STATUSCODE_GOOD
+               ? finish(f, c, &id, NULL, 0, &u, &UA_TYPES[UA_TYPES_USERNAMEIDENTITYTOKEN], NULL, t)
+               : r;
+}
+
+static UA_StatusCode name_token(fixture *f, UA_Client *c, const char *name, tokens *t) {
+    return name_token_for(f, c, RESOURCE, name, t);
+}
+
+static UA_StatusCode cert_token(fixture *f, UA_Client *c, const pair *user, tokens *t) {
+    uint8_t nonce[32];
+    memset(nonce, 9, sizeof(nonce));
+    UA_ByteString rd = {sizeof(nonce), nonce}, sd = UA_BYTESTRING_NULL;
+    UA_X509IdentityToken x;
+    UA_X509IdentityToken_init(&x);
+    x.policyId = UA_STRING("opengds-x509");
+    x.certificateData = user->cert;
+    UA_SignatureData sig;
+    UA_SignatureData_init(&sig);
+    UA_Guid id;
+    memset(t, 0, sizeof(*t));
+    UA_StatusCode r = start(f, c, RESOURCE, "opengds-x509", &rd, &id, &sd);
+    if(r == UA_STATUSCODE_GOOD && CHECK(sign_x509(f, &user->key, &sd, &sig)))
+        r = finish(f, c, &id, NULL, 0, &x, &UA_TYPES[UA_TYPES_X509IDENTITYTOKEN], &sig, t);
+    UA_SignatureData_clear(&sig);
+    UA_ByteString_clear(&sd);
+    return r;
+}
+
+/* No RefreshToken: as with refreshLifetime 0 */
+static void check_no_refresh(const tokens *t) {
+    CHECK_EQ_INT(t->refresh.length, 0);
+    CHECK_EQ_INT(t->refreshExp, 0);
+}
+
+/* Refresh t once; the new token carries these Roles. */
+static void check_refresh(fixture *f, UA_Client *c, tokens *t, const char *sub,
+                          const char *roles, const pair *client) {
+    tokens n;
+    if(CHECK(t->refresh.length > 0) &&
+       CHECK_EQ_INT(refresh(f, c, RESOURCE, &t->refresh, &n), UA_STATUSCODE_GOOD)) {
+        token_ok(f, &n.access, sub, roles, client);
+        tokens_clear(t);
+        *t = n;
+    }
+}
+
+static bool add_rule(fixture *f, const char *role, UA_IdentityCriteriaType type,
+                     const char *criteria) {
+    gds_role_rule r;
+    memset(&r, 0, sizeof(r));
+    (void)snprintf(r.role, sizeof(r.role), "%s", role);
+    r.kind = GDS_RULE_IDENTITY;
+    r.criteriaType = (int32_t)type;
+    (void)snprintf(r.criteria, sizeof(r.criteria), "%s", criteria);
+    return CHECK(gds_store_rule_add(f->store, &r) == GDS_OK);
+}
+
+static UA_StatusCode role_call(UA_Client *admin, UA_UInt32 role, UA_UInt32 method, void *arg,
+                               const UA_DataType *type) {
+    UA_Variant in;
+    UA_Variant_setScalar(&in, arg, type);
+    size_t n = 0;
+    UA_Variant *out = NULL;
+    UA_StatusCode st = UA_Client_call(admin, UA_NODEID_NUMERIC(0, role),
+                                      UA_NODEID_NUMERIC(0, method), 1, &in, &n, &out);
+    UA_Array_delete(out, n, &UA_TYPES[UA_TYPES_VARIANT]);
+    return st;
+}
+
+static UA_StatusCode remove_rule(UA_Client *admin, UA_UInt32 role, UA_UInt32 method,
+                                 UA_IdentityCriteriaType type, const char *criteria) {
+    UA_IdentityMappingRuleType r;
+    UA_IdentityMappingRuleType_init(&r);
+    r.criteriaType = type;
+    r.criteria = UA_STRING((char *)(uintptr_t)criteria);
+    return role_call(admin, role, method, &r, &UA_TYPES[UA_TYPES_IDENTITYMAPPINGRULETYPE]);
+}
+
+/* The AuthorizationService's events after the first `from` rows */
+typedef struct {
+    int64_t from;
+    size_t requested, issued;
+    bool requestedStatus;
+    char requestedUser[512], issuedUser[512]; /* "(null)": a null String */
+    char requestedMsg[1024], issuedMsg[1024];
+} events;
+
+static void copy_text(char *dst, size_t cap, const UA_String *v) {
+    (void)snprintf(dst, cap, "%.*s", v->data ? (int)v->length : 6,
+                   v->data ? (const char *)v->data : "(null)");
+}
+
+static bool event_row(void *ctx, const gds_audit_row *row) {
+    events *e = ctx;
+    UA_ByteString body = {row->body.len, row->body.data};
+    UA_Variant v;
+    if(!CHECK(UA_decodeBinary(&body, &v, &UA_TYPES[UA_TYPES_VARIANT], NULL) ==
+              UA_STATUSCODE_GOOD))
+        return false;
+    if(row->seq > e->from && CHECK(v.arrayLength > 6)) {
+        const UA_Variant *i = v.data;
+        const UA_ExpandedNodeId *type = i[0].data;
+        UA_UInt32 id = type->nodeId.identifier.numeric;
+        if(id == 111) {
+            e->requested++;
+            e->requestedStatus = *(const UA_Boolean *)i[4].data;
+            copy_text(e->requestedUser, sizeof(e->requestedUser), i[6].data);
+            copy_text(e->requestedMsg, sizeof(e->requestedMsg), i[3].data);
+        } else if(id == UA_GDSID_ACCESSTOKENISSUEDAUDITEVENTTYPE) {
+            e->issued++;
+            copy_text(e->issuedUser, sizeof(e->issuedUser), i[6].data);
+            copy_text(e->issuedMsg, sizeof(e->issuedMsg), i[3].data);
+        }
+    }
+    UA_Variant_clear(&v);
+    return true;
+}
+
+static events events_after(fixture *f, size_t from) {
+    events e;
+    memset(&e, 0, sizeof(e));
+    e.from = (int64_t)from;
+    CHECK(gds_store_audit_scan(f->store, 1, event_row, &e) == GDS_OK);
+    return e;
+}
+
+/* The service key, which can be made to fail */
+typedef struct {
+    gds_jwt_key *key;
+    bool fail;
+} test_signer;
+
+static gds_status test_sign(void *ctx, const uint8_t *data, size_t len, gds_buf *sig) {
+    test_signer *t = ctx;
+    if(__atomic_load_n(&t->fail, __ATOMIC_ACQUIRE))
+        return GDS_EIO;
+    return gds_jwt_key_sign(t->key, data, len, sig);
+}
+
+/* A token carries the Roles of a Session of the same identity; only the
+ * application and users of the users file get a RefreshToken. */
+static void test_roles(fixture *f, UA_Client *app, UA_Client *app2, UA_Client *managed,
+                       UA_Client *admin) {
+    tokens t;
+    /* a managed user: Roles only from rules, as its Session */
+    if(CHECK_EQ_INT(name_token(f, app, "mara", &t), UA_STATUSCODE_GOOD)) {
+        token_ok(f, &t.access, "mara", "\"Observer\"", &f->app);
+        check_no_refresh(&t);
+    }
+    tokens_clear(&t);
+    if(CHECK_EQ_INT(session_token(f, managed, &t), UA_STATUSCODE_GOOD)) {
+        token_ok(f, &t.access, "mara", "\"Observer\"", &f->app3);
+        check_no_refresh(&t);
+    }
+    tokens_clear(&t);
+    /* a user certificate that only a rule names */
+    char sub[64] = "x509:", hex[41];
+    uint8_t sha1[20];
+    unsigned n = 0;
+    if(CHECK(EVP_Digest(f->ruled.cert.data, f->ruled.cert.length, sha1, &n, EVP_sha1(), NULL) == 1) &&
+       CHECK(gds_hex(sha1, sizeof(sha1), hex, sizeof(hex)) == GDS_OK) &&
+       CHECK_EQ_INT(cert_token(f, app, &f->ruled, &t), UA_STATUSCODE_GOOD)) {
+        (void)snprintf(sub, sizeof(sub), "x509:%s", hex);
+        token_ok(f, &t.access, sub, "\"Supervisor\"", &f->app);
+        check_no_refresh(&t);
+        tokens_clear(&t);
+    }
+    /* a users-file user: the rule's Role too, and it stays at a refresh
+     * until the rule is gone */
+    tokens file;
+    if(CHECK_EQ_INT(name_token(f, app, "pw", &file), UA_STATUSCODE_GOOD)) {
+        token_ok(f, &file.access, "pw", "\"Observer\",\"Operator\",\"Engineer\"", &f->app);
+        check_refresh(f, app, &file, "pw", "\"Observer\",\"Operator\",\"Engineer\"", &f->app);
+    }
+    /* an application: the Roles its Application rule gives, none without */
+    tokens own;
+    if(CHECK_EQ_INT(session_token(f, app2, &own), UA_STATUSCODE_GOOD)) {
+        token_ok(f, &own.access, CLIENT2_URI, "\"ConfigureAdmin\"", &f->app2);
+        check_refresh(f, app2, &own, CLIENT2_URI, "\"ConfigureAdmin\"", &f->app2);
+    }
+    if(CHECK_EQ_INT(session_token(f, app, &t), UA_STATUSCODE_GOOD)) {
+        token_ok(f, &t.access, CLIENT_URI, "", &f->app);
+        check_refresh(f, app, &t, CLIENT_URI, "", &f->app);
+    }
+    tokens_clear(&t);
+    CHECK_EQ_INT(remove_rule(admin, UA_NS0ID_WELLKNOWNROLE_OBSERVER,
+                             UA_NS0ID_WELLKNOWNROLE_OBSERVER_REMOVEIDENTITY,
+                             UA_IDENTITYCRITERIATYPE_USERNAME, "pw"), UA_STATUSCODE_GOOD);
+    check_refresh(f, app, &file, "pw", "\"Operator\",\"Engineer\"", &f->app);
+    CHECK_EQ_INT(remove_rule(admin, UA_NS0ID_WELLKNOWNROLE_CONFIGUREADMIN,
+                             UA_NS0ID_WELLKNOWNROLE_CONFIGUREADMIN_REMOVEIDENTITY,
+                             UA_IDENTITYCRITERIATYPE_APPLICATION, CLIENT2_URI), UA_STATUSCODE_GOOD);
+    check_refresh(f, app2, &own, CLIENT2_URI, "", &f->app2);
+    tokens_clear(&file);
+    tokens_clear(&own);
+}
+
+/* The Applications list of a Role (OPC 10000-18 §4.4.1) admits the token
+ * service's identity as it admits a Session: Operator's lists the caller,
+ * which needs its signed channel too, Engineer's another client. No
+ * Endpoints list here: opengdsd's Sessions have no EndpointUrl to match. */
+static void test_lists(fixture *f, UA_Client *app, UA_Client *admin) {
+    UA_String caller = UA_STRING(CLIENT_URI), other = UA_STRING(CLIENT2_URI);
+    CHECK_EQ_INT(role_call(admin, UA_NS0ID_WELLKNOWNROLE_OPERATOR,
+                           UA_NS0ID_WELLKNOWNROLE_OPERATOR_ADDAPPLICATION, &caller,
+                           &UA_TYPES[UA_TYPES_STRING]), UA_STATUSCODE_GOOD);
+    CHECK_EQ_INT(role_call(admin, UA_NS0ID_WELLKNOWNROLE_ENGINEER,
+                           UA_NS0ID_WELLKNOWNROLE_ENGINEER_ADDAPPLICATION, &other,
+                           &UA_TYPES[UA_TYPES_STRING]), UA_STATUSCODE_GOOD);
+    tokens t;
+    UA_Client *user = connect_named(f, &f->app, CLIENT_URI, "pw");
+    if(CHECK(user != NULL) && CHECK_EQ_INT(session_token(f, user, &t), UA_STATUSCODE_GOOD)) {
+        token_ok(f, &t.access, "pw", "\"Operator\"", &f->app);
+        tokens_clear(&t);
+    }
+    drop(user);
+    if(CHECK_EQ_INT(name_token(f, app, "pw", &t), UA_STATUSCODE_GOOD)) {
+        token_ok(f, &t.access, "pw", "\"Operator\"", &f->app);
+        check_refresh(f, app, &t, "pw", "\"Operator\"", &f->app);
+        tokens_clear(&t);
+    }
+}
+
+static void test_events(fixture *f, UA_Client *app, UA_Client *managed, test_signer *sign) {
+    tokens t;
+    /* a Session without a user: no ClientUserId, the message names it */
+    size_t before = audit_rows(f->store);
+    CHECK_EQ_INT(session_token(f, app, &t), UA_STATUSCODE_GOOD);
+    tokens_clear(&t);
+    events e = events_after(f, before);
+    CHECK_EQ_INT(e.requested, 1);
+    CHECK_EQ_INT(e.issued, 1);
+    CHECK(e.requestedStatus);
+    CHECK(strcmp(e.requestedUser, "(null)") == 0);
+    CHECK(strcmp(e.issuedUser, "(null)") == 0);
+    CHECK(strstr(e.requestedMsg, CLIENT_URI) != NULL);
+    CHECK(strstr(e.issuedMsg, CLIENT_URI) != NULL);
+    /* once: the application is the token's subject */
+    CHECK(strstr(e.requestedMsg, "(application ") == NULL);
+    CHECK(strstr(e.issuedMsg, "(application ") == NULL);
+    /* a resource whose URI contains the client's does not name the client */
+    before = audit_rows(f->store);
+    CHECK_EQ_INT(name_token_for(f, app, NEIGHBOUR, "pw", &t), UA_STATUSCODE_GOOD);
+    tokens_clear(&t);
+    e = events_after(f, before);
+    CHECK(strstr(e.requestedMsg, "(application " CLIENT_URI ")") != NULL);
+    CHECK(strstr(e.issuedMsg, "(application " CLIENT_URI ")") != NULL);
+    /* also when the token is for a user the Session does not have */
+    before = audit_rows(f->store);
+    CHECK_EQ_INT(name_token(f, app, "pw", &t), UA_STATUSCODE_GOOD);
+    tokens_clear(&t);
+    e = events_after(f, before);
+    CHECK(strcmp(e.requestedUser, "(null)") == 0);
+    CHECK(strstr(e.requestedMsg, CLIENT_URI) != NULL);
+    CHECK(strstr(e.issuedMsg, CLIENT_URI) != NULL);
+    before = audit_rows(f->store);
+    CHECK_EQ_INT(session_token(f, managed, &t), UA_STATUSCODE_GOOD);
+    tokens_clear(&t);
+    e = events_after(f, before);
+    CHECK(strcmp(e.requestedUser, "mara") == 0);
+    CHECK(strcmp(e.issuedUser, "mara") == 0);
+    /* a token that cannot be signed: one Requested event, Status FALSE */
+    __atomic_store_n(&sign->fail, true, __ATOMIC_RELEASE);
+    before = audit_rows(f->store);
+    CHECK_EQ_INT(session_token(f, app, &t), UA_STATUSCODE_BADINTERNALERROR);
+    tokens_clear(&t);
+    e = events_after(f, before);
+    CHECK_EQ_INT(e.requested, 1);
+    CHECK_EQ_INT(e.issued, 0);
+    CHECK(!e.requestedStatus);
+    __atomic_store_n(&sign->fail, false, __ATOMIC_RELEASE);
+}
+
+static void test_supported_roles(fixture *f, UA_Client *c) {
+    UA_NodeId id = UA_NODEID_STRING(f->ns, "AuthorizationServices.OpenGDS.SupportedRoles");
+    UA_Variant v;
+    UA_Variant_init(&v);
+    if(CHECK_EQ_INT(UA_Client_readValueAttribute(c, id, &v), UA_STATUSCODE_GOOD) &&
+       CHECK(v.type == &UA_TYPES[UA_TYPES_STRING] && v.arrayLength > 2)) {
+        const UA_String *r = v.data;
+        UA_String first = UA_STRING("DiscoveryAdmin"), added = UA_STRING("RegistrarAdmin");
+        CHECK(UA_String_equal(&r[0], &first));
+        CHECK(UA_String_equal(&r[v.arrayLength - 1], &added));
+    }
+    UA_Variant_clear(&v);
+}
+
+/* Table 147, and the placeholder of the v1.05.07 NodeSet */
+static void test_generates_event(fixture *f, UA_Client *c) {
+    static const UA_UInt32 from[] = {
+        UA_GDSID_AUTHORIZATIONSERVICETYPE,
+        UA_GDSID_AUTHORIZATIONSERVICESFOLDERTYPE_SERVICENAME_PLACEHOLDER};
+    for(size_t i = 0; i < 2; i++) {
+        UA_BrowseDescription bd;
+        UA_BrowseDescription_init(&bd);
+        bd.nodeId = UA_NODEID_NUMERIC(f->ns, from[i]);
+        bd.browseDirection = UA_BROWSEDIRECTION_FORWARD;
+        bd.referenceTypeId = UA_NODEID_NUMERIC(0, UA_NS0ID_GENERATESEVENT);
+        bd.resultMask = UA_BROWSERESULTMASK_ALL;
+        UA_BrowseRequest rq;
+        UA_BrowseRequest_init(&rq);
+        rq.nodesToBrowse = &bd;
+        rq.nodesToBrowseSize = 1;
+        UA_BrowseResponse rs = UA_Client_Service_browse(c, rq);
+        bool requested = false, issued = false;
+        for(size_t k = 0; rs.resultsSize == 1 && k < rs.results[0].referencesSize; k++) {
+            const UA_NodeId *n = &rs.results[0].references[k].nodeId.nodeId;
+            if(n->namespaceIndex != f->ns)
+                continue;
+            requested = requested || n->identifier.numeric == 111;
+            issued = issued || n->identifier.numeric == UA_GDSID_ACCESSTOKENISSUEDAUDITEVENTTYPE;
+        }
+        CHECK(requested);
+        CHECK(issued);
+        UA_BrowseResponse_clear(&rs);
+    }
+}
+
+static bool dated_cert(const char *cn, EVP_PKEY *pub, X509 *issuer, EVP_PKEY *issuerKey, long from,
+                       long to, X509 **cert, gds_buf *out);
+
+/* A user certificate with ruled's key that ends BRIEF_S from now */
+static bool brief_cert(const fixture *f, pair *brief, time_t *end) {
+    const unsigned char *p = f->ruled.key.data;
+    EVP_PKEY *key = d2i_AutoPrivateKey(NULL, &p, (long)f->ruled.key.length);
+    gds_buf der = {0};
+    *end = time(NULL) + BRIEF_S;
+    bool ok = key && dated_cert("brief", key, NULL, key, -60, BRIEF_S, NULL, &der) &&
+              UA_ByteString_allocBuffer(&brief->cert, der.len) == UA_STATUSCODE_GOOD &&
+              UA_ByteString_copy(&f->ruled.key, &brief->key) == UA_STATUSCODE_GOOD;
+    if(ok)
+        memcpy(brief->cert.data, der.data, der.len);
+    gds_buf_free(&der);
+    EVP_PKEY_free(key);
+    return ok;
+}
+
+/* The users, the rules, the Server and the user certificates of
+ * test_identities */
+static bool identities_setup(fixture *f, const char *dir, gds_users *users, char *pki,
+                             size_t pkiCap, pair *brief, time_t *briefEnd) {
+    char path[1024], certs[1024], text[1024], hash[256], tp[65], briefTp[65];
+    uint8_t md[32];
+    UA_Guid rid;
+    gds_store_user mara;
+    memset(&mara, 0, sizeof(mara));
+    (void)snprintf(mara.name, sizeof(mara.name), "mara");
+    if(!CHECK(gds_password_hash((const uint8_t *)PASSWORD, strlen(PASSWORD), 10000, hash,
+                                sizeof(hash)) == GDS_OK) ||
+       !CHECK(gds_password_hash((const uint8_t *)PASSWORD, strlen(PASSWORD), 10000,
+                                mara.credential, sizeof(mara.credential)) == GDS_OK) ||
+       !CHECK(gds_store_user_put(f->store, &mara, true) == GDS_OK) ||
+       !CHECK(insert_app(f->store, NEIGHBOUR, UA_APPLICATIONTYPE_SERVER, &rid)) ||
+       !CHECK(brief_cert(f, brief, briefEnd)) || !CHECK(thumb(&brief->cert, md)) ||
+       !CHECK(gds_hex(md, 32, briefTp, sizeof(briefTp)) == GDS_OK) ||
+       !CHECK(thumb(&f->ruled.cert, md)) || !CHECK(gds_hex(md, 32, tp, sizeof(tp)) == GDS_OK))
+        return false;
+    for(char *p = tp; *p; p++)
+        if(*p >= 'a' && *p <= 'f')
+            *p = (char)(*p - 'a' + 'A');
+    (void)snprintf(text, sizeof(text),
+                   "pw Operator,Engineer %s\nsec SecurityAdmin %s\nbrief Observer x509-sha256:%s\n",
+                   hash, hash, briefTp);
+    if(!add_rule(f, "Observer", UA_IDENTITYCRITERIATYPE_USERNAME, "mara") ||
+       !add_rule(f, "Observer", UA_IDENTITYCRITERIATYPE_USERNAME, "pw") ||
+       !add_rule(f, "Supervisor", UA_IDENTITYCRITERIATYPE_THUMBPRINT, tp) ||
+       !add_rule(f, "ConfigureAdmin", UA_IDENTITYCRITERIATYPE_APPLICATION, CLIENT2_URI) ||
+       !CHECK(gds_path(path, sizeof(path), "%s/users2", dir) == GDS_OK) || !write_file(path, text) ||
+       !CHECK(gds_users_load(path, users) == GDS_OK) ||
+       !CHECK(gds_path(pki, pkiCap, "%s/pki", dir) == GDS_OK) ||
+       !CHECK(gds_path(certs, sizeof(certs), "%s/UserTokenCerts/trusted/certs", pki) == GDS_OK) ||
+       !CHECK(gds_path(path, sizeof(path), "%s/ruled.der", certs) == GDS_OK) ||
+       !CHECK(gds_file_write_atomic(path, f->ruled.cert.data, f->ruled.cert.length, 0600) == GDS_OK) ||
+       !CHECK(gds_path(path, sizeof(path), "%s/brief.der", certs) == GDS_OK) ||
+       !CHECK(gds_file_write_atomic(path, brief->cert.data, brief->cert.length, 0600) == GDS_OK))
+        return false;
+    return true;
+}
+
+static void test_identities(fixture *f, const char *dir) {
+    static gds_users users;
+    char pki[1024];
+    pair brief = {UA_BYTESTRING_NULL, UA_BYTESTRING_NULL};
+    time_t briefEnd = 0;
+    if(!identities_setup(f, dir, &users, pki, sizeof(pki), &brief, &briefEnd)) {
+        pair_clear(&brief);
+        return;
+    }
+    const char *alg = NULL;
+    test_signer sign = {NULL, false};
+    gds_buf kd = {f->svc.key.data, f->svc.key.length};
+    if(!CHECK(gds_jwt_key_new(&kd, &sign.key, &alg) == GDS_OK))
+        return;
+    gds_authz_config az;
+    memset(&az, 0, sizeof(az));
+    az.serviceCertificate = (gds_buf){f->svc.cert.data, f->svc.cert.length};
+    az.sign = test_sign;
+    az.signCtx = &sign;
+    az.alg = alg;
+    az.accessLifetime = 3600;
+    az.refreshLifetime = 86400;
+    gds_server_config cfg;
+    base_config(f, &cfg, &users, &az);
+    cfg.userPkiDir = pki;
+    bench b = {0};
+    UA_NodeId registrar = UA_NODEID_NUMERIC(1, 5001);
+    if(CHECK(gds_server_new(&cfg, &b.s) == GDS_OK) &&
+       CHECK(gds_server_add_role(b.s, "RegistrarAdmin", &registrar) == GDS_OK) && run_bench(f, &b)) {
+        UA_Client *app = connect_as(f, &f->app, CLIENT_URI, false);
+        UA_Client *app2 = connect_as(f, &f->app2, CLIENT2_URI, false);
+        UA_Client *managed = connect_named(f, &f->app3, CLIENT3_URI, "mara");
+        UA_Client *admin = connect_named(f, &f->app3, CLIENT3_URI, "sec");
+        if(CHECK(app && app2 && managed && admin)) {
+            /* a user certificate that ends: refreshed before, then after */
+            tokens ended = {0};
+            if(CHECK_EQ_INT(cert_token(f, app, &brief, &ended), UA_STATUSCODE_GOOD))
+                check_refresh(f, app, &ended, "brief", "\"Observer\"", &f->app);
+            test_supported_roles(f, app);
+            test_generates_event(f, app);
+            test_events(f, app, managed, &sign);
+            test_roles(f, app, app2, managed, admin);
+            test_lists(f, app, admin);
+            while(time(NULL) <= briefEnd + 1)
+                (void)sleep(1);
+            tokens t;
+            CHECK_EQ_INT(refresh(f, app, RESOURCE, &ended.refresh, &t),
+                         UA_STATUSCODE_BADIDENTITYTOKENREJECTED);
+            tokens_clear(&t);
+            tokens_clear(&ended);
+        }
+        drop(app);
+        drop(app2);
+        drop(managed);
+        drop(admin);
+    }
+    stop_bench(&b);
+    gds_jwt_key_free(sign.key);
+    pair_clear(&brief);
+}
+
+/* ---- the ServiceCertificate (§9.6.4) ---- */
+
+/* A certificate for pub, valid from now + from to now + to seconds, signed
+ * by issuerKey; self-signed when issuer is NULL. DER into out. */
+static bool dated_cert(const char *cn, EVP_PKEY *pub, X509 *issuer, EVP_PKEY *issuerKey, long from,
+                       long to, X509 **cert, gds_buf *out) {
+    X509 *x = X509_new();
+    static long serial = 1000;
+    bool ok = x && X509_set_version(x, X509_VERSION_3) == 1 &&
+              ASN1_INTEGER_set(X509_get_serialNumber(x), ++serial) == 1 &&
+              X509_gmtime_adj(X509_getm_notBefore(x), from) &&
+              X509_gmtime_adj(X509_getm_notAfter(x), to) &&
+              X509_NAME_add_entry_by_txt(X509_get_subject_name(x), "CN", MBSTRING_ASC,
+                                         (const unsigned char *)cn, -1, -1, 0) == 1 &&
+              X509_set_issuer_name(x, X509_get_subject_name(issuer ? issuer : x)) == 1 &&
+              X509_set_pubkey(x, pub) == 1 && X509_sign(x, issuerKey, EVP_sha256()) > 0;
+    unsigned char *der = NULL;
+    int n = ok ? i2d_X509(x, &der) : -1;
+    ok = n > 0 && gds_buf_dup(der, (size_t)n, out) == GDS_OK;
+    OPENSSL_free(der);
+    if(ok && cert)
+        *cert = x;
+    else
+        X509_free(x);
+    return ok;
+}
+
+#define DAY 86400L
+
+/* The chains of a fake CA, all for the service key: soon ends in 10 days,
+ * foreign is one of its own for the store to revoke. And two CAs with the
+ * name of the GDS CA, one of them expired, with a leaf of theirs. */
+typedef struct {
+    gds_buf good, expired, early, deadCa, soon, foreign;
+    gds_buf namesake, deadNamesake, ofNamesake;
+} chains;
+
+/* A CA with the subject of the GDS's RSA CA, so that the GDS CA's CRL goes
+ * for it too */
+static bool namesake(gds_ca *real, EVP_PKEY *key, long to, X509 **cert, gds_buf *out) {
+    gds_buf der = {0};
+    X509 *x = NULL;
+    bool ok = gds_ca_get_ca_cert(real, &der) == GDS_OK;
+    if(ok) {
+        const unsigned char *p = der.data;
+        x = d2i_X509(NULL, &p, (long)der.len);
+    }
+    ok = x && X509_set_pubkey(x, key) == 1 && X509_gmtime_adj(X509_getm_notBefore(x), -10 * DAY) &&
+         X509_gmtime_adj(X509_getm_notAfter(x), to) && X509_sign(x, key, EVP_sha256()) > 0;
+    unsigned char *d = NULL;
+    int n = ok ? i2d_X509(x, &d) : -1;
+    ok = n > 0 && gds_buf_dup(d, (size_t)n, out) == GDS_OK;
+    OPENSSL_free(d);
+    gds_buf_free(&der);
+    if(ok)
+        *cert = x;
+    else
+        X509_free(x);
+    return ok;
+}
+
+static bool make_chains(const fixture *f, chains *c) {
+    const unsigned char *p = f->svc.key.data;
+    EVP_PKEY *svc = d2i_AutoPrivateKey(NULL, &p, (long)f->svc.key.length);
+    EVP_PKEY *caKey = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)2048);
+    X509 *ca = NULL, *old = NULL, *live = NULL, *dead = NULL;
+    gds_buf caDer = {0}, oldDer = {0};
+    bool ok = svc && caKey &&
+              dated_cert("test CA", caKey, NULL, caKey, -10 * DAY, 100 * DAY, &ca, &caDer) &&
+              dated_cert("old test CA", caKey, NULL, caKey, -10 * DAY, -DAY, &old, &oldDer) &&
+              dated_cert("tokens", svc, ca, caKey, -DAY, 90 * DAY, NULL, &c->good) &&
+              dated_cert("tokens", svc, ca, caKey, -9 * DAY, -DAY, NULL, &c->expired) &&
+              dated_cert("tokens", svc, ca, caKey, DAY, 90 * DAY, NULL, &c->early) &&
+              dated_cert("tokens", svc, old, caKey, -DAY, 90 * DAY, NULL, &c->deadCa) &&
+              gds_buf_append(&c->good, caDer.data, caDer.len, 16384) == GDS_OK &&
+              gds_buf_append(&c->expired, caDer.data, caDer.len, 16384) == GDS_OK &&
+              gds_buf_append(&c->early, caDer.data, caDer.len, 16384) == GDS_OK &&
+              gds_buf_append(&c->deadCa, oldDer.data, oldDer.len, 16384) == GDS_OK &&
+              dated_cert("tokens", svc, ca, caKey, -DAY, 10 * DAY, NULL, &c->soon) &&
+              gds_buf_append(&c->soon, caDer.data, caDer.len, 16384) == GDS_OK &&
+              dated_cert("tokens", svc, ca, caKey, -DAY, 90 * DAY, NULL, &c->foreign) &&
+              gds_buf_append(&c->foreign, caDer.data, caDer.len, 16384) == GDS_OK &&
+              namesake(f->ca, caKey, 100 * DAY, &live, &c->namesake) &&
+              namesake(f->ca, caKey, -DAY, &dead, &c->deadNamesake) &&
+              dated_cert("tokens", svc, live, caKey, -DAY, 90 * DAY, NULL, &c->ofNamesake);
+    gds_buf_free(&caDer);
+    gds_buf_free(&oldDer);
+    X509_free(ca);
+    X509_free(old);
+    X509_free(live);
+    X509_free(dead);
+    EVP_PKEY_free(caKey);
+    EVP_PKEY_free(svc);
+    return ok;
+}
+
+/* Answers first with `first`, then with `next`, then with `last`; a NULL one
+ * fails. With
+ * gdsCa set, that becomes the server's RSA CA certificate at the fetch: the
+ * fetch runs on the server thread, which also reads it. */
+typedef struct {
+    test_signer sign; /* first member: the same context signs */
+    const gds_buf *first, *next, *last; /* last: from the third fetch on */
+    int calls;
+    gds_server *s;
+    const gds_buf *gdsCa;
+    bool expectToken;
+} test_chain;
+
+static gds_status chain_cb(void *ctx, const char *serviceUri, gds_buf *out) {
+    (void)serviceUri;
+    test_chain *t = ctx;
+    int call = __atomic_add_fetch(&t->calls, 1, __ATOMIC_ACQ_REL);
+    const gds_buf *c = call == 1 ? t->first : call == 2 ? t->next : t->last;
+    if(t->gdsCa && t->s) { /* t->s: not at the start */
+        gds_buf *slot = &t->s->issuerCert[GDS_CA_ISSUER_RSA];
+        gds_buf_free(slot);
+        if(gds_buf_dup(t->gdsCa->data, t->gdsCa->len, slot) != GDS_OK)
+            return GDS_ENOMEM;
+    }
+    return c ? gds_buf_dup(c->data, c->len, out) : GDS_EIO;
+}
+
+/* A server with this AuthorizationService and one client without a user */
+static void with_service(fixture *f, const gds_authz_config *az,
+                         void (*body)(fixture *, gds_server *, UA_Client *, void *), void *arg) {
+    static gds_users none;
+    gds_server_config cfg;
+    base_config(f, &cfg, &none, az);
+    bench b = {0};
+    if(CHECK(gds_server_new(&cfg, &b.s) == GDS_OK) && run_bench(f, &b)) {
+        UA_Client *c = connect_as(f, &f->app, CLIENT_URI, false);
+        if(CHECK(c != NULL))
+            body(f, b.s, c, arg);
+        drop(c);
+    }
+    stop_bench(&b);
+}
+
+/* No token, and the Requested event says so */
+static void check_refused(fixture *f, UA_Client *c) {
+    size_t before = audit_rows(f->store);
+    tokens t;
+    CHECK_EQ_INT(session_token(f, c, &t), UA_STATUSCODE_BADINTERNALERROR);
+    CHECK_EQ_INT(t.access.length, 0);
+    tokens_clear(&t);
+    events e = events_after(f, before);
+    CHECK_EQ_INT(e.requested, 1);
+    CHECK_EQ_INT(e.issued, 0);
+    CHECK(!e.requestedStatus);
+}
+
+static void refused_body(fixture *f, gds_server *s, UA_Client *c, void *arg) {
+    (void)s, (void)arg;
+    check_refused(f, c);
+}
+
+static void renewed_body(fixture *f, gds_server *s, UA_Client *c, void *arg) {
+    test_chain *chain = arg;
+    /* within the hour of the fetch at the start nothing is fetched */
+    check_refused(f, c);
+    CHECK_EQ_INT(__atomic_load_n(&chain->calls, __ATOMIC_ACQUIRE), 1);
+    gds_authz_retry_now(s);
+    tokens t;
+    if(chain->next) {
+        CHECK_EQ_INT(session_token(f, c, &t), UA_STATUSCODE_GOOD);
+        CHECK(t.access.length > 0);
+        tokens_clear(&t);
+    } else {
+        check_refused(f, c);
+        check_refused(f, c); /* one try an hour */
+    }
+    CHECK_EQ_INT(__atomic_load_n(&chain->calls, __ATOMIC_ACQUIRE), 2);
+}
+
+/* A refused check does not use up the RefreshToken (§9.6.8): a good
+ * certificate that ends soon, then one not yet valid, then a good one. */
+static void kept_body(fixture *f, gds_server *s, UA_Client *c, void *arg) {
+    test_chain *chain = arg;
+    tokens t, n;
+    if(!CHECK_EQ_INT(session_token(f, c, &t), UA_STATUSCODE_GOOD))
+        return;
+    gds_authz_retry_now(s);
+    CHECK_EQ_INT(refresh(f, c, RESOURCE, &t.refresh, &n), UA_STATUSCODE_BADINTERNALERROR);
+    tokens_clear(&n);
+    CHECK_EQ_INT(__atomic_load_n(&chain->calls, __ATOMIC_ACQUIRE), 2);
+    gds_authz_retry_now(s);
+    CHECK_EQ_INT(refresh(f, c, RESOURCE, &t.refresh, &n), UA_STATUSCODE_GOOD);
+    CHECK(n.access.length > 0);
+    tokens_clear(&n);
+    CHECK_EQ_INT(refresh(f, c, RESOURCE, &t.refresh, &n), UA_STATUSCODE_BADIDENTITYTOKENREJECTED);
+    tokens_clear(&n);
+    tokens_clear(&t);
+}
+
+/* A leaf of a CA with the GDS CA's name; at the renewal the server's CA
+ * certificate becomes chain->gdsCa */
+static void issuer_body(fixture *f, gds_server *s, UA_Client *c, void *arg) {
+    test_chain *chain = arg;
+    chain->s = s;
+    gds_authz_retry_now(s); /* orders that write before the fetch */
+    tokens t;
+    if(chain->expectToken) {
+        CHECK_EQ_INT(session_token(f, c, &t), UA_STATUSCODE_GOOD);
+        CHECK(t.access.length > 0);
+        tokens_clear(&t);
+    } else {
+        check_refused(f, c);
+    }
+    CHECK_EQ_INT(__atomic_load_n(&chain->calls, __ATOMIC_ACQUIRE), 2);
+}
+
+/* A fixed chain of another CA whose first certificate the store marks
+ * revoked (§9.6.4) */
+static bool mark_revoked(fixture *f, const gds_buf *chain) {
+    const unsigned char *p = chain->data;
+    X509 *x = d2i_X509(NULL, &p, (long)chain->len);
+    uint8_t sn[GDS_MAX_SERIAL_SIZE];
+    gds_buf serial = {sn, x ? gds_cert_serial(x, sn) : 0};
+    gds_buf der = {chain->data, x ? (size_t)(p - chain->data) : 0};
+    gds_buf marked = {0};
+    UA_Guid app;
+    bool ok = serial.len > 0 &&
+              insert_app(f->store, "urn:opengds:test:authz:tokens", UA_APPLICATIONTYPE_CLIENT, &app) &&
+              gds_store_cert_add(f->store, &app, 0, 0, &serial, &der, 0, INT64_MAX) == GDS_OK &&
+              gds_store_cert_revoke(f->store, &app, &der, &marked) == GDS_OK;
+    gds_buf_free(&marked);
+    X509_free(x);
+    return ok;
+}
+
+/* The GDS CA issued this one, and it is revoked while the server runs */
+static void revoked_body(fixture *f, gds_server *s, UA_Client *c, void *arg) {
+    const gds_buf *chain = arg;
+    tokens t, t2;
+    if(!CHECK_EQ_INT(session_token(f, c, &t), UA_STATUSCODE_GOOD))
+        return;
+    const unsigned char *p = chain->data;
+    X509 *x = d2i_X509(NULL, &p, (long)chain->len);
+    uint8_t sn[GDS_MAX_SERIAL_SIZE];
+    UA_ByteString serial = {x ? gds_cert_serial(x, sn) : 0, sn};
+    UA_ByteString der = {(size_t)(p - chain->data), chain->data};
+    if(CHECK(x && serial.length > 0) &&
+       CHECK(gds_server_revoke_serial(s, &serial, &der, NULL) == GDS_OK)) {
+        check_refused(f, c);
+        CHECK_EQ_INT(refresh(f, c, RESOURCE, &t.refresh, &t2), UA_STATUSCODE_BADINTERNALERROR);
+        tokens_clear(&t2);
+    }
+    X509_free(x);
+    tokens_clear(&t);
+}
+
+static gds_status ca_sign(void *ctx, const uint8_t *data, size_t len, gds_buf *sig) {
+    gds_buf input = {(uint8_t *)(uintptr_t)data, len};
+    return gds_ca_token_sign(ctx, &input, sig);
+}
+
+static void test_certificates(fixture *f) {
+    chains c;
+    memset(&c, 0, sizeof(c));
+    const char *alg = NULL;
+    test_chain chain;
+    memset(&chain, 0, sizeof(chain));
+    gds_buf kd = {f->svc.key.data, f->svc.key.length}, own = {0};
+    if(CHECK(make_chains(f, &c)) && CHECK(gds_jwt_key_new(&kd, &chain.sign.key, &alg) == GDS_OK)) {
+        gds_authz_config az;
+        memset(&az, 0, sizeof(az));
+        az.sign = test_sign;
+        az.signCtx = &chain;
+        az.alg = alg;
+        az.accessLifetime = 3600;
+        az.refreshLifetime = 86400;
+        /* a fixed serviceCertificate: checked, never renewed */
+        const gds_buf *bad[] = {&c.expired, &c.early, &c.deadCa};
+        for(size_t i = 0; i < 3; i++) {
+            az.serviceCertificate = *bad[i];
+            with_service(f, &az, refused_body, NULL);
+        }
+        /* a renewal that succeeds, and one that fails */
+        az.serviceCertificate = (gds_buf){0};
+        az.chain = chain_cb;
+        chain.first = &c.expired;
+        chain.next = &c.good;
+        with_service(f, &az, renewed_body, &chain);
+        chain.calls = 0;
+        chain.next = NULL;
+        with_service(f, &az, renewed_body, &chain);
+        /* no good with 90 days left: fetched again too */
+        chain.calls = 0;
+        chain.first = &c.early;
+        chain.next = &c.good;
+        with_service(f, &az, renewed_body, &chain);
+        chain.calls = 0;
+        chain.first = &c.soon;
+        chain.next = &c.early;
+        chain.last = &c.good;
+        with_service(f, &az, kept_body, &chain);
+        /* the CA of the GDS that issued it, expired and not */
+        chain.first = &c.expired;
+        chain.next = &c.ofNamesake;
+        for(int live = 0; live < 2; live++) {
+            chain.calls = 0;
+            chain.s = NULL;
+            chain.gdsCa = live ? &c.namesake : &c.deadNamesake;
+            chain.expectToken = live != 0;
+            with_service(f, &az, issuer_body, &chain);
+        }
+        /* revoked */
+        if(CHECK(gds_ca_token_chain(f->ca, TEST_URI "/AuthorizationService", &own) == GDS_OK)) {
+            az.chain = NULL;
+            az.serviceCertificate = own;
+            az.sign = ca_sign;
+            az.signCtx = f->ca;
+            az.alg = "RS256";
+            with_service(f, &az, revoked_body, &own);
+        }
+        /* another CA's, revoked by the store's mark alone */
+        az.sign = test_sign;
+        az.signCtx = &chain;
+        az.alg = alg;
+        az.serviceCertificate = c.foreign;
+        if(CHECK(mark_revoked(f, &c.foreign)))
+            with_service(f, &az, refused_body, NULL);
+    }
+    gds_jwt_key_free(chain.sign.key);
+    gds_buf_free(&own);
+    gds_buf_free(&c.good);
+    gds_buf_free(&c.expired);
+    gds_buf_free(&c.early);
+    gds_buf_free(&c.deadCa);
+    gds_buf_free(&c.soon);
+    gds_buf_free(&c.foreign);
+    gds_buf_free(&c.namesake);
+    gds_buf_free(&c.deadNamesake);
+    gds_buf_free(&c.ofNamesake);
+}
+
 int main(int argc, char **argv) {
     if(argc < 2) {
         fprintf(stderr, "usage: %s <dir>\n", argv[0]);
@@ -817,6 +1682,10 @@ int main(int argc, char **argv) {
     CHECK(gds_path(db, sizeof(db), "%s/store.db", argv[1]) == GDS_OK);
     CHECK(gds_path(caDir, sizeof(caDir), "%s/ca", argv[1]) == GDS_OK);
     (void)unlink(db);
+    /* the CA stays between runs; a run revokes its token certificate */
+    char tokenCert[1100];
+    CHECK(gds_path(tokenCert, sizeof(tokenCert), "%s/token/token.der", caDir) == GDS_OK);
+    (void)unlink(tokenCert);
     static uint8_t pw[] = "authz-ca-passphrase";
     static gds_buf pass = {pw, sizeof(pw) - 1};
     gds_ca_config cc;
@@ -832,10 +1701,14 @@ int main(int argc, char **argv) {
        CHECK(make_cert("CN=OpenGDS tokens", "URI:" TEST_URI "/AuthorizationService", &f.svc)) &&
        CHECK(make_cert("CN=Stranger", "URI:urn:opengds:test:authz:stranger", &f.stranger)) &&
        CHECK(make_cert("CN=Admin", "URI:urn:opengds:test:user:admin", &f.admin)) &&
+       CHECK(make_cert("CN=Ruled", "URI:urn:opengds:test:user:ruled", &f.ruled)) &&
        CHECK(issue_client(&f, CLIENT_URI, &f.app)) && CHECK(issue_client(&f, CLIENT2_URI, &f.app2)) &&
-       CHECK(issue_client(&f, CLIENT3_URI, &f.app3)))
+       CHECK(issue_client(&f, CLIENT3_URI, &f.app3))) {
         test_served(&f, argv[1]);
-    pair *all[] = {&f.own, &f.svc, &f.app, &f.app2, &f.app3, &f.stranger, &f.admin};
+        test_identities(&f, argv[1]);
+        test_certificates(&f);
+    }
+    pair *all[] = {&f.own, &f.svc, &f.app, &f.app2, &f.app3, &f.stranger, &f.admin, &f.ruled};
     for(size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++)
         pair_clear(all[i]);
     gds_store_close(f.store);

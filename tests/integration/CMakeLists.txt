@@ -38,3 +38,6 @@ add_subdirectory(disc)
 
 # gdsadm against a GDS under a name its certificate does not have
 add_subdirectory(hostname)
+
+# opengdsd renews its own certificate while it runs
+add_subdirectory(renew)

@@ -439,6 +439,7 @@ gds_status gds_server_new(const gds_server_config *cfg, gds_server **out) {
     pthread_mutex_init(&s->dialogLock, NULL);
     pthread_mutex_init(&s->holdLock, NULL);
     pthread_mutex_init(&s->peerLock, NULL);
+    pthread_mutex_init(&s->certLock, NULL);
     pthread_mutex_init(&s->kpLock, NULL);
     pthread_mutex_init(&s->crlLock, NULL);
     pthread_mutex_init(&s->tlLock, NULL);
@@ -542,6 +543,8 @@ gds_status gds_server_add_role(gds_server *s, const char *name, const UA_NodeId 
     UA_StatusCode r = role_node(s, name, roleId);
     if(r == UA_STATUSCODE_GOOD)
         r = gds_roles_add_role_node(s, roleId, gds_role_bit(s->ns, roleId));
+    if(r == UA_STATUSCODE_GOOD)
+        r = gds_authz_roles_changed(s);
     if(r != UA_STATUSCODE_GOOD) {
         fprintf(stderr, "opengds: Role %s: %s\n", name, UA_StatusCode_name(r));
         gds_access_drop_last_role();
@@ -573,6 +576,8 @@ void gds_server_delete(gds_server *s) {
     __atomic_store_n(&s->stopping, true, __ATOMIC_RELEASE);
     if(s->ua)
         UA_Server_delete(s->ua); /* closes every session, cancels plugin calls */
+    gds_own_cert_jobs_free(s);
+    pthread_mutex_destroy(&s->certLock);
     gds_embed_free(s);
     gds_alarms_free(s);
     gds_ptl_free(s);

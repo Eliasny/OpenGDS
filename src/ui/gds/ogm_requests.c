@@ -210,7 +210,10 @@ static void row_texts(OgmManager *m, const ogm_pending *q, char **t) {
     t[R_WAITING] = waiting_text(q->time);
     const ogm_request_job *d = q->detail;
     if(!d) {
-        t[R_APP] = g_strdup(q->detailStatus == UA_STATUSCODE_GOOD ? "…" : "");
+        /* "…" while it loads; nothing is loaded for who may not read it */
+        t[R_APP] = g_strdup((m->may & OGM_MAY_READ_REQUEST) && q->detailStatus == UA_STATUSCODE_GOOD
+                                ? "…"
+                                : "");
         t[R_URI] = g_strdup("");
         t[R_KIND] = g_strdup("");
         t[R_GROUP] = g_strdup("");
@@ -332,6 +335,18 @@ static const char *empty_text(OgmManager *m) {
                                    "or a SecurityAdmin.";
 }
 
+/* What stands in place of the details and their buttons, NULL: show them. */
+static const char *instead_of_detail(OgmManager *m, const ogm_pending *q) {
+    if(!q)
+        return empty_text(m);
+    /* Neither GetCertificateRequest nor Respond2 is this session's to call.
+     * One that may answer and not read keeps the comment and its buttons. */
+    if(!q->detail && !(m->may & (OGM_MAY_READ_REQUEST | OGM_MAY_RESPOND)))
+        return m->rightsRead ? "Only a RegistrationAuthorityAdmin can read and decide requests."
+                             : rights_unread;
+    return NULL;
+}
+
 static void show_detail(OgmPage *p) {
     req_page *rp = P(p);
     OgmManager *m = p->m;
@@ -340,8 +355,9 @@ static void show_detail(OgmPage *p) {
     update_actions(p);
     GListStore *st = ogui_table_store(rp->cmp);
     g_list_store_remove_all(st);
-    if(!q) {
-        gtk_label_set_text(GTK_LABEL(rp->empty), empty_text(m));
+    const char *nothing = instead_of_detail(m, q);
+    if(nothing) {
+        gtk_label_set_text(GTK_LABEL(rp->empty), nothing);
         gtk_stack_set_visible_child_name(GTK_STACK(rp->stack), "empty");
         return;
     }
@@ -353,11 +369,8 @@ static void show_detail(OgmPage *p) {
     g_free(head);
     if(!d) {
         char line[512] = "Reading the request…";
-        /* the server does not let this session read it (GetCertificateRequest) */
-        if(!m->rightsRead)
-            (void)g_strlcpy(line, rights_unread, sizeof(line));
-        else if(!(m->may & OGM_MAY_READ_REQUEST))
-            (void)g_strlcpy(line, "Only a RegistrationAuthorityAdmin can read and decide a request.", sizeof(line));
+        if(!(m->may & OGM_MAY_READ_REQUEST)) /* the cell is narrow */
+            (void)g_strlcpy(line, "Not shown to this user", sizeof(line));
         else if(q->detailStatus != UA_STATUSCODE_GOOD)
             ogui_status_line(q->detailStatus, "Reading the request", line, sizeof(line));
         cmp_row(st, "Request", "", "", line, FALSE);

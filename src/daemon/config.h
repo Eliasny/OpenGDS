@@ -35,7 +35,7 @@
  *                      OPC 10000-12 §7.9.10) this many days before the old one
  *                      expires, 1..3650; a short-lived certificate not before two
  *                      thirds of its lifetime. The GDS's own certificate is
- *                      renewed at start by the same rule
+ *                      renewed by the same rule, at start and while it runs
  *   keycred_service  = mqtt urn:example:broker http://opcfoundation.org/UA/Profile/Transport/pubsub-mqtt-uadp
  *                      a KeyCredentialService (OPC 10000-12 §8.5): name,
  *                      ResourceUri and its ProfileUris (comma-separated);
