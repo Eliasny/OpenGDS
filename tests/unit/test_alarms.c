@@ -160,7 +160,8 @@ static UA_StatusCode ack(gds_server *s, gds_session *as, const UA_NodeId *c,
 }
 
 /* A Comment the record cannot hold in full (GDS_MAX_COMMENT and
- * GDS_MAX_COMMENT_LOCALE): refused before anything changes, and recorded. */
+ * GDS_MAX_COMMENT_LOCALE), and an EventId likewise: refused before anything
+ * changes, and recorded. */
 static void test_long_comment(gds_server *s, const UA_NodeId *c, const UA_ByteString *eventId) {
     static char text[GDS_MAX_COMMENT + 2], locale[GDS_MAX_COMMENT_LOCALE + 2];
     memset(text, 'x', sizeof(text) - 1);
@@ -175,9 +176,14 @@ static void test_long_comment(gds_server *s, const UA_NodeId *c, const UA_ByteSt
     memset(huge, 'x', sizeof(huge) - 1);
     CHECK_EQ_INT(ack_with(s, &admin, c, eventId, UA_LOCALIZEDTEXT("en", huge)),
                  UA_STATUSCODE_BADINVALIDARGUMENT);
+    /* an EventId that the record would hold twice over */
+    static UA_Byte bytes[40000];
+    UA_ByteString longId = {sizeof(bytes), bytes};
+    CHECK_EQ_INT(ack_with(s, &admin, c, &longId, UA_LOCALIZEDTEXT("en", "seen")),
+                 UA_STATUSCODE_BADEVENTIDUNKNOWN);
     CHECK(!flag(s, c, "AckedState", "Id"));
     CHECK(flag(s, c, "Retain", NULL));
-    CHECK_EQ_INT(audit_rows(s), rows + 3);
+    CHECK_EQ_INT(audit_rows(s), rows + 4);
 }
 
 /* ---- setup ---- */
@@ -307,7 +313,7 @@ static void test_acked(gds_server *s, gds_alarm *a) {
     CHECK(flag(s, &c, "AckedState", "Id"));
     CHECK(!flag(s, &c, "Retain", NULL));
     /* the refused and the accepted acknowledgements, not the denied call */
-    CHECK_EQ_INT(audit_rows(s), rows + 5);
+    CHECK_EQ_INT(audit_rows(s), rows + 6);
     check_ack_record(s);
     UA_ByteString_clear(&eventId);
     CHECK(gds_alarm_last_event_id(a, &eventId) == UA_STATUSCODE_GOOD && eventId.length > 0);
