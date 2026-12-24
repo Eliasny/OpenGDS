@@ -37,11 +37,17 @@ typedef struct {
     bool cutStart; /* StartSigningRequest: the connection breaks before the answer */
     unsigned slowStartMs; /* StartSigningRequest: takes so long */
     bool updateRequired;  /* GetCertificateStatus: UpdateRequired is TRUE */
+    int hideFinds;        /* FindApplications: so many of the next answers are empty */
+    bool twoRecords;      /* FindApplications: the record twice */
+    UA_StatusCode find;   /* FindApplications: this result */
+    bool cutFind;         /* FindApplications: the connection breaks before the answer */
+    bool badFind;         /* FindApplications: Good, with a String for the records */
 } gds_faults;
 
 /* The calls since the last fault_gds_set */
 typedef struct {
     int start, finish, getCertificates, status, open, read;
+    int find, reg; /* FindApplications, RegisterApplication */
 } gds_calls;
 
 /* One GDS per process: port and port + 1 (the relay) on 127.0.0.1, files in

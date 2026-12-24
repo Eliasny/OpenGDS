@@ -25,7 +25,8 @@
 #       device and revoked on the GDS (keycred-delete)
 #   8-10. certs revoke and apps unregister (the CRL is checked with openssl)
 #   11. gdsadm apps import of a CSV and a JSON file: per-record report,
-#       already registered records left alone, DiscoveryAdmin required
+#       already registered records left alone, those that differ reported,
+#       DiscoveryAdmin required for a new record only
 #   12. gdsadm roles (OPC 10000-18 §4.4): a SecurityAdmin maps the viewer to
 #       DiscoveryAdmin, which lets the viewer register; a non-SecurityAdmin is
 #       refused; add-app/remove-app and remove-identity round trip
@@ -372,7 +373,8 @@ expect "3 record(s) ok, 1 invalid (dry run" "$W/import0.txt"
 "$GDSADM" apps import "$W/import.csv" $(conn admin "$W/admin.pw") > "$W/import1.txt" 2>&1 && \
     { cat "$W/import1.txt"; fail "an import with an invalid record succeeded"; }
 cat "$W/import1.txt"
-expect "2 registered, 1 already registered, 1 failed" "$W/import1.txt"
+expect "2 registered, 0 already registered, 1 failed, 1 different" "$W/import1.txt"
+expect "^5	urn:opengds:test:import:press	differs	ApplicationNames$" "$W/import1.txt"
 grep "^4	urn:opengds:test:import:nourl	invalid" "$W/import1.txt" > /dev/null || fail "no line for the invalid record"
 cat > "$W/import.json" <<'JSON'
 {"Applications": [
@@ -386,11 +388,23 @@ JSON
 "$GDSADM" apps import "$W/import.json" $(conn admin "$W/admin.pw") > "$W/import2.txt" 2>&1 || \
     { cat "$W/import2.txt"; fail "JSON import"; }
 expect "1 registered, 1 already registered, 0 failed" "$W/import2.txt"
-# DiscoveryAdmin is needed: the viewer is refused on every record
+# DiscoveryAdmin is needed for a record that is not there yet
+cat > "$W/import-new.json" <<'JSON'
+{"Applications": [
+  {"ApplicationUri": "urn:opengds:test:import:new", "ApplicationType": 1,
+   "ApplicationNames": [{"Locale": "en", "Text": "New"}]}
+]}
+JSON
 # shellcheck disable=SC2046
-"$GDSADM" apps import "$W/import.json" $(conn viewer "$W/viewer.pw") > "$W/import3.txt" 2>&1 && \
+"$GDSADM" apps import "$W/import-new.json" $(conn viewer "$W/viewer.pw") > "$W/import3.txt" 2>&1 && \
     { cat "$W/import3.txt"; fail "an import without DiscoveryAdmin succeeded"; }
 expect "BadUserAccessDenied" "$W/import3.txt"
+# and not for one that is
+# shellcheck disable=SC2046
+"$GDSADM" apps register --uri urn:opengds:test:import:hmi --name HMI --type Client \
+    $(conn viewer "$W/viewer.pw") > "$W/register-viewer.txt" 2>&1 && \
+    { cat "$W/register-viewer.txt"; fail "a second registration succeeded"; }
+expect "RegisterApplication: BadEntryExists" "$W/register-viewer.txt"
 "$GDSADM" apps list --store "$W/data/opengds.db" > "$W/apps.txt" || fail "apps list"
 for u in press hmi scada; do
     grep -q "urn:opengds:test:import:$u" "$W/apps.txt" || { cat "$W/apps.txt"; fail "import:$u not in the store"; }
@@ -410,9 +424,9 @@ cat "$W/roles3.txt"
 expect "identity UserName viewer" "$W/roles3.txt"
 expect "identity UserName secadm" "$W/roles3.txt"
 # shellcheck disable=SC2046
-"$GDSADM" apps import "$W/import.json" $(conn viewer "$W/viewer.pw") > "$W/roles4.txt" 2>&1 || \
+"$GDSADM" apps import "$W/import-new.json" $(conn viewer "$W/viewer.pw") > "$W/roles4.txt" 2>&1 || \
     { cat "$W/roles4.txt"; fail "the viewer, now a DiscoveryAdmin, could not register"; }
-expect "0 registered, 2 already registered, 0 failed" "$W/roles4.txt"
+expect "1 registered, 0 already registered, 0 failed" "$W/roles4.txt"
 # an Applications entry restricts the Role to that client (§4.4.7): listed,
 # then removed again so gdsadm keeps DiscoveryAdmin
 # shellcheck disable=SC2046

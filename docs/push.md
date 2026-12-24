@@ -2,7 +2,7 @@
 
 OpenGDS manages devices that cannot pull their own certificates with the push model of OPC 10000-12 v1.05.07 §7.7. An administrator can start a push with `gdsadm push now`, and `opengdsd` can push on its own schedule (see Scheduled pushes below).
 
-`gdsadm` is an Administration Component, as Part 12 calls it. It uses only standard OPC UA methods on the GDS and on the device, so any vendor's admin tool could do the same, and `gdsadm` works with any GDS and any push-capable Server. For example, it takes both Bad_EntryExists (§6.5.6) and the Bad_AlreadyExists that earlier versions of `opengdsd` answered as "this ApplicationUri is registered already".
+`gdsadm` is an Administration Component, as Part 12 calls it. It uses only standard OPC UA methods on the GDS and on the device, so any vendor's admin tool could do the same, and `gdsadm` works with any GDS and any push-capable Server. Before it registers an application (`apps register`, `apps import`, `push setup`), `gdsadm` looks for the record with FindApplications (§6.4 Table 3), so an application the GDS has is not registered a second time, and only a new record needs DiscoveryAdmin (§6.5.6). `apps register` reports such a record as Bad_EntryExists. When RegisterApplication itself says there is a record, `gdsadm` takes both Bad_EntryExists (§6.5.6) and the Bad_AlreadyExists that earlier versions of `opengdsd` answered.
 
 ## What `gdsadm push now` does
 
@@ -126,9 +126,11 @@ gdsadm push setup --server-url opc.tcp://press7.example:4840 \
    device is in the setup state. InApplicationSetup decides (§7.10.3); the
    State does for a device without that optional Property.
 3. Registers the device in the GDS from the ApplicationDescription it gives
-   (RegisterApplication), without a ProductUri if it gives none. If the
-   ApplicationUri is registered already, that record is used, and the
-   certificate comes from it. `gdsadm` then prints a line for each of
+   (FindApplications, then RegisterApplication), without a ProductUri if it
+   gives none. If the ApplicationUri is registered already, that record is
+   used, and the certificate comes from it; DiscoveryAdmin is not needed then.
+   If the GDS does not show the record, or has more than one, the setup stops
+   (§6.4 Table 3). `gdsadm` then prints a line for each of
    ApplicationType, ApplicationName, ProductUri and DiscoveryUrls that is not
    what the device says, for example `the GDS's record differs: ProductUri
    none (device: http://vendor.example/press)`. Registration comes first

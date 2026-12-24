@@ -4,7 +4,9 @@
  *
  *   gdsadm apps register --uri URI --name NAME --type Server|Client|ClientAndServer
  *                        [--product-uri URI] [--discovery-url URL]... CONNECTION
- *       RegisterApplication (12 §6.5.6) as DiscoveryAdmin. The ProductUri is
+ *       FindApplications, then RegisterApplication (12 §6.5.6) when the GDS
+ *       has no record with this ApplicationUri (§6.4 Table 3). A new record
+ *       needs DiscoveryAdmin. The ProductUri is
  *       the one the vendor gave the product (§6.5.5), not the application's
  *       own URI; without --product-uri the record has none
  *
@@ -41,9 +43,9 @@
  *       Annex G.2 application setup of a new device (push_setup.h): connect
  *       with the device's setup credentials, trusting only its
  *       pre-authorized certificate; check it is in the application setup
- *       state; RegisterApplication from what it says about itself (an
- *       existing record with its ApplicationUri is reused, and what differs
- *       in it is printed); push the trust list and a certificate as in push
+ *       state; register it from what it says about itself, as apps register
+ *       does (an existing record with its ApplicationUri is reused, and what
+ *       differs in it is printed); push the trust list and a certificate as in push
  *       now, also only if the list vouches for --cert; add gdsadm's ApplicationUri
  *       to its SecurityAdmin Role (OPC 10000-18); check it left setup.
  *       Without --setup-user the device must give SecurityAdmin to gdsadm's
@@ -65,12 +67,11 @@
  *       then Revoke of its CredentialId on the GDS (§8.5.7)
  *
  *   gdsadm apps import FILE [--dry-run] [CONNECTION]
- *       one RegisterApplication per record of a CSV or JSON file
- *       (gdsadm_import.h), with a report line per record. A record whose
- *       ApplicationUri is registered already (Bad_EntryExists, §6.5.6; also
- *       Bad_AlreadyExists, as earlier opengdsd answers) is reported and left
- *       as it is, so an import can be run again. --dry-run checks the file
- *       only and needs no CONNECTION.
+ *       the same for each record of a CSV or JSON file (gdsadm_import.h),
+ *       with a report line per record. A record whose ApplicationUri the GDS
+ *       has is left as it is, so an import can be run again; where it differs
+ *       from the file, the line names the fields (§6.4 Table 3). --dry-run
+ *       checks the file only and needs no CONNECTION.
  *
  *   gdsadm apps unregister URI CONNECTION
  *       UnregisterApplication (§6.5.8) as DiscoveryAdmin; the GDS revokes the
@@ -351,11 +352,21 @@ static int open_gds(const adm_args *a, adm_files *f, gdsc_session **gds, UA_UInt
     return 0;
 }
 
-/* RegisterApplication found a record with this ApplicationUri:
- * Bad_EntryExists (12 §6.5.6); earlier opengdsd versions answer
- * Bad_AlreadyExists. */
+/* The GDS has a record with this ApplicationUri: Bad_EntryExists (12 §6.5.6);
+ * earlier opengdsd versions answer Bad_AlreadyExists. */
 static bool registered_already(UA_StatusCode r) {
     return r == UA_STATUSCODE_BADENTRYEXISTS || r == UA_STATUSCODE_BADALREADYEXISTS;
+}
+
+/* The record that gdsc_register_new shows, if the GDS showed one */
+static bool record_shown(const UA_ApplicationRecordDataType *rec) {
+    return rec->applicationUri.length > 0 || !UA_NodeId_isNull(&rec->applicationId);
+}
+
+/* 12 §6.4 Table 3 */
+static void report_many(const char *uri) {
+    fprintf(stderr, "gdsadm: %s: the GDS has more than one record with this ApplicationUri; a "
+                    "DiscoveryAdmin has to look at them\n", uri);
 }
 
 /* ---- apps register ---- */
@@ -415,12 +426,15 @@ int gdsadm_apps_register(int argc, char **argv) {
         rec.discoveryUrls = a.urlN ? urls : NULL;
         rec.discoveryUrlsSize = a.urlN;
         UA_NodeId id;
-        UA_StatusCode r = gdsc_register_application(gdsc_session_client(gds), ns, &rec, &id);
+        UA_StatusCode r = gdsc_register_new(gdsc_session_client(gds), ns, &rec, &id, NULL);
         if(r == UA_STATUSCODE_GOOD) {
             UA_String s = UA_STRING_NULL;
             if(UA_NodeId_print(&id, &s) == UA_STATUSCODE_GOOD)
                 printf("registered %s as %.*s\n", a.uri, (int)s.length, (const char *)s.data);
             UA_String_clear(&s);
+        } else if(r == UA_STATUSCODE_BADTOOMANYMATCHES) {
+            report_many(a.uri);
+            rc = 1;
         } else {
             rc = report("RegisterApplication", r);
         }
@@ -434,15 +448,44 @@ int gdsadm_apps_register(int argc, char **argv) {
 /* ---- apps import ---- */
 
 typedef struct {
-    size_t registered, exists, failed;
+    size_t registered, exists, failed, differs;
 } import_counts;
+
+/* The fields of record_differs */
+static const char *const fieldNames[] = {"ApplicationType", "ApplicationNames", "ProductUri",
+                                         "DiscoveryUrls", "ServerCapabilities"};
+#define FIELDS (sizeof(fieldNames) / sizeof(fieldNames[0]))
+
+static unsigned record_differs(const UA_ApplicationRecordDataType *gds,
+                               const UA_ApplicationRecordDataType *file);
+
+/* The report of a record that the GDS has */
+static void report_existing(const UA_ApplicationRecordDataType *gds,
+                            const UA_ApplicationRecordDataType *file, import_counts *n) {
+    const unsigned differs = record_shown(gds) ? record_differs(gds, file) : 0;
+    if(!differs) {
+        printf("\texists%s\n", record_shown(gds) ? "" : "\tnot compared");
+        n->exists++;
+        return;
+    }
+    printf("\tdiffers");
+    const char *sep = "\t";
+    for(size_t i = 0; i < FIELDS; i++) {
+        if(!(differs & (1u << i)))
+            continue;
+        printf("%s%s", sep, fieldNames[i]);
+        sep = ",";
+    }
+    printf("\n");
+    n->differs++;
+}
 
 static void print_uri(const UA_ApplicationRecordDataType *rec) {
     printf("%.*s", (int)(rec->applicationUri.length > 200 ? 200 : rec->applicationUri.length),
            rec->applicationUri.data ? (const char *)rec->applicationUri.data : "");
 }
 
-/* One record: checked here first, then RegisterApplication when gds is set */
+/* One record: checked here first, then registered when gds is set */
 static void import_one(UA_Client *gds, UA_UInt16 ns, const gdsadm_import *im, size_t i,
                        import_counts *n) {
     const UA_ApplicationRecordDataType *rec = &im->recs[i];
@@ -461,8 +504,8 @@ static void import_one(UA_Client *gds, UA_UInt16 ns, const gdsadm_import *im, si
         return;
     }
     UA_NodeId id;
-    UA_NodeId_init(&id);
-    r = gdsc_register_application(gds, ns, rec, &id);
+    UA_ApplicationRecordDataType found;
+    r = gdsc_register_new(gds, ns, rec, &id, &found);
     if(r == UA_STATUSCODE_GOOD) {
         UA_String s = UA_STRING_NULL;
         (void)UA_NodeId_print(&id, &s);
@@ -470,12 +513,12 @@ static void import_one(UA_Client *gds, UA_UInt16 ns, const gdsadm_import *im, si
         UA_String_clear(&s);
         n->registered++;
     } else if(registered_already(r)) {
-        printf("\texists\n");
-        n->exists++;
+        report_existing(&found, rec, n);
     } else {
         printf("\tfailed\t%s\n", UA_StatusCode_name(r));
         n->failed++;
     }
+    UA_ApplicationRecordDataType_clear(&found);
     UA_NodeId_clear(&id);
 }
 
@@ -509,7 +552,7 @@ int gdsadm_apps_import(int argc, char **argv) {
     gdsc_session *gds = NULL;
     UA_UInt16 ns = 0;
     int rc = dry ? 0 : open_gds(&a, &f, &gds, &ns);
-    import_counts n = {0, 0, 0};
+    import_counts n = {0, 0, 0, 0};
     if(rc == 0) {
         printf("# line\tApplicationUri\tresult\n");
         for(size_t i = 0; i < im.n; i++)
@@ -518,9 +561,9 @@ int gdsadm_apps_import(int argc, char **argv) {
             printf("# %zu record(s) ok, %zu invalid (dry run: nothing registered)\n",
                    n.registered, n.failed);
         else
-            printf("# %zu registered, %zu already registered, %zu failed\n", n.registered,
-                   n.exists, n.failed);
-        rc = n.failed ? 1 : 0;
+            printf("# %zu registered, %zu already registered, %zu failed, %zu different\n",
+                   n.registered, n.exists, n.failed, n.differs);
+        rc = n.failed || n.differs ? 1 : 0;
     }
     gdsc_session_close(gds);
     files_clear(&f);
@@ -1078,6 +1121,38 @@ static void print_differences(const UA_ApplicationRecordDataType *rec,
                          dev->discoveryUrls, dev->discoveryUrlsSize);
 }
 
+/* Both hold the same strings */
+static bool same_strings(const UA_String *a, size_t na, const UA_String *b, size_t nb) {
+    return strings_in(a, na, b, nb) && strings_in(b, nb, a, na);
+}
+
+/* Where the GDS's record is not the file's, a bit for each of fieldNames. A
+ * field that the file leaves empty is not compared. */
+static unsigned record_differs(const UA_ApplicationRecordDataType *gds,
+                               const UA_ApplicationRecordDataType *file) {
+    bool named = true;
+    for(size_t i = 0; named && i < file->applicationNamesSize; i++) {
+        named = false;
+        for(size_t k = 0; !named && k < gds->applicationNamesSize; k++)
+            named = UA_String_equal(&file->applicationNames[i].text,
+                                    &gds->applicationNames[k].text);
+    }
+    const bool differs[FIELDS] = {
+        gds->applicationType != file->applicationType,
+        !named,
+        file->productUri.length && !UA_String_equal(&gds->productUri, &file->productUri),
+        file->discoveryUrlsSize &&
+            !same_strings(gds->discoveryUrls, gds->discoveryUrlsSize, file->discoveryUrls,
+                          file->discoveryUrlsSize),
+        file->serverCapabilitiesSize &&
+            !same_strings(gds->serverCapabilities, gds->serverCapabilitiesSize,
+                          file->serverCapabilities, file->serverCapabilitiesSize)};
+    unsigned bits = 0;
+    for(size_t i = 0; i < FIELDS; i++)
+        bits |= differs[i] ? 1u << i : 0u;
+    return bits;
+}
+
 typedef struct {
     sign_ctx *sc;
     const adm_files *f;
@@ -1105,31 +1180,33 @@ static UA_ApplicationRecordDataType device_record(const UA_ApplicationDescriptio
     return rec;
 }
 
-/* RegisterApplication, or the record the GDS has: set up again, e.g. after
+/* A new record, or the one the GDS has: set up again, e.g. after
  * ResetToServerDefaults. sc->appId names it. */
 static gds_status register_device(sign_ctx *sc, const UA_ApplicationRecordDataType *dev,
                                   const char *uri) {
     UA_Client *gds = gdsc_session_client(sc->gds);
     UA_NodeId_clear(&sc->appId);
-    UA_StatusCode r = gdsc_register_application(gds, sc->ns, dev, &sc->appId);
+    UA_ApplicationRecordDataType rec;
+    UA_StatusCode r = gdsc_register_new(gds, sc->ns, dev, &sc->appId, &rec);
+    gds_status s = GDS_EREMOTE;
     if(r == UA_STATUSCODE_GOOD) {
         printf("registered %s\n", uri);
-        return GDS_OK;
-    }
-    if(!registered_already(r)) {
+        s = GDS_OK;
+    } else if(r == UA_STATUSCODE_BADTOOMANYMATCHES) {
+        report_many(uri);
+    } else if(!registered_already(r)) {
         report("RegisterApplication", r);
-        return GDS_EREMOTE;
+    } else if(!record_shown(&rec)) {
+        fprintf(stderr, "gdsadm: %s: the GDS has a record of it but does not show it\n", uri);
+    } else {
+        printf("%s is registered already; using that record\n", uri);
+        print_differences(&rec, dev);
+        sc->appId = rec.applicationId; /* moved out */
+        UA_NodeId_init(&rec.applicationId);
+        s = GDS_OK;
     }
-    printf("%s is registered already; using that record\n", uri);
-    UA_ApplicationRecordDataType rec;
-    UA_ApplicationRecordDataType_init(&rec);
-    if(find_record(gds, sc->ns, uri, &rec) != 0)
-        return GDS_EREMOTE;
-    print_differences(&rec, dev);
-    sc->appId = rec.applicationId; /* moved out */
-    UA_NodeId_init(&rec.applicationId);
     UA_ApplicationRecordDataType_clear(&rec);
-    return GDS_OK;
+    return s;
 }
 
 /* GDS_ESTATE: the device has its record, but the GDS's trust list does not

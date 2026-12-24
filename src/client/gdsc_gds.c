@@ -99,28 +99,45 @@ static UA_StatusCode out_nodeid(const UA_Variant *out, size_t i, UA_NodeId *id) 
     return UA_NodeId_copy(p, id);
 }
 
-UA_StatusCode gdsc_find_applications(UA_Client *c, UA_UInt16 ns, const char *applicationUri,
-                                     UA_ApplicationRecordDataType **recs, size_t *n) {
+/* FindApplications. *answered is as in dir_call_answer, and also false for a
+ * Good answer that cannot be used: a Bad code with it true is the Method's. */
+static UA_StatusCode find_uri(UA_Client *c, UA_UInt16 ns, const UA_String *uri,
+                              UA_ApplicationRecordDataType **recs, size_t *n, bool *answered) {
     *recs = NULL;
     *n = 0;
-    if(!applicationUri || strlen(applicationUri) >= GDS_MAX_APPLICATION_URI)
+    *answered = false;
+    if(uri->length > GDS_MAX_APPLICATION_URI)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
-    UA_String uri = UA_STRING((char *)(uintptr_t)applicationUri);
     UA_Variant in, *out = NULL;
     size_t outN = 0;
-    UA_Variant_setScalar(&in, &uri, &UA_TYPES[UA_TYPES_STRING]);
-    UA_StatusCode r = dir_call(c, ns, UA_GDSID_DIRECTORY_FINDAPPLICATIONS, 1, &in, 1, &out, &outN);
+    UA_Variant_setScalar(&in, (void *)(uintptr_t)uri, &UA_TYPES[UA_TYPES_STRING]);
+    UA_StatusCode r = dir_call_answer(c, ns, UA_GDSID_DIRECTORY_FINDAPPLICATIONS, 1, &in, 0,
+                                      &out, &outN, answered);
     if(r != UA_STATUSCODE_GOOD)
         return r;
     const void *arr = NULL;
     size_t len = 0;
-    r = gds_arg_array(&out[0], record_type(), GDS_MAX_QUERY_RECORDS, &arr, &len);
+    r = outN > 0 ? gds_arg_array(&out[0], record_type(), GDS_MAX_QUERY_RECORDS, &arr, &len)
+                 : UA_STATUSCODE_BADUNEXPECTEDERROR;
     if(r == UA_STATUSCODE_GOOD && len > 0)
         r = UA_Array_copy(arr, len, (void **)recs, record_type());
     if(r == UA_STATUSCODE_GOOD)
         *n = len;
+    else
+        *answered = false;
     out_free(out, outN);
     return r;
+}
+
+UA_StatusCode gdsc_find_applications(UA_Client *c, UA_UInt16 ns, const char *applicationUri,
+                                     UA_ApplicationRecordDataType **recs, size_t *n) {
+    *recs = NULL;
+    *n = 0;
+    if(!applicationUri)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    const UA_String uri = UA_STRING((char *)(uintptr_t)applicationUri);
+    bool answered = false;
+    return find_uri(c, ns, &uri, recs, n, &answered);
 }
 
 UA_StatusCode gdsc_register_application(UA_Client *c, UA_UInt16 ns,
@@ -136,6 +153,42 @@ UA_StatusCode gdsc_register_application(UA_Client *c, UA_UInt16 ns,
         r = out_nodeid(out, 0, applicationId);
     out_free(out, outN);
     return r;
+}
+
+/* The records of a FindApplications, which are freed here: the only one goes to
+ * *found (may be NULL). Bad_TooManyMatches for more than one, else `status`. */
+static UA_StatusCode take_found(UA_ApplicationRecordDataType *recs, size_t n,
+                                UA_StatusCode status, UA_ApplicationRecordDataType *found) {
+    if(n == 1 && found) {
+        *found = recs[0]; /* moved out */
+        UA_ApplicationRecordDataType_init(&recs[0]);
+    }
+    UA_Array_delete(recs, n, record_type());
+    return n > 1 ? UA_STATUSCODE_BADTOOMANYMATCHES : status;
+}
+
+UA_StatusCode gdsc_register_new(UA_Client *c, UA_UInt16 ns,
+                                const UA_ApplicationRecordDataType *rec,
+                                UA_NodeId *applicationId, UA_ApplicationRecordDataType *found) {
+    UA_NodeId_init(applicationId);
+    if(found)
+        UA_ApplicationRecordDataType_init(found);
+    UA_ApplicationRecordDataType *recs = NULL;
+    size_t n = 0;
+    bool answered = false;
+    UA_StatusCode r = find_uri(c, ns, &rec->applicationUri, &recs, &n, &answered);
+    if(!answered)
+        return r; /* an older GDS could make a second record now */
+    if(n > 0)
+        return take_found(recs, n, UA_STATUSCODE_BADENTRYEXISTS, found);
+    r = gdsc_register_application(c, ns, rec, applicationId);
+    if(r != UA_STATUSCODE_BADENTRYEXISTS && r != UA_STATUSCODE_BADALREADYEXISTS)
+        return r;
+    /* another client was faster, or the GDS did not show the record */
+    const UA_StatusCode again = find_uri(c, ns, &rec->applicationUri, &recs, &n, &answered);
+    if(again != UA_STATUSCODE_GOOD)
+        return r;
+    return take_found(recs, n, r, found);
 }
 
 UA_StatusCode gdsc_unregister_application(UA_Client *c, UA_UInt16 ns,

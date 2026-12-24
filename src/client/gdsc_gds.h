@@ -39,6 +39,22 @@ GDS_MUST_CHECK UA_StatusCode gdsc_register_application(UA_Client *c, UA_UInt16 n
                                                        const UA_ApplicationRecordDataType *rec,
                                                        UA_NodeId *applicationId);
 
+/* 12 §6.4 Table 3: FindApplications first; RegisterApplication only when the
+ * GDS has no record with this ApplicationUri.
+ *   Good                  registered; *applicationId is set
+ *   Bad_EntryExists,      there is a record. *found is a copy of it, or stays
+ *   Bad_AlreadyExists     empty when the GDS says so and does not show it
+ *   Bad_TooManyMatches    more than one record, "a fatal error" in Table 3;
+ *                         this call has made none
+ *   other                 the answer of RegisterApplication; or no usable
+ *                         answer to FindApplications, and then
+ *                         RegisterApplication was not called
+ * found may be NULL. Otherwise clear it afterwards. */
+GDS_MUST_CHECK UA_StatusCode gdsc_register_new(UA_Client *c, UA_UInt16 ns,
+                                               const UA_ApplicationRecordDataType *rec,
+                                               UA_NodeId *applicationId,
+                                               UA_ApplicationRecordDataType *found);
+
 /* UnregisterApplication (12 §6.5.8); the GDS revokes the application's
  * certificates. */
 GDS_MUST_CHECK UA_StatusCode gdsc_unregister_application(UA_Client *c, UA_UInt16 ns,
