@@ -191,6 +191,10 @@ Prepare three things in the GDS:
   ApplicationAdmin Privilege to a certificate (§6.2, Table 2); the tests of
   what others must not do would then fail, because their Sessions use this
   certificate too. The rights belong to `--user`.
+  Some tests sign in with a wrong password on purpose, and a GDS may limit
+  sign-ins after that, most of all from a certificate it does not know. Trust
+  or register the Auditor's certificate at the GDS under test, and leave five
+  minutes between runs (a test that meets such a limit is Not tested).
 - **`--user`: the administrator.** It needs these Roles for the whole
   profile. BadUserAccessDenied in the evidence of a test means that one of
   them is missing; the certificate and KeyCredential tests that need the call

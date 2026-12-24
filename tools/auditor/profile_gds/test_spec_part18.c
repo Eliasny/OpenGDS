@@ -139,6 +139,13 @@ static UA_Client *user_session(gds_target *t, const char *name, const char *pw,
     return c;
 }
 
+/* A GDS may limit sign-ins after wrong passwords (OPC 10000-4 §7.40.2.1),
+ * and these tests send some. Where a refusal can be that limit, it is not a
+ * finding. */
+#define SIGNIN_LIMIT "the GDS may be limiting sign-ins from the Auditor's certificate after " \
+                     "wrong passwords; trust or register it there, and leave five minutes " \
+                     "between runs"
+
 static bool admin(ga_ctx *ctx, gds_target *t) {
     UA_StatusCode r = gt_session(t);
     if(r != UA_STATUSCODE_GOOD)
@@ -519,6 +526,7 @@ static void t_user_rule_grants_role(ga_ctx *ctx, void *p) {
                                        UA_IDENTITYCRITERIATYPE_USERNAME, name)
                            : r;
     UA_StatusCode reg = UA_STATUSCODE_BADINTERNALERROR, before = UA_STATUSCODE_BADINTERNALERROR;
+    bool limited = false;
     if(r == UA_STATUSCODE_GOOD && ra == UA_STATUSCODE_GOOD) {
         UA_StatusCode cr;
         UA_Client *c = user_session(t, name, pw, &cr);
@@ -551,6 +559,7 @@ static void t_user_rule_grants_role(ga_ctx *ctx, void *p) {
             reg = cr;
         }
         before = UA_STATUSCODE_GOOD;
+        limited = !c && cr == UA_STATUSCODE_BADUSERACCESSDENIED;
     }
     if(ra == UA_STATUSCODE_GOOD)
         (void)rule_call(t->client, da, "RemoveIdentity", UA_IDENTITYCRITERIATYPE_USERNAME, name);
@@ -559,6 +568,8 @@ static void t_user_rule_grants_role(ga_ctx *ctx, void *p) {
     if(r != UA_STATUSCODE_GOOD || ra != UA_STATUSCODE_GOOD)
         ga_not_tested(ctx, "setup: AddUser -> %s, AddIdentity on DiscoveryAdmin -> %s",
                       UA_StatusCode_name(r), UA_StatusCode_name(ra));
+    else if(limited)
+        ga_not_tested(ctx, "the user's session -> BadUserAccessDenied: " SIGNIN_LIMIT);
     else if(before == UA_STATUSCODE_GOOD && reg == UA_STATUSCODE_GOOD)
         ga_pass(ctx, "the user mapped to DiscoveryAdmin registered an application");
     else
@@ -590,17 +601,27 @@ static void t_change_password(ga_ctx *ctx, void *p) {
         wrong = change_password(c, pw2, pw2);
         ch = change_password(c, pw, pw2);
         gt_drop(c);
-        UA_Client *o = user_session(t, name, pw, &oldLogin);
-        gt_drop(o);
+        /* the right one first: the refusal of the old one is a wrong password */
         UA_Client *n = user_session(t, name, pw2, &newLogin);
         gt_drop(n);
+        UA_Client *o = user_session(t, name, pw, &oldLogin);
+        gt_drop(o);
     }
     if(gt_session(t) == UA_STATUSCODE_GOOD)
         (void)str_call(t->client, user_mgmt(), "RemoveUser", name);
-    if(!c)
+    if(!c && cr == UA_STATUSCODE_BADUSERACCESSDENIED)
+        ga_not_tested(ctx, "the new user's session -> BadUserAccessDenied: " SIGNIN_LIMIT);
+    else if(!c)
         ga_fail(ctx, "the new user cannot open a session: %s", UA_StatusCode_name(cr));
+    else if(ch == UA_STATUSCODE_BADIDENTITYTOKENINVALID)
+        /* the answer to a wrong old password, so also the limit's */
+        ga_not_tested(ctx, "ChangePassword with the right old password -> "
+                           "BadIdentityTokenInvalid: " SIGNIN_LIMIT);
     else if(ch != UA_STATUSCODE_GOOD)
         ga_fail(ctx, "ChangePassword -> %s", UA_StatusCode_name(ch));
+    else if(oldLogin != UA_STATUSCODE_GOOD && newLogin == UA_STATUSCODE_BADUSERACCESSDENIED)
+        ga_not_tested(ctx, "after ChangePassword the new password -> BadUserAccessDenied: "
+                           SIGNIN_LIMIT);
     else if(oldLogin == UA_STATUSCODE_GOOD || newLogin != UA_STATUSCODE_GOOD)
         ga_fail(ctx, "after ChangePassword the old password -> %s, the new -> %s",
                 UA_StatusCode_name(oldLogin), UA_StatusCode_name(newLogin));
@@ -672,7 +693,9 @@ static void t_remove_self(ga_ctx *ctx, void *p) {
             (void)rule_call(t->client, sa, "RemoveIdentity", UA_IDENTITYCRITERIATYPE_USERNAME, name);
         (void)str_call(t->client, user_mgmt(), "RemoveUser", name);
     }
-    if(r != UA_STATUSCODE_GOOD || ra != UA_STATUSCODE_GOOD || cr != UA_STATUSCODE_GOOD)
+    if(cr == UA_STATUSCODE_BADUSERACCESSDENIED)
+        ga_not_tested(ctx, "the user's session -> BadUserAccessDenied: " SIGNIN_LIMIT);
+    else if(r != UA_STATUSCODE_GOOD || ra != UA_STATUSCODE_GOOD || cr != UA_STATUSCODE_GOOD)
         ga_not_tested(ctx, "setup: AddUser -> %s, AddIdentity -> %s, session -> %s",
                       UA_StatusCode_name(r), UA_StatusCode_name(ra), UA_StatusCode_name(cr));
     else
