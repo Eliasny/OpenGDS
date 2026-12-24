@@ -8,12 +8,18 @@
  * FinishRequest succeed for it, another application and another
  * certificate are refused, and the hook is never asked when the core's
  * own checks already decide.
+ *
+ * The same server and clients show when GetCertificateStatus asks for a
+ * renewal (UpdateRequired, §7.9.10; common/renew.h, renewBeforeDays), and
+ * that the pull agent (gdsc_pull_agent.c) then renews without an
+ * administrator under approval "renewals".
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/client_config_default.h>
 #include <open62541/client_highlevel.h>
 #include <open62541/plugin/create_certificate.h>
 #include <open62541/plugin/log_stdout.h>
 #include <openssl/evp.h>
+#include <openssl/pem.h>
 #include <openssl/x509.h>
 
 #include <pthread.h>
@@ -24,6 +30,7 @@
 
 #include "ca.h"
 #include "check.h"
+#include "client/gdsc_pull_agent.h"
 #include "common/buf.h"
 #include "gds_internal.h"
 #include "gds_plugin.h"
@@ -35,13 +42,17 @@
 #define DEVICE_URI "urn:opengds:test:dca:device"
 #define OTHER_URI "urn:opengds:test:dca:other"
 #define STRANGER_URI "urn:opengds:test:dca:stranger"
+#define RENEW_URI "urn:opengds:test:dca:renew"
+#define AGENT_URI "urn:opengds:test:dca:agent"
+#define HOUR 3600L
+#define DAY 86400L
 
 typedef struct {
     UA_ByteString cert, key;
 } pair;
 
-static pair device, stranger;
-static UA_NodeId deviceApp, otherApp;
+static pair own, device, stranger, renewer;
+static UA_NodeId deviceApp, otherApp, renewApp, agentApp;
 static int hookCalls, sawCert, approveCalls;
 static bool approveAnswer = true; /* atomic */
 static UA_Boolean running = true;
@@ -287,6 +298,219 @@ static void test_stranger(gds_server *s, const char *url) {
     UA_Client_delete(c);
 }
 
+/* ---- renewal ---- */
+
+static X509 *caCert; /* the test CA's, to issue certificates of any validity */
+static EVP_PKEY *caKey;
+
+static bool load_ca(gds_ca *ca, const char *caDir, const uint8_t *pass) {
+    gds_buf der = {0};
+    char path[1100];
+    if(gds_ca_get_ca_cert(ca, &der) == GDS_OK) {
+        const unsigned char *p = der.data;
+        caCert = d2i_X509(NULL, &p, (long)der.len);
+    }
+    gds_buf_free(&der);
+    BIO *b = gds_path(path, sizeof(path), "%s/ca.key.pem", caDir) == GDS_OK
+                 ? BIO_new_file(path, "r")
+                 : NULL;
+    caKey = b ? PEM_read_bio_PrivateKey(b, NULL, NULL, (void *)(uintptr_t)pass) : NULL;
+    BIO_free(b);
+    return caCert && caKey;
+}
+
+/* The self-made certificate of make_cert, issued by the test CA instead and
+ * valid from now + from to now + to (seconds). Only such a certificate makes
+ * a Session the application itself (ApplicationSelfAdmin). */
+static bool issue(const UA_ByteString *self, long from, long to, UA_ByteString *out) {
+    *out = UA_BYTESTRING_NULL;
+    const unsigned char *pc = self->data;
+    X509 *x = d2i_X509(NULL, &pc, (long)self->length);
+    bool ok = false;
+    if(x) {
+        /* it names the certificate itself as its issuer */
+        int aki = X509_get_ext_by_NID(x, NID_authority_key_identifier, -1);
+        if(aki >= 0)
+            X509_EXTENSION_free(X509_delete_ext(x, aki));
+    }
+    if(x && X509_set_issuer_name(x, X509_get_subject_name(caCert)) == 1 &&
+       X509_gmtime_adj(X509_getm_notBefore(x), from) &&
+       X509_gmtime_adj(X509_getm_notAfter(x), to) && X509_sign(x, caKey, EVP_sha256()) > 0) {
+        int n = i2d_X509(x, NULL);
+        if(n > 0 && UA_ByteString_allocBuffer(out, (size_t)n) == UA_STATUSCODE_GOOD) {
+            unsigned char *d = out->data;
+            ok = i2d_X509(x, &d) == n;
+        }
+    }
+    X509_free(x);
+    return ok;
+}
+
+/* Make der the application's newest certificate in the store, valid from
+ * now + from to now + to (seconds). */
+static bool store_cert(gds_server *s, const UA_NodeId *app, const UA_ByteString *der, long from,
+                       long to) {
+    static uint8_t n = 0;
+    uint8_t num[2] = {0x71, ++n};
+    gds_buf serial = {num, sizeof(num)}, d = {der->data, der->length};
+    int64_t now = (int64_t)time(NULL);
+    gds_lock(s);
+    gds_status st = gds_store_cert_add(s->store, &app->identifier.guid,
+                                       UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP,
+                                       UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE, &serial, &d,
+                                       now + from, now + to);
+    gds_unlock(s);
+    return CHECK(st == GDS_OK);
+}
+
+/* GetCertificateStatus' UpdateRequired; -1 when the call fails */
+static int update_required(UA_Client *c, UA_UInt16 ns, const UA_NodeId *app) {
+    UA_NodeId null = UA_NODEID_NULL;
+    UA_Variant in[3];
+    UA_Variant_setScalar(&in[0], (void *)(uintptr_t)app, &UA_TYPES[UA_TYPES_NODEID]);
+    UA_Variant_setScalar(&in[1], &null, &UA_TYPES[UA_TYPES_NODEID]);
+    UA_Variant_setScalar(&in[2], &null, &UA_TYPES[UA_TYPES_NODEID]);
+    UA_Variant *out;
+    size_t n;
+    int r = -1;
+    if(call(c, ns, UA_GDSID_DIRECTORY_GETCERTIFICATESTATUS, in, 3, &out, &n) ==
+           UA_STATUSCODE_GOOD &&
+       n == 1 && UA_Variant_hasScalarType(&out[0], &UA_TYPES[UA_TYPES_BOOLEAN]))
+        r = *(UA_Boolean *)out[0].data ? 1 : 0;
+    UA_Array_delete(out, n, &UA_TYPES[UA_TYPES_VARIANT]);
+    return r;
+}
+
+/* What UpdateRequired says while der, valid as given, is the application's
+ * newest certificate. It is revoked again, so the next case stands alone. */
+static int status_with_der(gds_server *s, UA_Client *c, const UA_ByteString *der, long from,
+                           long to) {
+    if(!store_cert(s, &renewApp, der, from, to))
+        return -1;
+    int r = update_required(c, s->ns, &renewApp);
+    gds_buf d = {der->data, der->length}, serial = {0};
+    gds_lock(s);
+    gds_status st = gds_store_cert_revoke(s->store, &renewApp.identifier.guid, &d, &serial);
+    gds_unlock(s);
+    gds_buf_free(&serial);
+    return CHECK(st == GDS_OK) ? r : -1;
+}
+
+static int status_with(gds_server *s, UA_Client *c, long from, long to) {
+    UA_ByteString der;
+    int r = CHECK(issue(&renewer.cert, from, to, &der)) ? status_with_der(s, c, &der, from, to) : -1;
+    UA_ByteString_clear(&der);
+    return r;
+}
+
+/* a Session that is the renewing application */
+static UA_Client *connect_renewer(const char *url) {
+    pair p = {UA_BYTESTRING_NULL, renewer.key};
+    UA_Client *c =
+        issue(&renewer.cert, -60, 365 * DAY, &p.cert) ? connect_as(&p, RENEW_URI, url) : NULL;
+    UA_ByteString_clear(&p.cert);
+    return c;
+}
+
+/* renewBeforeDays 0, that is 30 */
+static void test_status(gds_server *s, const char *url) {
+    UA_Client *c = connect_renewer(url);
+    if(!CHECK(c != NULL))
+        return;
+    CHECK_EQ_INT(update_required(c, s->ns, &renewApp), 1); /* none yet */
+    CHECK_EQ_INT(status_with(s, c, -60, 365 * DAY), 0);
+    CHECK_EQ_INT(status_with(s, c, -334 * DAY, 31 * DAY), 0);
+    CHECK_EQ_INT(status_with(s, c, -336 * DAY, 29 * DAY), 1);
+    /* 20 days of life: due after two thirds, not from the first day */
+    CHECK_EQ_INT(status_with(s, c, -HOUR, 20 * DAY - HOUR), 0);
+    CHECK_EQ_INT(status_with(s, c, -13 * DAY, 7 * DAY), 0);
+    CHECK_EQ_INT(status_with(s, c, -14 * DAY, 6 * DAY), 1);
+    CHECK_EQ_INT(status_with(s, c, -100 * DAY, -DAY), 1); /* expired */
+    UA_ByteString junk = UA_BYTESTRING("not a certificate");
+    CHECK_EQ_INT(status_with_der(s, c, &junk, -60, 365 * DAY), 1);
+    (void)UA_Client_disconnect(c);
+    UA_Client_delete(c);
+}
+
+/* renewBeforeDays 60 */
+static void test_status_60(gds_server *s, const char *url) {
+    UA_Client *c = connect_renewer(url);
+    if(!CHECK(c != NULL))
+        return;
+    CHECK_EQ_INT(status_with(s, c, -304 * DAY, 61 * DAY), 0);
+    CHECK_EQ_INT(status_with(s, c, -306 * DAY, 59 * DAY), 1);
+    CHECK_EQ_INT(status_with(s, c, -334 * DAY, 31 * DAY), 1);
+    (void)UA_Client_disconnect(c);
+    UA_Client_delete(c);
+}
+
+static gds_status persist(void *ctx, const gdsc_pull_state *st) {
+    (void)ctx, (void)st;
+    return GDS_OK;
+}
+
+static void app_record(const char *uri, UA_ApplicationRecordDataType *rec,
+                       UA_LocalizedText *name, UA_String *disc) {
+    UA_ApplicationRecordDataType_init(rec);
+    *name = UA_LOCALIZEDTEXT("en", "Device");
+    *disc = UA_STRING("opc.tcp://device:4840");
+    rec->applicationUri = UA_STRING((char *)(uintptr_t)uri);
+    rec->applicationType = UA_APPLICATIONTYPE_SERVER;
+    rec->productUri = UA_STRING("urn:opengds:test:product");
+    rec->applicationNames = name;
+    rec->applicationNamesSize = 1;
+    rec->discoveryUrls = disc;
+    rec->discoveryUrlsSize = 1;
+}
+
+/* An application whose certificate has 29 days left: one run of the pull
+ * agent gets it a new one, with no administrator; the next run asks for
+ * nothing. */
+static void test_agent(gds_server *s, const char *url) {
+    pair agent = {UA_BYTESTRING_NULL, UA_BYTESTRING_NULL};
+    UA_ByteString old = UA_BYTESTRING_NULL;
+    gdsc_pull_state st;
+    memset(&st, 0, sizeof(st));
+    if(!CHECK(make_cert(AGENT_URI, &agent)) ||
+       !CHECK(issue(&agent.cert, -336 * DAY, 29 * DAY, &old)) ||
+       !store_cert(s, &agentApp, &old, -336 * DAY, 29 * DAY) ||
+       !CHECK(gds_buf_dup(old.data, old.length, &st.cert) == GDS_OK) ||
+       !CHECK(gds_buf_dup(agent.key.data, agent.key.length, &st.key) == GDS_OK)) {
+        gdsc_pull_state_clear(&st);
+        UA_ByteString_clear(&old);
+        UA_ByteString_clear(&agent.cert);
+        UA_ByteString_clear(&agent.key);
+        return;
+    }
+    UA_ApplicationRecordDataType rec;
+    UA_LocalizedText name;
+    UA_String disc;
+    app_record(AGENT_URI, &rec, &name, &disc);
+    gds_buf trust = {own.cert.data, own.cert.length};
+    gdsc_pull_cfg cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.gdsUrl = url;
+    cfg.trust = &trust;
+    cfg.trustN = 1;
+    cfg.record = &rec;
+    cfg.finishDelayMs = 100;
+    cfg.finishRepeat = 100;
+    cfg.persist = persist;
+    int waiting = pending_requests(s);
+    gdsc_pull_result res;
+    CHECK_EQ_INT(gdsc_pull_agent_run(&cfg, &st, &res), UA_STATUSCODE_GOOD);
+    CHECK(res.updateRequired);
+    CHECK(res.certificateIssued && !res.pending);
+    CHECK(st.cert.len != old.length || memcmp(st.cert.data, old.data, old.length) != 0);
+    CHECK_EQ_INT(pending_requests(s), waiting);
+    CHECK_EQ_INT(gdsc_pull_agent_run(&cfg, &st, &res), UA_STATUSCODE_GOOD);
+    CHECK(!res.updateRequired && !res.certificateIssued && !res.pending);
+    gdsc_pull_state_clear(&st);
+    UA_ByteString_clear(&old);
+    UA_ByteString_clear(&agent.cert);
+    UA_ByteString_clear(&agent.key);
+}
+
 static bool register_apps(gds_server *s) {
     UA_LocalizedText name = UA_LOCALIZEDTEXT("en", "Device");
     UA_String disc = UA_STRING("opc.tcp://device:4840");
@@ -303,7 +527,24 @@ static bool register_apps(gds_server *s) {
     if(!CHECK(gds_server_register_application(s, "test", &rec, &deviceApp, &created) == GDS_OK))
         return false;
     rec.applicationUri = UA_STRING(OTHER_URI);
-    return CHECK(gds_server_register_application(s, "test", &rec, &otherApp, &created) == GDS_OK);
+    if(!CHECK(gds_server_register_application(s, "test", &rec, &otherApp, &created) == GDS_OK))
+        return false;
+    rec.applicationUri = UA_STRING(RENEW_URI);
+    if(!CHECK(gds_server_register_application(s, "test", &rec, &renewApp, &created) == GDS_OK))
+        return false;
+    rec.applicationUri = UA_STRING(AGENT_URI);
+    return CHECK(gds_server_register_application(s, "test", &rec, &agentApp, &created) == GDS_OK);
+}
+
+static bool start_loop(gds_server *s, pthread_t *loop) {
+    __atomic_store_n(&running, true, __ATOMIC_SEQ_CST);
+    return CHECK(pthread_create(loop, NULL, loop_main, s) == 0);
+}
+
+static void stop_loop(gds_server *s, pthread_t loop) {
+    (void)UA_Server_addTimedCallback(gds_server_ua(s), stop_cb, &running,
+                                     UA_DateTime_nowMonotonic(), NULL);
+    (void)pthread_join(loop, NULL);
 }
 
 static void serve(gds_server *s, UA_UInt16 port) {
@@ -315,18 +556,35 @@ static void serve(gds_server *s, UA_UInt16 port) {
     if(!register_apps(s))
         return;
     pthread_t loop;
-    if(!CHECK(pthread_create(&loop, NULL, loop_main, s) == 0))
+    if(!start_loop(s, &loop))
         return;
     char url[64];
     (void)snprintf(url, sizeof(url), "opc.tcp://127.0.0.1:%u", (unsigned)port);
     test_device(s, url);
     test_stranger(s, url);
+    test_status(s, url);
+    test_agent(s, url);
     /* fixed once the server runs */
     CHECK(gds_server_set_application_rights_hook(s, NULL, NULL) == GDS_ESTATE);
     CHECK(gds_server_set_approval_hook(s, NULL, NULL) == GDS_ESTATE);
-    (void)UA_Server_addTimedCallback(gds_server_ua(s), stop_cb, &running,
-                                     UA_DateTime_nowMonotonic(), NULL);
-    (void)pthread_join(loop, NULL);
+    stop_loop(s, loop);
+}
+
+/* Another renewBeforeDays moves the limit. */
+static void serve_60(const gds_server_config *cfg) {
+    gds_server *s = NULL;
+    gds_server_config c = *cfg;
+    c.renewBeforeDays = GDS_MAX_RENEW_BEFORE_DAYS + 1;
+    CHECK(gds_server_new(&c, &s) == GDS_EINVAL);
+    c.renewBeforeDays = 60;
+    pthread_t loop;
+    if(CHECK(gds_server_new(&c, &s) == GDS_OK) && s && start_loop(s, &loop)) {
+        char url[64];
+        (void)snprintf(url, sizeof(url), "opc.tcp://127.0.0.1:%u", (unsigned)c.port);
+        test_status_60(s, url);
+        stop_loop(s, loop);
+    }
+    gds_server_delete(s);
 }
 
 int main(int argc, char **argv) {
@@ -352,10 +610,10 @@ int main(int argc, char **argv) {
     cc.keyPassphrase = &pass;
     gds_ca *ca = NULL;
     gds_store *st = NULL;
-    pair own = {UA_BYTESTRING_NULL, UA_BYTESTRING_NULL};
     if(!CHECK(gds_ca_openssl_open(&cc, &ca) == GDS_OK) || !CHECK(gds_store_open(db, &st) == GDS_OK) ||
        !CHECK(make_cert(TEST_URI, &own)) || !CHECK(make_cert(DEVICE_URI, &device)) ||
-       !CHECK(make_cert(STRANGER_URI, &stranger)))
+       !CHECK(make_cert(STRANGER_URI, &stranger)) || !CHECK(make_cert(RENEW_URI, &renewer)) ||
+       !CHECK(load_ca(ca, caDir, pw)))
         return CHECK_DONE();
 
     static gds_users users;
@@ -376,14 +634,21 @@ int main(int argc, char **argv) {
     if(CHECK(gds_server_new(&cfg, &s) == GDS_OK) && s)
         serve(s, port);
     gds_server_delete(s);
+    serve_60(&cfg);
     UA_ByteString_clear(&own.cert);
     UA_ByteString_clear(&own.key);
     UA_ByteString_clear(&device.cert);
     UA_ByteString_clear(&device.key);
     UA_ByteString_clear(&stranger.cert);
     UA_ByteString_clear(&stranger.key);
+    UA_ByteString_clear(&renewer.cert);
+    UA_ByteString_clear(&renewer.key);
     UA_NodeId_clear(&deviceApp);
     UA_NodeId_clear(&otherApp);
+    UA_NodeId_clear(&renewApp);
+    UA_NodeId_clear(&agentApp);
+    X509_free(caCert);
+    EVP_PKEY_free(caKey);
     gds_store_close(st);
     gds_ca_close(ca);
     return CHECK_DONE();

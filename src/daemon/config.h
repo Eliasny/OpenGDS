@@ -23,6 +23,12 @@
  *                      application with a valid certificate in that group),
  *                      manual (none); the others wait for a
  *                      RegistrationAuthorityAdmin (Respond2 on their dialog)
+ *   renew_before_days = 30                        (default) GetCertificateStatus asks
+ *                      an application for a new certificate (UpdateRequired,
+ *                      OPC 10000-12 §7.9.10) this many days before the old one
+ *                      expires, 1..3650; a short-lived certificate not before two
+ *                      thirds of its lifetime. The GDS's own certificate is
+ *                      renewed at start by the same rule
  *   keycred_service  = mqtt urn:example:broker http://opcfoundation.org/UA/Profile/Transport/pubsub-mqtt-uadp
  *                      a KeyCredentialService (OPC 10000-12 §8.5): name,
  *                      ResourceUri and its ProfileUris (comma-separated);
@@ -123,6 +129,7 @@ typedef struct {
     char mdnsInterface[GDSD_MAX_VALUE];
     uint32_t passwordMinLength;
     uint32_t maxSessions;          /* concurrent Sessions (plan: 500) */
+    uint32_t renewBeforeDays;
 } gdsd_config;
 
 #define GDSD_PASSWORD_MIN_DEFAULT 15

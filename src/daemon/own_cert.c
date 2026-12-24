@@ -4,7 +4,7 @@
  * its own CA through the same path as every application (record -> request
  * -> CA slot), so the signer's rule "sign only what the store holds" has
  * no exception. The key is generated here and never leaves data_dir/own/.
- * Renewed when less than RENEW_DAYS remain.
+ * Renewed at start when it is due (common/renew.h, renew_before_days).
  * SPDX-License-Identifier: MPL-2.0 */
 #include "own_cert.h"
 
@@ -16,23 +16,32 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "common/ids.h"
 #include "common/limits.h"
+#include "common/renew.h"
+#include "gds_server.h"
 #include "common/banned.h"
 
-#define RENEW_DAYS 30
 #define OWN_KEY_BITS 2048
 
-static bool still_valid(const gds_buf *der) {
+/* Valid now and not yet due; leadDays 0 = the default. */
+static bool still_valid(const gds_buf *der, uint32_t leadDays) {
     const unsigned char *p = der->data;
     X509 *x = d2i_X509(NULL, &p, (long)der->len);
+    struct tm from, to;
+    memset(&from, 0, sizeof(from));
+    memset(&to, 0, sizeof(to));
     bool ok = false;
-    if(x) {
-        time_t limit = time(NULL) + (time_t)RENEW_DAYS * 86400;
-        ok = X509_cmp_time(X509_get0_notAfter(x), &limit) > 0 &&
-             X509_cmp_current_time(X509_get0_notBefore(x)) < 0;
+    if(x && ASN1_TIME_to_tm(X509_get0_notBefore(x), &from) == 1 &&
+       ASN1_TIME_to_tm(X509_get0_notAfter(x), &to) == 1) {
+        int64_t now = (int64_t)time(NULL);
+        int64_t notBefore = (int64_t)timegm(&from);
+        ok = notBefore <= now &&
+             now < gds_renew_at(notBefore, (int64_t)timegm(&to),
+                                leadDays ? leadDays : GDS_DEFAULT_RENEW_BEFORE_DAYS);
     }
     X509_free(x);
     return ok;
@@ -156,7 +165,8 @@ gds_status gdsd_own_cert(const gdsd_own_params *p, gds_store *st, gds_ca *ca, gd
     if(r != GDS_OK)
         return r;
     if(gds_file_read(certPath, GDS_MAX_CERT_SIZE, cert) == GDS_OK) {
-        if(still_valid(cert) && gds_file_read(keyPath, GDS_MAX_CERT_SIZE, key) == GDS_OK)
+        if(still_valid(cert, p->renewBeforeDays) &&
+           gds_file_read(keyPath, GDS_MAX_CERT_SIZE, key) == GDS_OK)
             return GDS_OK;
         gds_buf_free(cert);
     }

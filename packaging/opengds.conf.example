@@ -14,6 +14,10 @@ organization = Example Oy
 # renewals (default): a renewal is approved on arrival, a RegistrationAuthorityAdmin
 # approves everything else; manual: every request; auto: test benches only
 approval = renewals
+# days before a certificate expires from which GetCertificateStatus asks the
+# application for a new one (1..3650; a short-lived certificate not before two
+# thirds of its lifetime)
+# renew_before_days = 30
 # ca_dir is read by the signer only; with signer_socket the passphrase
 # belongs to opengds-signer@.service (LoadCredentialEncrypted)
 # scheduled pushes to the targets set with "gdsctl push-targets" (docs/push.md)

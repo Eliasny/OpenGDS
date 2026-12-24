@@ -35,6 +35,10 @@ static void test_ok(void) {
     /* the plan's 500 concurrent Sessions by default */
     CHECK(parse(BASE, &c, &line) == GDS_OK && c.maxSessions == 500);
     CHECK(parse(BASE "max_sessions = 1000\n", &c, &line) == GDS_OK && c.maxSessions == 1000);
+    CHECK(parse(BASE, &c, &line) == GDS_OK && c.renewBeforeDays == 30);
+    CHECK(parse(BASE "renew_before_days = 1\n", &c, &line) == GDS_OK && c.renewBeforeDays == 1);
+    CHECK(parse(BASE "renew_before_days = 3650\n", &c, &line) == GDS_OK &&
+          c.renewBeforeDays == 3650);
     /* the AuthorizationService: off by default (Elias 2026-11-09), 1 h and
      * 24 h token lifetimes */
     CHECK(parse(BASE, &c, &line) == GDS_OK && !c.authorizationService &&
@@ -59,6 +63,8 @@ static void test_bad_values(void) {
     CHECK(parse(BASE "loopback_only = yes\n", &c, &line) == GDS_EINVAL);
     CHECK(parse(BASE "max_sessions = 0\n", &c, &line) == GDS_EINVAL);
     CHECK(parse(BASE "max_sessions = 1001\n", &c, &line) == GDS_EINVAL);
+    CHECK(parse(BASE "renew_before_days = 0\n", &c, &line) == GDS_EINVAL && line == 5);
+    CHECK(parse(BASE "renew_before_days = 3651\n", &c, &line) == GDS_EINVAL);
     CHECK(parse(BASE "access_token_lifetime = 59\n", &c, &line) == GDS_EINVAL);
     CHECK(parse(BASE "access_token_lifetime = 86401\n", &c, &line) == GDS_EINVAL);
     CHECK(parse(BASE "access_token_lifetime = 0\n", &c, &line) == GDS_EINVAL);

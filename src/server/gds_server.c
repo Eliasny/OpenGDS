@@ -330,7 +330,9 @@ gds_status gds_server_set_peer_servers(gds_server *s, const UA_ApplicationDescri
 /* ---- lifecycle ---- */
 
 static bool config_ok(const gds_server_config *cfg) {
-    return cfg && cfg->maxSessions <= GDS_MAX_SESSIONS && cfg->applicationUri && cfg->productUri && cfg->applicationName &&
+    return cfg && cfg->maxSessions <= GDS_MAX_SESSIONS &&
+           cfg->renewBeforeDays <= GDS_MAX_RENEW_BEFORE_DAYS && cfg->applicationUri &&
+           cfg->productUri && cfg->applicationName &&
            cfg->ownCert.len && cfg->ownKey.len && cfg->store && cfg->ca && cfg->users &&
            cfg->approval >= GDS_APPROVE_ALL && cfg->approval <= GDS_APPROVE_MANUAL;
 }
@@ -433,6 +435,8 @@ gds_status gds_server_new(const gds_server_config *cfg, gds_server **out) {
     s->store = cfg->store;
     s->ca = cfg->ca;
     s->approval = cfg->approval;
+    s->renewBeforeDays =
+        cfg->renewBeforeDays ? cfg->renewBeforeDays : GDS_DEFAULT_RENEW_BEFORE_DAYS;
     s->passwordMinLength = cfg->passwordMinLength;
     s->singleAdmin = cfg->singleAdmin;
     s->counterReset = UA_DateTime_now();

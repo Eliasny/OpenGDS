@@ -17,12 +17,14 @@
 #include <openssl/x509.h>
 
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
 
 #include "common/ids.h"
 #include "common/limits.h"
+#include "common/renew.h"
 #include "gds_internal.h"
 #include "common/banned.h"
 
@@ -567,8 +569,25 @@ static GDS_METHOD(get_trust_list) {
     return UA_Variant_setScalarCopy(&output[0], &tl, &UA_TYPES[UA_TYPES_NODEID]);
 }
 
-/* updateRequired: no certificate of this group and type yet, or the newest
- * one has expired. */
+/* UpdateRequired (§7.9.10) for the newest certificate: is it due for renewal
+ * (common/renew.h)? One that cannot be read is replaced. */
+static bool renewal_due(const gds_server *s, const gds_buf *der, int64_t notAfter) {
+    const unsigned char *p = der->data;
+    X509 *x = der->len <= LONG_MAX ? d2i_X509(NULL, &p, (long)der->len) : NULL;
+    struct tm tm;
+    memset(&tm, 0, sizeof(tm));
+    bool due = true;
+    if(x && ASN1_TIME_to_tm(X509_get0_notBefore(x), &tm) == 1)
+        due = (int64_t)time(NULL) >=
+              gds_renew_at((int64_t)timegm(&tm), notAfter, s->renewBeforeDays);
+    else
+        fprintf(stderr, "opengds: a stored certificate cannot be read: update required\n");
+    X509_free(x);
+    return due;
+}
+
+/* UpdateRequired: no certificate of this group and type yet, or the newest
+ * one is due. */
 static GDS_METHOD(get_certificate_status) {
     GDS_METHOD_UNUSED;
     gds_server *s = gds_ctx(methodContext);
@@ -585,16 +604,16 @@ static GDS_METHOD(get_certificate_status) {
     if(r != UA_STATUSCODE_GOOD)
         return r;
     gds_buf der = {0};
-    int64_t notBefore = 0, notAfter = 0;
+    int64_t notAfter = 0;
     gds_lock(s);
     gds_status st = gds_store_cert_latest(s->store, &appId, group, type, &der, &notAfter);
     gds_unlock(s);
-    gds_buf_free(&der);
-    if(st != GDS_OK && st != GDS_ENOTFOUND)
+    if(st != GDS_OK && st != GDS_ENOTFOUND) {
+        gds_buf_free(&der);
         return gds_status_to_ua(st);
-    (void)notBefore;
-    int64_t now = (int64_t)time(NULL);
-    UA_Boolean update = st == GDS_ENOTFOUND || notAfter <= now;
+    }
+    UA_Boolean update = st == GDS_ENOTFOUND || renewal_due(s, &der, notAfter);
+    gds_buf_free(&der);
     return UA_Variant_setScalarCopy(&output[0], &update, &UA_TYPES[UA_TYPES_BOOLEAN]);
 }
 

@@ -118,7 +118,15 @@ typedef struct {
      * activated a Session first (an unauthenticated client cannot hold a
      * slot an authenticated one needs). */
     uint32_t maxSessions;
+    /* GetCertificateStatus asks for a renewal (UpdateRequired, OPC 10000-12
+     * §7.9.10) this many days before a certificate expires, and for a
+     * short-lived one not before two thirds of its lifetime
+     * (common/renew.h). 1 .. GDS_MAX_RENEW_BEFORE_DAYS; 0: the default. */
+    uint32_t renewBeforeDays;
 } gds_server_config;
+
+#define GDS_DEFAULT_RENEW_BEFORE_DAYS 30u
+#define GDS_MAX_RENEW_BEFORE_DAYS 3650u
 
 #define GDS_DEFAULT_SESSIONS 500u
 #define GDS_MAX_SESSIONS 1000u /* the per-session tables hold 1,024 */

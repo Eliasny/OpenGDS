@@ -92,6 +92,7 @@ struct gds_server {
      * lacks it (docs/ca.md "ECC: one issuing CA per curve") */
     gds_buf issuerCert[GDS_CA_ISSUERS];
     gds_approval_policy approval;
+    uint32_t renewBeforeDays; /* never 0 */
     size_t pendingApprovals; /* live dialogs; server thread only */
     UA_DateTime counterReset; /* QueryApplications lastCounterResetTime */
     /* node role (gds_server.c); roleLock is a leaf lock */

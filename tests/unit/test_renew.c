@@ -1,0 +1,145 @@
+/* OpenGDS unit test: when a certificate is due for renewal (common/renew.h),
+ * and that the GDS's own certificate is renewed at start by that rule.
+ * SPDX-License-Identifier: MPL-2.0 */
+#include <openssl/evp.h>
+#include <openssl/x509.h>
+
+#include <string.h>
+#include <unistd.h>
+
+#include "ca.h"
+#include "check.h"
+#include "common/buf.h"
+#include "common/renew.h"
+#include "own_cert.h"
+#include "store.h"
+#include "common/banned.h"
+
+#define HOUR 3600LL
+#define DAY 86400LL
+#define T0 1800000000LL
+
+static void test_rule(void) {
+    static const struct {
+        int64_t notBefore, notAfter;
+        uint32_t lead;
+        int64_t due;
+    } t[] = {
+        {T0, T0 + 365 * DAY, 30, T0 + 335 * DAY},
+        {T0, T0 + 90 * DAY, 30, T0 + 60 * DAY}, /* both parts agree */
+        {T0, T0 + 45 * DAY, 30, T0 + 30 * DAY}, /* two thirds from here down */
+        {T0, T0 + 30 * DAY, 30, T0 + 20 * DAY},
+        {T0, T0 + 7 * DAY, 30, T0 + 7 * DAY * 2 / 3},
+        {T0, T0 + HOUR, 30, T0 + 2400},
+        {T0, T0 + 1, 30, T0},
+        {T0, T0 + 2, 30, T0 + 1},
+        {T0, T0, 30, T0}, /* broken: at once */
+        {T0, T0 - DAY, 30, T0},
+        {T0, T0 + 365 * DAY, 3650, T0 + 365 * DAY * 2 / 3},
+        {T0, T0 + 365 * DAY, 0, T0 + 365 * DAY},
+        {T0, T0 + 365 * DAY, UINT32_MAX, T0 + 365 * DAY * 2 / 3},
+        /* the whole range: the lifetime is 2^64 - 1 */
+        {INT64_MIN, INT64_MAX, 0, INT64_MAX},
+        {INT64_MIN, INT64_MAX, UINT32_MAX, INT64_MAX - (int64_t)UINT32_MAX * DAY},
+        {INT64_MIN, INT64_MIN + 3, UINT32_MAX, INT64_MIN + 2},
+        {INT64_MAX - 3, INT64_MAX, UINT32_MAX, INT64_MAX - 1},
+        {INT64_MAX, INT64_MIN, 30, INT64_MAX},
+    };
+    for(size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++)
+        if(!CHECK_EQ_INT(gds_renew_at(t[i].notBefore, t[i].notAfter, t[i].lead), t[i].due))
+            fprintf(stderr, "  row %zu\n", i);
+}
+
+/* Replace data/own/cert.der by the same certificate, valid from now + from
+ * to now + to (seconds), and return it. */
+static bool redate_own(const char *certPath, const char *keyPath, long long from, long long to,
+                       gds_buf *out) {
+    gds_buf cert = {0}, key = {0};
+    if(!CHECK(gds_file_read(certPath, 65536, &cert) == GDS_OK) ||
+       !CHECK(gds_file_read(keyPath, 65536, &key) == GDS_OK)) {
+        gds_buf_free(&cert);
+        return false;
+    }
+    const unsigned char *pc = cert.data, *pk = key.data;
+    X509 *x = d2i_X509(NULL, &pc, (long)cert.len);
+    EVP_PKEY *k = d2i_AutoPrivateKey(NULL, &pk, (long)key.len);
+    unsigned char *der = NULL;
+    int n = -1;
+    if(x && k && X509_gmtime_adj(X509_getm_notBefore(x), (long)from) &&
+       X509_gmtime_adj(X509_getm_notAfter(x), (long)to) && X509_sign(x, k, EVP_sha256()) > 0)
+        n = i2d_X509(x, &der);
+    bool ok = CHECK(n > 0) && CHECK(gds_buf_dup(der, (size_t)n, out) == GDS_OK) &&
+              CHECK(gds_file_write_atomic(certPath, out->data, out->len, 0644) == GDS_OK);
+    OPENSSL_free(der);
+    X509_free(x);
+    EVP_PKEY_free(k);
+    gds_buf_free(&cert);
+    gds_buf_free_secret(&key);
+    return ok;
+}
+
+/* The start of opengdsd with this certificate: is it renewed? */
+static void start_with(const gdsd_own_params *p, gds_store *st, gds_ca *ca, const char *certPath,
+                       const char *keyPath, long long from, long long to, bool renewed) {
+    gds_buf had = {0}, cert = {0}, key = {0};
+    if(redate_own(certPath, keyPath, from, to, &had) &&
+       CHECK(gdsd_own_cert(p, st, ca, &cert, &key) == GDS_OK) &&
+       !CHECK((cert.len != had.len || memcmp(cert.data, had.data, cert.len) != 0) == renewed))
+        fprintf(stderr, "  from %lld to %lld, lead %u\n", from, to, p->renewBeforeDays);
+    gds_buf_free(&had);
+    gds_buf_free(&cert);
+    gds_buf_free_secret(&key);
+}
+
+static void test_own_cert(const char *dir, gds_store *st, gds_ca *ca) {
+    char data[1024], certPath[1100], keyPath[1100];
+    if(!CHECK(gds_path(data, sizeof(data), "%s/data", dir) == GDS_OK) ||
+       !CHECK(gds_path(certPath, sizeof(certPath), "%s/own/cert.der", data) == GDS_OK) ||
+       !CHECK(gds_path(keyPath, sizeof(keyPath), "%s/own/key.der", data) == GDS_OK))
+        return;
+    (void)unlink(certPath); /* of an earlier run */
+    gdsd_own_params p = {data, "urn:opengds:test:renew", "OpenGDS renew test",
+                         "urn:opengds:test", "localhost", 4840, 0};
+    gds_buf cert = {0}, key = {0};
+    bool issued = CHECK(gdsd_own_cert(&p, st, ca, &cert, &key) == GDS_OK);
+    gds_buf_free(&cert);
+    gds_buf_free_secret(&key);
+    if(!issued)
+        return;
+    start_with(&p, st, ca, certPath, keyPath, -334 * DAY, 31 * DAY, false);
+    start_with(&p, st, ca, certPath, keyPath, -336 * DAY, 29 * DAY, true);
+    start_with(&p, st, ca, certPath, keyPath, -HOUR, 20 * DAY - HOUR, false);
+    start_with(&p, st, ca, certPath, keyPath, -14 * DAY, 6 * DAY, true);
+    start_with(&p, st, ca, certPath, keyPath, HOUR, 365 * DAY, true); /* not yet valid */
+    p.renewBeforeDays = 20;
+    start_with(&p, st, ca, certPath, keyPath, -336 * DAY, 29 * DAY, false);
+    p.renewBeforeDays = 60;
+    start_with(&p, st, ca, certPath, keyPath, -306 * DAY, 59 * DAY, true);
+}
+
+int main(int argc, char **argv) {
+    if(argc != 2) {
+        fprintf(stderr, "usage: %s <dir>\n", argv[0]);
+        return 2;
+    }
+    test_rule();
+    char db[1024], caDir[1024];
+    CHECK(gds_mkdirs(argv[1], 0700) == GDS_OK);
+    CHECK(gds_path(db, sizeof(db), "%s/store.db", argv[1]) == GDS_OK);
+    CHECK(gds_path(caDir, sizeof(caDir), "%s/ca", argv[1]) == GDS_OK);
+    (void)unlink(db);
+    static uint8_t pw[] = "renew-test-passphrase";
+    static gds_buf pass = {pw, sizeof(pw) - 1};
+    gds_ca_config cc;
+    gds_ca_config_init(&cc);
+    cc.dir = caDir;
+    cc.caKeyBits = 2048;
+    cc.keyPassphrase = &pass;
+    gds_ca *ca = NULL;
+    gds_store *st = NULL;
+    if(CHECK(gds_ca_openssl_open(&cc, &ca) == GDS_OK) && CHECK(gds_store_open(db, &st) == GDS_OK))
+        test_own_cert(argv[1], st, ca);
+    gds_store_close(st);
+    gds_ca_close(ca);
+    return CHECK_DONE();
+}
