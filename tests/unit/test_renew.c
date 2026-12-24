@@ -171,6 +171,18 @@ static void start_after(const gdsd_own_params *p, gds_store *st, gds_ca *ca, con
     gds_buf_free_secret(&key);
 }
 
+/* Starts after a write that the program's stop interrupted */
+static void test_interrupted(const gdsd_own_params *p, gds_store *st, gds_ca *ca,
+                             const pairs *f) {
+    if(put(f->cert, &f->c[0]) && put(f->key, &f->k[0]) && put(f->newKey, &f->k[1]) &&
+       put(f->newCert, &f->c[1]))
+        start_after(p, st, ca, f, 1, "both new files");
+    if(put(f->cert, &f->c[0]) && put(f->key, &f->k[1]) && put(f->newCert, &f->c[1]))
+        start_after(p, st, ca, f, 1, "cert.der.new beside the new key");
+    if(put(f->cert, &f->c[0]) && put(f->key, &f->k[0]) && put(f->newKey, &f->k[1]))
+        start_after(p, st, ca, f, 0, "key.der.new alone");
+}
+
 static void test_write(const gdsd_own_params *p, gds_store *st, gds_ca *ca) {
     pairs f;
     memset(&f, 0, sizeof(f));
@@ -199,14 +211,8 @@ static void test_write(const gdsd_own_params *p, gds_store *st, gds_ca *ca) {
         CHECK(gdsd_own_write(p, &f.c[1], &f.k[1]) == GDS_OK);
         CHECK(in_place(&f, 1));
     }
-    /* a write that the program's stop interrupted */
-    if(ok && put(f.cert, &f.c[0]) && put(f.key, &f.k[0]) && put(f.newKey, &f.k[1]) &&
-       put(f.newCert, &f.c[1]))
-        start_after(p, st, ca, &f, 1, "both new files");
-    if(ok && put(f.cert, &f.c[0]) && put(f.key, &f.k[1]) && put(f.newCert, &f.c[1]))
-        start_after(p, st, ca, &f, 1, "cert.der.new beside the new key");
-    if(ok && put(f.cert, &f.c[0]) && put(f.key, &f.k[0]) && put(f.newKey, &f.k[1]))
-        start_after(p, st, ca, &f, 0, "key.der.new alone");
+    if(ok)
+        test_interrupted(p, st, ca, &f);
     for(int i = 0; i < 2; i++) {
         gds_buf_free(&f.c[i]);
         gds_buf_free_secret(&f.k[i]);

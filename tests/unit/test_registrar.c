@@ -442,6 +442,41 @@ static bool has_urls(const UA_ApplicationRecordDataType *a,
            UA_String_equal(&a->discoveryUrls[1], &b->discoveryUrls[1]);
 }
 
+static void test_late_signer(gds_server *s, const UA_NodeId *device, const UA_Guid *id,
+                             const UA_ApplicationRecordDataType *rec) {
+    /* the signer answers too late: Failed, and never signed */
+    int certs = certificates(s, id), failed = requests(s, id, GDS_REQ_FAILED);
+    int64_t rows = audit_rows(s).rows;
+    UA_ByteString cert = UA_BYTESTRING_NULL;
+    hold_signer(true);
+    CHECK_EQ_INT(sign_own(s, rec, 500, &cert), GDS_EREMOTE);
+    CHECK_EQ_INT(requests(s, id, GDS_REQ_RECEIVED), 0);
+    CHECK_EQ_INT(requests(s, id, GDS_REQ_FAILED), failed + 1);
+    CHECK_EQ_INT(audit_rows(s).rows, rows + 2); /* requested, refused */
+    hold_signer(false);
+    /* the worker signs in turn: after this one it is done with the late one */
+    CHECK(sign(s, device, &cert) == GDS_OK);
+    UA_ByteString_clear(&cert);
+    CHECK_EQ_INT(certificates(s, id), certs);
+
+    /* gds_server_sign_request leaves such a request (gds_plugin.h) */
+    UA_NodeId app = UA_NODEID_GUID(s->ns, *id);
+    UA_ByteString csr, *issuers = NULL;
+    size_t n = 0;
+    if(CHECK(make_csr(&csr) == GDS_OK)) {
+        hold_signer(true);
+        CHECK_EQ_INT(gds_server_sign_request(s, ACTOR, &app, NULL, NULL, &csr, 500, &cert,
+                                             &issuers, &n),
+                     GDS_EREMOTE);
+        CHECK_EQ_INT(requests(s, id, GDS_REQ_RECEIVED), 1);
+        hold_signer(false);
+        CHECK(sign(s, device, &cert) == GDS_OK);
+        UA_ByteString_clear(&cert);
+        CHECK_EQ_INT(certificates(s, id), certs + 1);
+    }
+    UA_ByteString_clear(&csr);
+}
+
 static void test_own_cert(gds_server *s, const UA_NodeId *device) {
     UA_LocalizedText name = UA_LOCALIZEDTEXT("en", "The GDS");
     UA_String urls[2] = {UA_STRING_STATIC("opc.tcp://" OWN_HOST ":4840"),
@@ -502,36 +537,7 @@ static void test_own_cert(gds_server *s, const UA_NodeId *device) {
     CHECK_EQ_INT(sign_own(s, &bare, TIMEOUT_MS, &cert), GDS_OK);
     UA_ByteString_clear(&cert);
 
-    /* the signer answers too late: Failed, and never signed */
-    int certs = certificates(s, &id), failed = requests(s, &id, GDS_REQ_FAILED);
-    rows = audit_rows(s).rows;
-    hold_signer(true);
-    CHECK_EQ_INT(sign_own(s, &rec, 500, &cert), GDS_EREMOTE);
-    CHECK_EQ_INT(requests(s, &id, GDS_REQ_RECEIVED), 0);
-    CHECK_EQ_INT(requests(s, &id, GDS_REQ_FAILED), failed + 1);
-    CHECK_EQ_INT(audit_rows(s).rows, rows + 2); /* requested, refused */
-    hold_signer(false);
-    /* the worker signs in turn: after this one it is done with the late one */
-    CHECK(sign(s, device, &cert) == GDS_OK);
-    UA_ByteString_clear(&cert);
-    CHECK_EQ_INT(certificates(s, &id), certs);
-
-    /* gds_server_sign_request leaves such a request (gds_plugin.h) */
-    UA_NodeId app = UA_NODEID_GUID(s->ns, id);
-    UA_ByteString csr, *issuers = NULL;
-    size_t n = 0;
-    if(CHECK(make_csr(&csr) == GDS_OK)) {
-        hold_signer(true);
-        CHECK_EQ_INT(gds_server_sign_request(s, ACTOR, &app, NULL, NULL, &csr, 500, &cert,
-                                             &issuers, &n),
-                     GDS_EREMOTE);
-        CHECK_EQ_INT(requests(s, &id, GDS_REQ_RECEIVED), 1);
-        hold_signer(false);
-        CHECK(sign(s, device, &cert) == GDS_OK);
-        UA_ByteString_clear(&cert);
-        CHECK_EQ_INT(certificates(s, &id), certs + 1);
-    }
-    UA_ByteString_clear(&csr);
+    test_late_signer(s, device, &id, &rec);
 
     /* refused as the other calls are */
     CHECK(gds_server_set_role(s, GDS_NODE_STANDBY, 150, 0) == GDS_OK);

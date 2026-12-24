@@ -18,7 +18,7 @@
 #include "gds_internal.h"
 #include "common/banned.h"
 
-#define WAIT_SECONDS 10
+#define WAIT_MS 10000u
 
 struct gds_cert_job {
     gds_server *s;
@@ -191,7 +191,7 @@ gds_status gds_server_set_own_cert(gds_server *s, const gds_buf *cert, const gds
     if(st != GDS_OK)
         return st;
     struct timespec until;
-    gds_deadline_in_ms(WAIT_SECONDS * 1000u, &until);
+    gds_deadline_in_ms(WAIT_MS, &until);
     pthread_mutex_lock(&j->lock);
     while(!j->done && pthread_cond_timedwait(&j->cond, &j->lock, &until) == 0) {
     }
