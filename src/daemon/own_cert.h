@@ -14,10 +14,11 @@ typedef struct {
     const char *applicationUri, *applicationName, *productUri;
     const char *host; /* in the DiscoveryUrl, and so in the certificate SAN */
     uint16_t port;
+    uint32_t renewBeforeDays; /* 0: the default */
 } gdsd_own_params;
 
 /* DER certificate and key from data_dir/own/, issued by the CA on first
- * start or when it expires within 30 days. */
+ * start or when it is due for renewal (common/renew.h). */
 GDS_MUST_CHECK gds_status gdsd_own_cert(const gdsd_own_params *p, gds_store *st, gds_ca *ca,
                                         gds_buf *cert, gds_buf *key);
 

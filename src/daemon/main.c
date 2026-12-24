@@ -240,7 +240,7 @@ static gds_status start(daemon_state *d) {
     char hostBuf[HOST_MAX];
     gdsd_own_params op = {d->cfg.dataDir, d->cfg.applicationUri, d->cfg.applicationName,
                           d->cfg.productUri, endpoint_host(&d->cfg, hostBuf, sizeof(hostBuf)),
-                          d->cfg.port};
+                          d->cfg.port, d->cfg.renewBeforeDays};
     r = gdsd_own_cert(&op, d->store, d->ca, &d->cert, &d->key);
     if(r != GDS_OK) {
         fprintf(stderr, "opengdsd: own certificate: %s\n", gds_status_name(r));
@@ -259,6 +259,7 @@ static gds_status start(daemon_state *d) {
     sc.ca = d->ca;
     sc.users = &d->users;
     sc.approval = (gds_approval_policy)d->cfg.approval; /* same values, config.h */
+    sc.renewBeforeDays = d->cfg.renewBeforeDays;
     sc.maxSessions = d->cfg.maxSessions;
     gds_keycred_service kc[GDSD_MAX_KC];
     const char *prof[GDSD_MAX_KC][GDSD_MAX_KC_PROFILES];

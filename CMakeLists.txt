@@ -86,6 +86,7 @@ add_library(gds_common STATIC
     src/common/buf.c
     src/common/ids.c
     src/common/safeint.c
+    src/common/renew.c
     src/common/ua_args.c
     src/common/enc_secret.c)
 if(NOT WIN32)

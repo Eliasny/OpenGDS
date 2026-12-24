@@ -818,7 +818,7 @@ static bool setup(const char *bin, long devPort) {
     cc.caKeyBits = 2048;
     cc.keyPassphrase = &pass;
     gdsd_own_params op = {data, GDS_URI, "OpenGDS engine test", "urn:opengds:test", "localhost",
-                          F.gdsPort};
+                          F.gdsPort, 0};
     if(!result("setup-pki",
                gds_store_open(db, &F.store) == GDS_OK && gds_ca_openssl_open(&cc, &F.ca) == GDS_OK &&
                    gds_ca_get_ca_cert(F.ca, &F.caDer) == GDS_OK &&

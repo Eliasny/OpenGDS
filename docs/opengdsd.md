@@ -59,7 +59,7 @@ On first start:
 
 ## The GDS's own certificate
 
-`opengdsd` renews its certificate itself: when it starts and less than 30 days remain, it makes a new key and gets a new certificate the same way as on the first start. It looks only when it starts, so a process that would run longer than its certificate is valid must be restarted in time, during the last 30 days.
+`opengdsd` renews its certificate itself: when it starts and the certificate is due, it makes a new key and gets a new certificate the same way as on the first start. It is due by the rule for applications (`renew_before_days`, see "When an application renews"): with the default, in the last 30 days. It looks only when it starts, so a process that would run longer than its certificate is valid must be restarted in time, after the certificate has become due.
 
 The certificate cannot be managed by push (OPC 10000-12 §7.10): `Server.ServerConfiguration` has no push Methods and no CertificateGroups, which §7.10.1 asks for only from a Server that supports PushManagement. The Object itself stays for MulticastDnsEnabled and UserManagement.
 
@@ -84,6 +84,10 @@ gdsaudit discover --url opc.tcp://gds.example.com:58810 --network
 The service instance name is `mdns_server_name` (default: `application_name`, which must then be a valid DNS label: at most 63 bytes, no `.`); open62541 appends the host name to it. `mdns_interface` limits the announce to the interface with that IPv4 address. `mdns` cannot be combined with `loopback_only`. The announce needs UDP port 5353 and multicast group 224.0.0.251 open on the host firewall.
 
 mDNS is off by default. Part 12 §5.2: multicast DNS is insecure by nature and should be disabled where an attacker could impersonate another host. A client still checks the GDS certificate against its trust list (the CA certificate, see Clients), so a forged announce can redirect a client but not make it trust a forged GDS. The announce is built in with `OPENGDS_WITH_MDNS` (CMake, on by default), which needs open62541 built with multicast discovery (`scripts/build_open62541.sh`, `MDNS=MDNSD`, the default).
+
+## When an application renews
+
+GetCertificateStatus (OPC 10000-12 §7.9.10) answers UpdateRequired TRUE when the application has to request a new certificate from the GDS. `opengdsd` answers TRUE when it holds no certificate of that group and type for the application, and when the newest one is due: `renew_before_days` days before it expires (default 30, 1 to 3650), but not before two thirds of its lifetime, so that a certificate that lives 30 days or less is not due as soon as it is issued. An application that asks often enough then renews while its certificate is still valid. With `approval = renewals` such a request over a secure channel that uses that certificate needs no administrator.
 
 ## Approving certificate requests
 

@@ -48,6 +48,7 @@ static const field fields[] = {
     U("push_interval", pushIntervalS, 1, DAY),
     U("push_concurrency", pushConcurrency, 1, 64),
     U("max_sessions", maxSessions, 1, 1000),
+    U("renew_before_days", renewBeforeDays, 1, 3650),
     U("push_jitter", pushJitterS, 0, DAY),
     U("push_backoff_min", pushBackoffMinS, 1, DAY),
     U("push_backoff_max", pushBackoffMaxS, 1, 30 * DAY),
@@ -164,6 +165,7 @@ static void defaults(gdsd_config *c) {
     c->pushIntervalS = 60;
     c->pushConcurrency = 4;
     c->maxSessions = 500;
+    c->renewBeforeDays = 30; /* Elias 2026-12-23 */
     c->pushJitterS = 300;
     c->pushBackoffMinS = 60;
     c->pushBackoffMaxS = 6 * 3600;
