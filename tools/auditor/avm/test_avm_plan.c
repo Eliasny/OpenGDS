@@ -386,6 +386,79 @@ static void test_no_tests(void) {
     g_free(dir);
 }
 
+/* Another kind of target: a new plan. */
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): flat checks
+static void test_profile(void) {
+    AvmPlan p;
+    avm_plan_init(&p);
+    avm_plan_set(&p.workDir, "/w");
+    avm_plan_set(&p.url, "opc.tcp://plc:4840");
+    avm_plan_set(&p.name, "PLC 7");
+    avm_plan_apply_preset(&p, AVM_PRESET_FULL);
+    static const char *const kept[][2] = {{"tests.only", "SRV-TL"},
+                                          {"tests.expect", "/w/expect.csv"},
+                                          {"tests.stop_after", "SRV-TL-02"},
+                                          {"tests.request_timeout", "45"}};
+    for(size_t i = 0; i < G_N_ELEMENTS(kept); i++) {
+        char **v = g_new0(char *, 2);
+        v[0] = g_strdup(kept[i][1]);
+        avm_plan_extra_set(&p, kept[i][0], v);
+    }
+    avm_plan_set_profile(&p, AVM_PROFILE_SERVER); /* the same: nothing changes */
+    g_assert_true(p.preset == AVM_PRESET_FULL && p.allowChanges && p.extra->len == 4);
+    eq_str(p.name, "PLC 7");
+
+    avm_plan_set_profile(&p, AVM_PROFILE_GDS);
+    g_assert_true(p.profile == AVM_PROFILE_GDS && p.preset == AVM_PRESET_QUICK);
+    g_assert_false(p.allowChanges);
+    g_assert_false(p.slow);
+    eq_str(p.name, "");
+    eq_str(p.url, "opc.tcp://plc:4840");
+    avm_plan_set(&p.trustFiles, "/a/ca.der");
+    char *s = plan_part(&p);
+    eq_str(s, "gds --url opc.tcp://plc:4840 --trust /a/ca.der --work /w");
+    g_free(s);
+    g_assert_true(p.extra->len == 1); /* what names no test stays */
+    p.noTests = TRUE;
+    avm_plan_set_profile(&p, AVM_PROFILE_CLIENT);
+    g_assert_false(p.noTests);
+    avm_plan_clear(&p);
+}
+
+static void load_text(AvmPlan *p, const char *path, const char *text) {
+    GError *e = NULL;
+    g_assert_true(g_file_set_contents(path, text, -1, NULL));
+    g_assert_true(avm_plan_load_file(p, path, &e));
+    g_assert_no_error(e);
+}
+
+/* The preset and the permission to change the target never disagree. */
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): flat checks
+static void test_preset_of_file(void) {
+    char *dir = g_dir_make_tmp("avm-preset-XXXXXX", NULL);
+    char *path = g_build_filename(dir, "plan.toml", NULL);
+    AvmPlan p;
+    avm_plan_init(&p);
+    /* a client's plan has no tests.allow_changes: the preset says it */
+    load_text(&p, path, "profile = \"client\"\npreset = \"full\"\n");
+    g_assert_true(p.preset == AVM_PRESET_FULL && p.allowChanges);
+    avm_plan_set_profile(&p, AVM_PROFILE_GDS);
+    g_assert_true(p.preset == AVM_PRESET_QUICK && !p.allowChanges);
+    /* server and gds: without the key nothing is changed, so the preset is Quick */
+    load_text(&p, path, "profile = \"server\"\npreset = \"full\"\n[tests]\nslow = true\n");
+    g_assert_true(p.preset == AVM_PRESET_QUICK && !p.allowChanges && p.slow);
+    load_text(&p, path, "profile = \"gds\"\npreset = \"certification\"\n");
+    g_assert_true(p.preset == AVM_PRESET_QUICK && !p.allowChanges);
+    load_text(&p, path,
+              "profile = \"gds\"\npreset = \"certification\"\n[tests]\nallow_changes = true\n");
+    g_assert_true(p.preset == AVM_PRESET_CERT && p.allowChanges);
+    avm_plan_clear(&p);
+    g_unlink(path);
+    g_rmdir(dir);
+    g_free(path);
+    g_free(dir);
+}
+
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/avm/plan/presets", test_presets);
@@ -395,5 +468,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/avm/plan/thumbprint", test_thumbprint);
     g_test_add_func("/avm/plan/files", test_plan_files);
     g_test_add_func("/avm/plan/no-tests", test_no_tests);
+    g_test_add_func("/avm/plan/profile", test_profile);
+    g_test_add_func("/avm/plan/preset-of-file", test_preset_of_file);
     return g_test_run();
 }

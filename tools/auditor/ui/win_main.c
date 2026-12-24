@@ -584,7 +584,8 @@ static void on_run_event(AvmRun *run, const ga_event *ev, void *user) {
         break;
     case GA_EV_RESUMED:
         aud_log(a, NULL, "Resumed", NULL);
-        aud_status(a, a->plan.allowChanges ? "Changes allowed" : "Read only");
+        /* what this run may do, not what the form says by now */
+        aud_status(a, avm_run_results(a->run)->allowChanges ? "Changes allowed" : "Read only");
         break;
     case GA_EV_PROMPT:
         aud_log(a, test_of(a, ev->n), "Operator step", ev->text);

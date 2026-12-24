@@ -73,6 +73,15 @@ static GtkWidget *find_button(GtkWidget *root, const char *label) {
     return NULL;
 }
 
+/* The radio button of the card with this title. */
+static GtkWidget *card(AudTab tab, const char *title) {
+    GtkWidget *root = c.a->page[tab];
+    for(GtkWidget *w = root; w; w = next_widget(root, w))
+        if(GTK_IS_LABEL(w) && !strcmp(gtk_label_get_text(GTK_LABEL(w)), title))
+            return gtk_widget_get_first_child(gtk_widget_get_parent(gtk_widget_get_parent(w)));
+    return NULL;
+}
+
 static GtkWidget *find_entry(GtkWidget *root) {
     for(GtkWidget *w = root; w; w = next_widget(root, w))
         if(GTK_IS_ENTRY(w) && gtk_widget_get_mapped(w))
@@ -305,10 +314,68 @@ static gboolean none_all_saved(void) {
     return TRUE;
 }
 
+/* ---- a card pressed during a run ---- */
+
+static gboolean status_is(const char *text) {
+    return !strcmp(gtk_label_get_text(c.a->stState), text);
+}
+
+static gboolean running_start(void) {
+    open_plan("full.toml");
+    action("start");
+    return TRUE;
+}
+
+static gboolean running_allow(void) {
+    GtkWidget *d = dialog("Allow changes?");
+    CHECK(d && press(find_button(d, "Allow changes and start")));
+    return TRUE;
+}
+
+static gboolean running_pause(void) {
+    if(!c.a->run || c.a->replaying || !avm_run_results(c.a->run)->profile)
+        return FALSE;
+    action("pause");
+    return TRUE;
+}
+
+static gboolean running_paused(void) {
+    if(!status_is("Paused"))
+        return FALSE;
+    aud_show_tab(c.a, AUD_TAB_TARGET);
+    return TRUE;
+}
+
+static gboolean running_card(void) {
+    CHECK(press(card(AUD_TAB_TARGET, "An application that uses a GDS")));
+    action("pause"); /* resume */
+    return TRUE;
+}
+
+static gboolean running_resumed(void) {
+    if(status_is("Paused") || status_is("Resuming"))
+        return FALSE;
+    CHECK(status_is("Changes allowed")); /* the run's, not the new plan's */
+    action("stop");
+    return TRUE;
+}
+
+static gboolean running_stop(void) {
+    GtkWidget *d = dialog("Stop and restore");
+    CHECK(d && press(find_button(d, "Stop and restore")));
+    return TRUE;
+}
+
+static gboolean running_ended(void) {
+    return run_ended();
+}
+
 static const step_fn steps[] = {
     every_tab,
     none_open, none_press, none_save, none_saved, none_saved_as, none_target_name, none_target,
     none_select, none_again, none_ran, none_after, none_all, none_all_saved,
+    running_start, running_allow, running_pause, running_paused, running_card, running_resumed,
+    running_stop, running_ended,
 };
 
 static void on_log(const gchar *domain, GLogLevelFlags level, const gchar *text, gpointer data) {

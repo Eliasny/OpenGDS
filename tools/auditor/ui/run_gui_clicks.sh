@@ -46,6 +46,8 @@ plan() { # file, extra top-level lines, tests.only
 mkdir -p "$XDG_CONFIG_HOME/gdsaudit"
 plan "$XDG_CONFIG_HOME/gdsaudit/last-plan.toml" '' SRV-TL
 plan "$W/line3.toml" 'name = "Line 3"' SRV-SEC
+plan "$W/full.toml" 'preset = "full"' SRV
+echo 'allow_changes = true' >> "$W/full.toml"
 
 # stored runs: what headless read-only runs leave
 for run in 20260101-000000-server 20260102-000000-server; do

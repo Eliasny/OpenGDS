@@ -1,6 +1,7 @@
 /* OpenGDS Auditor view-model - plan, presets and the headless command line.
  * SPDX-License-Identifier: MPL-2.0 */
 #include "avm_plan.h"
+#include "avm_tests.h"
 
 #include <string.h>
 
@@ -90,6 +91,21 @@ void avm_plan_apply_preset(AvmPlan *p, AvmPreset preset) {
     p->preset = preset;
     p->allowChanges = preset != AVM_PRESET_QUICK;
     p->slow = preset != AVM_PRESET_QUICK; /* a full run is every test */
+}
+
+void avm_plan_set_profile(AvmPlan *p, AvmProfile profile) {
+    if(p->profile == profile)
+        return;
+    p->profile = profile;
+    avm_plan_set_only(p, NULL);
+    avm_plan_set(&p->name, "");
+    avm_plan_apply_preset(p, AVM_PRESET_QUICK);
+    /* both name tests of the old profile */
+    for(guint i = p->extra->len; i > 0; i--) {
+        const AvmPlanExtra *x = g_ptr_array_index(p->extra, i - 1);
+        if(!strcmp(x->key, "tests.expect") || !strcmp(x->key, "tests.stop_after"))
+            g_ptr_array_remove_index(p->extra, i - 1);
+    }
 }
 
 static gboolean set(const char *s) {

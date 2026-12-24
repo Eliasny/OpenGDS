@@ -233,6 +233,8 @@ static void on_profile(GtkCheckButton *b, gpointer data) {
     if(!gtk_check_button_get_active(b) || a->target->syncing)
         return;
     sync_visibility(a->target);
+    avm_plan_set_profile(&a->plan, chosen_profile(a->target));
+    g_clear_pointer(&a->planFile, g_free); /* Save must not overwrite the old plan */
     page_target_read(a);
     aud_plan_changed(a);
 }

@@ -288,7 +288,11 @@ gboolean avm_plan_from_ga(AvmPlan *p, const ga_plan *g, const char *baseDir, GEr
         if(!strcmp(preset, presetNames[i]))
             ps = (AvmPreset)i;
     avm_plan_apply_preset(p, ps);
-    p->allowChanges = get_bool(g, "tests.allow_changes"); /* the plan's own choice */
+    if(pr != AVM_PROFILE_CLIENT) { /* a client's plan has no key for it */
+        p->allowChanges = get_bool(g, "tests.allow_changes"); /* the plan's own choice */
+        if(!p->allowChanges && p->preset != AVM_PRESET_QUICK)
+            p->preset = AVM_PRESET_QUICK; /* the other presets allow changes */
+    }
     avm_plan_set(&p->name, ga_plan_name(g));
     take(&p->workDir, get(g, "identity.work", baseDir));
     take(&p->url, get(g, "target.url", baseDir));

@@ -72,6 +72,10 @@ void avm_plan_extra_set(AvmPlan *p, const char *key, char **values);
 void avm_plan_clear(AvmPlan *p);
 /* Choose a preset: sets allowChanges from it. */
 void avm_plan_apply_preset(AvmPlan *p, AvmPreset preset);
+/* Another kind of target: a new plan. Nothing of the old one's test choice,
+ * name or permission to change the target carries over. No effect for the
+ * same profile. */
+void avm_plan_set_profile(AvmPlan *p, AvmProfile profile);
 /* Replace one string field (takes a copy). */
 void avm_plan_set(char **field, const char *value);
 
