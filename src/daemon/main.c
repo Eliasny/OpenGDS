@@ -1,6 +1,7 @@
 /* opengdsd: the OpenGDS Global Discovery Server daemon.
  *
  *   opengdsd --config FILE
+ *   opengdsd --help | --version   the usage, or "opengdsd <version>"
  *
  * Starts opengds-signer (when `signer` is configured) over a socketpair so
  * the CA key never enters this process (decision G1), issues the GDS's
@@ -40,8 +41,13 @@ static void on_signal(int sig) {
     running = false;
 }
 
+static void print_usage(FILE *stream) {
+    fprintf(stream, "usage: opengdsd --config FILE\n"
+                    "       opengdsd --help | --version\n");
+}
+
 static int usage(void) {
-    fprintf(stderr, "usage: opengdsd --config FILE\n");
+    print_usage(stderr);
     return 2;
 }
 
@@ -359,6 +365,14 @@ static gds_status sandbox(const daemon_state *d, const char *configPath) {
 }
 
 int main(int argc, char **argv) {
+    if(argc >= 2 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)) {
+        print_usage(stdout);
+        return 0;
+    }
+    if(argc >= 2 && strcmp(argv[1], "--version") == 0) {
+        printf("opengdsd %s\n", OPENGDS_VERSION); /* the project's, from CMake */
+        return 0;
+    }
     if(argc != 3 || strcmp(argv[1], "--config") != 0)
         return usage();
     /* The store is group-readable: with signer_socket the signer runs as its

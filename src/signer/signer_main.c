@@ -7,6 +7,8 @@
  *   opengds-signer (--fd N | --listen PATH) --store PATH --ca-dir DIR
  *                  [--organization O] [--passphrase-file F] [--plugin-fd N]
  *                  [--export-recipients FILE]
+ *   opengds-signer --help | --version   the usage, or "opengds-signer
+ *                  <version>" (opengds-signer only, not with hooks)
  *
  * --fd is a connected SOCK_SEQPACKET socket to opengdsd: inherited from
  * opengdsd (`signer` in its configuration), or `--fd systemd` for socket
@@ -58,11 +60,16 @@ typedef struct {
     const gds_signer_hooks *hooks; /* NULL: opengds-signer's own store */
 } options;
 
-static int usage(const options *o) {
-    fprintf(stderr, "usage: opengds-signer (--fd N | --listen PATH) %s--ca-dir DIR "
+static void print_usage(FILE *stream, const options *o) {
+    fprintf(stream, "usage: opengds-signer (--fd N | --listen PATH) %s--ca-dir DIR "
                     "[--organization O] [--passphrase-file F] [--plugin-fd N] "
-                    "[--export-recipients FILE]\n",
-            o->hooks ? "" : "--store PATH ");
+                    "[--export-recipients FILE]\n%s",
+            o->hooks ? "" : "--store PATH ",
+            o->hooks ? "" : "       opengds-signer --help | --version\n");
+}
+
+static int usage(const options *o) {
+    print_usage(stderr, o);
     return 2;
 }
 
@@ -327,6 +334,15 @@ int gds_signer_main(int argc, char **argv, const gds_signer_hooks *hooks) {
         return 2;
     }
     o.hooks = hooks;
+    /* opengds-signer's own: an embedder's program has its name and version */
+    if(!hooks && argc >= 2 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)) {
+        print_usage(stdout, &o);
+        return 0;
+    }
+    if(!hooks && argc >= 2 && strcmp(argv[1], "--version") == 0) {
+        printf("opengds-signer %s\n", OPENGDS_VERSION); /* the project's, from CMake */
+        return 0;
+    }
     if(!parse_args(argc, argv, &o))
         return usage(&o);
     umask(077);

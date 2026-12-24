@@ -21,6 +21,8 @@
  *   gdsadm roles add-identity|remove-identity ROLE TYPE CRITERIA ...
  *   gdsadm roles add-app|remove-app ROLE URI ...   (SecurityAdmin, SignAndEncrypt)
  *
+ *   gdsadm --help | --version               the usage, or "gdsadm <version>"
+ *
  * Passwords are read from stdin or a file, never argv. The store is opened read-only
  * and may be read while opengdsd runs. approve and reject answer the request's
  * dialog with Respond2 over SignAndEncrypt, as the RegistrationAuthorityAdmin
@@ -50,8 +52,8 @@
 #define MAX_PASSWORD 1024
 #define CRED_LEN 256
 
-static int usage(void) {
-    fprintf(stderr, "usage: gdsadm hash-password [--iterations N]\n"
+static void print_usage(FILE *stream) {
+    fprintf(stream, "usage: gdsadm hash-password [--iterations N]\n"
                     "       gdsadm apps list --store PATH\n"
                     "       gdsadm certs status --store PATH\n"
                     "       gdsadm approvals list --store PATH\n"
@@ -75,8 +77,13 @@ static int usage(void) {
                     "       gdsadm roles list CONNECTION\n"
                     "       gdsadm roles add-identity|remove-identity ROLE TYPE CRITERIA CONNECTION\n"
                     "       gdsadm roles add-app|remove-app ROLE APPLICATION_URI CONNECTION\n"
+                    "       gdsadm --help | --version\n"
                     "  CONNECTION: --gds URL --cert DER --key DER --trust DER... [--crl DER]...\n"
                     "              --user NAME --password-file FILE\n");
+}
+
+static int usage(void) {
+    print_usage(stderr);
     return 2;
 }
 
@@ -349,6 +356,14 @@ static const struct {
 };
 
 int main(int argc, char **argv) {
+    if(argc >= 2 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)) {
+        print_usage(stdout);
+        return 0;
+    }
+    if(argc >= 2 && strcmp(argv[1], "--version") == 0) {
+        printf("gdsadm %s\n", OPENGDS_VERSION); /* the project's, from CMake */
+        return 0;
+    }
     for(size_t i = 0; argc >= 2 && i < GDS_ARRAY_SIZE(commands); i++) {
         if(strcmp(argv[1], commands[i].verb) != 0)
             continue;

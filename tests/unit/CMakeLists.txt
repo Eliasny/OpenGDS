@@ -83,6 +83,10 @@ set_tests_properties(gdsadm_approve_refuses_bad_args PROPERTIES PASS_REGULAR_EXP
 set_tests_properties(gdsadm_approve_refuses_bad_id PROPERTIES PASS_REGULAR_EXPRESSION "not a request id")
 add_test(NAME opengdsd_refuses_bad_args COMMAND opengdsd)
 set_tests_properties(opengdsd_refuses_bad_args PROPERTIES WILL_FAIL TRUE)
+# --help, --version and a wrong option of each command-line program
+foreach(p opengdsd opengds-signer gdsadm gdsctl)
+    gds_test_help_version(${p})
+endforeach()
 add_executable(test_plugin_abi test_plugin_abi.c)
 target_link_libraries(test_plugin_abi PRIVATE gds_server)
 add_test(NAME unit_plugin_abi COMMAND test_plugin_abi "${CMAKE_CURRENT_BINARY_DIR}/plugin-run")

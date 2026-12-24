@@ -36,6 +36,7 @@ the pass rule and every other verdict's rule.
 ## 2. Before the first run
 
 1. **Install** the `gdsaudit` binary (headless) and, for a desktop, `gdsaudit-gui`.
+   Each prints its usage with `--help` and one line `<program> <version>` with `--version`.
 2. **Pick a work folder** (`--work DIR`, default `./gdsaudit-work`). It holds
    the Auditor's identities and its test PKI. Keep it between runs: the target
    is told to trust the identities once.

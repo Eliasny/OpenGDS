@@ -41,6 +41,19 @@ if(TARGET ogui_net)
                                                         "${PROJECT_SOURCE_DIR}/src/ui/gds")
     target_link_libraries(test_ogui_signin PRIVATE ogui_gds)
 
+    # The two programs' command lines, without a display
+    # (tests/help_version.cmake)
+    if(NOT OPENGDS_SANITIZE MATCHES "thread")
+        gds_test_help_version(ogui-demo -DGTK=ON "-DOPTIONS=--screenshot=DIR,--smoke,--version"
+                              "-DWITH=--screenshot,d,--screenshot=d,--smoke" -DREFUSED=--smoke=1)
+        gds_test_help_version(opengds-manager -DGTK=ON
+            "-DOPTIONS=--connect=URL,--user=NAME,--password-file=FILE,--trust=CA.der,--crl=CA.crl,--screenshot=DIR,--smoke,--lost,--version"
+            "-DWITH=--connect=opc.tcp://localhost:1,--user,u,--password-file=f,--trust,t,--trust=t,--crl,c,--screenshot=d,--smoke,--lost"
+            -DREFUSED=--smoke=1)
+        set_tests_properties(help_version_ogui-demo help_version_opengds-manager PROPERTIES
+                             ENVIRONMENT "LSAN_OPTIONS=suppressions=${PROJECT_SOURCE_DIR}/tools/auditor/ui/lsan.supp:print_suppressions=0")
+    endif()
+
     # Every part on a real display, and the screenshots of the gallery.
     # GTK keeps allocations until exit: the sanitizer builds suppress leaks
     # inside GTK and the graphics stack, as gdsaudit-gui's gui_smoke does.

@@ -11,6 +11,8 @@ CertificateManager and the DefaultApplicationGroup trust list
 | `opengdsd` | the store (read-write), its own certificate and key, user sessions | clients over OPC UA; `opengds-signer` over a socketpair |
 | `opengds-signer` | the CA key (decision G1) | `opengdsd` only; the store read-only |
 
+Both programs, and `gdsadm`, `gdsctl` and `opengds-manager`, print their usage with `--help` and one line `<program> <version>` with `--version`.
+
 There are two ways to run the signer:
 
 - **Production, `signer_socket`:** systemd runs the signer as its own unit under the `opengds-ca` user (`packaging/systemd/opengds-signer.socket` and `opengds-signer@.service`). `opengdsd` connects to `/run/opengds/signer.sock`, which only `opengds-ca` and the `opengds` group can open. The signer holds the CA passphrase through `LoadCredentialEncrypted=`, so `opengdsd` never sees it. The signer reads the store read-only through its membership in the `opengds` group, so `opengdsd` keeps the store group-readable (umask 027).

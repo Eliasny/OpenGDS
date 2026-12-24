@@ -18,6 +18,9 @@
  *     GDS_SIGNER_MAX_HOOK_PATHS.
  * The store the hook returns is closed with gds_store_close when the
  * signer ends. The signer only reads it (gds_signer_serve).
+ * --help and --version are answered for opengds-signer only (hooks NULL).
+ * With hooks they stay a usage error: an embedder's program has a name and
+ * a version of its own, so it answers them itself before this call.
  * SPDX-License-Identifier: MPL-2.0 */
 #ifndef OPENGDS_SIGNER_MAIN_H
 #define OPENGDS_SIGNER_MAIN_H

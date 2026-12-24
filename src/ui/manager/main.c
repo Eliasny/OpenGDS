@@ -14,6 +14,9 @@
  *   --smoke            with --connect: open every page once, exit 0
  * Both print, for the tests, which buttons of each page work ("page apps:
  * app-register=1 ...") and at the end the status bar ("status: ...").
+ *   --help, --version  the options, or "opengds-manager <version>"; neither
+ *                      needs a display
+ * A value may also be written --name=VALUE.
  * SPDX-License-Identifier: MPL-2.0 */
 #include <gtk/gtk.h>
 
@@ -551,30 +554,84 @@ static void activate(GtkApplication *app, gpointer data) {
     }
 }
 
+/* ---- command line ---- */
+
+/* Is argv[*i] the option `name` with its value, written "--name VALUE" or
+ * "--name=VALUE" (as --help shows it)? If so, *value is the value. */
+static gboolean option_value(int argc, char **argv, int *i, const char *name, char **value) {
+    char *a = argv[*i];
+    size_t n = strlen(name);
+    if(strncmp(a, name, n) != 0)
+        return FALSE;
+    if(a[n] == '=')
+        *value = a + n + 1;
+    else if(a[n] == '\0' && *i + 1 < argc)
+        *value = argv[++*i];
+    else
+        return FALSE;
+    return TRUE;
+}
+
+/* The program's options, for GApplication's --help. main() takes them out
+ * of the command line before GApplication reads it, so GApplication itself
+ * finds only --version and what main() left: an option with a value too
+ * many or too few. */
+static const GOptionEntry options[] = {
+    {"connect", 0, 0, G_OPTION_ARG_STRING, NULL, "Sign in to the server at URL at once", "URL"},
+    {"user", 0, 0, G_OPTION_ARG_STRING, NULL, "With --connect: the user to sign in as", "NAME"},
+    {"password-file", 0, 0, G_OPTION_ARG_FILENAME, NULL,
+     "With --connect: the file with the user's password", "FILE"},
+    {"trust", 0, 0, G_OPTION_ARG_FILENAME_ARRAY, NULL,
+     "With --connect: a certificate to trust (repeatable)", "CA.der"},
+    {"crl", 0, 0, G_OPTION_ARG_FILENAME_ARRAY, NULL,
+     "With --connect: a revocation list (repeatable)", "CA.crl"},
+    {"screenshot", 0, 0, G_OPTION_ARG_FILENAME, NULL,
+     "With --connect: write a picture of each page, exit", "DIR"},
+    {"smoke", 0, 0, G_OPTION_ARG_NONE, NULL, "With --connect: open every page once, exit", NULL},
+    {"lost", 0, 0, G_OPTION_ARG_NONE, NULL,
+     "With --connect: wait until the server goes away, exit", NULL},
+    {"version", 0, 0, G_OPTION_ARG_NONE, NULL, "Print the program's name and version, exit", NULL},
+    G_OPTION_ENTRY_NULL,
+};
+
+/* Before the display is opened: 0 or more ends the program with that status. */
+static int on_local_options(GApplication *app, GVariantDict *found, gpointer data) {
+    (void)app, (void)data;
+    if(g_variant_dict_contains(found, "version")) {
+        g_print("opengds-manager %s\n", OPENGDS_VERSION); /* the project's, from CMake */
+        return 0;
+    }
+    for(const GOptionEntry *e = options; e->long_name; e++)
+        if(g_variant_dict_contains(found, e->long_name)) {
+            g_printerr("opengds-manager: --%s: wrong number of values (see --help)\n", e->long_name);
+            return 1;
+        }
+    return -1;
+}
+
 int main(int argc, char **argv) {
     prog p = {0};
     p.trust = g_ptr_array_new();
     p.crls = g_ptr_array_new();
     int keep = 1;
     for(int i = 1; i < argc; i++) {
-        const char *a = argv[i];
-        gboolean more = i + 1 < argc;
-        if(strcmp(a, "--smoke") == 0)
+        char *v = NULL;
+        if(strcmp(argv[i], "--smoke") == 0)
             p.smoke = TRUE;
-        else if(strcmp(a, "--lost") == 0)
+        else if(strcmp(argv[i], "--lost") == 0)
             p.lost = TRUE;
-        else if(strcmp(a, "--screenshot") == 0 && more)
-            p.shotDir = argv[++i];
-        else if(strcmp(a, "--connect") == 0 && more)
-            p.url = argv[++i];
-        else if(strcmp(a, "--user") == 0 && more)
-            p.user = argv[++i];
-        else if(strcmp(a, "--password-file") == 0 && more)
-            p.passwordFile = argv[++i];
-        else if(strcmp(a, "--trust") == 0 && more)
-            g_ptr_array_add(p.trust, argv[++i]);
-        else if(strcmp(a, "--crl") == 0 && more)
-            g_ptr_array_add(p.crls, argv[++i]);
+        else if(option_value(argc, argv, &i, "--screenshot", &v))
+            p.shotDir = v;
+        else if(option_value(argc, argv, &i, "--connect", &v))
+            p.url = v;
+        else if(option_value(argc, argv, &i, "--user", &v))
+            p.user = v;
+        else if(option_value(argc, argv, &i, "--password-file", &v))
+            p.passwordFile = v;
+        else if(option_value(argc, argv, &i, "--trust", &v))
+            g_ptr_array_add(p.trust, v);
+        else if(option_value(argc, argv, &i, "--crl", &v))
+            g_ptr_array_add(p.crls, v);
         else
             argv[keep++] = argv[i];
     }
@@ -584,6 +641,8 @@ int main(int argc, char **argv) {
         return 2;
     }
     p.app = gtk_application_new("org.opengds.Manager", G_APPLICATION_NON_UNIQUE);
+    g_application_add_main_option_entries(G_APPLICATION(p.app), options);
+    g_signal_connect(p.app, "handle-local-options", G_CALLBACK(on_local_options), NULL);
     g_signal_connect(p.app, "activate", G_CALLBACK(activate), &p);
     int rc = g_application_run(G_APPLICATION(p.app), argc, argv);
     g_object_unref(p.app);
