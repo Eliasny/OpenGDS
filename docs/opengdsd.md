@@ -122,6 +122,14 @@ This is the case behind a CA plugin whose issuing CA is a subordinate CA whose o
 
 Give clients the CA certificate `ca_dir/ca.der` and the CRL `ca_dir/ca.crl` so they can trust the GDS. A GDS client must never trust a GDS on first use.
 
+Clients of other libraries were tried against opengdsd before and after it began to send its CA certificate with its own (24 Dec 2026; the commands are in `tests/compat`). Every result was the same before and after:
+
+| Client | With `ca.der` and `ca.crl` | With only the GDS's certificate trusted |
+|---|---|---|
+| open62541 1.3.24 and 1.4.23 | connects | not tried |
+| OPC Foundation UA-.NETStandard 1.5.378.182 | connects | Bad_CertificateChainIncomplete: it wants the CA certificate in its own store, also when the GDS sends it |
+| Python asyncua 3.0.1 | connects, once its certificate validator accepts the ApplicationType DiscoveryServer; as it comes, that validator refuses every DiscoveryServer | not tried |
+
 Sessions run only over SignAndEncrypt. SecurityPolicy None is open only for FindServers and GetEndpoints.
 
 `opengdsd` holds up to `max_sessions` Sessions at once (default 500, at most 1000), and a tenth more SecureChannels. When a table is full, the oldest SecureChannel without an activated Session, or the oldest Session that has not been activated, is closed to make room. A client that has not authenticated cannot hold a slot that an authenticated client needs. When every Session is activated, a new client gets Bad_TooManySessions.

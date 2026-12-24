@@ -607,10 +607,11 @@ static void serve(fixture *f, gds_server *s, bool connecting) {
      * behind (the address sanitizer's leak check) */
     if(!connecting) {
         CHECK_EQ_INT(set_pair(s, &f->new.cert, &f->new.key), GDS_EREMOTE);
-        /* while that one waits, another is refused at once */
+        /* while that one waits, another is refused at once: far below the
+         * 10 s of a wait (half a second was too little on a loaded machine) */
         const UA_DateTime before = UA_DateTime_nowMonotonic();
         CHECK_EQ_INT(set_pair(s, &f->new.cert, &f->new.key), GDS_EREMOTE);
-        CHECK(UA_DateTime_nowMonotonic() - before < UA_DATETIME_SEC / 2);
+        CHECK(UA_DateTime_nowMonotonic() - before < 3 * UA_DATETIME_SEC);
     }
 }
 

@@ -16,6 +16,8 @@ OPC 10000-6 §6.7.2.3, Table 58: the sender may append its CA certificates to th
 
 Read at the tags: open62541 v1.3.24 and v1.4.23 validate the server from the SenderCertificate and accept a chain there (1.3 takes the first certificate, 1.4 loads all of them with `openSSLLoadCertificateStack`). Both fail with a chain in the endpoint (1.3 compares the CreateSession answer byte for byte, 1.4 the SenderCertificate's first certificate with the whole endpoint field).
 
+Run on 24 Dec 2026 against a server that sends its CA certificate this way, and against the same server without it: clients built from v1.3.24 and v1.4.23 (`tests/compat/old_client.c`: Basic256Sha256, SignAndEncrypt, a user name, the CA certificate and its CRL as trust list) connect to both.
+
 ## The patch
 
 - `UA_SecurityPolicy.localCertificateIssuers`: optional, the DER certificates of the CAs above `localCertificate`, one after the other, its issuer first. Every policy constructor zeroes the struct, so the default is empty.

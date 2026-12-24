@@ -44,7 +44,7 @@ venv/bin/python $REPO/tests/compat/asyncua_client.py opc.tcp://HOST:PORT cert.de
     ca.der ca.crl urn:opengds:compat:client USER PASSWORD_FILE
 ```
 
-It prints `connected`, or the error. The head of the script says what it checks of the server's certificate. Record the version (`venv/bin/pip show asyncua`) with the result.
+It prints `connected`, or the error. The head of the script says what it checks of the server's certificate. Record the version (`venv/bin/pip show asyncua`) with the result. The validator of asyncua 3.0.1 refuses every server whose ApplicationType is DiscoveryServer, which a GDS is; the script tells it Server for such a one, and prints a note on stderr.
 
 ## OPC Foundation .NET reference client
 

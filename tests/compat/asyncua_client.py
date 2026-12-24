@@ -12,7 +12,9 @@ validator and a trust store, the server's certificate (validity, use, and that
 the CA in CA_DER issued it; revocation as far as that version reads CA_CRL).
 The CA certificate that follows it in the OpenSecureChannel answer is not
 taken from there. An older version checks nothing, and the script says so.
-The host name of the URL is not compared with the certificate.
+The host name of the URL is not compared with the certificate. The package's
+rule about the server's ApplicationType is not applied to a DiscoveryServer
+(see as_server below).
 
 SPDX-License-Identifier: MPL-2.0
 """
@@ -45,7 +47,20 @@ async def validator(folder, ca, crl):
     await store.load()
     options = (CertificateValidatorOptions.TRUSTED_VALIDATION
                | CertificateValidatorOptions.PEER_SERVER)
-    return CertificateValidator(options, store)
+    check = CertificateValidator(options, store)
+
+    async def as_server(cert, description):
+        # asyncua 3.0.1 refuses every server whose ApplicationType is
+        # DiscoveryServer ("mismatch between application type and certificate
+        # ExtendedKeyUsage"), and a GDS is one: the validator is told Server
+        # for it, and the rest of its checks run
+        print(f"note: server ApplicationType {description.ApplicationType!r}", file=sys.stderr)
+        if description.ApplicationType == ua.ApplicationType.DiscoveryServer:
+            description.ApplicationType = ua.ApplicationType.Server
+        await check(cert, description)
+        print("note: the server certificate passed the validator", file=sys.stderr)
+
+    return as_server
 
 
 async def connect(url, cert, key, ca, crl, uri, user, password_file):
