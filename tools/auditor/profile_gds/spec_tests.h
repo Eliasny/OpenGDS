@@ -42,11 +42,12 @@ typedef struct {
 } spec_control;
 
 /* The verdict on a sign-in, or on ChangePassword with the right old password,
- * made between the controls before and after it, seconds for all three:
- * GA_PASS (as expected, go on), GA_FAIL or GA_NOT_TESTED. why gets the reason
- * of the last two. */
+ * made after the control before and followed, when refused, by the controls
+ * after and next, seconds for all of them: GA_PASS (as expected, go on),
+ * GA_FAIL or GA_NOT_TESTED. why gets the reason of the last two. */
 ga_verdict spec_p18_signin(spec_control before, UA_StatusCode step, spec_control after,
-                           double seconds, bool expectRefused, char *why, size_t whyLen);
+                           spec_control next, double seconds, bool expectRefused, char *why,
+                           size_t whyLen);
 
 /* The most calls a walk through QueryApplications can need, whatever its
  * page size (test_spec_query.c) */

@@ -140,21 +140,44 @@ static UA_Client *user_session(gds_target *t, const char *name, const char *pw,
 }
 
 /* A GDS may limit sign-ins after wrong passwords (OPC 10000-4 §7.40.2.1),
- * and these tests send some. So a sign-in a test judges is put between two
- * controls, sign-ins as --user, which is known to work: when both work, what
- * the GDS answered in between is not the limit. */
+ * and these tests send some. So a refusal is judged by controls, sign-ins as
+ * --user, which is known to work: one just before and two just after. When all
+ * three work, what the GDS answered in between is not the limit. Two after,
+ * because a limit that lets one sign-in through per interval can refuse the
+ * step unseen and let the next control through when the interval ends in
+ * between; it then refuses the control after that one. A sign-in that works
+ * needs no control. */
 #define SIGNIN_LIMIT "the GDS may be limiting sign-ins from the Auditor's certificate after " \
                      "wrong passwords; trust or register it there, and leave five minutes " \
                      "between runs"
-/* a limit may open and close again when the three take longer */
-#define SIGNIN_SECONDS 5.0
+/* a lock-out may end by itself between the step and the controls when they
+ * take longer */
+#define SIGNIN_SECONDS 30.0
+
+/* Which controls were refused, NULL for none; r gets the first answer. next
+ * is not made, and left Good, when after was refused. */
+static const char *refused_control(spec_control before, spec_control after, spec_control next,
+                                   UA_StatusCode *r) {
+    bool first = before.status != UA_STATUSCODE_GOOD, second = after.status != UA_STATUSCODE_GOOD,
+         third = next.status != UA_STATUSCODE_GOOD;
+    if(!first && !second && !third)
+        return NULL;
+    *r = first ? before.status : second ? after.status : next.status;
+    if(second)
+        return first ? "before and after it" : "after it";
+    if(third)
+        return first ? "before it and the second one after it" : "second after it";
+    return "before it";
+}
 
 ga_verdict spec_p18_signin(spec_control before, UA_StatusCode step, spec_control after,
-                           double seconds, bool expectRefused, char *why, size_t whyLen) {
-    bool worked = step == UA_STATUSCODE_GOOD;
+                           spec_control next, double seconds, bool expectRefused, char *why,
+                           size_t whyLen) {
     const char *got = UA_StatusCode_name(step);
     why[0] = '\0';
-    if(expectRefused && worked) { /* no limit lets a sign-in through */
+    if(step == UA_STATUSCODE_GOOD) { /* no limit lets a sign-in through */
+        if(!expectRefused)
+            return GA_PASS;
         (void)snprintf(why, whyLen, "succeeded; it had to be refused");
         return GA_FAIL;
     }
@@ -163,23 +186,23 @@ ga_verdict spec_p18_signin(spec_control before, UA_StatusCode step, spec_control
                                     "sign-in limit cannot be ruled out", got);
         return GA_NOT_TESTED;
     }
-    bool first = before.status != UA_STATUSCODE_GOOD, second = after.status != UA_STATUSCODE_GOOD;
-    if(first || second) {
-        const char *which = first && second ? "before and after" : first ? "before" : "after";
-        (void)snprintf(why, whyLen, "-> %s, and the control (a sign-in as --user) %s it was "
+    UA_StatusCode r = UA_STATUSCODE_GOOD;
+    const char *which = refused_control(before, after, next, &r);
+    if(which) {
+        (void)snprintf(why, whyLen, "-> %s, and the control (a sign-in as --user) %s was "
                                     "refused (%s): " SIGNIN_LIMIT,
-                       got, which, UA_StatusCode_name(first ? before.status : after.status));
+                       got, which, UA_StatusCode_name(r));
         return GA_NOT_TESTED;
     }
     if(seconds > SIGNIN_SECONDS) {
-        (void)snprintf(why, whyLen, "-> %s, but it and its two control sign-ins took %.1f s, "
+        (void)snprintf(why, whyLen, "-> %s, but it and its control sign-ins took %.1f s, "
                                     "too long to rule out a sign-in limit", got, seconds);
         return GA_NOT_TESTED;
     }
-    if(worked != expectRefused)
+    if(expectRefused)
         return GA_PASS;
-    (void)snprintf(why, whyLen, "-> %s, and a sign-in as --user worked just before and just "
-                                "after it", got);
+    (void)snprintf(why, whyLen, "-> %s, and a sign-in as --user worked just before it and "
+                                "twice just after it", got);
     return GA_FAIL;
 }
 
@@ -202,15 +225,20 @@ static bracket bracket_begin(gds_target *t) {
     return b;
 }
 
-/* The second control, then the verdict on the step: true to go on, else the
- * test has its verdict */
+/* The controls after a refused step, then the verdict on the step: true to go
+ * on, else the test has its verdict */
 static bool bracket_end(ga_ctx *ctx, gds_target *t, const bracket *b, UA_StatusCode step,
                         bool expectRefused, const char *what) {
-    spec_control after = control(t);
+    spec_control after = {false, UA_STATUSCODE_GOOD}, next = after;
+    if(step != UA_STATUSCODE_GOOD) {
+        after = control(t);
+        if(after.status == UA_STATUSCODE_GOOD)
+            next = control(t);
+    }
     double s = (double)(UA_DateTime_nowMonotonic() - b->start) / (double)UA_DATETIME_SEC;
     char why[400];
     ga_verdict v =
-        spec_p18_signin(b->before, step, after, s, expectRefused, why, sizeof(why));
+        spec_p18_signin(b->before, step, after, next, s, expectRefused, why, sizeof(why));
     if(v == GA_FAIL)
         ga_fail(ctx, "%s %s", what, why);
     else if(v != GA_PASS)
@@ -731,7 +759,7 @@ static void t_disable_user(ga_ctx *ctx, void *p) {
     else if(d != UA_STATUSCODE_GOOD)
         ga_fail(ctx, "ModifyUser Disabled -> %s", UA_StatusCode_name(d));
     else if(refusedAsDisabled)
-        ga_pass(ctx, "the disabled user is refused (%s), between two sign-ins as --user that "
+        ga_pass(ctx, "the disabled user is refused (%s), between sign-ins as --user that "
                      "worked", UA_StatusCode_name(login));
 }
 
