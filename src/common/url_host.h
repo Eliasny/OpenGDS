@@ -24,6 +24,16 @@
 GDS_MUST_CHECK gds_status gds_url_host(const UA_String *url, char *host, size_t hostLen,
                                        bool *isIp);
 
+#define GDS_ENDPOINT_URL_LEN (10 + GDS_MAX_HOST + 6 + 1) /* "opc.tcp://" host ":65535" NUL */
+
+/* The one spelling of an opc.tcp Endpoint URL, "opc.tcp://<host>:<port>": a
+ * name in lower case without one trailing dot, an address as inet_ntop writes
+ * it (IPv6 in brackets, no zone), 4840 without a port. *hasPath: something
+ * follows the '/' after host and port; it is not read. GDS_EINVAL and out ""
+ * for anything else. */
+GDS_MUST_CHECK gds_status gds_endpoint_url(const UA_String *url, char *out, size_t outLen,
+                                           bool *hasPath);
+
 /* Does the certificate (DER; a chain may follow the leaf, which is the one
  * looked at) name host, as gds_url_host gives it? OPC 10000-4 §6.1.3 Table
  * 100, "Host Name", against its dNSName and iPAddress entries (OPC 10000-6
