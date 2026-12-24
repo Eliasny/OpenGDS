@@ -98,6 +98,15 @@ add_test(NAME gdsadm_approve_refuses_bad_id
                  --password-file /x --trust /x not-a-guid)
 set_tests_properties(gdsadm_approve_refuses_bad_args PROPERTIES PASS_REGULAR_EXPRESSION "usage: gdsadm")
 set_tests_properties(gdsadm_approve_refuses_bad_id PROPERTIES PASS_REGULAR_EXPRESSION "not a request id")
+# the device's host check where there is no device, or no URL to compare
+add_test(NAME gdsadm_refuses_device_option
+         COMMAND gdsadm apps unregister urn:x --suppress-device-hostname-invalid)
+set_tests_properties(gdsadm_refuses_device_option PROPERTIES
+                     PASS_REGULAR_EXPRESSION "this command connects to no device")
+add_test(NAME gdsadm_refuses_device_option_reverse
+         COMMAND gdsadm push now urn:x --reverse-port 4843 --suppress-device-hostname-invalid)
+set_tests_properties(gdsadm_refuses_device_option_reverse PROPERTIES
+                     PASS_REGULAR_EXPRESSION "does nothing with --reverse-port")
 add_test(NAME opengdsd_refuses_bad_args COMMAND opengdsd)
 set_tests_properties(opengdsd_refuses_bad_args PROPERTIES WILL_FAIL TRUE)
 # --help, --version and a wrong option of each command-line program

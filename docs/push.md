@@ -34,7 +34,7 @@ gdsadm push now urn:example:press7 $CONN                                       #
 
 The certificate of a server `gdsadm` connects to, the GDS or a device, has to name the host of the URL (OPC 10000-4 §6.1.3 Table 100, "Host Name"): a DNS name or an IP address in its subjectAltName. Otherwise the connection is refused with Bad_CertificateHostNameInvalid before the SecureChannel is opened, so no password and no request of the session is sent, and `gdsadm` says which names the certificate has. Use one of them, or get the server a certificate that names the address (`opengdsd`: `hostname` in `opengds.conf`; a device: push one with a DiscoveryUrl of that address in its record).
 
-A privileged user may suppress this check (the same table): `--suppress-hostname-invalid` for the GDS, `--suppress-device-hostname-invalid` for the device. `gdsadm` then connects and prints a warning. The ApplicationUri check cannot be suppressed. `--gds-uri URI` also pins the GDS's ApplicationUri. Over Reverse Connect no URL is dialled, so there is no host name to compare.
+A privileged user may suppress this check (the same table): `--suppress-hostname-invalid` for the GDS, `--suppress-device-hostname-invalid` for the device. `gdsadm` then connects and prints a warning. The ApplicationUri check cannot be suppressed. `--gds-uri URI` also pins the GDS's ApplicationUri. Over Reverse Connect no URL is dialled, so there is no host name to compare, and `--suppress-device-hostname-invalid` is refused with `--reverse-port`, as it is by a command that connects to no device.
 
 ## Scheduled pushes
 

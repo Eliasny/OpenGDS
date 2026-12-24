@@ -88,7 +88,8 @@
  * used to connect (OPC 10000-4 §6.1.3 Table 100, "Host Name").
  * --suppress-hostname-invalid for the GDS and
  * --suppress-device-hostname-invalid for a device connect all the same, with
- * a warning. --gds-uri pins the GDS's ApplicationUri; without it any
+ * a warning; the device option is refused by a command that connects to no
+ * device and together with --reverse-port. --gds-uri pins the GDS's ApplicationUri; without it any
  * application that --trust vouches for and that the host names is taken for
  * the GDS. Over --reverse-port no URL is used, so there is no name to
  * compare.
@@ -227,7 +228,8 @@ static bool parse_opt(adm_args *a, const char *opt, const char *v) {
     return false;
 }
 
-static bool parse_args(int argc, char **argv, int first, adm_args *a) {
+/* device: the command connects to a device */
+static bool parse_args(int argc, char **argv, int first, adm_args *a, bool device) {
     memset(a, 0, sizeof(*a));
     a->pollSeconds = DEFAULT_POLL_SECONDS;
     for(int i = first; i < argc; i += 2) {
@@ -245,6 +247,17 @@ static bool parse_args(int argc, char **argv, int first, adm_args *a) {
             fprintf(stderr, "gdsadm: bad or repeated option %s\n", argv[i]);
             return false;
         }
+    }
+    if(a->suppressDeviceHost && !device) {
+        fprintf(stderr, "gdsadm: --suppress-device-hostname-invalid: this command connects to "
+                        "no device\n");
+        return false;
+    }
+    if(a->suppressDeviceHost && a->reversePort) {
+        fprintf(stderr, "gdsadm: --suppress-device-hostname-invalid does nothing with "
+                        "--reverse-port: no URL is used to connect, so there is no host name to "
+                        "compare\n");
+        return false;
     }
     if(!a->gdsUrl || !a->certFile || !a->keyFile || !a->user || !a->passwordFile ||
        a->trustN == 0) {
@@ -372,7 +385,7 @@ const char *gdsadm_app_type_name(UA_ApplicationType t) {
 int gdsadm_apps_register(int argc, char **argv) {
     adm_args a;
     UA_ApplicationType type = UA_APPLICATIONTYPE_SERVER;
-    if(!parse_args(argc, argv, 3, &a) || !a.uri || !a.name || !parse_type(a.type, &type)) {
+    if(!parse_args(argc, argv, 3, &a, false) || !a.uri || !a.name || !parse_type(a.type, &type)) {
         fprintf(stderr, "usage: gdsadm apps register --uri URI --name NAME --type "
                         "Server|Client|ClientAndServer [--product-uri URI] "
                         "[--discovery-url URL]... CONNECTION\n");
@@ -474,7 +487,7 @@ int gdsadm_apps_import(int argc, char **argv) {
         return import_usage();
     bool dry = argc == 5 && strcmp(argv[4], "--dry-run") == 0;
     adm_args a;
-    if(!dry && !parse_args(argc, argv, 4, &a))
+    if(!dry && !parse_args(argc, argv, 4, &a, false))
         return import_usage();
     gds_buf file = {NULL, 0};
     gds_status s = gds_file_read(argv[3], GDSADM_IMPORT_MAX_FILE, &file);
@@ -759,7 +772,7 @@ static int push_to_device(const adm_args *a, adm_files *f, sign_ctx *sc, const c
 
 int gdsadm_push_now(int argc, char **argv) {
     adm_args a;
-    if(argc < 4 || argv[3][0] == '-' || !parse_args(argc, argv, 4, &a) ||
+    if(argc < 4 || argv[3][0] == '-' || !parse_args(argc, argv, 4, &a, true) ||
        !a.deviceUser != !a.devicePasswordFile || a.setupUser || a.setupPasswordFile ||
        a.serverUri || (a.reversePort && a.serverUrl)) {
         fprintf(stderr, "usage: gdsadm push now URI [--server-url URL | --reverse-port PORT] "
@@ -882,7 +895,7 @@ static int kc_to_device(const adm_args *a, adm_files *f, kc_ctx *k, const char *
 
 static int keycred_cmd(int argc, char **argv, bool del) {
     adm_args a;
-    if(argc < 4 || argv[3][0] == '-' || !parse_args(argc, argv, 4, &a) || !a.service ||
+    if(argc < 4 || argv[3][0] == '-' || !parse_args(argc, argv, 4, &a, true) || !a.service ||
        !a.deviceUser != !a.devicePasswordFile || a.setupUser || a.setupPasswordFile ||
        a.serverUri || (a.reversePort && a.serverUrl) || (del && a.kcUrlN)) {
         fprintf(stderr, "usage: gdsadm push %s URI --service NAME%s "
@@ -1166,7 +1179,7 @@ static int setup_usage(void) {
 
 int gdsadm_push_setup(int argc, char **argv) {
     adm_args a;
-    if(!parse_args(argc, argv, 3, &a) || !a.serverUri || !a.serverCertFile ||
+    if(!parse_args(argc, argv, 3, &a, true) || !a.serverUri || !a.serverCertFile ||
        !a.serverUrl == !a.reversePort || !a.setupUser != !a.setupPasswordFile ||
        a.deviceUser || a.devicePasswordFile || strlen(a.serverUri) >= GDS_MAX_APPLICATION_URI)
         return setup_usage();
@@ -1234,7 +1247,7 @@ int gdsadm_push_setup(int argc, char **argv) {
 
 /* argv[3] is the ApplicationUri, options from argv[4] */
 static bool uri_args(int argc, char **argv, adm_args *a) {
-    if(argc < 4 || argv[3][0] == '-' || !parse_args(argc, argv, 4, a))
+    if(argc < 4 || argv[3][0] == '-' || !parse_args(argc, argv, 4, a, false))
         return false;
     a->uri = argv[3];
     return true;
@@ -1519,7 +1532,7 @@ int gdsadm_roles(int argc, char **argv) {
         rule.criteria = UA_STRING(argv[5]);
     }
     adm_args a;
-    if(!parse_args(argc, argv, first, &a))
+    if(!parse_args(argc, argv, first, &a, false))
         return roles_usage();
     adm_files f;
     memset(&f, 0, sizeof(f));
