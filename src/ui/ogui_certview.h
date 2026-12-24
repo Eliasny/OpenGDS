@@ -33,6 +33,11 @@ void ogui_cert_dialog(GtkWindow *parent, const char *title, GBytes *der);
 typedef void (*OguiTrustFunc)(gboolean trust, gpointer data);
 void ogui_cert_trust_dialog(GtkWindow *parent, const char *url, GBytes *der, OguiTrustFunc done,
                             gpointer data);
+/* The same for a certificate that no connection to url would accept: with
+ * `unusable` (plain text, why) it is shown as a warning, and Trust is off,
+ * so that nobody keeps a certificate that cannot be used. NULL: as above. */
+void ogui_cert_trust_dialog_unusable(GtkWindow *parent, const char *url, GBytes *der,
+                                     const char *unusable, OguiTrustFunc done, gpointer data);
 
 /* The trust list comparison: a summary line, a table (Name, Kind, Part,
  * Valid to or Next update, Comparison) and the viewer of the selected

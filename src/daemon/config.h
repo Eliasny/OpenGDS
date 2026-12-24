@@ -7,7 +7,14 @@
  *   application_name = OpenGDS                      (default)
  *   product_uri      = https://opengds.org/opengds  (default)
  *   port             = 58810                        (default; 0 = any)
- *   hostname         = gds.example.com              (endpoint host; default: all interfaces)
+ *   hostname         = gds.example.com, 192.0.2.7   (the names and addresses the GDS
+ *                      is reached at, at most GDSD_MAX_HOSTS, separated by
+ *                      commas; default: all interfaces, and the host's name.
+ *                      The first is the one in the endpoint URL and of the
+ *                      listening address. Every one is in the GDS's own
+ *                      certificate (OPC 10000-4 §5.5.1 "Servers shall add all
+ *                      possible HostNames"): a certificate that lacks one is
+ *                      replaced at the next start)
  *   loopback_only    = false                        (true: listen on 127.0.0.1 only)
  *   data_dir         = /var/lib/opengds             (required: store and own certificate)
  *   users_file       = /etc/opengds/users           (required)
@@ -50,6 +57,9 @@
  *   push_backoff_min = 60       first retry after a failure, seconds; doubles
  *   push_backoff_max = 21600    up to this (1..2592000, >= push_backoff_min)
  *   push_rejected_interval = 3600  GetRejectedList period, seconds; 0 = never
+ *   push_hostname_check = report   (default) a Server whose certificate does not
+ *                      name the host of its endpoint is pushed to all the same,
+ *                      with a log line and an audit event; enforce: it is not
  *   mdns             = false                        (default) true: announce the GDS on
  *                      the MulticastSubnet with capability GDS and answer
  *                      FindServersOnNetwork (OPC 10000-12 Annex C; src/disc/).
@@ -84,10 +94,12 @@
 #include "common/compiler.h"
 #include "common/errors.h"
 #include "common/limits.h"
+#include "common/url_host.h"
 
 #define GDSD_MAX_VALUE 1024
 #define GDSD_MAX_KC 8          /* keycred_service lines */
 #define GDSD_MAX_KC_PROFILES 8 /* ProfileUris per service */
+#define GDSD_MAX_HOSTS 8       /* names and addresses in hostname */
 
 /* One keycred_service line; the profile URIs are NUL-separated in
  * profiles, profile[i] their offsets. */
@@ -103,7 +115,7 @@ typedef struct {
     char applicationUri[GDSD_MAX_VALUE];
     char applicationName[GDSD_MAX_VALUE];
     char productUri[GDSD_MAX_VALUE];
-    char hostname[GDSD_MAX_VALUE];
+    char hostname[GDSD_MAX_VALUE]; /* the first of `hostname`, without brackets */
     char dataDir[GDS_MAX_PATH];
     char usersFile[GDS_MAX_PATH];
     char organization[GDSD_MAX_VALUE];
@@ -130,6 +142,12 @@ typedef struct {
     uint32_t passwordMinLength;
     uint32_t maxSessions;          /* concurrent Sessions (plan: 500) */
     uint32_t renewBeforeDays;
+    char moreHosts[GDSD_MAX_HOSTS - 1][GDS_MAX_HOST + 1]; /* the rest of `hostname` */
+    uint8_t nMoreHosts;
+    bool pushEnforceHostname; /* push_hostname_check = enforce */
+    /* gdsd_config_parse failed on this entry of `hostname`, cut if too long */
+    bool hostRefused;
+    char refusedHost[GDS_MAX_HOST + 1];
 } gdsd_config;
 
 #define GDSD_PASSWORD_MIN_DEFAULT 15

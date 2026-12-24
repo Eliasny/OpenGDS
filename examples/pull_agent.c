@@ -6,6 +6,7 @@
  *              --app-uri URI --name NAME --dir DIR
  *              [--type Client|Server|ClientAndServer] [--discovery-url URL]...
  *              [--user NAME --password-file FILE]
+ *              [--suppress-hostname-invalid]
  *
  * One run, as an application would do at start and then every UpdateFrequency.
  * It registers the application as what --type says, a Client by default. A
@@ -29,6 +30,8 @@
  * --user is for the time until the GDS has issued the first certificate
  * (Annex G.1: ApplicationAdmin rights); its password is read from a file and
  * never stored.
+ * The GDS's certificate has to name the host of --gds (OPC 10000-4 §6.1.3).
+ * --suppress-hostname-invalid connects all the same and says so.
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/plugin/create_certificate.h>
 #include <open62541/plugin/log_stdout.h>
@@ -47,6 +50,7 @@
 #include "client/gdsc_pull_agent.h"
 #include "common/buf.h"
 #include "common/limits.h"
+#include "common/url_host.h"
 #include "common/banned.h"
 #ifdef PULL_AGENT_STOP_TEST
 /* Against the rule that banned.h comes last: it wraps the calls below */
@@ -57,6 +61,7 @@ typedef struct {
     const char *gds, *trust, *crl, *gdsUri, *appUri, *name, *dir, *user, *passwordFile, *type;
     UA_String urls[GDS_MAX_ARRAY_FIELD]; /* --discovery-url */
     size_t urlsN;
+    bool suppressHost;
 } args;
 
 /* One file of DIR; the table of them serves reading and writing */
@@ -414,7 +419,15 @@ static bool app_type(const args *a, UA_ApplicationType *type) {
 
 static bool parse(int argc, char **argv, args *a) {
     memset(a, 0, sizeof(*a));
-    for(int i = 1; i + 1 < argc; i += 2) {
+    int i = 1;
+    for(; i < argc; i += 2) {
+        if(strcmp(argv[i], "--suppress-hostname-invalid") == 0 && !a->suppressHost) {
+            a->suppressHost = true;
+            i--; /* it has no value */
+            continue;
+        }
+        if(i + 1 >= argc)
+            break;
         if(strcmp(argv[i], "--discovery-url") == 0) {
             if(a->urlsN == GDS_ARRAY_SIZE(a->urls))
                 return false;
@@ -435,8 +448,20 @@ static bool parse(int argc, char **argv, args *a) {
             return false;
         *o[k].v = argv[i + 1];
     }
-    return argc % 2 == 1 && a->gds && a->trust && a->appUri && a->name && a->dir &&
+    return i >= argc && a->gds && a->trust && a->appUri && a->name && a->dir &&
            !a->user == !a->passwordFile && strlen(a->appUri) < GDS_MAX_APPLICATION_URI;
+}
+
+/* The GDS's certificate does not name the host of --gds */
+static void report_host(const args *a, const uint8_t *der, size_t len) {
+    char names[512];
+    gds_cert_host_list(der, len, names, sizeof(names));
+    fprintf(stderr, "pull_agent: %sthe certificate of the GDS does not name the host of %s; it "
+                    "names: %s\n", a->suppressHost ? "warning: " : "", a->gds,
+            names[0] ? names : "no host");
+    if(!a->suppressHost)
+        fprintf(stderr, "pull_agent: use one of these names, have the certificate name this "
+                        "address, or give --suppress-hostname-invalid\n");
 }
 
 int main(int argc, char **argv) {
@@ -447,7 +472,8 @@ int main(int argc, char **argv) {
                         "                  --app-uri URI --name NAME --dir DIR\n"
                         "                  [--type Client|Server|ClientAndServer]\n"
                         "                  [--discovery-url URL]...\n"
-                        "                  [--user NAME --password-file FILE]\n");
+                        "                  [--user NAME --password-file FILE]\n"
+                        "                  [--suppress-hostname-invalid]\n");
         return 2;
     }
     gds_buf trust = {0}, crl = {0}, password = {0};
@@ -504,8 +530,14 @@ int main(int argc, char **argv) {
     c.password = a.user ? &password : NULL;
     c.persist = persist;
     c.persistCtx = (void *)(uintptr_t)a.dir;
+    c.hostCheck = a.suppressHost ? GDSC_HOST_SUPPRESS : GDSC_HOST_ENFORCE;
+    gds_buf other = {0}; /* a certificate that does not name the host */
+    c.hostMismatch = &other;
     gdsc_pull_result res;
     UA_StatusCode r = gdsc_pull_agent_run(&c, &st, &res);
+    if(other.len)
+        report_host(&a, other.data, other.len);
+    gds_buf_free(&other);
     if(res.registered)
         printf("registered %s\n", a.appUri);
     printf("update required: %s\n", res.updateRequired ? "yes" : "no");

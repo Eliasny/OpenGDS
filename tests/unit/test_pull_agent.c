@@ -117,6 +117,7 @@ static UA_StatusCode run(app *a, gdsc_pull_result *res) {
     c.finishRepeat = a->repeat ? a->repeat : 200; /* wait for the certificate, 10 s */
     c.finishDelayMs = 50;
     c.timeoutMs = a->timeoutMs ? a->timeoutMs : CLIENT_TIMEOUT_MS;
+    c.hostCheck = GDSC_HOST_ENFORCE;
     c.persist = persist;
     c.persistCtx = a;
     a->persisted = 0;
@@ -358,6 +359,7 @@ static UA_StatusCode session_open(const app *a, gdsc_identity identity, gdsc_ses
     c.userName = FAULT_GDS_USER;
     c.password = &password;
     c.timeoutMs = CLIENT_TIMEOUT_MS;
+    c.hostCheck = GDSC_HOST_ENFORCE;
     UA_StatusCode r = gdsc_session_open(&c, s);
     if(r == UA_STATUSCODE_GOOD)
         r = gdsc_gds_bind(gdsc_session_client(*s), ns);

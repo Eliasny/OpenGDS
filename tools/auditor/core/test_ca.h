@@ -32,13 +32,16 @@ GDS_MUST_CHECK gds_status testca_crl_der(const testca_t *ca, gds_buf *out);
 GDS_MUST_CHECK gds_status testca_sign_csr(const testca_t *ca, const gds_buf *csrDer,
                                           const char *applicationUri, int days,
                                           gds_buf *certOut);
-/* Fresh RSA-2048 key pair + certificate (fixture identities). */
+/* Fresh RSA-2048 key pair + certificate (fixture identities). dnsName NULL:
+ * the certificate names no host; "localhost" adds the address 127.0.0.1. */
 GDS_MUST_CHECK gds_status testca_issue(const testca_t *ca, const char *commonName,
                                        const char *applicationUri, const char *dnsName,
                                        int days, gds_buf *certOut, gds_buf *keyOut);
 
 /* Load <dir>/<name>.der + <name>.key.der, or issue and save them, also when
- * they are outside their validity period or another CA issued them. */
+ * they are outside their validity period or another CA issued them. A stored
+ * certificate that is good but does not name 127.0.0.1 is issued anew for its
+ * key, and a line on stderr says so. */
 GDS_MUST_CHECK gds_status testca_identity(const testca_t *ca, const char *dir, const char *name,
                                           const char *commonName, const char *applicationUri,
                                           gds_buf *certOut, gds_buf *keyOut);

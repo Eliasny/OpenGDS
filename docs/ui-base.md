@@ -192,6 +192,15 @@ dialog trusts that one certificate, not its CA:
   certificate, in the field **Trust** (the integration test covers both
   cases).
 
+The certificate also has to name the server: the host of the address
+(Table 100, "Host Name") and the ApplicationUri the server describes
+itself with. A certificate that does not name the host cannot be trusted
+for that address in the dialog, and a sign-in is refused with
+BadCertificateHostNameInvalid; the dialog names the hosts it does have.
+`OguiConnectParams.suppressHostNameInvalid` (the program's own command
+line, not the dialog) connects all the same, and
+`ogui_session_host_names` then says what to report.
+
 `OguiSession` runs the open62541 client on a worker thread. The window
 never waits on the network. `ogui_session_run` runs a job on that thread
 and calls back on the main thread. The session drops the results of a

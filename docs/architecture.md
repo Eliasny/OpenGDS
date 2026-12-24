@@ -183,6 +183,12 @@ Every value from the network is untrusted until checked, even after open62541 ha
 - Logging wraps `UA_Logger`; one JSON object per line. Log levels never change security behaviour.
 - The audit log is separate from the operational log, hash-chained (SHA-256), and written in the same store transaction as the change it records.
 
+## Host names (libgdsclient)
+
+`gdsc_session_open`, the pull agent and `gdsc_admin_connect` check that the server certificate names the host of the URL and the ApplicationUri (OPC 10000-4 §6.1.3 Table 100), before the SecureChannel is opened, on every connect and reconnect. A program that embeds them has to say in `hostCheck` what a wrong host name does: `GDSC_HOST_ENFORCE`, `GDSC_HOST_ENFORCE_LOCAL` for a URL from an LDS-ME (OPC 10000-12 §5.3.5), `GDSC_HOST_SUPPRESS` at the request of a privileged user, with a report in `hostMismatch`, or `GDSC_HOST_NONE` for Reverse Connect, where no URL is dialled. A zeroed field is Bad_InvalidArgument: the library cannot know whether the program may suppress the check, and a default that accepts would be a silent gap while one that refuses would surprise an embedder at run time only. The ApplicationUri check cannot be suppressed.
+
+`opengdsd` puts every name of `hostname` in its certificate (§5.5.1). The push engine reports a mismatch by default (`push_hostname_check`, docs/push.md).
+
 ## Secure defaults
 
 What a fresh `opengdsd` does with an empty config:

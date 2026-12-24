@@ -33,6 +33,7 @@
 #include "common/buf.h"
 #include "common/limits.h"
 #include "common/safeint.h"
+#include "common/url_host.h"
 #include "common/banned.h"
 
 #define MAX_FILES 8
@@ -440,6 +441,22 @@ static bool is_type(const UA_Variant *v, UA_UInt32 ns0) {
            UA_NodeId_equal(v->data, &want);
 }
 
+void gdsadm_report_host(const char *who, const char *url, const gds_buf *cert, UA_StatusCode r,
+                        const char *option) {
+    char names[512];
+    gds_cert_host_list(cert->data, cert->len, names, sizeof(names));
+    bool refused = r == UA_STATUSCODE_BADCERTIFICATEHOSTNAMEINVALID;
+    fprintf(stderr, "gdsadm: %sthe certificate of the %s does not name the host of %s (it names: "
+                    "%s)", refused ? "" : "warning: ", who, url,
+            names[0] ? names : "no host");
+    if(refused)
+        fprintf(stderr, "\ngdsadm: use one of these names, have the %s's certificate name this "
+                        "address%s, or pass %s\n", who,
+                strcmp(who, "GDS") == 0 ? " (opengdsd: hostname in opengds.conf)" : "", option);
+    else
+        fprintf(stderr, "; let pass because of %s\n", option);
+}
+
 /* ---- the command ---- */
 
 static volatile sig_atomic_t stopRequested;
@@ -450,7 +467,8 @@ static void on_stop(int sig) {
 }
 
 typedef struct {
-    const char *url, *user, *passwordFile;
+    const char *url, *user, *passwordFile, *gdsUri;
+    bool suppressHost;
     const char *trust[MAX_FILES], *crl[MAX_FILES];
     size_t trustN, crlN;
     bool json;
@@ -460,7 +478,8 @@ typedef struct {
 static int usage(void) {
     fprintf(stderr, "usage: gdsadm watch --url URL --user NAME --password-file FILE "
                     "--trust CA.der [--trust DER]... [--crl DER]...\n"
-                    "                    [--json] [--count N] [--seconds N]\n");
+                    "                    [--gds-uri URI] [--suppress-hostname-invalid] "
+                    "[--json] [--count N] [--seconds N]\n");
     return 2;
 }
 
@@ -481,7 +500,10 @@ static bool parse_opt(watch_args *a, const char *k, const char *v) {
     const struct {
         const char *name;
         const char **field;
-    } single[] = {{"--url", &a->url}, {"--user", &a->user}, {"--password-file", &a->passwordFile}};
+    } single[] = {{"--url", &a->url},
+                  {"--user", &a->user},
+                  {"--password-file", &a->passwordFile},
+                  {"--gds-uri", &a->gdsUri}};
     for(size_t i = 0; i < sizeof(single) / sizeof(single[0]); i++) {
         if(strcmp(k, single[i].name) == 0 && !*single[i].field) {
             *single[i].field = v;
@@ -496,6 +518,10 @@ static bool parse(int argc, char **argv, watch_args *a) {
     for(int i = 2; i < argc; i++) {
         if(strcmp(argv[i], "--json") == 0 && !a->json) {
             a->json = true;
+            continue;
+        }
+        if(strcmp(argv[i], "--suppress-hostname-invalid") == 0 && !a->suppressHost) {
+            a->suppressHost = true;
             continue;
         }
         if(i + 1 >= argc || !parse_opt(a, argv[i], argv[i + 1]))
@@ -584,15 +610,29 @@ int gdsadm_watch(int argc, char **argv) {
         files_clear(&f);
         return 1;
     }
-    gdsc_admin_cfg cfg = {a.url, a.user, &f.password, f.trust, f.trustN,
-                          f.crlN ? f.crl : NULL, f.crlN, 0};
+    gds_buf other = {0};
+    gdsc_admin_cfg cfg = {a.url,
+                          a.user,
+                          &f.password,
+                          f.trust,
+                          f.trustN,
+                          f.crlN ? f.crl : NULL,
+                          f.crlN,
+                          0,
+                          a.gdsUri,
+                          a.suppressHost ? GDSC_HOST_SUPPRESS : GDSC_HOST_ENFORCE,
+                          &other};
     UA_Client *c = NULL;
     UA_StatusCode r = gdsc_admin_connect(&cfg, &c);
     files_clear(&f);
-    if(r != UA_STATUSCODE_GOOD) {
+    if(r != UA_STATUSCODE_GOOD)
         fprintf(stderr, "gdsadm: connecting to %s: %s\n", a.url, UA_StatusCode_name(r));
+    if(other.len)
+        gdsadm_report_host("GDS", a.url, &other, r, "--suppress-hostname-invalid");
+    gds_buf_free(&other);
+    if(r != UA_STATUSCODE_GOOD)
         return 1;
-    }
+
     static event_queue eq;
     static type_cache tc;
     UA_UInt32 subId = 0;

@@ -22,6 +22,7 @@
 #include "ogui_cert.h"
 
 #include "common/no_prompt.h"
+#include "common/url_host.h"
 #include "common/banned.h"
 
 #define DEFAULT_TIMEOUT_MS 10000u
@@ -94,6 +95,7 @@ static OguiConnectParams *params_copy(const OguiConnectParams *in) {
         g_ptr_array_add(p->issuers, g_bytes_ref(in->issuers->pdata[i]));
     p->timeoutMs = in->timeoutMs;
     p->events = in->events;
+    p->suppressHostNameInvalid = in->suppressHostNameInvalid;
     return p;
 }
 
@@ -113,7 +115,7 @@ typedef struct {
     gpointer data;
     guint32 status;
     /* CMD_CONNECT results, handed to the main thread */
-    char *policy, *serverName;
+    char *policy, *serverName, *hostNames;
     GBytes *serverCert;
 } cmd;
 
@@ -139,7 +141,7 @@ struct _OguiSession {
     /* main thread */
     gboolean connected;
     guint generation; /* bumps on every connect and disconnect */
-    char *url, *user, *policy, *serverName;
+    char *url, *user, *policy, *serverName, *hostNames;
     GBytes *serverCert;
     /* worker thread */
     gdsc_session *gs;
@@ -166,6 +168,7 @@ static void cmd_free(cmd *c) {
         c->freeData(c->jobData);
     g_free(c->policy);
     g_free(c->serverName);
+    g_free(c->hostNames);
     if(c->serverCert)
         g_bytes_unref(c->serverCert);
     if(c->s)
@@ -208,6 +211,7 @@ static void ogui_session_finalize(GObject *o) {
     g_free(s->user);
     g_free(s->policy);
     g_free(s->serverName);
+    g_free(s->hostNames);
     if(s->serverCert)
         g_bytes_unref(s->serverCert);
     for(size_t i = 0; i < s->nTypes; i++) {
@@ -397,6 +401,9 @@ static gboolean connect_done(gpointer data) {
     cmd *c = data;
     OguiSession *s = c->s;
     if(c->generation == s->generation) {
+        g_free(s->hostNames);
+        s->hostNames = c->hostNames;
+        c->hostNames = NULL;
         s->connected = c->status == UA_STATUSCODE_GOOD;
         if(s->connected) {
             g_free(s->url);
@@ -427,6 +434,19 @@ static gboolean connect_done(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 
+static gdsc_host_check host_check(const OguiConnectParams *p) {
+    return p->suppressHostNameInvalid ? GDSC_HOST_SUPPRESS : GDSC_HOST_ENFORCE;
+}
+
+/* The names in a certificate that did not name the host; NULL: none did so */
+static char *host_names(const gds_buf *other) {
+    if(!other->len)
+        return NULL;
+    char names[512];
+    gds_cert_host_list(other->data, other->len, names, sizeof(names));
+    return g_strdup(names);
+}
+
 static void do_connect(OguiSession *s, cmd *c) {
     close_client(s);
     s->workerGeneration = c->generation;
@@ -446,6 +466,9 @@ static void do_connect(OguiSession *s, cmd *c) {
     cfg.issuers = issuers;
     cfg.issuerN = p->issuers ? p->issuers->len : 0;
     cfg.timeoutMs = p->timeoutMs ? p->timeoutMs : DEFAULT_TIMEOUT_MS;
+    cfg.hostCheck = host_check(p);
+    gds_buf other = {NULL, 0}; /* a certificate that does not name the host */
+    cfg.hostMismatch = &other;
     if(p->kind == OGUI_SIGNIN_USERNAME) {
         cfg.identity = GDSC_IDENTITY_USERNAME;
         cfg.userName = p->user;
@@ -465,6 +488,8 @@ static void do_connect(OguiSession *s, cmd *c) {
         r = UA_STATUSCODE_BADIDENTITYTOKENINVALID;
     else
         r = gdsc_session_open(&cfg, &s->gs);
+    c->hostNames = host_names(&other);
+    gds_buf_free(&other);
     g_free(trust);
     g_free(crls);
     g_free(issuers);
@@ -711,6 +736,7 @@ void ogui_session_connect(OguiSession *s, const OguiConnectParams *params, OguiD
                           gpointer data) {
     gboolean replaced = s->connected;
     s->connected = FALSE;
+    g_clear_pointer(&s->hostNames, g_free); /* of an earlier connect */
     cmd *c = g_new0(cmd, 1);
     c->kind = CMD_CONNECT;
     c->generation = ++s->generation;
@@ -725,6 +751,7 @@ void ogui_session_connect(OguiSession *s, const OguiConnectParams *params, OguiD
 void ogui_session_disconnect(OguiSession *s) {
     s->connected = FALSE;
     s->generation++;
+    g_clear_pointer(&s->hostNames, g_free);
     cmd *c = g_new0(cmd, 1);
     c->kind = CMD_DISCONNECT;
     /* no reference: the worker frees the command, and dropping the last
@@ -787,6 +814,10 @@ GBytes *ogui_session_server_cert(OguiSession *s) {
 
 const char *ogui_session_server_name(OguiSession *s) {
     return s->connected ? s->serverName : NULL;
+}
+
+const char *ogui_session_host_names(OguiSession *s) {
+    return s->hostNames;
 }
 
 void ogui_session_run(OguiSession *s, OguiJobFunc job, gpointer job_data, GDestroyNotify free_data,

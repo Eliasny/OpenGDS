@@ -61,6 +61,11 @@ foreach(t push_test_server pull_test_client push_driver mock_gds)
     target_link_libraries(${t} PRIVATE gdsaudit_core)
 endforeach()
 
+# A stored test certificate that lacks the test servers' address is issued anew
+add_executable(test_identity_address core/test_identity_address.c)
+target_link_libraries(test_identity_address PRIVATE gdsaudit_core)
+add_test(NAME auditor_identity_address
+         COMMAND test_identity_address "${CMAKE_CURRENT_BINARY_DIR}/identity-address-run")
 # End-to-end self-test: pull, push, restart persistence, non-admin refused
 add_test(NAME selftest_demo_flow
          COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/selftest/run_demo.sh"

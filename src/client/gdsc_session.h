@@ -8,6 +8,15 @@
  * The Server certificate is checked against an explicit trust list: no trust
  * on first use (docs/architecture.md, "Secure by default").
  *
+ * Before the SecureChannel is opened, on every connect and reconnect, the
+ * certificate also has to name the Server (OPC 10000-4 §6.1.3 Table 100):
+ * the host of endpointUrl ("Host Name": Bad_CertificateHostNameInvalid) and
+ * the ApplicationUri, serverUri or else the one of the selected endpoint
+ * ("URI": Bad_CertificateUriInvalid, never suppressed). The caller says in
+ * hostCheck what a wrong host name does. There is no default: a zeroed field
+ * is Bad_InvalidArgument, so that a program that uses this library chooses
+ * knowingly.
+ *
  * Identity (12 §7.7.2, Connect step): the ApplicationInstance Certificate
  * with an Anonymous token, an X509IdentityToken of the same certificate, or
  * a user name and password (an administrator, 12 §7.4).
@@ -23,7 +32,8 @@
  * reverse connection), and a policy gdsc_policy_rank refuses still fails.
  * The same checks as for a direct connection follow: the Server certificate
  * against the trust list, and serverUri, which is required here because a
- * listening socket takes any caller.
+ * listening socket takes any caller. No URL is used to connect, so there is
+ * no host name to compare: hostCheck is GDSC_HOST_NONE.
  *
  * Every call of this library that makes a client keeps OpenSSL from asking for
  * a pass phrase at the terminal from then on (common/no_prompt.h). */
@@ -45,6 +55,21 @@ typedef enum {
     /* UserNameIdentityToken (userName, password below) */
     GDSC_IDENTITY_USERNAME = 2
 } gdsc_identity;
+
+/* What to do when the Server certificate does not name the host of the URL
+ * used to connect (OPC 10000-4 §6.1.3 Table 100, "Host Name") */
+typedef enum {
+    GDSC_HOST_UNSET = 0, /* refused: the caller has to choose */
+    GDSC_HOST_ENFORCE,   /* Bad_CertificateHostNameInvalid */
+    /* Connect all the same; hostMismatch says so, and the caller has to
+     * report it ("Suppressed validation errors are always reported via
+     * auditing"). Only at the request of a user who may do that */
+    GDSC_HOST_SUPPRESS,
+    /* As ENFORCE, for a URL that came from an LDS-ME: the 'local' top level
+     * domain does not count (OPC 10000-12 §5.3.5) */
+    GDSC_HOST_ENFORCE_LOCAL,
+    GDSC_HOST_NONE /* Reverse Connect only */
+} gdsc_host_check;
 
 typedef struct {
     const char *endpointUrl;    /* opc.tcp://host:port of the managed Server */
@@ -78,6 +103,16 @@ typedef struct {
      * certificate issued by a CA that is not trusted itself */
     const gds_buf *issuers;
     size_t issuerN;
+    gdsc_host_check hostCheck;
+    /* Where a suppressed mismatch is reported: that of the open here, and one
+     * on a later SecureChannel (a reconnect) as one line on the client's
+     * logger, standard error, once per session.
+     * NULL, or zeroed by the caller: gdsc_session_open puts the Server's
+     * certificate here when it does not name the host of endpointUrl, whether
+     * it was refused for that or not. The name is compared only after the
+     * certificate has passed the trust checks: an untrusted certificate leaves
+     * this empty. gds_buf_free it */
+    gds_buf *hostMismatch;
 } gdsc_session_cfg;
 
 typedef struct gdsc_session gdsc_session;
@@ -105,12 +140,21 @@ GDS_MUST_CHECK UA_StatusCode gdsc_select_endpoint(const UA_EndpointDescription *
                                                   const UA_String *usable, size_t usableN,
                                                   gdsc_identity identity, size_t *idx);
 
+/* The comparison of the "Host Name" step for endpointUrl and a certificate
+ * (DER, the leaf first). false also for a URL without a host that can be
+ * read. localDomain: the URL came from an LDS-ME (GDSC_HOST_ENFORCE_LOCAL) */
+GDS_MUST_CHECK bool gdsc_cert_names_host(const gds_buf *certDer, const char *endpointUrl,
+                                         bool localDomain);
+
 /* GetEndpoints, select, check the Server's ApplicationUri, connect and
  * activate the session. *out is freed with gdsc_session_close. An empty trust
  * list (trustN 0) is Bad_CertificateUntrusted before any connection is made:
  * no Server can be trusted then, and issuers alone vouch for nothing. */
 GDS_MUST_CHECK UA_StatusCode gdsc_session_open(const gdsc_session_cfg *cfg, gdsc_session **out);
 UA_Client *gdsc_session_client(gdsc_session *s);
+/* The client of an open session, for a caller that keeps only that: s is
+ * freed, and the client keeps the checks until UA_Client_delete */
+UA_Client *gdsc_session_release(gdsc_session *s);
 /* SecurityPolicy URI of the open channel (borrowed) */
 const UA_String *gdsc_session_policy(const gdsc_session *s);
 /* The Server certificate the SecureChannel was opened with, as the client

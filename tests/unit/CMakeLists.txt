@@ -9,6 +9,7 @@
 # (unit_approvals, unit_owned_nodes and unit_store_slot serve no client and
 # let the system choose their port.)
 # A new test takes 1000 ports that are not in this list:
+#    7000 unit_host_check
 #    8000 unit_library_patches
 #    9000 unit_typed_objects
 #   10000 unit_directory_records
@@ -99,6 +100,15 @@ add_test(NAME gdsadm_approve_refuses_bad_id
                  --password-file /x --trust /x not-a-guid)
 set_tests_properties(gdsadm_approve_refuses_bad_args PROPERTIES PASS_REGULAR_EXPRESSION "usage: gdsadm")
 set_tests_properties(gdsadm_approve_refuses_bad_id PROPERTIES PASS_REGULAR_EXPRESSION "not a request id")
+# the device's host check where there is no device, or no URL to compare
+add_test(NAME gdsadm_refuses_device_option
+         COMMAND gdsadm apps unregister urn:x --suppress-device-hostname-invalid)
+set_tests_properties(gdsadm_refuses_device_option PROPERTIES
+                     PASS_REGULAR_EXPRESSION "this command connects to no device")
+add_test(NAME gdsadm_refuses_device_option_reverse
+         COMMAND gdsadm push now urn:x --reverse-port 4843 --suppress-device-hostname-invalid)
+set_tests_properties(gdsadm_refuses_device_option_reverse PROPERTIES
+                     PASS_REGULAR_EXPRESSION "does nothing with --reverse-port")
 add_test(NAME opengdsd_refuses_bad_args COMMAND opengdsd)
 set_tests_properties(opengdsd_refuses_bad_args PROPERTIES WILL_FAIL TRUE)
 # --help, --version and a wrong option of each command-line program
@@ -188,6 +198,12 @@ add_executable(test_no_prompt test_no_prompt.c)
 target_link_libraries(test_no_prompt PRIVATE gds_common)
 add_test(NAME unit_no_prompt COMMAND test_no_prompt)
 set_tests_properties(unit_no_prompt PROPERTIES TIMEOUT 60)
+
+# the certificate must name the Server, before anything is sent to it
+add_executable(test_host_check test_host_check.c)
+target_link_libraries(test_host_check PRIVATE gds_client)
+add_test(NAME unit_host_check COMMAND test_host_check)
+set_tests_properties(unit_host_check PROPERTIES TIMEOUT 180)
 
 # libgdsclient without a GDS: hosts in URLs, names in a CSR, no trust list
 add_executable(test_client test_client.c)

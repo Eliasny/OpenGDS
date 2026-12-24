@@ -236,7 +236,24 @@ static gds_status build_leaf(const testca_t *ca, X509 *x, EVP_PKEY *pub, const c
     return X509_sign(x, ca->key, EVP_sha256()) > 0 ? GDS_OK : GDS_ECRYPTO;
 }
 
-/* Append ",DNS:<name>" for each DNS entry of the CSR's SAN; first URI to uri. */
+/* ",IP:..." for an iPAddress entry. Written out here: no inet_ntop, which
+ * the Windows build would need another header and library for */
+static gds_status ip_entry(const ASN1_OCTET_STRING *ip, char *out, size_t outLen) {
+    const unsigned char *d = ASN1_STRING_get0_data(ip);
+    const int n = ASN1_STRING_length(ip);
+    if(n == 4)
+        return gds_path(out, outLen, ",IP:%u.%u.%u.%u", d[0], d[1], d[2], d[3]);
+    if(n != 16)
+        return GDS_EINVAL;
+    unsigned w[8];
+    for(size_t i = 0; i < 8; i++)
+        w[i] = (unsigned)d[2 * i] << 8 | d[2 * i + 1];
+    return gds_path(out, outLen, ",IP:%x:%x:%x:%x:%x:%x:%x:%x", w[0], w[1], w[2], w[3], w[4],
+                    w[5], w[6], w[7]);
+}
+
+/* Append ",DNS:<name>" for each DNS entry of the CSR's SAN and ",IP:..." for
+ * each iPAddress entry to dns; the first URI to uri. */
 static gds_status csr_san(X509_REQ *req, char *dns, size_t dnsLen, char *uri, size_t uriLen) {
     dns[0] = '\0';
     uri[0] = '\0';
@@ -256,6 +273,9 @@ static gds_status csr_san(X509_REQ *req, char *dns, size_t dnsLen, char *uri, si
                 ret = gds_path(dns + used, dnsLen - used, ",DNS:%.*s",
                                ASN1_STRING_length(g->d.dNSName),
                                (const char *)ASN1_STRING_get0_data(g->d.dNSName));
+            } else if(g->type == GEN_IPADD) {
+                size_t used = strlen(dns);
+                ret = ip_entry(g->d.iPAddress, dns + used, dnsLen - used);
             } else if(g->type == GEN_URI && !uri[0]) {
                 ret = gds_path(uri, uriLen, "%.*s",
                                ASN1_STRING_length(g->d.uniformResourceIdentifier),
@@ -308,31 +328,53 @@ cleanup:
     return ret;
 }
 
+/* testca_issue for a key that exists */
+static gds_status issue_for(const testca_t *ca, EVP_PKEY *key, const char *commonName,
+                            const char *applicationUri, const char *dnsName, int days,
+                            gds_buf *certOut) {
+    gds_status ret = GDS_ECRYPTO;
+    X509 *x = X509_new();
+    char san[GDS_MAX_APPLICATION_URI + 300];
+    /* a test server on this machine is dialled by either */
+    const char *ip = dnsName && strcmp(dnsName, "localhost") == 0 ? ",IP:127.0.0.1" : "";
+    if(!x)
+        goto cleanup;
+    ret = dnsName ? gds_path(san, sizeof(san), "URI:%s,DNS:%s%s", applicationUri, dnsName, ip)
+                  : gds_path(san, sizeof(san), "URI:%s", applicationUri);
+    if(ret != GDS_OK || (ret = set_name(X509_get_subject_name(x), commonName)) != GDS_OK ||
+       (ret = build_leaf(ca, x, key, san, days)) != GDS_OK)
+        goto cleanup;
+    ret = x509_cert_to_der(x, certOut);
+cleanup:
+    X509_free(x);
+    return ret;
+}
+
 gds_status testca_issue(const testca_t *ca, const char *commonName, const char *applicationUri,
                         const char *dnsName, int days, gds_buf *certOut, gds_buf *keyOut) {
-    gds_status ret = GDS_ECRYPTO;
     certOut->data = keyOut->data = NULL;
     certOut->len = keyOut->len = 0;
     EVP_PKEY *key = EVP_RSA_gen(2048);
-    X509 *x = X509_new();
-    char san[GDS_MAX_APPLICATION_URI + 300];
-    if(!key || !x)
-        goto cleanup;
-    if((ret = set_name(X509_get_subject_name(x), commonName)) != GDS_OK ||
-       (ret = gds_path(san, sizeof(san), "URI:%s,DNS:%s", applicationUri, dnsName)) != GDS_OK ||
-       (ret = build_leaf(ca, x, key, san, days)) != GDS_OK ||
-       (ret = x509_cert_to_der(x, certOut)) != GDS_OK)
-        goto cleanup;
-    ret = x509_key_to_der(key, keyOut);
-cleanup:
+    gds_status ret = key ? issue_for(ca, key, commonName, applicationUri, dnsName, days, certOut)
+                         : GDS_ECRYPTO;
+    if(ret == GDS_OK)
+        ret = x509_key_to_der(key, keyOut);
     if(ret != GDS_OK) {
         x509_drain_errors("testca_issue");
         gds_buf_free(certOut);
         gds_buf_free_secret(keyOut);
     }
     EVP_PKEY_free(key);
-    X509_free(x);
     return ret;
+}
+
+/* The test servers give out URLs with 127.0.0.1 */
+static bool names_loopback(const gds_buf *der) {
+    const unsigned char *p = der->data;
+    X509 *x = d2i_X509(NULL, &p, (long)der->len);
+    const bool ok = x && X509_check_ip_asc(x, "127.0.0.1", 0) == 1;
+    X509_free(x);
+    return ok;
 }
 
 gds_status testca_identity(const testca_t *ca, const char *dir, const char *name,
@@ -346,14 +388,35 @@ gds_status testca_identity(const testca_t *ca, const char *dir, const char *name
     gds_buf caDer = {0};
     if((r = testca_cert_der(ca, &caDer)) != GDS_OK)
         return r;
-    /* kept only while it is valid and this CA's */
-    bool keep = gds_file_read(cp, GDS_MAX_CERT_SIZE, certOut) == GDS_OK &&
-                gds_file_read(kp, GDS_MAX_KEY_SIZE, keyOut) == GDS_OK &&
-                x509_key_matches(certOut, keyOut) && current(certOut) &&
-                x509_signed_by(certOut, &caDer);
+    /* good only while it is valid and this CA's */
+    const bool stored = gds_file_read(cp, GDS_MAX_CERT_SIZE, certOut) == GDS_OK &&
+                        gds_file_read(kp, GDS_MAX_KEY_SIZE, keyOut) == GDS_OK &&
+                        x509_key_matches(certOut, keyOut) && current(certOut) &&
+                        x509_signed_by(certOut, &caDer);
     gds_buf_free(&caDer);
-    if(keep)
+    if(stored && names_loopback(certOut))
         return GDS_OK;
+    if(stored) {
+        /* for the same key: what was built on the key stays good */
+        EVP_PKEY *key = x509_parse_key(keyOut);
+        gds_buf_free(certOut);
+        r = key ? issue_for(ca, key, commonName, applicationUri, "localhost", TESTCA_MAX_DAYS,
+                            certOut)
+                : GDS_ECRYPTO;
+        EVP_PKEY_free(key);
+        if(r == GDS_OK)
+            r = gds_file_write_atomic(cp, certOut->data, certOut->len, 0644);
+        if(r == GDS_OK) {
+            fprintf(stderr, "testca: the certificate of %s in %s lacked 127.0.0.1 and was issued "
+                            "anew for the same key; a device or GDS that was given the old one "
+                            "has to be given the new one\n", name, dir);
+        } else {
+            x509_drain_errors("testca_identity");
+            gds_buf_free(certOut);
+            gds_buf_free_secret(keyOut);
+        }
+        return r;
+    }
     gds_buf_free(certOut);
     gds_buf_free_secret(keyOut);
     if((r = testca_issue(ca, commonName, applicationUri, "localhost", TESTCA_MAX_DAYS, certOut,

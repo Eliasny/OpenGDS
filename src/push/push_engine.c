@@ -22,6 +22,7 @@
 #include "client/gdsc_push.h"
 #include "client/gdsc_session.h"
 #include "common/limits.h"
+#include "common/url_host.h"
 #include "gds_plugin.h"
 #include "push_rejected.h"
 #include "push_sched.h"
@@ -274,6 +275,70 @@ static void run_push(push_engine *e, UA_Client *c, const job_in *in, UA_TrustLis
     push_report_clear(&rep);
 }
 
+/* The Server's certificate does not name the host of its endpoint and that was
+ * let pass: an AuditCertificateDataMismatchEventType (OPC 10000-5), whether or
+ * not the session then came up (OPC 10000-4 §6.1.3) */
+static void audit_host(const push_engine *e, const job_in *in, const char *host,
+                       const gds_buf *cert, bool connected) {
+    UA_StatusCode code = UA_STATUSCODE_BADCERTIFICATEHOSTNAMEINVALID;
+    UA_ByteString der = {cert->len, cert->data};
+    UA_String name = UA_STRING((char *)(uintptr_t)host);
+    gds_event_field f[3] = {{0, "StatusCodeId", {0}},
+                            {0, "Certificate", {0}},
+                            {0, "InvalidHostname", {0}}};
+    UA_Variant_setScalar(&f[0].value, &code, &UA_TYPES[UA_TYPES_STATUSCODE]);
+    UA_Variant_setScalar(&f[1].value, &der, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    UA_Variant_setScalar(&f[2].value, &name, &UA_TYPES[UA_TYPES_STRING]);
+    const UA_NodeId visible =
+        UA_NODEID_NUMERIC(0, UA_NS0ID_WELLKNOWNROLE_SECURITYADMIN);
+    char msg[GDS_MAX_APPLICATION_URI + GDS_MAX_HOST + 128];
+    (void)snprintf(msg, sizeof(msg), "push to %s: its certificate does not name the host %s; %s",
+                   in->uri, host, connected ? "connected" : "let pass, but no session came up");
+    gds_audit_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.abi_major = GDS_PLUGIN_ABI_MAJOR;
+    ev.abi_minor = GDS_PLUGIN_ABI_MINOR;
+    ev.struct_size = sizeof(ev);
+    ev.eventType = UA_NODEID_NUMERIC(0, UA_NS0ID_AUDITCERTIFICATEDATAMISMATCHEVENTTYPE);
+    ev.severity = 500;
+    ev.message = msg;
+    ev.status = false; /* the certificate did not pass the check */
+    ev.fields = f;
+    ev.fieldsSize = 3;
+    ev.visibleTo = &visible;
+    ev.visibleToSize = 1;
+    gds_caller caller;
+    memset(&caller, 0, sizeof(caller));
+    caller.abi_major = GDS_PLUGIN_ABI_MAJOR;
+    caller.abi_minor = GDS_PLUGIN_ABI_MINOR;
+    caller.struct_size = sizeof(caller);
+    caller.userName = PUSH_ACTOR;
+    gds_status st = gds_server_raise_audit_event(e->cfg.server, &caller, &ev, NULL);
+    if(st != GDS_OK)
+        fprintf(stderr, "opengds: push: %s: the audit event was not written: %s\n", in->uri,
+                gds_status_name(st));
+}
+
+/* cert does not name the endpoint's host: log it, and audit it unless
+ * push_hostname_check = enforce refused it */
+static void report_host(const push_engine *e, const job_in *in, const gds_buf *cert,
+                        bool connected) {
+    char host[GDS_MAX_HOST + 1] = "", names[512];
+    bool isIp = false;
+    const UA_String url = UA_STRING((char *)(uintptr_t)in->endpoint);
+    if(gds_url_host(&url, host, sizeof(host), &isIp) != GDS_OK)
+        host[0] = '\0'; /* the session refuses such an endpoint */
+    gds_cert_host_list(cert->data, cert->len, names, sizeof(names));
+    fprintf(stderr, "opengds: push: %s: the certificate does not name the host %s (it names: %s)"
+                    "%s\n", in->uri, host, names[0] ? names : "no host",
+            e->cfg.enforceHostName ? ""
+            : connected            ? "; connected, as push_hostname_check = report says"
+                                   : "; let pass, as push_hostname_check = report says, but no "
+                                     "session came up");
+    if(!e->cfg.enforceHostName)
+        audit_host(e, in, host, cert, connected);
+}
+
 /* A session on the Server, which the GDS's trust list must vouch for
  * (§7.8.2.8). NULL: refused, out->result and the log say why. */
 static gdsc_session *open_server(const push_engine *e, const job_in *in,
@@ -307,10 +372,16 @@ static gdsc_session *open_server(const push_engine *e, const job_in *in,
     c.crlN = a.crlN;
     c.identity = GDSC_IDENTITY_APP_CERT; /* Annex G.3 */
     c.timeoutMs = e->cfg.timeoutMs;
+    c.hostCheck = e->cfg.enforceHostName ? GDSC_HOST_ENFORCE : GDSC_HOST_SUPPRESS;
+    gds_buf other = {0};
+    c.hostMismatch = &other;
     out->result = gdsc_session_open(&c, &dev);
     if(out->result != UA_STATUSCODE_GOOD)
         fprintf(stderr, "opengds: push: %s: connect to %s: %s\n", in->uri, in->endpoint,
                 UA_StatusCode_name(out->result));
+    if(other.len)
+        report_host(e, in, &other, dev != NULL);
+    gds_buf_free(&other);
     push_anchors_clear(&a);
     return dev;
 }

@@ -9,7 +9,7 @@ OpenGDS manages devices that cannot pull their own certificates with the push mo
 1. Connects to the GDS with SignAndEncrypt, its own certificate and a user that has CertificateAuthorityAdmin. The GDS is trusted only through `--trust`.
 2. Finds the device's record with FindApplications (§6.5.4), and its trust list with GetTrustList (§7.9.9). That list replaces the device's, so it must vouch for `gdsadm`'s own certificate (`--cert`): that certificate, or a CA of its chain, is one of the TrustedCertificates, and it is neither expired nor revoked. Otherwise `gdsadm` stops here and changes nothing, because the device would refuse it after the push (§7.7.2 Table 22: the update "shall include all Certificates needed to trust the CertificateManager").
 3. Connects to the device with the strongest SecurityPolicy both sides support, refusing None, Basic128Rsa15 and Basic256. The device must map `gdsadm`'s certificate to SecurityAdmin (Annex G.3), or `--device-user` names an administrator of the device (§7.4). The device is trusted through the GDS CA. While a device still has its self-signed certificate, `--server-cert` pins that certificate. A new device in the application setup state is left as it is: its SecurityAdmin Role has to be configured too, which `gdsadm push setup` does (Annex G.2, see below).
-4. Writes the trust list first (Open, Write, CloseAndUpdate, §7.7.3), so the CA and CRLs arrive before the certificate that depends on them.
+4. Writes the trust list first (Open, Write, CloseAndUpdate, §7.7.3), so the CA and CRLs arrive before the certificate that depends on them. If `gdsadm` dials the device by URL and enforces the host name check (no `--reverse-port`, no `--suppress-device-hostname-invalid`), it first gets the certificate as in step 5 and compares it with the host of that URL. If the certificate does not name the host, the push stops with Bad_CertificateHostNameInvalid and the device is left as it was: the next command could not have connected to it by that address. As after a refused `push setup` (see below), the issued certificate stays at the GDS.
 5. Calls CreateSigningRequest on the device. The device keeps its key. The CSR goes to the GDS with StartSigningRequest and FinishRequest (§7.9.3, §7.9.5). The GDS builds the certificate from the registered record (decision G5). `gdsadm` needs nothing more from the GDS then and closes that session (§6.3). Then UpdateCertificate is called with the issuer chain.
 6. Calls ApplyChanges if any step asked for it (§7.7.2). If a step fails after the device accepted an earlier one, it calls CancelChanges (§7.10.2).
 7. Checks that the device's endpoints now present the issued certificate.
@@ -29,6 +29,12 @@ gdsadm push now urn:example:press7 $CONN                                       #
 ```
 
 `--product-uri` is the URI the vendor gave the product (§6.5.5), not the ApplicationUri. Without it the record has no ProductUri. For a new device in the application setup state use `gdsadm push setup` (see below) in place of the first two commands.
+
+## Host names
+
+The certificate of a server `gdsadm` connects to, the GDS or a device, has to name the host of the URL (OPC 10000-4 §6.1.3 Table 100, "Host Name"): a DNS name or an IP address in its subjectAltName. Otherwise the connection is refused with Bad_CertificateHostNameInvalid before the SecureChannel is opened, so no password and no request of the session is sent, and `gdsadm` says which names the certificate has. Use one of them, or get the server a certificate that names the address (`opengdsd`: `hostname` in `opengds.conf`; a device: push one with a DiscoveryUrl of that address in its record).
+
+A privileged user may suppress this check (the same table): `--suppress-hostname-invalid` for the GDS, `--suppress-device-hostname-invalid` for the device. `gdsadm` then connects and prints a warning. The ApplicationUri check cannot be suppressed. `--gds-uri URI` also pins the GDS's ApplicationUri. Over Reverse Connect no URL is dialled, so there is no host name to compare, and `--suppress-device-hostname-invalid` is refused with `--reverse-port`, as it is by a command that connects to no device.
 
 ## Scheduled pushes
 
@@ -88,8 +94,11 @@ A certificate that was trusted here before its application became a push target 
 | `push_backoff_min` | 60 | 1..86400 s | First retry after a failure |
 | `push_backoff_max` | 21600 | 1..2592000 s | Longest retry delay, at least `push_backoff_min` |
 | `push_rejected_interval` | 3600 | 0..2592000 s | GetRejectedList period, 0 = never |
+| `push_hostname_check` | `report` | `report`, `enforce` | A device certificate that does not name the host of its endpoint |
 
 With `push = true` the sandbox allows `opengdsd` outgoing TCP connections.
+
+The engine compares the certificate with the ApplicationUri in every case. A host name the certificate lacks (see "Host names" above) does not stop it by default: the engine trusts only certificates its trust list vouches for, it pins the ApplicationUri, it sends no password, and a device that was given another address must still get its renewal. It logs the names the certificate has and raises an AuditCertificateDataMismatchEventType (OPC 10000-5; OPC 10000-4 §6.1.3: a suppressed validation error is always reported by auditing), which SecurityAdmin sees, whether or not the session then comes up. With `push_hostname_check = enforce` the job fails with Bad_CertificateHostNameInvalid and nothing is pushed. Before choosing `enforce`, see that every target's record names the address the engine dials (the target's endpoint). A renewal is built from the record, and the engine installs it also when it lacks that address; from then on every job to that device fails, until the endpoint is changed to an address the certificate names, or the record is corrected and the device is pushed once by hand with `gdsadm push now` and `--suppress-device-hostname-invalid`.
 
 ### Replacing the schedule
 
@@ -135,6 +144,8 @@ gdsadm push setup --server-url opc.tcp://press7.example:4840 \
    Role, remove Anonymous from SecurityAdmin Role").
 6. Connects a third time with `gdsadm`'s certificate alone (Annex G.3) and
    checks that the device left the setup state.
+
+The device's certificate is built from its record in the GDS, and steps 5 and 6 dial the host of `--server-url` again. If the certificate the GDS issued does not name that host, step 4 fails with Bad_CertificateHostNameInvalid before anything is written, and the device stays in setup as it was. The record stays in the GDS. So does the issued certificate: it is for the device's own key and was never sent, and it is the application's latest certificate until a later setup issues another; unregistering the application revokes it. Use a URL whose host the record has, or have the record name the address (`gdsadm apps unregister`, then `apps register` with that `--discovery-url`). With `--suppress-device-hostname-invalid` the setup goes on and warns.
 
 After that, `gdsadm push now` needs no device credentials. Without
 `--setup-user`, the device must give SecurityAdmin to `gdsadm`'s
