@@ -315,33 +315,43 @@ cleanup:
     return ret;
 }
 
-gds_status testca_issue(const testca_t *ca, const char *commonName, const char *applicationUri,
-                        const char *dnsName, int days, gds_buf *certOut, gds_buf *keyOut) {
+/* testca_issue for a key that exists */
+static gds_status issue_for(const testca_t *ca, EVP_PKEY *key, const char *commonName,
+                            const char *applicationUri, const char *dnsName, int days,
+                            gds_buf *certOut) {
     gds_status ret = GDS_ECRYPTO;
-    certOut->data = keyOut->data = NULL;
-    certOut->len = keyOut->len = 0;
-    EVP_PKEY *key = EVP_RSA_gen(2048);
     X509 *x = X509_new();
     char san[GDS_MAX_APPLICATION_URI + 300];
     /* a test server on this machine is dialled by either */
     const char *ip = dnsName && strcmp(dnsName, "localhost") == 0 ? ",IP:127.0.0.1" : "";
-    if(!key || !x)
+    if(!x)
         goto cleanup;
     ret = dnsName ? gds_path(san, sizeof(san), "URI:%s,DNS:%s%s", applicationUri, dnsName, ip)
                   : gds_path(san, sizeof(san), "URI:%s", applicationUri);
     if(ret != GDS_OK || (ret = set_name(X509_get_subject_name(x), commonName)) != GDS_OK ||
-       (ret = build_leaf(ca, x, key, san, days)) != GDS_OK ||
-       (ret = x509_cert_to_der(x, certOut)) != GDS_OK)
+       (ret = build_leaf(ca, x, key, san, days)) != GDS_OK)
         goto cleanup;
-    ret = x509_key_to_der(key, keyOut);
+    ret = x509_cert_to_der(x, certOut);
 cleanup:
+    X509_free(x);
+    return ret;
+}
+
+gds_status testca_issue(const testca_t *ca, const char *commonName, const char *applicationUri,
+                        const char *dnsName, int days, gds_buf *certOut, gds_buf *keyOut) {
+    certOut->data = keyOut->data = NULL;
+    certOut->len = keyOut->len = 0;
+    EVP_PKEY *key = EVP_RSA_gen(2048);
+    gds_status ret = key ? issue_for(ca, key, commonName, applicationUri, dnsName, days, certOut)
+                         : GDS_ECRYPTO;
+    if(ret == GDS_OK)
+        ret = x509_key_to_der(key, keyOut);
     if(ret != GDS_OK) {
         x509_drain_errors("testca_issue");
         gds_buf_free(certOut);
         gds_buf_free_secret(keyOut);
     }
     EVP_PKEY_free(key);
-    X509_free(x);
     return ret;
 }
 
@@ -362,10 +372,32 @@ gds_status testca_identity(const testca_t *ca, const char *dir, const char *name
     if((r = gds_path(cp, sizeof(cp), "%s/%s.der", dir, name)) != GDS_OK ||
        (r = gds_path(kp, sizeof(kp), "%s/%s.key.der", dir, name)) != GDS_OK)
         return r;
-    if(gds_file_read(cp, GDS_MAX_CERT_SIZE, certOut) == GDS_OK &&
-       gds_file_read(kp, GDS_MAX_KEY_SIZE, keyOut) == GDS_OK &&
-       x509_key_matches(certOut, keyOut) && names_loopback(certOut))
+    const bool stored = gds_file_read(cp, GDS_MAX_CERT_SIZE, certOut) == GDS_OK &&
+                        gds_file_read(kp, GDS_MAX_KEY_SIZE, keyOut) == GDS_OK &&
+                        x509_key_matches(certOut, keyOut);
+    if(stored && names_loopback(certOut))
         return GDS_OK;
+    if(stored) {
+        /* for the same key: what was built on the key stays good */
+        EVP_PKEY *key = x509_parse_key(keyOut);
+        gds_buf_free(certOut);
+        r = key ? issue_for(ca, key, commonName, applicationUri, "localhost", TESTCA_MAX_DAYS,
+                            certOut)
+                : GDS_ECRYPTO;
+        EVP_PKEY_free(key);
+        if(r == GDS_OK)
+            r = gds_file_write_atomic(cp, certOut->data, certOut->len, 0644);
+        if(r == GDS_OK) {
+            fprintf(stderr, "testca: the certificate of %s in %s lacked 127.0.0.1 and was issued "
+                            "anew for the same key; a device or GDS that was given the old one "
+                            "has to be given the new one\n", name, dir);
+        } else {
+            x509_drain_errors("testca_identity");
+            gds_buf_free(certOut);
+            gds_buf_free_secret(keyOut);
+        }
+        return r;
+    }
     gds_buf_free(certOut);
     gds_buf_free_secret(keyOut);
     if((r = testca_issue(ca, commonName, applicationUri, "localhost", TESTCA_MAX_DAYS, certOut,

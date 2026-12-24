@@ -38,7 +38,8 @@ GDS_MUST_CHECK gds_status testca_issue(const testca_t *ca, const char *commonNam
                                        int days, gds_buf *certOut, gds_buf *keyOut);
 
 /* Load <dir>/<name>.der + <name>.key.der, or issue and save them; a stored
- * certificate that does not name 127.0.0.1 is replaced. */
+ * certificate that does not name 127.0.0.1 is issued anew for its key, and a
+ * line on stderr says so. */
 GDS_MUST_CHECK gds_status testca_identity(const testca_t *ca, const char *dir, const char *name,
                                           const char *commonName, const char *applicationUri,
                                           gds_buf *certOut, gds_buf *keyOut);
