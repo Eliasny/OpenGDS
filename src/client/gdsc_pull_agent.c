@@ -292,6 +292,8 @@ typedef struct {
     UA_NodeId group, type;
     bool dirty;    /* the state changed and must be persisted */
     bool listRead; /* the TrustList was checked in this run */
+    bool ours;     /* GetCertificates: the GDS holds the certificate we have */
+    bool noAnswer; /* a signing call got none: no further call to the GDS */
 } run_ctx;
 
 /* The first failure is the run's status: a later step does not replace it */
@@ -442,6 +444,10 @@ static void take_list(run_ctx *x, UA_TrustListDataType *t, UA_DateTime updated) 
     }
 }
 
+static bool has_list(const gdsc_pull_state *st) {
+    return st->trustList.specifiedLists != 0;
+}
+
 /* Table 21 GetTrustList: LastUpdateTime first, the content only if it
  * changed; UpdateFrequency gives the next run. DateTime.MinValue (0) is what
  * a Server reports that cannot tell (§7.8.2.1), so it is no reason to skip
@@ -468,8 +474,7 @@ static UA_StatusCode trust_list(run_ctx *x, bool force) {
         x->res->nextRunMs = *(const UA_Double *)p;
     UA_Variant_clear(&v);
     /* Download when we have no list yet, the time is unknown, or it moved */
-    const bool have = x->st->trustList.specifiedLists != 0;
-    if(force || !have || updated == 0 || updated != x->st->trustListTime) {
+    if(force || !has_list(x->st) || updated == 0 || updated != x->st->trustListTime) {
         UA_TrustListDataType t;
         r = gdsc_trustlist_read(x->c, &tl, &t);
         if(r == UA_STATUSCODE_GOOD)
@@ -516,9 +521,11 @@ static UA_StatusCode take_answer(run_ctx *x, gds_buf *cert, gds_buf *issuers, si
 }
 
 /* No answer: the GDS may have issued the certificate all the same. The
- * request and its key stay for the next run, which asks again. */
+ * request and its key stay for the next run, which asks again. This run ends:
+ * every further call could wait for the time limit again. */
 static UA_StatusCode keep_request(run_ctx *x, gdsc_pull_step step, UA_StatusCode r) {
     x->res->pending = true;
+    x->noAnswer = true;
     return failed(x, step, r);
 }
 
@@ -651,10 +658,13 @@ static UA_StatusCode request_certificate(run_ctx *x) {
        GDS_OK)
         return failed(x, GDSC_PULL_STEP_CSR, UA_STATUSCODE_BADINTERNALERROR);
     UA_NodeId req;
-    UA_StatusCode r = gdsc_start_signing_request(x->c, x->ns, &x->st->applicationId, &x->group,
-                                                 &x->type, &csr, &req);
+    bool answered = false;
+    UA_StatusCode r = gdsc_start_signing_request_answer(x->c, x->ns, &x->st->applicationId,
+                                                        &x->group, &x->type, &csr, &req,
+                                                        &answered);
     gds_buf_free(&csr);
     if(r != UA_STATUSCODE_GOOD) {
+        x->noAnswer = !answered; /* no RequestId: nothing is pending */
         gds_buf_free_secret(&key);
         return failed(x, GDSC_PULL_STEP_SIGN, r);
     }
@@ -680,6 +690,7 @@ static UA_StatusCode certificate_missing(run_ctx *x, bool *missing) {
     X509 *mine = parse_cert(x->st->cert.data, x->st->cert.len);
     for(int i = 0; mine && !ours && i < sk_X509_num(held); i++)
         ours = X509_cmp(sk_X509_value(held, i), mine) == 0;
+    x->ours = ours;
     if(r == UA_STATUSCODE_GOOD) {
         *missing = sk_X509_num(held) > 0 && !ours;
     } else if(answered) {
@@ -692,12 +703,17 @@ static UA_StatusCode certificate_missing(run_ctx *x, bool *missing) {
 }
 
 /* The trust list, and for a certificate that came without IssuerCertificates
- * the chain from it: issuersN 0 would say that the GDS did not issue it */
+ * the chain from it: issuersN 0 would say that the GDS did not issue it. Only
+ * for one that the GDS did issue, in this run or as GetCertificates shows: the
+ * list may hold the CA of a certificate from elsewhere too, and with a chain
+ * connect() would sign in with that certificate in place of the user
+ * credentials (Annex G.1), which the GDS does not know. */
 static UA_StatusCode trust_list_and_chain(run_ctx *x) {
     /* A new certificate goes with the trust list it was issued against */
     UA_StatusCode r = trust_list(x, x->res->certificateIssued);
     gdsc_pull_state *st = x->st;
-    if(r == UA_STATUSCODE_GOOD && st->issuersN == 0) {
+    if(r == UA_STATUSCODE_GOOD && st->issuersN == 0 &&
+       (x->res->certificateIssued || x->ours)) {
         r = gds_status_to_ua(
             chain_from_list(&st->cert, &st->trustList, st->issuers, &st->issuersN));
         x->dirty = x->dirty || st->issuersN > 0;
@@ -708,8 +724,11 @@ static UA_StatusCode trust_list_and_chain(run_ctx *x) {
 /* GetCertificateStatus, and the request that follows from it. `resumed`: the
  * run came with a request, finished, refused or still waiting, and "a new
  * request must be sent in the next cycle" (Table 21 FinishRequest). Good: the
- * status is known, however the request went. */
+ * status is known and the run goes on, however the request went. Not Good,
+ * too, when a signing call got no answer. */
 static UA_StatusCode check_certificate(run_ctx *x, bool resumed) {
+    if(x->noAnswer)
+        return x->res->failedCode;
     bool request = false;
     UA_StatusCode r = gdsc_get_certificate_status(x->c, x->ns, &x->st->applicationId, &x->group,
                                                   &x->type, &request);
@@ -720,7 +739,7 @@ static UA_StatusCode check_certificate(run_ctx *x, bool resumed) {
         return failed(x, GDSC_PULL_STEP_STATUS, r);
     if(request && !resumed)
         (void)request_certificate(x); /* its failure is in the result */
-    return UA_STATUSCODE_GOOD;
+    return x->noAnswer ? x->res->failedCode : UA_STATUSCODE_GOOD;
 }
 
 static UA_StatusCode run_steps(run_ctx *x) {
@@ -734,9 +753,12 @@ static UA_StatusCode run_steps(run_ctx *x) {
     if(resumed)
         (void)finish(x, 0); /* Table 21 SigningRequestPending: repeat count 0 */
     /* "If all Certificates for a CertificateGroup are up-to-date, the TrustList
-     * is checked for updates" (Table 21 GetCertificateStatus) */
+     * is checked for updates" (Table 21 GetCertificateStatus): that is for the
+     * first list. Who has a copy checks it whatever the certificates are
+     * (§7.8.2.1: "all Clients that read a copy of the TrustList should ...
+     * check for updates to the TrustList within 2 times the UpdateFrequency") */
     if(check_certificate(x, resumed) == UA_STATUSCODE_GOOD &&
-       (!x->res->updateRequired || x->res->certificateIssued))
+       (x->res->certificateIssued || !x->res->updateRequired || has_list(x->st)))
         (void)trust_list_and_chain(x);
     return x->res->failedCode;
 }

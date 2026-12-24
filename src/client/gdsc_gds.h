@@ -81,6 +81,11 @@ GDS_MUST_CHECK UA_StatusCode gdsc_start_signing_request(UA_Client *c, UA_UInt16 
                                                         const UA_NodeId *group,
                                                         const UA_NodeId *certType,
                                                         const gds_buf *csr, UA_NodeId *requestId);
+/* The same, with *answered as in gdsc_finish_request_answer. With false the
+ * GDS may have the request, but there is no RequestId to ask with. */
+GDS_MUST_CHECK UA_StatusCode gdsc_start_signing_request_answer(
+    UA_Client *c, UA_UInt16 ns, const UA_NodeId *appId, const UA_NodeId *group,
+    const UA_NodeId *certType, const gds_buf *csr, UA_NodeId *requestId, bool *answered);
 
 /* One FinishRequest call (12 v1.05.07 §7.9.5): Bad_NothingToDo while the request is
  * pending. On Good the certificate and its issuer chain are copied out as in

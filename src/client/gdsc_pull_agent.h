@@ -35,9 +35,12 @@
  *   GetTrustList (§7.9.9): LastUpdateTime is read first and the TrustList is
  *                downloaded only when it changed (Table 21 "GetTrustList"), or
  *                when the GDS cannot tell (DateTime.MinValue, §7.8.2.1). Not
- *                while an update is required and no certificate was issued
- *                (Table 21: the TrustList is checked when the certificates are
- *                up-to-date).
+ *                while an application is still waiting for its first
+ *                certificate and list: an update is required, none was issued
+ *                and the state holds no TrustList (Table 21: the TrustList is
+ *                checked when the certificates are up-to-date). One that has a
+ *                copy checks it in every run (§7.8.2.1: "within 2 times the
+ *                UpdateFrequency").
  *   Persist      a new certificate, key and trust list are handed to the
  *                persist callback together (Table 21 "Persist TrustList":
  *                "persisted at the same time to ensure a consistent setup").
@@ -48,15 +51,20 @@
  * A run that came with a pending request sends no new one (Table 21: "a new
  * request must be sent in the next cycle"). A request that failed is the run's
  * status, and a later step does not replace it; the run still reads the
- * TrustList unless an update is required.
+ * TrustList as above, unless a signing call got no answer.
+ *
+ * When StartSigningRequest or FinishRequest gets no answer (a timeout, a lost
+ * connection), the run ends there, with no further call to the GDS. After
+ * StartSigningRequest there is no RequestId and nothing is pending.
  *
  * When FinishRequest fails:
- *   no answer    (a timeout, a lost connection) the RequestId and the key stay
- *                in the state, and the next run calls FinishRequest again. If
- *                the GDS answers Bad_InvalidArgument then, it may have issued
- *                the certificate in the answer that got lost: the run takes it
- *                from GetCertificates (§7.9.5), with the issuer chain from the
- *                TrustList, and goes on.
+ *   no answer    the RequestId and the key stay in the state, and the next
+ *                run calls FinishRequest again. If the GDS answers
+ *                Bad_InvalidArgument then, it may have issued the certificate
+ *                in the answer that got lost: the run takes it from
+ *                GetCertificates (§7.9.5), with the issuer chain from the
+ *                TrustList, and goes on. The run ends too when GetCertificates
+ *                or that TrustList cannot be had.
  *   a refusal    any other Bad answer, or no such certificate: the request is
  *                dropped and the next run sends a new one (Table 21).
  *

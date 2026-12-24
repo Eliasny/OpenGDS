@@ -164,10 +164,12 @@ UA_StatusCode gdsc_revoke_certificate(UA_Client *c, UA_UInt16 ns, const UA_NodeI
     return r;
 }
 
-UA_StatusCode gdsc_start_signing_request(UA_Client *c, UA_UInt16 ns, const UA_NodeId *appId,
-                                         const UA_NodeId *group, const UA_NodeId *certType,
-                                         const gds_buf *csr, UA_NodeId *reqId) {
+UA_StatusCode gdsc_start_signing_request_answer(UA_Client *c, UA_UInt16 ns,
+                                                const UA_NodeId *appId, const UA_NodeId *group,
+                                                const UA_NodeId *certType, const gds_buf *csr,
+                                                UA_NodeId *reqId, bool *answered) {
     UA_NodeId_init(reqId);
+    *answered = false;
     if(!csr || !csr->data || csr->len == 0 || csr->len > GDS_MAX_CSR_SIZE)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     UA_ByteString csrBs = {csr->len, csr->data};
@@ -177,12 +179,22 @@ UA_StatusCode gdsc_start_signing_request(UA_Client *c, UA_UInt16 ns, const UA_No
     UA_Variant_setScalar(&in[1], (void *)(uintptr_t)group, &UA_TYPES[UA_TYPES_NODEID]);
     UA_Variant_setScalar(&in[2], (void *)(uintptr_t)certType, &UA_TYPES[UA_TYPES_NODEID]);
     UA_Variant_setScalar(&in[3], &csrBs, &UA_TYPES[UA_TYPES_BYTESTRING]);
-    UA_StatusCode r =
-        dir_call(c, ns, UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST, 4, in, 1, &out, &outN);
-    if(r == UA_STATUSCODE_GOOD)
+    UA_StatusCode r = dir_call_answer(c, ns, UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST, 4, in, 1,
+                                      &out, &outN, answered);
+    if(r == UA_STATUSCODE_GOOD) {
         r = out_nodeid(out, 0, reqId);
+        *answered = r != UA_STATUSCODE_BADOUTOFMEMORY; /* lost here, not at the GDS */
+    }
     out_free(out, outN);
     return r;
+}
+
+UA_StatusCode gdsc_start_signing_request(UA_Client *c, UA_UInt16 ns, const UA_NodeId *appId,
+                                         const UA_NodeId *group, const UA_NodeId *certType,
+                                         const gds_buf *csr, UA_NodeId *reqId) {
+    bool answered = false;
+    return gdsc_start_signing_request_answer(c, ns, appId, group, certType, csr, reqId,
+                                             &answered);
 }
 
 /* FinishRequest outputs (§7.9.6): certificate, privateKey, issuerCertificates */

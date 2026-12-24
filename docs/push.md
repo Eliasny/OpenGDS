@@ -170,8 +170,8 @@ An application that manages its own certificate pulls it from the GDS
 (§7.6). `src/client/gdsc_pull_agent.h` is a pull agent a vendor can embed:
 one call registers the application if needed, checks GetCertificateStatus,
 makes a new key pair and CSR when an update is due, finishes the request
-(or keeps a pending RequestId for the next run), and downloads the trust
-list when its LastUpdateTime moved. The new certificate, key and trust list
+(or keeps a pending RequestId for the next run), and checks the trust list:
+it downloads it when its LastUpdateTime moved. The new certificate, key and trust list
 reach the application's persist callback together. The GDS must be trusted
 beforehand; user credentials are used only until the first certificate is
 issued and are never stored.
@@ -180,7 +180,9 @@ issued and are never stored.
   DiscoveryUrls (§7.9.3), that of a Client only the ApplicationUri.
 - **An answer that gets lost.** When FinishRequest fails without an answer
   of the GDS (a timeout, a lost connection), the agent keeps the RequestId
-  and the key, and the next run asks again. When the GDS does not know the
+  and the key, and the next run asks again. The run ends there, as it does
+  when StartSigningRequest gets no answer: every further call could wait for
+  the time limit again. When the GDS does not know the
   request any more, the agent takes the certificate for its key from
   GetCertificates (§7.9.5, §7.9.8). A request that the GDS refuses is
   dropped, and the next run sends a new one (§7.6 Table 21).
@@ -192,11 +194,13 @@ issued and are never stored.
   GetCertificates is Optional; with a GDS that does not offer it, the agent
   asks while its own certificate is self-signed.
 - **A request that waits or fails.** A run that came with a pending request
-  sends no new one. It reads the trust list all the same, unless an update is
-  required and no certificate was issued (§7.6 Table 21), so that a request
-  which waits for approval or is refused does not keep a certificate that is
-  still good from new revocation lists. The result names the first step that
-  failed, and says `pending` while a request waits.
+  sends no new one. An application that has a copy of the trust list checks it
+  in every run, whatever becomes of its request, and also while an update is
+  required: it is to do so within 2 times the UpdateFrequency (§7.8.2.1), so a
+  request which waits for approval or is refused does not keep it from new
+  revocation lists. Only one that is still waiting for its first certificate
+  and list does not read it (§7.6 Table 21). The result names the first step
+  that failed, and says `pending` while a request waits.
 - **A trust list without a time.** A GDS that does not know when the list
   changed reports DateTime.MinValue (§7.8.2.1). The agent then reads the list
   in every run and passes it on only when its content is new.

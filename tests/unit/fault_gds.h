@@ -34,11 +34,14 @@ typedef struct {
     unsigned slowFinishMs; /* FinishRequest: delivers, but takes so long */
     UA_StatusCode start;   /* StartSigningRequest: this result, and nothing happens */
     bool nullKey;          /* FinishRequest: PrivateKey is a Null Variant (§7.9.5) */
+    bool cutStart; /* StartSigningRequest: the connection breaks before the answer */
+    unsigned slowStartMs; /* StartSigningRequest: takes so long */
+    bool updateRequired;  /* GetCertificateStatus: UpdateRequired is TRUE */
 } gds_faults;
 
 /* The calls since the last fault_gds_set */
 typedef struct {
-    int start, finish, getCertificates, open, read;
+    int start, finish, getCertificates, status, open, read;
 } gds_calls;
 
 /* One GDS per process: port and port + 1 (the relay) on 127.0.0.1, files in

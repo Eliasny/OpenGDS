@@ -52,7 +52,7 @@ static struct {
     int listener;
     UA_Boolean running; /* written on the server thread only, after the start */
     /* the GDS's own Methods */
-    UA_MethodCallback start, finish, getCertificates, open, read;
+    UA_MethodCallback start, finish, getCertificates, status, open, read;
     UA_ByteString emptyList; /* an encoded TrustListDataType */
 } G = {.listener = -1};
 
@@ -102,6 +102,10 @@ static UA_StatusCode start_signing(METHOD_PARAMS) {
             (void)fail("keeping the CSR");
         pthread_mutex_unlock(&S.lock);
     }
+    if(f.slowStartMs)
+        (void)usleep(f.slowStartMs * 1000u);
+    if(f.cutStart)
+        cut_connection();
     return G.start(METHOD_ARGS);
 }
 
@@ -155,6 +159,17 @@ static UA_StatusCode get_certificates(METHOD_PARAMS) {
     if(f.cutGetCerts)
         cut_connection();
     return G.getCertificates(METHOD_ARGS);
+}
+
+static UA_StatusCode get_status(METHOD_PARAMS) {
+    const gds_faults f = called(&S.n.status);
+    UA_StatusCode r = G.status(METHOD_ARGS);
+    if(r == UA_STATUSCODE_GOOD && f.updateRequired) {
+        const UA_Boolean required = true;
+        UA_Variant_clear(&output[0]);
+        r = UA_Variant_setScalarCopy(&output[0], &required, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    }
+    return r;
 }
 
 static UA_StatusCode tl_open(METHOD_PARAMS) {
@@ -231,6 +246,7 @@ static bool wrap_all(void) {
     return wrap(UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST, start_signing, &G.start) &&
            wrap(UA_GDSID_DIRECTORY_FINISHREQUEST, finish, &G.finish) &&
            wrap(UA_GDSID_DIRECTORY_GETCERTIFICATES, get_certificates, &G.getCertificates) &&
+           wrap(UA_GDSID_DIRECTORY_GETCERTIFICATESTATUS, get_status, &G.status) &&
            wrap(TL(_OPEN), tl_open, &G.open) && wrap(TL(_READ), tl_read, &G.read);
 }
 
