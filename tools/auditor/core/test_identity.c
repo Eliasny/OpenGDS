@@ -14,14 +14,13 @@
 
 static int failures;
 
-#define CHECK(cond)                                                            \
-    do {                                                                       \
-        if(!(cond)) {                                                          \
-            fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__,   \
-                    #cond);                                                    \
-            failures++;                                                        \
-        }                                                                      \
-    } while(0)
+static void check(bool ok, const char *what, int line) {
+    if(!ok) {
+        fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, line, what);
+        failures++;
+    }
+}
+#define CHECK(cond) check((cond), #cond, __LINE__)
 
 static bool names_loopback(const gds_buf *der) {
     const unsigned char *p = der->data;
