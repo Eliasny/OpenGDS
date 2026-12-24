@@ -139,7 +139,8 @@ static UA_StatusCode dialog_fields(UA_Server *ua, UA_NodeId c, const UA_Guid *re
 #define MAX_DIALOG_NODES 128
 
 /* The dialog and every node below it get the context by which gds_access.c
- * knows them. Its Methods are the type's own nodes (ns=0): not those. */
+ * knows them; it is their mark for gds_node_owned too (gds_nodes.c). Its
+ * Methods are the type's own nodes (ns=0): not those. */
 static UA_StatusCode restrict_nodes(UA_Server *ua, const UA_NodeId *dialog) {
     UA_NodeId nodes[MAX_DIALOG_NODES];
     size_t n = 1;
@@ -185,13 +186,11 @@ static UA_StatusCode raise_dialog(gds_server *s, const UA_Guid *reqId, const UA_
     (void)gds_alarms_bind_ack(s); /* createCondition rebound open62541's */
     if(r != UA_STATUSCODE_GOOD)
         return r;
-    r = UA_Server_setNodeContext(ua, c, s); /* the mark of gds_node_owned */
     /* Respond2 is Optional on DialogConditionType and not instantiated
      * (spike workaround 1): reference the type's method from the dialog. */
-    if(r == UA_STATUSCODE_GOOD)
-        r = UA_Server_addReference(
-            ua, c, UA_NS0ID(HASCOMPONENT),
-            UA_EXPANDEDNODEID_NUMERIC(0, UA_NS0ID_DIALOGCONDITIONTYPE_RESPOND2), true);
+    r = UA_Server_addReference(
+        ua, c, UA_NS0ID(HASCOMPONENT),
+        UA_EXPANDEDNODEID_NUMERIC(0, UA_NS0ID_DIALOGCONDITIONTYPE_RESPOND2), true);
     if(r == UA_STATUSCODE_GOOD)
         r = dialog_fields(ua, c, reqId, appUri, service);
     if(r == UA_STATUSCODE_GOOD)
@@ -757,8 +756,8 @@ UA_StatusCode gds_approvals_install(gds_server *s) {
     oa.displayName = UA_LOCALIZEDTEXT("en", "Approvals");
     oa.description = UA_LOCALIZEDTEXT("en", "Certificate requests waiting for an administrator");
     oa.eventNotifier = UA_EVENTNOTIFIER_SUBSCRIBE_TO_EVENT;
-    /* the context, as on the method and the dialogs, is the mark of
-     * gds_node_owned */
+    /* the context, as on the method, is the mark of gds_node_owned (the
+     * dialogs carry gds_approval_node) */
     UA_StatusCode r = UA_Server_addObjectNode(ua, source_id(), UA_NS0ID(OBJECTSFOLDER),
                                               UA_NS0ID(ORGANIZES),
                                               UA_QUALIFIEDNAME(APP_NS, "Approvals"),

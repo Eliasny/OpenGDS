@@ -1071,7 +1071,7 @@ static UA_StatusCode child_node_id(UA_Server *server, const UA_NodeId *sid, void
     return UA_STATUSCODE_GOOD;
 }
 /* config points to it; the library neither changes nor frees it */
-static UA_GlobalNodeLifecycle nodeLifecycle = {NULL, NULL, NULL, child_node_id};
+static UA_GlobalNodeLifecycle nodeLifecycle = {.generateChildNodeId = child_node_id};
 
 void gds_access_uninstall(void) {
     live_clear();

@@ -55,8 +55,9 @@ struct gds_role_bool {
 
 /* The marks: the GDS namespace; the gds_server as node context, on the
  * methods and Variables OpenGDS answers itself in namespace 0, on the
- * UserManagement Object, and in namespace 1 on the Approvals Object, its
- * method and the dialog of every waiting request; the Roles it serves with
+ * UserManagement Object, and in namespace 1 on the Approvals Object and its
+ * method; gds_approval_node as node context, on the dialog of every waiting
+ * request and the nodes below it (gds_approvals.c); the Roles it serves with
  * the Properties it bound on them; and the FileType and TrustListType
  * methods the plugin trust lists took over, unless the embedder had bound
  * them first (its callback then still answers for its own files). */
@@ -66,8 +67,8 @@ static bool is_marked(gds_server *s, const UA_NodeId *id) {
     void *mark = NULL;
     if(UA_Server_getNodeContext(s->ua, *id, &mark) != UA_STATUSCODE_GOOD)
         return false; /* no such node */
-    return mark == s || gds_roles_is_role(s, id) || gds_roles_is_secret(id) ||
-           (gds_ptl_bound(s, id) && !gds_embed_bound(s, id));
+    return mark == s || mark == &gds_approval_node || gds_roles_is_role(s, id) ||
+           gds_roles_is_secret(id) || (gds_ptl_bound(s, id) && !gds_embed_bound(s, id));
 }
 
 typedef struct {
