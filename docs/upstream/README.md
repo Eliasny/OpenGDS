@@ -4,7 +4,7 @@ The three open62541 v1.5.10 gaps listed in `00-project-context.md`, plus a
 fourth found by the week 1 approvals spike, a fifth (already fixed on
 master, missing on 1.5) found by the Auditor client profile, and a sixth
 (also fixed on master only) found by the UASM spec tests, each with a minimal patch, tests, and draft issue and pull request text.
-Later gaps are in the table below; patches 0009 to 0012 (24 Dec 2026) are
+Later gaps are in the table below; patches 0009 to 0013 (24 Dec 2026) are
 carried on v1.5.11 and have no master version yet. **Elias posts them
 to open62541 himself** (decided 2026-11-06); nothing has been posted by Claude.
 The first PR needs him to sign the open62541 Contributor License Agreement (the
@@ -41,6 +41,7 @@ v1.5.10 (`93c3bdfc9`), on Ubuntu 24.04, GCC 13, OpenSSL 3.0.13.
 | [12. A certificate is sent without its issuers](12-certificate-issuers.md) | Not yet searched upstream. OPC 10000-6 §6.7.2.3 allows the chain in OpenSecureChannel. | [v1.5.11 0011](patches/v1.5.11/0011-securitypolicy-certificate-issuers.patch) | Carried: `UA_SecurityPolicy.localCertificateIssuers`, for a server or client whose certificate comes from a chain of CAs. Can go when a release can send the issuers. |
 | [13. An empty Variant is refused as a null Method argument](13-null-method-arguments.md) | Not yet searched upstream. OPC 10000-6 §5.1.9: applications shall not rely on the difference. | [v1.5.11 0012](patches/v1.5.11/0012-null-method-arguments.patch) | Carried: a client that sends null arguments as empty Variants gets its Methods called. Can go when a release takes them. |
 | [14. updateCertificate takes RsaSha256 only](14-update-certificate-types.md) | Not yet searched upstream. | [v1.5.11 0010](patches/v1.5.11/0010-update-certificate-configured-types.patch) | Carried: the certificates of ECC policies can be exchanged at runtime. Can go when a release takes every configured type. |
+| [15. Issuer certificates with one subject name](15-issuers-with-one-name.md) | Not yet searched upstream. OPC 10000-4 §6.1.3 (Table 100, "Trust List Check" and "Revocation Check"). | [v1.5.11 0013](patches/v1.5.11/0013-issuers-with-one-name.patch) | Carried: with several CAs of one subject name, a certificate gets the result of the CA that signed it. Can go when a release does that. |
 
 ## Results
 
@@ -74,7 +75,7 @@ Each new test was run without the library change (it must fail) and with it
   applies them to our pinned v1.5.11 (O3), so `push_test_server` pairs its
   certificate and key by file name, `mock_gds` no longer adds #None itself,
   the GDS headers are installed by open62541, and ConditionRefresh keeps
-  EventIds and works before the first Condition. 0009 to 0012 are used by
+  EventIds and works before the first Condition. 0009 to 0013 are used by
   `tests/unit/test_library_patches.c` only so far. **Editing these files changes our
   build** (the CI cache key includes them). Drop each one once open62541
   releases the fix and we move the pin. The Auditor's Flatpak manifest

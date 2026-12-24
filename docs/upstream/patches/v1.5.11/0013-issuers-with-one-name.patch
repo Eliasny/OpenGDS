@@ -1,0 +1,156 @@
+From 37c378117fb804787c431578e3cb89b676184f65 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Elias=20Nyk=C3=A4nen?=
+ <61413159+Eliasny@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 12:00:00 +0000
+Subject: [PATCH] fix(plugin): issuer certificates with the same subject name
+
+The issuer of a certificate is looked up by its name, and every candidate is
+tried. A candidate that did not make the signature replaced the result of the
+one that did: a certificate that is itself in the TrustList was rejected with
+BadCertificateInvalid when another CA with the name of its issuer was known,
+and a revoked certificate got the same code. A candidate with a key of
+another type ended the search.
+
+A candidate that did not make the signature is now skipped, and only counts
+if no other one is found.
+
+Keep the result of each issuer during the verification of a certificate and
+use it when the same issuer comes up again. This replaces the detection of
+loops. A peer can send at most as many certificates as a chain can be long.
+---
+ plugins/crypto/openssl/certificategroup.c | 72 ++++++++++++++++-------
+ 1 file changed, 51 insertions(+), 21 deletions(-)
+
+diff --git a/plugins/crypto/openssl/certificategroup.c b/plugins/crypto/openssl/certificategroup.c
+index baeecd67a..5464df4d2 100644
+--- a/plugins/crypto/openssl/certificategroup.c
++++ b/plugins/crypto/openssl/certificategroup.c
+@@ -509,10 +509,22 @@ openSSLCheckRevoked(UA_CertificateGroup *cg, MemoryCertStore *ctx, X509 *cert) {
+ }
+ 
+ #define UA_OPENSSL_MAX_CHAIN_LENGTH 10
++#define UA_OPENSSL_MAX_ISSUERS 32
++
++/* The issuers found during one verification. Each of them is checked once. That
++ * also ends (endless) loops of issuers. */
++typedef struct {
++    STACK_OF(X509) *stack; /* provided in the same bytestring as the certificate */
++    size_t issuersSize;
++    struct {
++        X509 *cert;
++        UA_StatusCode result;
++    } issuers[UA_OPENSSL_MAX_ISSUERS];
++} CertChainContext;
+ 
+ static UA_StatusCode
+-openSSL_verifyChain(UA_CertificateGroup *cg, MemoryCertStore *ctx, STACK_OF(X509) *stack,
+-                    X509 **old_issuers, X509 *cert, int depth) {
++openSSL_verifyChain(UA_CertificateGroup *cg, MemoryCertStore *ctx,
++                    CertChainContext *chain, X509 *cert, int depth) {
+     /* Maxiumum chain length */
+     if(depth == UA_OPENSSL_MAX_CHAIN_LENGTH)
+         return UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE;
+@@ -520,29 +532,35 @@ openSSL_verifyChain(UA_CertificateGroup *cg, MemoryCertStore *ctx, STACK_OF(X509
+     /* Return the most specific error code. BADCERTIFICATECHAININCOMPLETE is
+      * returned only if all possible chains are incomplete. */
+     X509 *issuer = NULL;
++    UA_Boolean signerFound = false;
+     UA_StatusCode ret = UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE;
+     while(ret != UA_STATUSCODE_GOOD) {
+         /* Find the issuer. We jump back here to find a different path if a
+          * subsequent check fails. */
+-        issuer = openSSLFindNextIssuer(ctx, stack, cert, issuer);
++        issuer = openSSLFindNextIssuer(ctx, chain->stack, cert, issuer);
+         if(!issuer)
+             break;
+ 
+         /* Verification Step: Certificate Usage
+          * Can the issuer act as CA? Omit for self-signed leaf certificates. */
+         if((depth > 0 || issuer != cert) && !openSSLCheckCA(issuer)) {
+-            ret = UA_STATUSCODE_BADCERTIFICATEISSUERUSENOTALLOWED;
++            if(!signerFound)
++                ret = UA_STATUSCODE_BADCERTIFICATEISSUERUSENOTALLOWED;
+             continue;
+         }
+ 
+-        /* Verification Step: Signature */
+-        int opensslRet = X509_verify(cert, X509_get0_pubkey(issuer));
+-        if(opensslRet == -1) {
+-            return UA_STATUSCODE_BADCERTIFICATEINVALID; /* Ill-formed signature */
+-        } else if(opensslRet == 0) {
+-            ret = UA_STATUSCODE_BADCERTIFICATEINVALID;  /* Wrong issuer, try again */
++        /* Verification Step: Signature
++         * Several CAs can have the same subject name. X509_verify returns 0
++         * for the wrong key and -1 for an ill-formed signature, but also for
++         * a key of another type. In all these cases try the next candidate. A
++         * candidate that did not make the signature must not replace the
++         * result for the one that did. */
++        if(X509_verify(cert, X509_get0_pubkey(issuer)) != 1) {
++            if(!signerFound)
++                ret = UA_STATUSCODE_BADCERTIFICATEINVALID;
+             continue;
+         }
++        signerFound = true;
+ 
+         /* The certificate is self-signed. We have arrived at the top of the
+          * chain. We check whether the certificate is trusted below. This is the
+@@ -568,17 +586,23 @@ openSSL_verifyChain(UA_CertificateGroup *cg, MemoryCertStore *ctx, STACK_OF(X509
+         if(ret != UA_STATUSCODE_GOOD)
+             continue;
+ 
+-        /* Detect (endless) loops of issuers. The last one can be skipped by the
+-         * check for self-signed just before. */
+-        for(int i = 0; i < depth; i++) {
+-            if(old_issuers[i] == issuer)
++        /* We have found the issuer certificate used for the signature. Recurse
++         * to the next certificate in the chain (verify the current issuer),
++         * unless its result is known. An issuer that is being checked further
++         * down the chain has an incomplete chain so far. */
++        size_t pos = 0;
++        while(pos < chain->issuersSize && chain->issuers[pos].cert != issuer)
++            pos++;
++        if(pos == chain->issuersSize) {
++            if(pos == UA_OPENSSL_MAX_ISSUERS)
+                 return UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE;
++            chain->issuersSize++;
++            chain->issuers[pos].cert = issuer;
++            chain->issuers[pos].result = UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE;
++            chain->issuers[pos].result =
++                openSSL_verifyChain(cg, ctx, chain, issuer, depth + 1);
+         }
+-        old_issuers[depth] = issuer;
+-
+-        /* We have found the issuer certificate used for the signature. Recurse
+-         * to the next certificate in the chain (verify the current issuer). */
+-        ret = openSSL_verifyChain(cg, ctx, stack, old_issuers, issuer, depth + 1);
++        ret = chain->issuers[pos].result;
+     }
+ 
+     /* Is the certificate in the trust list? If yes, then we are done. */
+@@ -626,6 +650,10 @@ verifyCertificate(UA_CertificateGroup *certGroup, const UA_ByteString *certifica
+         sk_X509_pop_free(stack, X509_free);
+         return UA_STATUSCODE_BADCERTIFICATEINVALID;
+     }
++    if(sk_X509_num(stack) > UA_OPENSSL_MAX_CHAIN_LENGTH) {
++        sk_X509_pop_free(stack, X509_free);
++        return UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE;
++    }
+ 
+     /* Verification Step: Certificate Usage
+      * Check whether the certificate is a User certificate or a CA certificate.
+@@ -645,8 +673,10 @@ verifyCertificate(UA_CertificateGroup *certGroup, const UA_ByteString *certifica
+ 
+     /* Verification Step: Build Certificate Chain
+      * We perform the checks for each certificate inside. */
+-    X509 *old_issuers[UA_OPENSSL_MAX_CHAIN_LENGTH];
+-    ret = openSSL_verifyChain(certGroup, context, stack, old_issuers, leaf, 0);
++    CertChainContext chain;
++    memset(&chain, 0, sizeof(CertChainContext));
++    chain.stack = stack;
++    ret = openSSL_verifyChain(certGroup, context, &chain, leaf, 0);
+     sk_X509_pop_free(stack, X509_free);
+     return ret;
+ }
+-- 
+2.50.1 (Apple Git-155)
+
