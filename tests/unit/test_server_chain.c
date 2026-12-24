@@ -126,6 +126,26 @@ static bool make(made *m, const char *cn, const made *issuer, bool ca, size_t co
     return ok;
 }
 
+/* A CA with the name and the subject key identifier of `real`, and a key of
+ * its own */
+static bool make_twin(made *m, const char *cn, const made *issuer, const made *real) {
+    unsigned char *der = NULL;
+    if(!make(m, cn, issuer, true, 0))
+        return false;
+    const int mine = X509_get_ext_by_NID(m->x, NID_subject_key_identifier, -1);
+    const int theirs = X509_get_ext_by_NID(real->x, NID_subject_key_identifier, -1);
+    if(mine < 0 || theirs < 0)
+        return false;
+    X509_EXTENSION_free(X509_delete_ext(m->x, mine));
+    bool ok = X509_add_ext(m->x, X509_get_ext(real->x, theirs), -1) == 1 &&
+              X509_sign(m->x, issuer->key, EVP_sha256()) > 0;
+    const int n = ok ? i2d_X509(m->x, &der) : -1;
+    gds_buf_free(&m->der);
+    ok = n > 0 && gds_buf_dup(der, (size_t)n, &m->der) == GDS_OK;
+    OPENSSL_free(der);
+    return ok;
+}
+
 static void test_der_first(const made *m) {
     const size_t n = m->der.len;
     CHECK_EQ_INT(gds_der_first_len(m->der.data, n), n);
@@ -159,12 +179,13 @@ static gds_status issuers_of(const made *leaf, const made *const *extra, size_t 
 
 static void test_own_issuers(void) {
     made self = {0}, root = {0}, sub = {0}, leaf = {0}, other = {0};
-    made wideRoot = {0}, wideSub = {0}, wideLeaf = {0};
+    made wideRoot = {0}, wideSub = {0}, wideLeaf = {0}, twin = {0};
     if(!CHECK(make(&self, "self", NULL, false, 0) && make(&root, "root", NULL, true, 0) &&
               make(&sub, "sub", &root, true, 0) && make(&leaf, "leaf", &sub, false, 0) &&
               make(&other, "other", NULL, true, 0) && make(&wideRoot, "wroot", NULL, true, 3000) &&
               make(&wideSub, "wsub", &wideRoot, true, 3000) &&
-              make(&wideLeaf, "wleaf", &wideSub, false, 0)))
+              make(&wideLeaf, "wleaf", &wideSub, false, 0) &&
+              make_twin(&twin, "sub", &root, &sub)))
         goto done;
     test_der_first(&leaf);
     gds_buf out = {0};
@@ -189,6 +210,9 @@ static void test_own_issuers(void) {
     /* what is not the leaf's chain */
     const made *stray[] = {&other};
     CHECK_EQ_INT(issuers_of(&leaf, stray, 1, 0, &sub, &out, &complete), GDS_EINVAL);
+    /* only the signature tells it from the issuer */
+    const made *posing[] = {&twin};
+    CHECK_EQ_INT(issuers_of(&leaf, posing, 1, 0, NULL, &out, &complete), GDS_EINVAL);
     const made *eight[] = {&sub, &root, &sub, &root, &sub, &root, &sub, &root};
     CHECK_EQ_INT(issuers_of(&leaf, eight, 8, 0, NULL, &out, &complete), GDS_EINVAL);
     CHECK_EQ_INT(issuers_of(&leaf, chain, 2, 3, NULL, &out, &complete), GDS_EINVAL);
@@ -202,6 +226,7 @@ done:
     made_free(&wideRoot);
     made_free(&wideSub);
     made_free(&wideLeaf);
+    made_free(&twin);
 }
 
 /* ---- the GDS's certificates, from its own CA ---- */
