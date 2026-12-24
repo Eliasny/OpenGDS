@@ -169,6 +169,12 @@ add_test(NAME unit_approval_audit
          COMMAND test_approval_audit "${CMAKE_CURRENT_BINARY_DIR}/approval-audit-run")
 set_tests_properties(unit_approval_audit PROPERTIES TIMEOUT 120)
 
+add_executable(test_cert_requests test_cert_requests.c)
+target_link_libraries(test_cert_requests PRIVATE gds_server)
+add_test(NAME unit_cert_requests
+         COMMAND test_cert_requests "${CMAKE_CURRENT_BINARY_DIR}/cert-requests-run")
+set_tests_properties(unit_cert_requests PROPERTIES TIMEOUT 120)
+
 add_executable(test_audit test_audit.c)
 target_link_libraries(test_audit PRIVATE gds_server)
 add_test(NAME unit_audit COMMAND test_audit "${CMAKE_CURRENT_BINARY_DIR}/audit-run")

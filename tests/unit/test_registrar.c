@@ -25,6 +25,7 @@
 #include "common/buf.h"
 #include "common/ids.h"
 #include "common/url_host.h"
+#include "csr.h"
 #include "gds_internal.h"
 #include "gds_plugin.h"
 #include "gds_server.h"
@@ -43,6 +44,7 @@ static gds_session admin;
 static struct {
     gds_ca *real;
     bool hold;
+    bool refuse; /* the next signature, once */
 } front;
 
 static gds_status front_sign(void *ctx, const gds_ca_subject *subj, const gds_buf *csr,
@@ -50,6 +52,8 @@ static gds_status front_sign(void *ctx, const gds_ca_subject *subj, const gds_bu
     (void)ctx;
     while(__atomic_load_n(&front.hold, __ATOMIC_ACQUIRE))
         (void)usleep(10000);
+    if(__atomic_exchange_n(&front.refuse, false, __ATOMIC_ACQ_REL))
+        return GDS_EINVAL;
     return gds_ca_sign_csr(front.real, subj, csr, out);
 }
 
@@ -102,6 +106,8 @@ static void hold_signer(bool hold) {
     __atomic_store_n(&front.hold, hold, __ATOMIC_RELEASE);
 }
 
+/* A request that names no ApplicationUri: gds_server_sign_request does not
+ * look at its names, StartSigningRequest does. */
 static gds_status make_csr(UA_ByteString *out) {
     EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)2048);
     X509_REQ *req = X509_REQ_new();
@@ -245,10 +251,11 @@ static gds_status sign(gds_server *s, const UA_NodeId *appId, UA_ByteString *cer
 }
 
 /* StartSigningRequest as a CertificateAuthorityAdmin session */
-static UA_StatusCode start_signing(gds_server *s, const UA_NodeId *appId) {
-    UA_ByteString csr;
-    if(make_csr(&csr) != GDS_OK)
+static UA_StatusCode start_signing(gds_server *s, const UA_NodeId *appId, const char *uri) {
+    gds_buf b = {0};
+    if(csr_rsa(uri, &b) != GDS_OK)
         return UA_STATUSCODE_BADINTERNALERROR;
+    UA_ByteString csr = {b.len, b.data};
     UA_NodeId group = UA_NODEID_NULL, type = UA_NODEID_NULL;
     UA_Variant in[4];
     UA_Variant_setScalar(&in[0], (void *)(uintptr_t)appId, &UA_TYPES[UA_TYPES_NODEID]);
@@ -264,7 +271,7 @@ static UA_StatusCode start_signing(gds_server *s, const UA_NodeId *appId) {
     UA_CallMethodResult res = UA_Server_call(gds_server_ua(s), &req);
     UA_StatusCode r = res.statusCode;
     UA_CallMethodResult_clear(&res);
-    UA_ByteString_clear(&csr);
+    gds_buf_free(&b);
     return r;
 }
 
@@ -274,7 +281,8 @@ static void test_sign(gds_server *s, const UA_NodeId *appId) {
     CHECK(gds_server_set_issuance_allowed(s, appId, false) == GDS_OK); /* twice is fine */
     UA_ByteString cert = UA_BYTESTRING_NULL;
     CHECK(sign(s, appId, &cert) == GDS_EDENIED);
-    CHECK_EQ_INT(start_signing(s, appId), UA_STATUSCODE_BADREQUESTNOTALLOWED);
+    CHECK_EQ_INT(start_signing(s, appId, DEVICE_URI), UA_STATUSCODE_BADREQUESTNOTALLOWED);
+    CHECK_EQ_INT(start_signing(s, appId, DEVICE_URI ":x"), UA_STATUSCODE_BADCERTIFICATEURIINVALID);
 
     /* released: signed through the worker and the CA, delivered */
     CHECK(gds_server_set_issuance_allowed(s, appId, true) == GDS_OK);
@@ -467,10 +475,44 @@ static bool has_urls(const UA_ApplicationRecordDataType *a,
            UA_String_equal(&a->discoveryUrls[1], &b->discoveryUrls[1]);
 }
 
-static void test_late_signer(gds_server *s, const UA_NodeId *device, const UA_Guid *id,
-                             const UA_ApplicationRecordDataType *rec) {
-    /* the signer answers too late: Failed, and never signed */
+static bool refusal_cb(void *ctx, const gds_audit_row *row) {
+    UA_ByteString b = {row->body.len, row->body.data};
+    UA_Variant v;
+    if(!CHECK(UA_decodeBinary(&b, &v, &UA_TYPES[UA_TYPES_VARIANT], NULL) == UA_STATUSCODE_GOOD))
+        return true;
+    const UA_Variant *it = v.data; /* gds_audit.c: [0] EventType, [4] Status */
+    if(((const UA_ExpandedNodeId *)it[0].data)->nodeId.identifier.numeric ==
+           UA_GDSID_CERTIFICATEREQUESTEDAUDITEVENTTYPE &&
+       !*(const UA_Boolean *)it[4].data)
+        (*(int *)ctx)++;
+    UA_Variant_clear(&v);
+    return true;
+}
+
+/* CertificateRequested events with Status FALSE */
+static int refusals(gds_server *s) {
+    int n = 0;
+    gds_lock(s);
+    CHECK(gds_store_audit_scan(s->store, 0, refusal_cb, &n) == GDS_OK);
+    gds_unlock(s);
+    return n;
+}
+
+/* The signature held back comes: a certificate, or a refusal */
+static void answer_late(gds_server *s, const UA_NodeId *device, bool refuse) {
+    __atomic_store_n(&front.refuse, refuse, __ATOMIC_RELEASE);
+    hold_signer(false);
+    /* the worker signs in turn: after this one it is done with the late one */
+    UA_ByteString cert = UA_BYTESTRING_NULL;
+    CHECK(sign(s, device, &cert) == GDS_OK);
+    UA_ByteString_clear(&cert);
+}
+
+/* gds_server_sign_own_cert: Failed, one event, and never signed */
+static void late_for_own_cert(gds_server *s, const UA_NodeId *device, const UA_Guid *id,
+                              const UA_ApplicationRecordDataType *rec, bool refuse) {
     int certs = certificates(s, id), failed = requests(s, id, GDS_REQ_FAILED);
+    int events = refusals(s);
     int64_t rows = audit_rows(s).rows;
     UA_ByteString cert = UA_BYTESTRING_NULL;
     hold_signer(true);
@@ -478,15 +520,22 @@ static void test_late_signer(gds_server *s, const UA_NodeId *device, const UA_Gu
     CHECK_EQ_INT(requests(s, id, GDS_REQ_RECEIVED), 0);
     CHECK_EQ_INT(requests(s, id, GDS_REQ_FAILED), failed + 1);
     CHECK_EQ_INT(audit_rows(s).rows, rows + 2); /* requested, refused */
-    hold_signer(false);
-    /* the worker signs in turn: after this one it is done with the late one */
-    CHECK(sign(s, device, &cert) == GDS_OK);
-    UA_ByteString_clear(&cert);
+    CHECK_EQ_INT(refusals(s), events + 1);
+    answer_late(s, device, refuse);
     CHECK_EQ_INT(certificates(s, id), certs);
+    CHECK_EQ_INT(requests(s, id, GDS_REQ_FAILED), failed + 1);
+    CHECK_EQ_INT(refusals(s), events + 1);
+    CHECK_EQ_INT(audit_rows(s).rows, rows + 4); /* and the device's two */
+}
 
-    /* gds_server_sign_request leaves such a request (gds_plugin.h) */
+/* gds_server_sign_request leaves such a request (gds_plugin.h): the worker
+ * signs it, or refuses it and records that */
+static void late_for_sign_request(gds_server *s, const UA_NodeId *device, const UA_Guid *id,
+                                  bool refuse) {
+    int certs = certificates(s, id), failed = requests(s, id, GDS_REQ_FAILED);
+    int issued = requests(s, id, GDS_REQ_ISSUED), events = refusals(s);
     UA_NodeId app = UA_NODEID_GUID(s->ns, *id);
-    UA_ByteString csr, *issuers = NULL;
+    UA_ByteString csr, cert = UA_BYTESTRING_NULL, *issuers = NULL;
     size_t n = 0;
     if(CHECK(make_csr(&csr) == GDS_OK)) {
         hold_signer(true);
@@ -494,12 +543,23 @@ static void test_late_signer(gds_server *s, const UA_NodeId *device, const UA_Gu
                                              &issuers, &n),
                      GDS_EREMOTE);
         CHECK_EQ_INT(requests(s, id, GDS_REQ_RECEIVED), 1);
-        hold_signer(false);
-        CHECK(sign(s, device, &cert) == GDS_OK);
-        UA_ByteString_clear(&cert);
-        CHECK_EQ_INT(certificates(s, id), certs + 1);
+        CHECK_EQ_INT(refusals(s), events);
+        answer_late(s, device, refuse);
+        CHECK_EQ_INT(requests(s, id, GDS_REQ_RECEIVED), 0);
+        CHECK_EQ_INT(requests(s, id, GDS_REQ_ISSUED), issued + !refuse);
+        CHECK_EQ_INT(requests(s, id, GDS_REQ_FAILED), failed + refuse);
+        CHECK_EQ_INT(certificates(s, id), certs + !refuse);
+        CHECK_EQ_INT(refusals(s), events + refuse);
     }
     UA_ByteString_clear(&csr);
+}
+
+static void test_late_signer(gds_server *s, const UA_NodeId *device, const UA_Guid *id,
+                             const UA_ApplicationRecordDataType *rec) {
+    for(int refuse = 0; refuse <= 1; refuse++) {
+        late_for_own_cert(s, device, id, rec, refuse);
+        late_for_sign_request(s, device, id, refuse);
+    }
 }
 
 static void test_own_cert(gds_server *s, const UA_NodeId *device) {
