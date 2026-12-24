@@ -288,8 +288,8 @@ static void show_headline(Aud *a) {
         done += r->counts[i];
     /* the plan's name for its own target, else the address the run used */
     const char *who = r->target && *r->target ? r->target : aud_target_name(a);
-    if(a->plan.name && *a->plan.name && !g_strcmp0(r->target, a->plan.url))
-        who = a->plan.name;
+    if(aud_own_name(a) && !g_strcmp0(r->target, a->plan.url))
+        who = aud_own_name(a);
     char *title;
     const char *outcome = ga_results_outcome(r);
     if(r->counts[GA_FAIL])

@@ -200,6 +200,27 @@ void page_target_read(Aud *a) {
 
 static void show_certificate(Aud *a);
 
+/* The tree marks the saved target the form is, else its root: then a click
+ * on a saved target is always a change of selection, which loads it. */
+static void mark_target(Aud *a) {
+    AudTarget *t = a->target;
+    char *id = a->targetName ? g_strconcat("t:", a->targetName, NULL) : NULL;
+    gboolean was = t->syncing;
+    t->syncing = TRUE;
+    if(!id || !ogui_nav_select(t->nav, id)) {
+        g_clear_pointer(&a->targetName, g_free); /* no longer saved */
+        (void)ogui_nav_select(t->nav, "saved");
+    }
+    t->syncing = was;
+    g_free(id);
+}
+
+/* The form is no longer the saved target. */
+static void forget_target(Aud *a) {
+    g_clear_pointer(&a->targetName, g_free);
+    mark_target(a);
+}
+
 /* plan -> form */
 void page_target_sync(Aud *a) {
     AudTarget *t = a->target;
@@ -223,6 +244,7 @@ void page_target_sync(Aud *a) {
     gtk_spin_button_set_value(t->port, p->listenPort);
     gtk_check_button_set_active(t->tofu, p->tofu);
     t->syncing = FALSE;
+    mark_target(a);
     sync_visibility(t);
     if(a->tab == AUD_TAB_TARGET)
         show_certificate(a);
@@ -235,6 +257,7 @@ static void on_profile(GtkCheckButton *b, gpointer data) {
     sync_visibility(a->target);
     avm_plan_set_profile(&a->plan, chosen_profile(a->target));
     g_clear_pointer(&a->planFile, g_free); /* Save must not overwrite the old plan */
+    forget_target(a);
     page_target_read(a);
     aud_plan_changed(a);
 }
@@ -249,14 +272,23 @@ static void on_field(GtkEditable *e, gpointer data) {
         show_certificate(a);
 }
 
+/* Another address or port is another target. */
+static void on_address(GtkEditable *e, gpointer data) {
+    Aud *a = data;
+    if(a->target->syncing)
+        return;
+    forget_target(a);
+    on_field(e, a);
+}
+
 static void on_toggle_field(GtkCheckButton *b, gpointer data) {
     (void)b;
     on_field(NULL, data);
 }
 
-static void on_spin_field(GtkSpinButton *b, gpointer data) {
+static void on_port(GtkSpinButton *b, gpointer data) {
     (void)b;
-    on_field(NULL, data);
+    on_address(NULL, data);
 }
 
 /* ---- the device certificate (properties) ---- */
@@ -436,6 +468,7 @@ static void on_use(GtkButton *b, gpointer data) {
         return;
     page_target_read(a);
     avm_plan_use_endpoint(&a->plan, e);
+    g_clear_pointer(&a->targetName, g_free);
     page_target_sync(a);
     aud_plan_changed(a);
     char *m = *e->certFile ? g_strdup_printf("%s, certificate %s pinned", e->url, e->thumbprint)
@@ -471,7 +504,8 @@ static void on_nav(GtkWidget *nav, const char *id, gpointer data) {
     avm_plan_init(&p);
     if(avm_target_load(a->target->targetsPath, id + 2, &p, &e)) {
         /* a saved target holds the whole form; it has its name */
-        avm_plan_set(&p.name, id + 2);
+        g_free(a->targetName);
+        a->targetName = g_strdup(id + 2);
         avm_plan_clear(&a->plan);
         a->plan = p;
         g_clear_pointer(&a->planFile, g_free);
@@ -506,9 +540,10 @@ static void on_save_ok(GtkButton *b, gpointer data) {
         g_free(name);
         return;
     }
-    avm_plan_set(&a->plan.name, name);
     GError *e = NULL;
     if(avm_target_save(a->target->targetsPath, name, &a->plan, &e)) {
+        g_free(a->targetName);
+        a->targetName = g_strdup(name);
         fill_nav(a);
         char *id = g_strconcat("t:", name, NULL);
         ogui_nav_select(a->target->nav, id);
@@ -548,7 +583,7 @@ void page_target_save(Aud *a) {
     gtk_box_append(GTK_BOX(body), l);
     s->name = GTK_ENTRY(gtk_entry_new());
     gtk_entry_set_placeholder_text(s->name, "PLC 7");
-    set_text(s->name, a->plan.name);
+    set_text(s->name, a->targetName);
     gtk_entry_set_activates_default(s->name, TRUE);
     gtk_box_append(GTK_BOX(body), GTK_WIDGET(s->name));
     gtk_box_append(GTK_BOX(box), body);
@@ -580,9 +615,10 @@ static void on_delete_confirmed(gboolean ok, const char *comment, gpointer data)
     if(!ok || !id || !g_str_has_prefix(id, "t:"))
         return;
     GError *e = NULL;
-    if(avm_target_delete(a->target->targetsPath, id + 2, &e))
+    if(avm_target_delete(a->target->targetsPath, id + 2, &e)) {
         fill_nav(a);
-    else
+        mark_target(a); /* forgets the name when it was the deleted one */
+    } else
         ogui_show_message(a->win, "The target was not deleted", e ? e->message : "");
     g_clear_error(&e);
 }
@@ -722,13 +758,14 @@ static GtkWidget *build_form(Aud *a, GtkWidget *box) {
     (void)wp;
     t->work = path_row(g, &y, "F_older", "the Auditor's identity and test CA", PICK_FOLDER);
 
-    GtkEntry *all[] = {t->url, t->user, t->passwordFile, t->serverCert, t->trust, t->crl,
+    g_signal_connect(t->url, "changed", G_CALLBACK(on_address), a);
+    GtkEntry *all[] = {t->user, t->passwordFile, t->serverCert, t->trust, t->crl,
                        t->trigger, t->clientUser, t->work, t->adminCert, t->adminKey,
                        t->adminUser, t->adminPasswordFile, t->restartCmd};
     for(size_t i = 0; i < G_N_ELEMENTS(all); i++)
         watch(a, all[i]);
     g_signal_connect(t->tofu, "toggled", G_CALLBACK(on_toggle_field), a);
-    g_signal_connect(t->port, "value-changed", G_CALLBACK(on_spin_field), a);
+    g_signal_connect(t->port, "value-changed", G_CALLBACK(on_port), a);
     return box;
 }
 
@@ -787,13 +824,7 @@ GtkWidget *page_target_new(Aud *a) {
 
 void page_target_selected(Aud *a) {
     fill_nav(a);
-    if(a->plan.name && *a->plan.name) {
-        char *id = g_strconcat("t:", a->plan.name, NULL);
-        a->target->syncing = TRUE;
-        ogui_nav_select(a->target->nav, id);
-        a->target->syncing = FALSE;
-        g_free(id);
-    }
+    mark_target(a);
     show_certificate(a);
 }
 

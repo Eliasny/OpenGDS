@@ -330,9 +330,20 @@ gboolean aud_running(const Aud *a) {
     return a->run && avm_run_is_running(a->run) && !a->replaying;
 }
 
+const char *aud_own_name(const Aud *a) {
+    if(a->targetName)
+        return a->targetName;
+    return a->plan.name && *a->plan.name ? a->plan.name : NULL;
+}
+
+char *aud_plan_file_name(const Aud *a) {
+    const char *name = aud_own_name(a);
+    return g_strdup_printf("%s.toml", name ? name : "plan");
+}
+
 const char *aud_target_name(const Aud *a) {
-    if(a->plan.name && *a->plan.name)
-        return a->plan.name;
+    if(aud_own_name(a))
+        return aud_own_name(a);
     if(a->plan.profile == AVM_PROFILE_CLIENT)
         return "the client";
     return a->plan.url && *a->plan.url ? a->plan.url : "the target";
@@ -847,6 +858,7 @@ gboolean win_main_open_plan(GtkWindow *win, const char *path, GError **error) {
     a->plan = p; /* the window takes the loaded plan whole */
     g_free(a->planFile);
     a->planFile = g_strdup(path);
+    g_clear_pointer(&a->targetName, g_free);
     page_target_sync(a);
     aud_plan_changed(a);
     return TRUE;
@@ -929,7 +941,7 @@ ACT(save_plan_as) {
     if(aud_refuse_no_tests(a, a->win, "The plan was not saved"))
         return;
     GtkFileDialog *d = plan_dialog("Save the test plan");
-    char *name = g_strdup_printf("%s.toml", a->plan.name && *a->plan.name ? a->plan.name : "plan");
+    char *name = aud_plan_file_name(a);
     gtk_file_dialog_set_initial_name(d, name);
     g_free(name);
     gtk_file_dialog_save(d, a->win, NULL, on_plan_saved, a);
@@ -1295,6 +1307,7 @@ static void aud_free(gpointer p) {
     g_clear_pointer(&a->tests, g_ptr_array_unref);
     g_free(a->testsError);
     g_free(a->planFile);
+    g_free(a->targetName);
     g_free(a->engine);
     g_free(a);
 }
