@@ -40,6 +40,7 @@ typedef struct {
     ogm_request_job *detail; /* GetCertificateRequest result, or NULL while it loads */
     UA_StatusCode detailStatus;
     char *comment;         /* typed for Approve or Reject; NULL: none */
+    guint connection;      /* ogui_session_connection() when the dialog was last reported */
 } ogm_pending;
 
 /* Sees every job of ogm_run on the main thread before it starts. Only tests

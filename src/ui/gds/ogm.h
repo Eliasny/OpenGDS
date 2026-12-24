@@ -38,7 +38,9 @@ typedef struct _OgmManager OgmManager;
 OgmManager *ogm_manager_new(GtkApplication *app, OguiShell *shell, OguiSession *session);
 
 /* The session signed in (or ended): bind the GDS namespace, read the
- * Roles, load the lists, open the first page. */
+ * Roles, load the lists, open the first page. _connected may be called a
+ * moment after the sign-in was answered: the waiting requests that the
+ * server has reported meanwhile are kept. */
 void ogm_manager_connected(OgmManager *m);
 void ogm_manager_disconnected(OgmManager *m);
 

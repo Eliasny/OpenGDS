@@ -119,7 +119,9 @@ with `ogm_manager_embed` (`src/ui/gds/ogm.h`) instead of
 status bar and Refresh; it adds the pages' tree items it wants
 (`ogm_manager_add_nav`, again after every rebuild of its tree), opens them
 with `ogm_manager_open`, and tells the manager when the session connects,
-ends or should read again. While one of the pages is the tab shown, the
+ends or should read again. `ogm_manager_connected` may come a moment after
+the sign-in was answered: the waiting requests that the server has reported
+by then are kept. While one of the pages is the tab shown, the
 page fills the properties and sets the tools; the embedder's own tabs are
 left alone (`ogm_manager_owns`). Connect, Disconnect and Refresh stay the
 embedder's: a page's first tool is always its Disconnect (`app.disconnect`),
@@ -140,7 +142,8 @@ chain is intact (`gdsctl verify-audit` on the server's host).
 `integration_ui_pages` (`tests/ui/run_ogm_pages.sh`) drives the forms, the
 trust list, the search field, Pause, the comment of a request and a form
 that loses its server, against a real `opengdsd` (display needed; port
-4865). With `OGM_SHOTS=dir` it writes pictures of the forms and messages.
+4865). Its first sign-in tells the pages about the session only after the
+server has reported the waiting requests, as an embedding program may. With `OGM_SHOTS=dir` it writes pictures of the forms and messages.
 
 `integration_ui_manager` (`tests/ui/run_manager.sh`) runs a real
 `opengdsd`, imports a small plant, gives four applications certificates,

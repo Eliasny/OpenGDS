@@ -193,7 +193,10 @@ never waits on the network. `ogui_session_run` runs a job on that thread
 and calls back on the main thread. The session drops the results of a
 connection that has since been closed. Its signals are `event` (an
 `OguiEvent`), `connection-lost` and `connection-replaced` (another sign-in
-closes the connected session).
+closes the connected session). `ogui_session_connection` gives a number
+that changes with every sign-in and sign-out, for a program that keeps
+what it learned from events: an `event` always belongs to the current
+number.
 
 At its end a program calls `ogui_session_shutdown` after the main loop. It
 ends the worker thread, whoever still holds a reference to the session,

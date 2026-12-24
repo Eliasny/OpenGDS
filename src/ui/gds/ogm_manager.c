@@ -571,11 +571,14 @@ static void on_event(OguiSession *s, OguiEvent *e, gpointer data) {
             q->conditionId = g_strdup(e->conditionId);
             q->time = e->time;
             q->message = g_strdup(e->message);
+            q->connection = ogui_session_connection(m->session);
             g_hash_table_insert(m->pending, q->conditionId, q);
             if(m->may & OGM_MAY_READ_REQUEST)
                 fetch_detail(m, q);
             ogm_changed(m);
-        } else if(!e->retain && q) {
+        } else if(e->retain) {
+            q->connection = ogui_session_connection(m->session); /* reported again */
+        } else if(q) {
             g_hash_table_remove(m->pending, e->conditionId);
             ogm_changed(m);
         }
@@ -604,6 +607,12 @@ static void fetch_details(OgmManager *m) {
 }
 
 /* ---- connection ---- */
+
+static gboolean of_another_connection(gpointer key, gpointer value, gpointer data) {
+    (void)key;
+    const OgmManager *m = data;
+    return ((const ogm_pending *)value)->connection != ogui_session_connection(m->session);
+}
 
 /* A form belongs to the connection it was opened on. */
 static void close_form(OgmManager *m) {
@@ -693,7 +702,10 @@ void ogm_manager_connected(OgmManager *m) {
     m->ns = 0;
     m->appsStatus = UA_STATUSCODE_GOOD;
     m->may = 0; /* the last user's answers are not this one's */
-    g_hash_table_remove_all(m->pending);
+    /* The server reports the waiting requests right after the sign-in, and
+     * a program may call this a moment later: what this connection has
+     * reported stays, what an earlier one left goes. */
+    g_hash_table_foreach_remove(m->pending, of_another_connection, m);
     if(m->events)
         ogui_event_list_clear(m->events);
     ogui_signin_status(m->session, m->stEndpoint, m->stSecurity, m->stUser);

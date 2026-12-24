@@ -763,6 +763,10 @@ gboolean ogui_session_is_connected(OguiSession *s) {
     return s->connected;
 }
 
+guint ogui_session_connection(OguiSession *s) {
+    return s->generation;
+}
+
 const char *ogui_session_url(OguiSession *s) {
     return s->connected ? s->url : NULL;
 }
