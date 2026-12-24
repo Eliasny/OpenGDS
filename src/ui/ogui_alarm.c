@@ -156,7 +156,7 @@ GType ogui_event_get_type(void) {
 }
 
 gboolean ogui_event_is_audit(const char *eventType) {
-    return eventType && (g_str_has_prefix(eventType, "Audit") ||
+    return eventType && (strncmp(eventType, "Audit", 5) == 0 ||
                          g_str_has_suffix(eventType, "AuditEventType"));
 }
 

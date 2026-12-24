@@ -457,38 +457,7 @@ static void load(const char *path, const void *data, gsize len, gboolean crl, co
     g_object_unref(f);
 }
 
-static void test_files(void) {
-    printf("=== 6. certificate and revocation list files\n");
-    char *dir = g_dir_make_tmp("ogm-pki-XXXXXX", NULL);
-    EVP_PKEY *key = EVP_RSA_gen(2048);
-    if(!CHECK(dir && key))
-        return;
-    char *path = g_build_filename(dir, "file", NULL);
-
-    GByteArray *small = big_cert(key, 0);
-    BIO *b = BIO_new(BIO_s_mem());
-    GString *text = g_string_new(NULL);
-    while(text->len < 40u * 1024)
-        g_string_append(text, "Certificate: what openssl prints before the PEM block\n");
-    const unsigned char *p = small->data;
-    X509 *x = d2i_X509(NULL, &p, (long)small->len);
-    char *pem = NULL;
-    CHECK(b && x && PEM_write_bio_X509(b, x) == 1);
-    long pemLen = BIO_get_mem_data(b, &pem);
-    g_string_append_len(text, pem, pemLen);
-    load(path, text->str, text->len, FALSE, NULL);
-    X509_free(x);
-    BIO_free(b);
-    g_string_free(text, TRUE);
-
-    /* 16 KiB is what a server takes (GDS_MAX_CERT_SIZE) */
-    GByteArray *big = big_cert(key, 17 * 1024);
-    load(path, big->data, big->len, FALSE, "The certificate is larger than a server accepts (16 KiB).");
-    gsize cap = 8u * 1024 * 1024 + 1;
-    char *huge = g_malloc0(cap);
-    load(path, huge, 256u * 1024 + 1, FALSE, "The file is too large to hold a certificate.");
-    load(path, huge, cap, TRUE, "The file is too large to hold a revocation list.");
-
+static void crl_over_cap(const char *path, EVP_PKEY *key) {
     X509_CRL *crl = X509_CRL_new();
     ASN1_TIME *now = ASN1_TIME_set(NULL, time(NULL));
     CHECK(crl && now && X509_CRL_set1_lastUpdate(crl, now) == 1);
@@ -510,6 +479,41 @@ static void test_files(void) {
     OPENSSL_free(der);
     ASN1_TIME_free(now);
     X509_CRL_free(crl);
+}
+
+static void test_files(void) {
+    printf("=== 6. certificate and revocation list files\n");
+    char *dir = g_dir_make_tmp("ogm-pki-XXXXXX", NULL);
+    EVP_PKEY *key = EVP_RSA_gen(2048);
+    if(!CHECK(dir && key))
+        return;
+    char *path = g_build_filename(dir, "file", NULL);
+
+    GByteArray *small = big_cert(key, 0);
+    BIO *b = BIO_new(BIO_s_mem());
+    GString *text = g_string_new(NULL);
+    while(text->len < (gsize)40 * 1024)
+        g_string_append(text, "Certificate: what openssl prints before the PEM block\n");
+    const unsigned char *p = small->data;
+    X509 *x = d2i_X509(NULL, &p, (long)small->len);
+    char *pem = NULL;
+    CHECK(b && x && PEM_write_bio_X509(b, x) == 1);
+    long pemLen = BIO_get_mem_data(b, &pem);
+    g_string_append_len(text, pem, pemLen);
+    load(path, text->str, text->len, FALSE, NULL);
+    X509_free(x);
+    BIO_free(b);
+    g_string_free(text, TRUE);
+
+    /* 16 KiB is what a server takes (GDS_MAX_CERT_SIZE) */
+    GByteArray *big = big_cert(key, 17 * 1024);
+    load(path, big->data, big->len, FALSE, "The certificate is larger than a server accepts (16 KiB).");
+    gsize cap = (gsize)8 * 1024 * 1024 + 1;
+    char *huge = g_malloc0(cap);
+    load(path, huge, 256u * 1024 + 1, FALSE, "The file is too large to hold a certificate.");
+    load(path, huge, cap, TRUE, "The file is too large to hold a revocation list.");
+
+    crl_over_cap(path, key);
 
     g_free(huge);
     g_byte_array_unref(big);
@@ -554,7 +558,7 @@ static void message(ogm_tl_op op, ogm_tl_result result, UA_StatusCode status, co
     const char *h = NULL, *t = NULL;
     ogm_tl_message(op, result, status, &h, &t);
     if(!CHECK(h && strcmp(h, heading) == 0 &&
-              (text ? t && g_str_has_prefix(t, text) : t == NULL)))
+              (text ? t && strncmp(t, text, strlen(text)) == 0 : t == NULL)))
         printf("op %d, result %d, status 0x%08x: \"%s\" / \"%s\"\n", (int)op, (int)result,
                (unsigned)status, h ? h : "(null)", t ? t : "(null)");
 }
@@ -569,8 +573,10 @@ static void test_messages(void) {
     message(OGM_TL_REMOVE_CERT, w, UA_STATUSCODE_GOOD, rm, NULL);
     message(OGM_TL_ADD_CRL, w, UA_STATUSCODE_GOOD, list, NULL);
     message(OGM_TL_WRITE, w, UA_STATUSCODE_GOOD, list, NULL);
+    /* NOLINTBEGIN(clang-analyzer-optin.core.EnumCastOutOfRange): an op nobody knows */
     message((ogm_tl_op)99, w, UA_STATUSCODE_GOOD, "Changing the trust list", NULL);
     message((ogm_tl_op)99, w, UA_STATUSCODE_BADTIMEOUT, "Changing the trust list", NULL);
+    /* NOLINTEND(clang-analyzer-optin.core.EnumCastOutOfRange) */
     message(OGM_TL_ADD_CA, OGM_TL_ALREADY, UA_STATUSCODE_GOOD,
             "The certificate is in the list already", "Nothing was changed.");
     message(OGM_TL_ADD_CRL, OGM_TL_ALREADY, UA_STATUSCODE_GOOD, "The revocation list was not added",

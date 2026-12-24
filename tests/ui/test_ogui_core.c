@@ -342,6 +342,9 @@ static void test_text(void) {
     CHECK(ogui_priority_from_severity(600) == 3 && ogui_priority_from_severity(500) == 3);
     CHECK(ogui_priority_from_severity(401) == 3 && ogui_priority_from_severity(400) == 0);
     CHECK(ogui_priority_from_severity(1) == 0);
+}
+
+static void test_audit_types(void) {
     /* audit events of both namings get no marker */
     CHECK(ogui_event_is_audit("AuditSecurityEventType"));
     CHECK(ogui_event_is_audit("CertificateRevokedAuditEventType"));
@@ -357,6 +360,7 @@ int main(void) {
     test_diff(d);
     test_authority();
     test_text();
+    test_audit_types();
     demo_certs_free(d);
     return CHECK_DONE();
 }

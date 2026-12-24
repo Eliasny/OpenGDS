@@ -208,6 +208,18 @@ static void app_form_free(gpointer p) {
     g_free(a);
 }
 
+/* What is missing or wrong in the fields, or NULL. */
+static const char *app_wrong(const char *name, const char *uri, UA_ApplicationType t, char *urls) {
+    if(!*name || !*uri)
+        return "Give the application a name and its ApplicationUri.";
+    if(!g_uri_is_valid(uri, G_URI_FLAGS_NONE, NULL) && !g_str_has_prefix(uri, "urn:"))
+        return "The ApplicationUri must be a URI, such as urn:plant1:line1:plc1.";
+    if(t != UA_APPLICATIONTYPE_CLIENT && !*g_strstrip(urls))
+        return "A server needs at least one discovery URL (OPC 10000-12 §6.5.5), "
+               "such as opc.tcp://plc1:4840.";
+    return NULL;
+}
+
 static void on_app_ok(GtkButton *b, gpointer data) {
     (void)b;
     app_form *a = data;
@@ -216,15 +228,8 @@ static void on_app_ok(GtkButton *b, gpointer data) {
     char *uri = g_strstrip(g_strdup(text_of(a->uri)));
     UA_ApplicationType t = formTypes[gtk_drop_down_get_selected(GTK_DROP_DOWN(a->type))];
     char *urls = view_text(a->urls);
-    const char *wrong = NULL;
+    const char *wrong = app_wrong(name, uri, t, urls);
     ogm_app_edit_job *j = NULL;
-    if(!*name || !*uri)
-        wrong = "Give the application a name and its ApplicationUri.";
-    else if(!g_uri_is_valid(uri, G_URI_FLAGS_NONE, NULL) && !g_str_has_prefix(uri, "urn:"))
-        wrong = "The ApplicationUri must be a URI, such as urn:plant1:line1:plc1.";
-    else if(t != UA_APPLICATIONTYPE_CLIENT && !*g_strstrip(urls))
-        wrong = "A server needs at least one discovery URL (OPC 10000-12 §6.5.5), "
-                "such as opc.tcp://plc1:4840.";
     if(wrong) {
         hint(&a->f, wrong);
     } else {

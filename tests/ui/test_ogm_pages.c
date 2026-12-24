@@ -861,13 +861,7 @@ static void already_and_refused(void) {
     CHECK_EQ_INT(other_run(hold, &h), UA_STATUSCODE_GOOD);
 }
 
-static void test_trust(void) {
-    printf("=== T2. the trust list\n");
-    load_pki();
-    open_page("groups.app");
-    printf("--- seed\n");
-    seed();
-
+static void ca_then_lists(void) {
     printf("--- (a) a CA through the file, then its lists\n");
     add_as(K.ca2, TRUE, "Add as issuer only");
     CHECK_EQ_INT(T.tlOp, OGM_TL_ADD_CA);
@@ -899,6 +893,16 @@ static void test_trust(void) {
     read_list();
     CHECK(ISSUER_CRL(K.deltaCa2) && ISSUER_CRL(K.crlCa2));
     cell(K.ca2, "Current, empty", "ca2");
+}
+
+static void test_trust(void) {
+    printf("=== T2. the trust list\n");
+    load_pki();
+    open_page("groups.app");
+    printf("--- seed\n");
+    seed();
+
+    ca_then_lists();
 
     printf("--- (b) another administrator in between\n");
     lost_update();

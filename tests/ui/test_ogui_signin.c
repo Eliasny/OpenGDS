@@ -560,6 +560,32 @@ static void check_said(const char *want) {
         printf("the dialog says \"%s\", not \"%s\"\n", said(), want);
 }
 
+static void trust_without_ca(void) {
+    dialog d = {0};
+    if(open_dialog(&d, T.password)) {
+        GtkWidget *root = GTK_WIDGET(d.win);
+        GtkWidget *byPassword = first_widget(root, has_label, "User name and password");
+        byPassword = byPassword ? gtk_widget_get_ancestor(byPassword, GTK_TYPE_CHECK_BUTTON) : NULL;
+        if(CHECK(byPassword != NULL))
+            gtk_check_button_set_active(GTK_CHECK_BUTTON(byPassword), TRUE);
+        CHECK(fill(root, "CA certificate of the server (optional)", "") &&
+              fill(root, "Its revocation list (optional)", ""));
+        press(d.connect);
+        if(CHECK(wait_for(asked))) {
+            GtkWidget *w = GTK_WIDGET(dialog_titled("Trust this server?"));
+            GtkWidget *label = first_widget(w, has_label, "Trust this server");
+            if(CHECK(label != NULL))
+                press(gtk_widget_get_ancestor(label, GTK_TYPE_BUTTON));
+            /* the first failure after it says what is missing */
+            check_said("The server's certificate is trusted, but the server did not send the "
+                       "certificate of the CA that issued it. Choose that CA certificate in the "
+                       "field Trust and connect again, or ask the server's administrator for it.");
+        }
+        press(d.cancel);
+    }
+    g_clear_weak_pointer(&d.win);
+}
+
 static void test_texts(void) {
     printf("=== 10. what the dialog says\n");
     sign_out();
@@ -583,28 +609,7 @@ static void test_texts(void) {
     g_clear_weak_pointer(&d.win);
 
     /* last: "Trust this server" stays in this run's settings */
-    if(open_dialog(&d, T.password)) {
-        GtkWidget *root = GTK_WIDGET(d.win);
-        GtkWidget *byPassword = first_widget(root, has_label, "User name and password");
-        byPassword = byPassword ? gtk_widget_get_ancestor(byPassword, GTK_TYPE_CHECK_BUTTON) : NULL;
-        if(CHECK(byPassword != NULL))
-            gtk_check_button_set_active(GTK_CHECK_BUTTON(byPassword), TRUE);
-        CHECK(fill(root, "CA certificate of the server (optional)", "") &&
-              fill(root, "Its revocation list (optional)", ""));
-        press(d.connect);
-        if(CHECK(wait_for(asked))) {
-            GtkWidget *w = GTK_WIDGET(dialog_titled("Trust this server?"));
-            GtkWidget *label = first_widget(w, has_label, "Trust this server");
-            if(CHECK(label != NULL))
-                press(gtk_widget_get_ancestor(label, GTK_TYPE_BUTTON));
-            /* the first failure after it says what is missing */
-            check_said("The server's certificate is trusted, but the server did not send the "
-                       "certificate of the CA that issued it. Choose that CA certificate in the "
-                       "field Trust and connect again, or ask the server's administrator for it.");
-        }
-        press(d.cancel);
-    }
-    g_clear_weak_pointer(&d.win);
+    trust_without_ca();
 }
 
 /* ---- the program ---- */

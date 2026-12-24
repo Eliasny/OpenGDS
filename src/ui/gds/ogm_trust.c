@@ -102,6 +102,18 @@ static gboolean find_hit(const char *find, const ogui_cert_info *c) {
     return hit;
 }
 
+/* The Revocation list column of a CA. */
+static void crl_cell(const UA_TrustListDataType *tl, const UA_ByteString *ca, char *out,
+                     size_t len) {
+    ogui_crl_info ci;
+    memset(&ci, 0, sizeof(ci));
+    gboolean stale = FALSE, partial = FALSE;
+    if(crl_of(tl, ca, &ci, &partial))
+        crl_text(&ci, out, len, &stale);
+    else
+        (void)g_strlcpy(out, partial ? "Partial" : "Missing", len);
+}
+
 static guint add_certs(OgmPage *p, GListStore *st, const UA_ByteString *certs, size_t n,
                        gboolean trusted) {
     const UA_TrustListDataType *tl = P(p)->tl;
@@ -118,14 +130,7 @@ static guint add_certs(OgmPage *p, GListStore *st, const UA_ByteString *certs, s
         int prio = 0;
         guint32 dim = 0;
         if(c.isCa) {
-            ogui_crl_info ci;
-            memset(&ci, 0, sizeof(ci));
-            gboolean stale = FALSE, partial = FALSE;
-            if(crl_of(tl, &certs[i], &ci, &partial))
-                crl_text(&ci, crl, sizeof(crl), &stale);
-            else
-                (void)g_strlcpy(crl, partial ? "Partial" : "Missing", sizeof(crl));
-            (void)stale;
+            crl_cell(tl, &certs[i], crl, sizeof(crl));
         } else {
             (void)g_strlcpy(crl, "Not needed", sizeof(crl));
             dim |= 1u << T_CRL;
@@ -200,6 +205,12 @@ static void update_actions(OgmPage *p) {
     ogm_action_enable(p->m, "tl-export", e != NULL);
 }
 
+static const char *no_crl_note(gboolean partial) {
+    return partial ? "The revocation lists of this authority in the trust list are a delta or "
+                     "belong to one distribution point. They may not cover all its certificates."
+                   : "The list holds no revocation list of this authority.";
+}
+
 static void show_props(OgmPage *p) {
     OgmManager *m = p->m;
     if(m->current != p)
@@ -261,10 +272,7 @@ static void show_props(OgmPage *p) {
                            stale ? OGUI_PROP_FAIL : OGUI_PROP_TEXT);
             ogui_props_row(g, "Entries", n, OGUI_PROP_TEXT);
         } else {
-            ogui_props_note(g, partial ? "The revocation lists of this authority in the trust "
-                                         "list are a delta or belong to one distribution point. "
-                                         "They may not cover all its certificates."
-                                       : "The list holds no revocation list of this authority.");
+            ogui_props_note(g, no_crl_note(partial));
         }
     }
     g_free(serial);
