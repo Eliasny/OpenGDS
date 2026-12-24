@@ -397,6 +397,7 @@ static void call_admin(const char *url, const gdsc_session_cfg *c) {
     ac.password = c->password;
     ac.trust = c->trust;
     ac.trustN = c->trustN;
+    ac.hostCheck = c->hostCheck;
     UA_Client *client = NULL;
     CHECK(gdsc_admin_connect(&ac, &client) != UA_STATUSCODE_GOOD);
     CHECK(!client);
@@ -428,6 +429,7 @@ static void test_messages_on_stderr(void) {
     c.userName = "registrar";
     c.password = &password;
     c.timeoutMs = 5000;
+    c.hostCheck = GDSC_HOST_ENFORCE; /* without a mode no connection is tried */
     const pid_t pid = bad_server(fd);
     if(!CHECK(pid > 0))
         return;
