@@ -21,6 +21,9 @@
  *      it is a CA and by what the session may call, and the files it takes
  *   7. the PasswordLength values a form names
  *   8. what is said after a change of the trust list
+ *   9. a file that cannot be written is said so (ogui_save_bytes)
+ *  10. the event list is in time order, whatever order the events come in
+ *  11. the application's status when its certificates are not given
  *
  * With --keys the window waits for real key presses, which
  * run_ogui_keys.sh sends with xdotool. The program has a win.copy, a
@@ -37,6 +40,7 @@
  * Usage: test_ogui_shell [--keys]
  * SPDX-License-Identifier: MPL-2.0 */
 #include <gtk/gtk.h>
+#include <glib/gstdio.h>
 
 #include <openssl/pem.h>
 #include <openssl/x509.h>
@@ -48,6 +52,8 @@
 #include "check.h"
 #include "ogm.h"
 #include "ogm_data.h"
+#include "ogm_internal.h"
+#include "ogui_alarm.h"
 #include "ogui_dialog.h"
 #include "ogui_props.h"
 #include "ogui_shell.h"
@@ -334,6 +340,27 @@ static gboolean first_tool_is(OguiShell *s, const char *label, const char *actio
            g_strcmp0(gtk_actionable_get_action_name(GTK_ACTIONABLE(tool)), action) == 0;
 }
 
+/* 11: why there is no certificate to tell of. */
+static void app_status(OgmManager *m) {
+    static const struct {
+        UA_StatusCode why;
+        const char *text;
+    } t[] = {{UA_STATUSCODE_BADUSERACCESSDENIED, "Certificate not shown"},
+             {UA_STATUSCODE_BADTIMEOUT, "Certificate not readable"},
+             {UA_STATUSCODE_GOOD, "No certificate"}};
+    for(size_t i = 0; i < G_N_ELEMENTS(t); i++) {
+        ogm_app a = {.certs = g_ptr_array_new(), .certsStatus = t[i].why};
+        ogui_cert_info ci;
+        gboolean has = TRUE;
+        char status[64] = "";
+        int priority = 1;
+        ogm_app_status(m, &a, &ci, &has, status, sizeof(status), &priority);
+        if(!CHECK(strcmp(status, t[i].text) == 0))
+            printf("the status is \"%s\", not \"%s\"\n", status, t[i].text);
+        g_ptr_array_unref(a.certs);
+    }
+}
+
 static void test_pages(GtkApplication *app) {
     printf("=== 5. the first tool of the Manager's pages\n");
     GBytes *none = g_bytes_new(NULL, 0); /* no certificate: nothing connects here */
@@ -346,6 +373,7 @@ static void test_pages(GtkApplication *app) {
     OgmManager *m = ogm_manager_new(app, own, session);
     CHECK(first_tool_is(own, "Connect", "app.connect"));
     CHECK(g_action_get_enabled(connect) && !g_action_get_enabled(disconnect));
+    app_status(m);
     CHECK(ogm_manager_open(m, "audit")); /* every page starts with the same tool */
     CHECK(first_tool_is(own, "Connect", "app.connect"));
     gtk_window_destroy(ogui_shell_window(own));
@@ -608,6 +636,142 @@ static void test_messages(void) {
     message(OGM_TL_ADD_CRL, w, UA_STATUSCODE_BADUSERACCESSDENIED, list, NULL);
 }
 
+/* ---- 9. writing a chosen file ---- */
+
+static const char *said; /* for says_it */
+
+static gboolean says_it(GtkWidget *w) {
+    return GTK_IS_LABEL(w) && strcmp(gtk_label_get_text(GTK_LABEL(w)), said) == 0;
+}
+
+/* The visible window with a label of exactly this text. */
+static GtkWindow *window_saying(const char *text) {
+    said = text;
+    GListModel *tops = gtk_window_get_toplevels();
+    GtkWindow *found = NULL;
+    for(guint i = 0; i < g_list_model_get_n_items(tops) && !found; i++) {
+        GtkWindow *w = g_list_model_get_item(tops, i);
+        if(gtk_widget_get_visible(GTK_WIDGET(w)) && first_widget(GTK_WIDGET(w), says_it))
+            found = w;
+        g_object_unref(w);
+    }
+    return found;
+}
+
+static void test_save(void) {
+    printf("=== 9. a chosen file\n");
+    const char *heading = "The file was not written";
+    char *dir = g_dir_make_tmp("ogui-save-XXXXXX", NULL);
+    if(!CHECK(dir != NULL))
+        return;
+    char *good = g_build_filename(dir, "file", NULL);
+    char *bad = g_build_filename(dir, "no-such-directory", "file", NULL);
+    GBytes *bytes = g_bytes_new_static("sixteen bytes..\n", 16);
+
+    GFile *f = g_file_new_for_path(good);
+    CHECK(ogui_save_bytes(f, bytes, NULL));
+    char *got = NULL;
+    gsize len = 0;
+    CHECK(g_file_get_contents(good, &got, &len, NULL));
+    CHECK(got && len == 16 && memcmp(got, "sixteen bytes..\n", 16) == 0);
+    CHECK(window_saying(heading) == NULL);
+    g_object_unref(f);
+
+    f = g_file_new_for_path(bad);
+    CHECK(!ogui_save_bytes(f, bytes, NULL));
+    GtkWindow *w = window_saying(heading);
+    if(CHECK(w != NULL))
+        gtk_window_destroy(w);
+    g_object_unref(f);
+
+    CHECK(g_remove(good) == 0 && g_rmdir(dir) == 0);
+    g_bytes_unref(bytes);
+    g_free(got);
+    g_free(good);
+    g_free(bad);
+    g_free(dir);
+}
+
+/* ---- 10. the event list ---- */
+
+static void add_event(GtkWidget *list, int minute, const char *message) {
+    OguiEvent e = {.time = (gint64)1700000000 * G_USEC_PER_SEC + (gint64)minute * 60 * G_USEC_PER_SEC,
+                   .severity = 100,
+                   .eventType = (char *)(uintptr_t)"BaseEventType",
+                   .sourceName = (char *)(uintptr_t)"Server",
+                   .message = (char *)(uintptr_t)message};
+    ogui_event_list_add(list, &e);
+}
+
+/* The messages of the rows, from the top, and the Time column falls. */
+static void order(GtkWidget *list, const char *want) {
+    GListModel *st = G_LIST_MODEL(ogui_table_store(list));
+    GString *got = g_string_new(NULL);
+    char *above = NULL;
+    for(guint i = 0; i < g_list_model_get_n_items(st); i++) {
+        OguiRow *r = g_list_model_get_item(st, i);
+        const char *time = ogui_row_get_text(r, 1); /* one day: the texts sort */
+        CHECK(!above || strcmp(above, time) >= 0);
+        g_free(above);
+        above = g_strdup(time);
+        g_string_append(got, ogui_row_get_text(r, 3));
+        g_object_unref(r);
+    }
+    if(!CHECK(strcmp(got->str, want) == 0))
+        printf("the events are \"%s\", not \"%s\"\n", got->str, want);
+    g_string_free(got, TRUE);
+    g_free(above);
+}
+
+static void test_event_order(void) {
+    printf("=== 10. the order of the events\n");
+    GtkWidget *list = ogui_event_list_new(4);
+    g_object_ref_sink(list);
+    /* a replay: the oldest comes last */
+    add_event(list, 3, "c");
+    add_event(list, 2, "b");
+    add_event(list, 1, "a");
+    order(list, "cba");
+    ogui_event_list_clear(list);
+    /* live: the oldest comes first */
+    add_event(list, 1, "a");
+    add_event(list, 2, "b");
+    add_event(list, 3, "c");
+    order(list, "cba");
+    add_event(list, 5, "e");
+    add_event(list, 4, "d"); /* into the middle; the oldest goes */
+    order(list, "edcb");
+    add_event(list, 0, "z"); /* older than everything in a full list */
+    order(list, "edcb");
+    add_event(list, 4, "D"); /* the same time: the later arrival is on top */
+    order(list, "eDdc");
+    g_object_unref(list);
+}
+
+/* An older event goes in below: the view stays where the user left it. */
+static void test_event_scroll(GtkApplication *app) {
+    GtkWidget *list = ogui_event_list_new(1000);
+    GtkWidget *win = gtk_application_window_new(app);
+    gtk_window_set_default_size(GTK_WINDOW(win), 800, 300);
+    gtk_window_set_child(GTK_WINDOW(win), list);
+    gtk_window_present(GTK_WINDOW(win));
+    for(int i = 1; i <= 200; i++)
+        add_event(list, i, "x");
+    run_for(300);
+    GtkAdjustment *v = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(list));
+    gtk_adjustment_set_value(v, gtk_adjustment_get_upper(v));
+    run_for(300);
+    double down = gtk_adjustment_get_value(v);
+    CHECK(down > 100);
+    add_event(list, 0, "old");
+    run_for(300);
+    CHECK(gtk_adjustment_get_value(v) > down / 2);
+    add_event(list, 999, "new");
+    run_for(300);
+    CHECK(gtk_adjustment_get_value(v) < 1);
+    gtk_window_destroy(GTK_WINDOW(win));
+}
+
 static void on_activate(GtkApplication *app, gpointer data) {
     (void)data;
     OguiShell *first = NULL, *second = NULL;
@@ -620,6 +784,9 @@ static void on_activate(GtkApplication *app, gpointer data) {
     test_files();
     test_range();
     test_messages();
+    test_save();
+    test_event_order();
+    test_event_scroll(app);
     gtk_window_destroy(ogui_shell_window(second));
     gtk_window_destroy(ogui_shell_window(first));
 }

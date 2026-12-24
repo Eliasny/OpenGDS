@@ -2,6 +2,8 @@
 # T1 pull tracer: opengdsd with opengds-signer, end to end on localhost.
 #   1. gdsaudit gds: every T0 spec test, verdicts pinned in expected/opengds.csv
 #   2. pull_test_client: register, sign, FinishRequest, trust list
+#   2b. test_cert_rules: the codes for certificate requests (12 §7.9), from two
+#      channels with different client certificates
 #   3. restart opengdsd: records, certificates and the GDS's own certificate
 #      persist; the client finds itself registered and up to date
 #   4. gdsadm reads the store while opengdsd runs
@@ -18,6 +20,8 @@
 #   9. a client that follows the TrustList's LastUpdateTime (OPC 10000-12
 #      §7.6) leaves an unchanged list alone, and fetches the new CRL in its
 #      first run after `gdsadm certs revoke`
+#  10. a fresh GDS: register, issue, unregister; gdsctl verify-audit and
+#      restore find the removed certificate on the CRL, no finding
 # Usage: run_pull_vs_opengdsd.sh <build-dir> <work-dir> <expected.csv>
 # SPDX-License-Identifier: MPL-2.0
 set -u
@@ -32,6 +36,7 @@ GDSADM="$B/src/daemon/gdsadm"
 GDSCTL="$B/src/gdsctl/gdsctl"
 AUDIT="$B/tools/auditor/gdsaudit"
 PULL="$B/tools/auditor/pull_test_client"
+RULES="$B/tests/integration/pull/test_cert_rules"
 
 rm -rf "$W"
 mkdir -p "$W"
@@ -101,6 +106,10 @@ echo "=============== 2. pull_test_client -> opengdsd ==============="
     > "$W/pull1.log" 2>&1 || { cat "$W/pull1.log"; fail "first pull run"; }
 expect "PULL WORKFLOW COMPLETE" "$W/pull1.log"
 OWN1=$(sha256sum "$W/data/own/cert.der" | cut -d' ' -f1)
+
+echo "=============== 2b. certificate requests: codes, and the same client certificate ==============="
+"$RULES" "opc.tcp://127.0.0.1:$PORT" "$W/ca/ca.der" "$W/ca/ca.crl" registrar "$W/registrar.pw" \
+    || fail "the rules for certificate requests"
 
 echo "=============== 3. restart: state persists ==============="
 stop_gds
@@ -290,4 +299,37 @@ for f in "$W/pki-manual/trusted/crl/"*; do cmp -s "$f" "$W/ca/ca.crl" && FOUND=y
 pull_run "$W/pki-manual" manual "$W/pull-same2.log"
 expect "trust list unchanged since the last download: skipped" "$W/pull-same2.log"
 stop_gds
+echo "=============== 10. verify-audit after UnregisterApplication ==============="
+sed -e "s#^data_dir = .*#data_dir = $W/data-audit#" -e "s#^ca_dir = .*#ca_dir = $W/ca-audit#" \
+    "$W/base.conf" > "$W/opengds.conf"
+start_gds "$W/gds-audit.log"
+C="$W/ca-audit"
+for n in gone stays; do
+    "$PULL" --gds "opc.tcp://127.0.0.1:$PORT" --pki "$W/pki-$n" --trust "$C/ca.der" \
+        --crl "$C/ca.crl" --user registrar --password-file "$W/registrar.pw" \
+        --app-uri "urn:opengds:pull-tracer:$n" > "$W/pull-$n.log" 2>&1 \
+        || { cat "$W/pull-$n.log"; fail "pull run of $n"; }
+done
+audit() { # audit <log>
+    "$GDSCTL" verify-audit --store "$W/data-audit/opengds.db" --journal "$C/issuance.journal" \
+        > "$1" 2>&1 || { cat "$1"; fail "gdsctl verify-audit"; }
+}
+audit "$W/audit-before.log"
+expect " 0 revoked, record removed" "$W/audit-before.log"
+"$GDSADM" apps unregister urn:opengds:pull-tracer:gone --gds "opc.tcp://127.0.0.1:$PORT" \
+    --cert "$W/pki-stays/own/cert.der" --key "$W/pki-stays/own/private/key.der" \
+    --trust "$C/ca.der" --crl "$C/ca.crl" --user registrar \
+    --password-file "$W/registrar.pw" > "$W/unregister.log" 2>&1 \
+    || { cat "$W/unregister.log"; fail "gdsadm apps unregister"; }
+audit "$W/audit-after.log"
+expect " 1 revoked, record removed" "$W/audit-after.log"
+expect "^findings: 0$" "$W/audit-after.log"
+"$GDSCTL" backup --store "$W/data-audit/opengds.db" --ca-dir "$C" --out "$W/audit.ogdsbak" \
+    --passphrase-file "$W/backup.pw" --kdf-cost 10 || fail "gdsctl backup after unregister"
+stop_gds
+mkdir -p "$W/restored-audit"
+"$GDSCTL" restore --archive "$W/audit.ogdsbak" --passphrase-file "$W/backup.pw" \
+    --store "$W/restored-audit/opengds.db" --ca-dir "$W/restored-audit/ca" \
+    > "$W/restore-audit.log" 2>&1 || { cat "$W/restore-audit.log"; fail "gdsctl restore"; }
+expect " 0 signed but not committed, 1 revoked, record removed" "$W/restore-audit.log"
 echo "PULL TRACER PASSED"

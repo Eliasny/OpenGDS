@@ -579,6 +579,20 @@ static void evaluate(gds_session *s) {
     s->appRoles = s->roles & ~without;
 }
 
+bool gds_identity_roles(gds_session *who) {
+    evaluate(who);
+    return !who->ruleOnly || gds_session_roles(who) != 0;
+}
+
+void gds_identity_on(const gds_session *conn, gds_session *who) {
+    who->securityMode = conn->securityMode;
+    who->securityPolicyUri = conn->securityPolicyUri;
+    memcpy(who->endpointUrl, conn->endpointUrl, sizeof(who->endpointUrl));
+    memcpy(who->transportProfileUri, conn->transportProfileUri, sizeof(who->transportProfileUri));
+    who->clientAppUri = conn->clientAppUri;
+    who->appCert = conn->appCert;
+}
+
 unsigned gds_session_roles(const gds_session *s) {
     if(!s || gds_session_expired(s))
         return 0;
@@ -748,6 +762,32 @@ bool gds_session_holds_cert(const void *sessionContext, const gds_buf *der) {
            memcmp(s->clientCert.data, der->data, der->len) == 0 && gds_app_cert_ok(&s->appCert);
 }
 
+bool gds_session_cert_hash(const void *sessionContext, uint8_t out[GDS_X509_THUMBPRINT]) {
+    const gds_session *s = sessionContext;
+    unsigned int n = 0;
+    return s && s->clientCert.length > 0 &&
+           EVP_Digest(s->clientCert.data, s->clientCert.length, out, &n, EVP_sha256(), NULL) == 1 &&
+           n == GDS_X509_THUMBPRINT;
+}
+
+bool gds_identity_password(const gds_users *users, const UA_String *name,
+                           const UA_ByteString *pw, gds_session *who) {
+    who->token = GDS_TOKEN_USERNAME;
+    const gds_user *u = gds_users_check(users, name, pw);
+    if(u) {
+        memcpy(who->user, u->name, sizeof(who->user));
+        who->fileRoles = gds_user_roles(u);
+    } else if(name->length <= GDS_MAX_USER_NAME && gds_musers_login(name, pw)) {
+        /* a Part 18 managed user (gds_users.c): Roles only from rules */
+        memcpy(who->user, name->data, name->length);
+        who->user[name->length] = '\0';
+        who->managedUser = true;
+    } else {
+        return false;
+    }
+    return true;
+}
+
 static UA_StatusCode login_cb(const UA_String *userName, const UA_ByteString *password,
                               size_t n, const UA_UsernamePasswordLogin *list,
                               void **sessionContext, void *loginContext) {
@@ -758,21 +798,9 @@ static UA_StatusCode login_cb(const UA_String *userName, const UA_ByteString *pa
         return UA_STATUSCODE_BADOUTOFMEMORY;
     if(userName->length == 0 && password->length == 0) {
         s->anonymous = true;
-    } else {
-        s->token = GDS_TOKEN_USERNAME;
-        const gds_user *u = gds_users_check(users, userName, password);
-        if(u) {
-            memcpy(s->user, u->name, sizeof(s->user));
-            s->fileRoles = u->roles | embed_bits(u);
-        } else if(userName->length <= GDS_MAX_USER_NAME && gds_musers_login(userName, password)) {
-            /* a Part 18 managed user (gds_users.c): Roles only from rules */
-            memcpy(s->user, userName->data, userName->length);
-            s->user[userName->length] = '\0';
-            s->managedUser = true;
-        } else {
-            free(s);
-            return UA_STATUSCODE_BADUSERACCESSDENIED;
-        }
+    } else if(!gds_identity_password(users, userName, password, s)) {
+        free(s);
+        return UA_STATUSCODE_BADUSERACCESSDENIED;
     }
     *sessionContext = s;
     return UA_STATUSCODE_GOOD;
@@ -784,44 +812,49 @@ typedef UA_StatusCode (*activate_fn)(UA_Server *, UA_AccessControl *, const UA_E
 static activate_fn defaultActivate;
 static bool x509Enabled;
 
-/* An X509IdentityToken: open62541 has already checked userTokenSignature
- * (OPC 10000-4 §5.7.3.2, computed as in §6.1.8) and validated the
- * certificate against config->sessionPKI, the DefaultUserTokenGroup trust
- * list (OPC 10000-12 §7.8.3.3), with the steps of OPC 10000-4 §6.1.3
- * Table 100 (validity period, revocation). Here the certificate becomes a
- * user of the users file, or is refused. */
-static UA_StatusCode activate_x509(const UA_X509IdentityToken *t, void **sessionContext) {
-    if(!x509Enabled)
-        return UA_STATUSCODE_BADIDENTITYTOKENREJECTED;
-    const gds_user *u = gds_users_check_cert(installedUsers, &t->certificateData);
-    const unsigned char *p = t->certificateData.data;
-    X509 *x = t->certificateData.length <= LONG_MAX
-                  ? d2i_X509(NULL, &p, (long)t->certificateData.length)
-                  : NULL;
+UA_StatusCode gds_identity_certificate(const gds_users *users, const UA_ByteString *der,
+                                       gds_session *who) {
+    const gds_user *u = gds_users_check_cert(users, der);
+    const unsigned char *p = der->data;
+    X509 *x = der->length <= LONG_MAX ? d2i_X509(NULL, &p, (long)der->length) : NULL;
     UA_DateTime end = not_after(x);
     X509_free(x);
     if(end == 0 || UA_DateTime_now() > end)
         return u ? UA_STATUSCODE_BADIDENTITYTOKENREJECTED : UA_STATUSCODE_BADUSERACCESSDENIED;
-    gds_session *s = calloc(1, sizeof(*s));
-    if(!s)
-        return UA_STATUSCODE_BADOUTOFMEMORY;
-    s->token = GDS_TOKEN_X509;
-    s->notAfter = end;
-    gds_roles_cert_facts(&t->certificateData, s);
+    who->token = GDS_TOKEN_X509;
+    who->notAfter = end;
+    gds_roles_cert_facts(der, who);
     if(u) {
-        memcpy(s->user, u->name, sizeof(s->user));
-        s->fileRoles = u->roles | embed_bits(u);
+        memcpy(who->user, u->name, sizeof(who->user));
+        who->fileRoles = gds_user_roles(u);
     } else {
         /* not in the users file: a trusted user certificate that an OPC
          * 10000-18 Thumbprint or X509Subject rule names. The rules need
-         * the session's endpoint, so activate() checks them. */
-        char hex[2 * sizeof(s->certSha1) + 1];
-        if(gds_hex(s->certSha1, sizeof(s->certSha1), hex, sizeof(hex)) != GDS_OK) {
-            free(s);
+         * the session's endpoint, so gds_identity_roles checks them. */
+        char hex[2 * sizeof(who->certSha1) + 1];
+        if(gds_hex(who->certSha1, sizeof(who->certSha1), hex, sizeof(hex)) != GDS_OK)
             return UA_STATUSCODE_BADINTERNALERROR;
-        }
-        (void)snprintf(s->user, sizeof(s->user), "x509:%s", hex);
-        s->ruleOnly = true;
+        (void)snprintf(who->user, sizeof(who->user), "x509:%s", hex);
+        who->ruleOnly = true;
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
+/* An X509IdentityToken: open62541 has already checked userTokenSignature
+ * (OPC 10000-4 §5.7.3.2, computed as in §6.1.8) and validated the
+ * certificate against config->sessionPKI, the DefaultUserTokenGroup trust
+ * list (OPC 10000-12 §7.8.3.3), with the steps of OPC 10000-4 §6.1.3
+ * Table 100 (validity period, revocation). */
+static UA_StatusCode activate_x509(const UA_X509IdentityToken *t, void **sessionContext) {
+    if(!x509Enabled)
+        return UA_STATUSCODE_BADIDENTITYTOKENREJECTED;
+    gds_session *s = calloc(1, sizeof(*s));
+    if(!s)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    UA_StatusCode r = gds_identity_certificate(installedUsers, &t->certificateData, s);
+    if(r != UA_STATUSCODE_GOOD) {
+        free(s);
+        return r;
     }
     *sessionContext = s;
     return UA_STATUSCODE_GOOD;
@@ -876,8 +909,7 @@ static UA_StatusCode activate_token(UA_Server *server, UA_AccessControl *ac,
         copy_cstr(s->transportProfileUri, sizeof(s->transportProfileUri),
                   &ep->transportProfileUri);
     }
-    evaluate(s);
-    if(s->ruleOnly && gds_session_roles(s) == 0) {
+    if(!gds_identity_roles(s)) {
         /* a certificate that neither the users file nor a rule names */
         if(s != old)
             session_free(s);

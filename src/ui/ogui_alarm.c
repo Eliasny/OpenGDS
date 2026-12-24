@@ -213,10 +213,21 @@ void ogui_event_list_add(GtkWidget *list, const OguiEvent *e) {
     GListStore *st = ogui_table_store(list);
     guint max = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(list), "ogui-max"));
     OguiRow *r = event_row(e, NULL, e->clientUserId ? e->clientUserId : "");
-    g_list_store_insert(st, 0, r);
+    /* newest first, also when a ConditionRefresh replays them oldest first:
+     * above the first one that is not newer */
+    guint n = g_list_model_get_n_items(G_LIST_MODEL(st)), at = 0;
+    for(; at < n; at++) { /* n is at most max */
+        OguiRow *other = g_list_model_get_item(G_LIST_MODEL(st), at);
+        const OguiEvent *o = ogui_row_get_data(other);
+        g_object_unref(other); /* the store keeps it */
+        if(o->time <= e->time)
+            break;
+    }
+    g_list_store_insert(st, at, r);
     g_object_unref(r);
-    gtk_column_view_scroll_to(ogui_table_view(list), 0, NULL, GTK_LIST_SCROLL_NONE, NULL);
-    guint n = g_list_model_get_n_items(G_LIST_MODEL(st));
+    if(at == 0)
+        gtk_column_view_scroll_to(ogui_table_view(list), 0, NULL, GTK_LIST_SCROLL_NONE, NULL);
+    n++;
     if(n > max)
         g_list_store_splice(st, max, n - max, NULL, 0);
 }

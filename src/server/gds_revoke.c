@@ -10,6 +10,8 @@
  * the new CRL is in and LastUpdateTime moves. If that fails, the revocation
  * has still been done and the caller is told so; the log says what is left,
  * and the next revocation, start or promotion makes up for it.
+ * UnregisterApplication deletes the record last, and only when no
+ * certificate was stored while the CA worked.
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/server.h>
 #include <openssl/x509.h>
@@ -22,6 +24,10 @@
 #include "common/ua_args.h"
 #include "gds_internal.h"
 #include "common/banned.h"
+
+/* UnregisterApplication: how often certificates that the signing worker
+ * stores in the meantime are looked for again */
+#define UNREGISTER_ROUNDS 32
 
 typedef struct {
     gds_buf *serials;
@@ -77,12 +83,14 @@ static void serial_list_clear(serial_list *l) {
     memset(l, 0, sizeof(*l));
 }
 
-/* Every revoked certificate of appId with its issuer. */
-static gds_status revoked_of(gds_server *s, const UA_Guid *appId, serial_list *l) {
+/* Marks every certificate of appId revoked. l gets them with their
+ * issuers, *n how many the store has. */
+static gds_status revoked_of(gds_server *s, const UA_Guid *appId, serial_list *l, size_t *n) {
     gds_lock(s);
     gds_status st = gds_store_cert_revoke_app(s->store, appId, collect_serial, l);
     if(st == GDS_OK)
         st = l->err;
+    *n = l->n;
     if(st == GDS_OK) {
         serial_list scan;
         memset(&scan, 0, sizeof(scan));
@@ -144,10 +152,10 @@ static gds_status revoke_at_ca(gds_server *s, const serial_list *l) {
     return st;
 }
 
-UA_StatusCode gds_revoke_app_certs(gds_server *s, const UA_Guid *appId) {
+static UA_StatusCode revoke_app_certs(gds_server *s, const UA_Guid *appId, size_t *n) {
     serial_list l;
     memset(&l, 0, sizeof(l));
-    gds_status st = revoked_of(s, appId, &l);
+    gds_status st = revoked_of(s, appId, &l, n);
     if(st != GDS_OK) {
         serial_list_clear(&l);
         return gds_status_to_ua(st);
@@ -160,6 +168,37 @@ UA_StatusCode gds_revoke_app_certs(gds_server *s, const UA_Guid *appId) {
         return ca_status(st);
     }
     return UA_STATUSCODE_GOOD;
+}
+
+static bool count_serial(void *ctx, const gds_buf *serial) {
+    (void)serial;
+    (*(size_t *)ctx)++;
+    return true;
+}
+
+/* §6.5.8: the application's certificates "shall be revoked". Deleting the
+ * record deletes their rows, after which the signer could not check them,
+ * so it goes last. The signing worker may store one more while the CA
+ * revokes (storeLock is not held then): the record is deleted under the
+ * same lock that finds no new one, and a request without its application
+ * cannot be issued any more (gds_store_cert_issue). */
+UA_StatusCode gds_revoke_and_delete_app(gds_server *s, const UA_Guid *appId) {
+    for(unsigned i = 0; i < UNREGISTER_ROUNDS; i++) {
+        size_t revoked = 0, stored = 0;
+        UA_StatusCode r = revoke_app_certs(s, appId, &revoked);
+        if(r != UA_STATUSCODE_GOOD)
+            return r;
+        gds_lock(s);
+        gds_status st = gds_store_cert_revoke_app(s->store, appId, count_serial, &stored);
+        bool all = stored == revoked;
+        if(st == GDS_OK && all)
+            st = gds_store_app_delete(s->store, appId);
+        gds_unlock(s);
+        if(st != GDS_OK || all)
+            return gds_status_to_ua(st);
+    }
+    fprintf(stderr, "opengds: UnregisterApplication: certificates are still being issued\n");
+    return UA_STATUSCODE_BADINTERNALERROR;
 }
 
 /* RevokeCertificate(ApplicationId, Certificate): CertificateAuthorityAdmin
@@ -205,18 +244,24 @@ static UA_StatusCode revoke_impl(gds_server *s, void *sessionContext, size_t inp
     return UA_STATUSCODE_GOOD;
 }
 
-/* CertificateRevokedAuditEventType (§7.9.14), with its outcome in Status. */
+/* CertificateRevokedAuditEventType is "the result of a RevokeCertificate
+ * Method completing successfully" (§7.9.14). A call that failed is audited
+ * as what it is, a failed Method call. */
 static GDS_METHOD(revoke_certificate) {
     GDS_METHOD_UNUSED;
     (void)output;
     gds_server *s = gds_ctx(methodContext);
     UA_StatusCode r = revoke_impl(s, sessionContext, inputSize, input);
     if(gds_audit_result(r)) {
+        bool ok = r == UA_STATUSCODE_GOOD;
+        char msg[96];
+        int n = snprintf(msg, sizeof(msg), "RevokeCertificate: %s", UA_StatusCode_name(r));
+        if(n < 0 || (size_t)n >= sizeof(msg))
+            msg[0] = '\0';
         gds_status a = gds_method_audit(
-            s, gds_session_actor(sessionContext), UA_GDSID_CERTIFICATEREVOKEDAUDITEVENTTYPE,
+            s, gds_session_actor(sessionContext), ok ? UA_GDSID_CERTIFICATEREVOKEDAUDITEVENTTYPE : 0,
             UA_GDSID_DIRECTORY_REVOKECERTIFICATE, UA_GDSID_WELLKNOWNROLE_CERTIFICATEAUTHORITYADMIN,
-            NULL, 0, input, inputSize < 2 ? inputSize : 2, r == UA_STATUSCODE_GOOD,
-            r == UA_STATUSCODE_GOOD ? "certificate revoked" : UA_StatusCode_name(r));
+            NULL, 0, input, inputSize < 2 ? inputSize : 2, ok, ok ? "certificate revoked" : msg);
         if(a != GDS_OK && a != GDS_EUNSUPPORTED)
             fprintf(stderr, "opengds: audit of a revocation: %s\n", gds_status_name(a));
     }

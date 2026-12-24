@@ -13,8 +13,6 @@
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/plugin/create_certificate.h>
 #include <open62541/plugin/log_stdout.h>
-#include <openssl/evp.h>
-#include <openssl/x509.h>
 
 #include <pthread.h>
 #include <stdlib.h>
@@ -24,6 +22,7 @@
 #include "ca.h"
 #include "check.h"
 #include "common/buf.h"
+#include "csr.h"
 #include "gds_internal.h"
 #include "gds_server.h"
 #include "store.h"
@@ -163,6 +162,7 @@ static const gds_store_backend refusingBackend = {
     NULL,             /* no cert_issue */
     NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, /* no KeyCredentials */
     NULL, NULL, NULL, NULL, NULL, NULL, /* no OPC 10000-18 rules and users */
+    NULL,                               /* no cert_newest */
 };
 
 /* What refusingBackend leaves out: an audit log, whose records it always
@@ -293,27 +293,6 @@ static size_t count_apps(gds_store *st) {
     return n;
 }
 
-static gds_status make_csr_bits(gds_buf *out, size_t bits) {
-    EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", bits);
-    X509_REQ *req = X509_REQ_new();
-    gds_status r = GDS_ECRYPTO;
-    if(key && req && X509_REQ_set_pubkey(req, key) == 1 &&
-       X509_REQ_sign(req, key, EVP_sha256()) > 0) {
-        int len = i2d_X509_REQ(req, NULL);
-        out->data = len > 0 ? malloc((size_t)len) : NULL;
-        unsigned char *p = out->data;
-        out->len = len > 0 ? (size_t)len : 0;
-        r = (out->data && i2d_X509_REQ(req, &p) == len) ? GDS_OK : GDS_ECRYPTO;
-    }
-    X509_REQ_free(req);
-    EVP_PKEY_free(key);
-    return r;
-}
-
-static gds_status make_csr(gds_buf *out) {
-    return make_csr_bits(out, 2048);
-}
-
 /* Register: refused while not the primary, then accepted. */
 static bool register_app(gds_server *s, refusing *rf, UA_NodeId *appId) {
     UA_ApplicationRecordDataType rec;
@@ -378,7 +357,7 @@ static bool wait_state(refusing *rf, const UA_Guid *id, gds_req_state want) {
 
 static void test_signing(gds_server *s, refusing *rf, const UA_NodeId *appId) {
     gds_buf csr = {0};
-    if(!CHECK(make_csr(&csr) == GDS_OK))
+    if(!CHECK(csr_rsa(APP_URI, &csr) == GDS_OK))
         return;
     UA_NodeId nullId = UA_NODEID_NULL;
     UA_ByteString csrBs = {csr.len, csr.data};
@@ -619,7 +598,7 @@ static void audit_directory(gds_server *s, refusing *rf, UA_NodeId *appId) {
 
 static void audit_requests(gds_server *s, refusing *rf, const UA_NodeId *appId) {
     gds_buf csr = {0};
-    if(!CHECK(make_csr(&csr) == GDS_OK))
+    if(!CHECK(csr_rsa(APP_URI, &csr) == GDS_OK))
         return;
     UA_NodeId nullId = UA_NODEID_NULL;
     UA_ByteString csrBs = {csr.len, csr.data}, junk = UA_BYTESTRING("not a request");
@@ -764,7 +743,7 @@ static void run_sign_case(gds_server *s, refusing *rf, const UA_NodeId *appId,
  * CertificateDelivered only for a certificate that went out. */
 static void audit_sign_request(gds_server *s, refusing *rf, const UA_NodeId *appId) {
     gds_buf csr = {0}, weak = {0};
-    if(!CHECK(make_csr(&csr) == GDS_OK) || !CHECK(make_csr_bits(&weak, 1024) == GDS_OK))
+    if(!CHECK(csr_rsa(APP_URI, &csr) == GDS_OK) || !CHECK(csr_rsa_bits(APP_URI, 1024, &weak) == GDS_OK))
         return;
     audit_held_request(s, rf, appId, &csr);
     const sign_case c[] = {

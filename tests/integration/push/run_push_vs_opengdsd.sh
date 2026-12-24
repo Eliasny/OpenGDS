@@ -18,6 +18,8 @@
 #   6. a user without CertificateAuthorityAdmin is refused by the GDS before
 #      the device is touched (CancelChanges after a failed step is covered by
 #      tests/integration/test_push_flow.c)
+#   6b. a device whose certificate request has no subjectAltName (12 §7.9.3
+#      Bad_CertificateUriInvalid): refused, gdsadm says why, nothing changes
 #   7. gdsadm certs status shows the device's certificate in the store
 #   7b. gdsadm push keycred: a KeyCredential from the GDS's KeyCredential
 #       service pushed to the device (12 §8.4, §8.6), pushed again into the
@@ -44,6 +46,7 @@ B=$(cd "${1:?build dir}" && pwd)
 W=${2:?work dir}
 PORT=${OPENGDS_PORT:-4874}
 DEV_PORT=${OPENGDS_DEV_PORT:-4875}
+DEV2_PORT=$((DEV_PORT + 1))
 GDSD="$B/src/daemon/opengdsd"
 SIGNER="$B/src/signer/opengds-signer"
 GDSADM="$B/src/daemon/gdsadm"
@@ -59,7 +62,13 @@ chmod 700 "$W"
 W=$(cd "$W" && pwd)
 PID=""
 DPID=""
-cleanup() { [ -n "$PID" ] && kill "$PID" 2>/dev/null; [ -n "$DPID" ] && kill "$DPID" 2>/dev/null; true; }
+D2PID=""
+cleanup() {
+    [ -n "$PID" ] && kill "$PID" 2>/dev/null
+    [ -n "$DPID" ] && kill "$DPID" 2>/dev/null
+    [ -n "$D2PID" ] && kill "$D2PID" 2>/dev/null
+    true
+}
 trap cleanup EXIT INT TERM
 
 fail() {
@@ -252,6 +261,27 @@ if "$GDSADM" push now "$DEV_URI" $(conn viewer "$W/viewer.pw") > "$W/push3.txt" 
 fi
 cat "$W/push3.txt"
 expect "BadUserAccessDenied" "$W/push3.txt"
+
+echo "=============== 6b. a certificate request without the ApplicationUri ==============="
+"$DEV" --port "$DEV2_PORT" --pki "$W/pki-dev2" --trust "$W/ca/ca.der" --crl "$W/ca/ca.crl" \
+    --admin-cert "$ADM_CERT" --break csr-no-san > "$W/device2.log" 2>&1 &
+D2PID=$!
+wait_log "$D2PID" "$W/device2.log" "push_test_server (csr-no-san)"
+DEV2_CERT=$(ls "$W"/pki-dev2/ApplCerts/own/certs/selfsigned*.der 2>/dev/null | head -1)
+[ -n "$DEV2_CERT" ] || fail "device 2 has no self-signed certificate"
+# shellcheck disable=SC2046
+if "$GDSADM" push now "$DEV_URI" --server-url "opc.tcp://127.0.0.1:$DEV2_PORT" \
+    --server-cert "$DEV2_CERT" $(conn admin "$W/admin.pw") > "$W/push4.txt" 2>&1; then
+    cat "$W/push4.txt"; fail "a certificate request without the ApplicationUri was signed"
+fi
+cat "$W/push4.txt"
+expect "BadCertificateUriInvalid" "$W/push4.txt"
+expect "does not carry the registered ApplicationUri" "$W/push4.txt"
+expect "failed at sign: no certificate from the GDS" "$W/push4.txt"
+expect "ApplyChanges not called" "$W/push4.txt"
+kill "$D2PID"
+wait "$D2PID" 2>/dev/null
+D2PID=""
 
 echo "=============== 7. the store has the device's certificate ==============="
 "$GDSADM" certs status --store "$W/data/opengds.db" > "$W/certs.txt" || fail "certs status"

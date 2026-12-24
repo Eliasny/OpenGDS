@@ -17,14 +17,17 @@ The built-in CA backend (`src/ca/ca_openssl.c`) issues application instance cert
 | subjectAltName | URI = ApplicationUri; one DNS or IP entry per distinct DiscoveryUrl host, without the `rcp+` of a reverse connect URL. A Client gets no DNS or IP entry (OPC 10000-12 §7.9.4) | record |
 | subjectKeyIdentifier, authorityKeyIdentifier | key ids (RFC 5280 method 1) | RFC 5280 §4.2.1.1–2 |
 
-The CSR's subject, its SAN (including any ApplicationUri it names) and its requested extensions are ignored. Every extension is built from ASN.1 objects. OpenSSL configuration strings are never used, so no record value is parsed as configuration.
+The CA ignores the CSR's subject, its SAN and its requested extensions. (`opengdsd` compares the ApplicationUri in the SAN with the record before it takes a StartSigningRequest, `docs/opengdsd.md`.) Every extension is built from ASN.1 objects. OpenSSL configuration strings are never used, so no record value is parsed as configuration.
 
 ## Accepted CSRs
 
+`opengdsd` and the signer use the same function (`cax_check_csr`): `opengdsd` when the request arrives, the signer before it signs.
+
 - DER only, at most `GDS_MAX_CSR_SIZE`, with no trailing bytes.
 - The CSR's signature must verify with its own key (proof of possession).
-- CertificateType ApplicationCertificateType or RsaSha256ApplicationCertificateType needs an RSA key of 2048 to 4096 bits.
+- CertificateType ApplicationCertificateType or RsaSha256ApplicationCertificateType needs an RSA key of 2048, 3072 or 4096 bits (§7.8.4.9).
 - EccNistP256ApplicationCertificateType needs a P-256 key, EccNistP384ApplicationCertificateType a P-384 key (§7.8.4.11, §7.8.4.12); each is signed by the issuing CA on its curve (below).
+- Any other key, or a signature algorithm OpenSSL does not know, is Bad_NotSupported (§7.9.3); a CSR that does not decode or verify is Bad_InvalidArgument.
 - RsaMinApplicationCertificateType, Brainpool and Curve25519/448 return Bad_NotSupported. RsaMin belongs to the deprecated Basic128Rsa15 and Basic256 profiles; Elias chose RSA, P-256 and P-384 for 1.0 (2026-11-09).
 
 ## The CA itself

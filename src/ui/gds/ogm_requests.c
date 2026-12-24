@@ -42,7 +42,7 @@ typedef struct {
     char dns[512];  /* comma-separated */
     char key[64];   /* "RSA 2048", "P-256" */
     int keyBits;
-    gboolean ec;
+    gboolean rsa, ec;
     char curve[32];
     gboolean signatureOk;
 } csr_info;
@@ -82,6 +82,7 @@ static gboolean csr_parse(GBytes *der, csr_info *out) {
     if(key) {
         out->keyBits = EVP_PKEY_get_bits(key);
         if(EVP_PKEY_is_a(key, "RSA")) {
+            out->rsa = TRUE;
             (void)g_snprintf(out->key, sizeof(out->key), "RSA %d", out->keyBits);
         } else if(EVP_PKEY_is_a(key, "EC")) {
             out->ec = TRUE;
@@ -102,24 +103,25 @@ static gboolean csr_parse(GBytes *der, csr_info *out) {
     return TRUE;
 }
 
-/* The key a CertificateType asks for (OPC 10000-12 §7.8.4). */
-static const char *type_key(const UA_NodeId *t, gboolean *rsa, int *minBits) {
-    *rsa = FALSE;
-    *minBits = 0;
+/* The key a CertificateType asks for (OPC 10000-12 §7.8.4.8, §7.8.4.9,
+ * §7.8.4.11, §7.8.4.12) and whether the request's key is one. */
+static const char *type_key(const UA_NodeId *t, const csr_info *c, gboolean *fits) {
+    int rsa = c->rsa ? c->keyBits : 0;
+    *fits = FALSE;
     if(t->namespaceIndex != 0 || t->identifierType != UA_NODEIDTYPE_NUMERIC)
         return NULL;
     switch(t->identifier.numeric) {
     case UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE:
-        *rsa = TRUE;
-        *minBits = 2048;
-        return "RSA 2048 or larger";
+        *fits = rsa == 2048 || rsa == 3072 || rsa == 4096;
+        return "RSA 2048, 3072 or 4096";
     case UA_NS0ID_RSAMINAPPLICATIONCERTIFICATETYPE:
-        *rsa = TRUE;
-        *minBits = 1024;
-        return "RSA 1024 or larger";
+        *fits = rsa == 1024 || rsa == 2048;
+        return "RSA 1024 or 2048";
     case UA_NS0ID_ECCNISTP256APPLICATIONCERTIFICATETYPE:
+        *fits = c->ec && strcmp(c->key, "P-256") == 0;
         return "P-256";
     case UA_NS0ID_ECCNISTP384APPLICATIONCERTIFICATETYPE:
+        *fits = c->ec && strcmp(c->key, "P-384") == 0;
         return "P-384";
     default:
         return NULL;
@@ -210,7 +212,10 @@ static void row_texts(OgmManager *m, const ogm_pending *q, char **t) {
     t[R_WAITING] = waiting_text(q->time);
     const ogm_request_job *d = q->detail;
     if(!d) {
-        t[R_APP] = g_strdup(q->detailStatus == UA_STATUSCODE_GOOD ? "…" : "");
+        /* "…" while it loads; nothing is loaded for who may not read it */
+        t[R_APP] = g_strdup((m->may & OGM_MAY_READ_REQUEST) && q->detailStatus == UA_STATUSCODE_GOOD
+                                ? "…"
+                                : "");
         t[R_URI] = g_strdup("");
         t[R_KIND] = g_strdup("");
         t[R_GROUP] = g_strdup("");
@@ -332,6 +337,18 @@ static const char *empty_text(OgmManager *m) {
                                    "or a SecurityAdmin.";
 }
 
+/* What stands in place of the details and their buttons, NULL: show them. */
+static const char *instead_of_detail(OgmManager *m, const ogm_pending *q) {
+    if(!q)
+        return empty_text(m);
+    /* Neither GetCertificateRequest nor Respond2 is this session's to call.
+     * One that may answer and not read keeps the comment and its buttons. */
+    if(!q->detail && !(m->may & (OGM_MAY_READ_REQUEST | OGM_MAY_RESPOND)))
+        return m->rightsRead ? "Only a RegistrationAuthorityAdmin can read and decide requests."
+                             : rights_unread;
+    return NULL;
+}
+
 static void show_detail(OgmPage *p) {
     req_page *rp = P(p);
     OgmManager *m = p->m;
@@ -340,8 +357,9 @@ static void show_detail(OgmPage *p) {
     update_actions(p);
     GListStore *st = ogui_table_store(rp->cmp);
     g_list_store_remove_all(st);
-    if(!q) {
-        gtk_label_set_text(GTK_LABEL(rp->empty), empty_text(m));
+    const char *nothing = instead_of_detail(m, q);
+    if(nothing) {
+        gtk_label_set_text(GTK_LABEL(rp->empty), nothing);
         gtk_stack_set_visible_child_name(GTK_STACK(rp->stack), "empty");
         return;
     }
@@ -353,11 +371,8 @@ static void show_detail(OgmPage *p) {
     g_free(head);
     if(!d) {
         char line[512] = "Reading the request…";
-        /* the server does not let this session read it (GetCertificateRequest) */
-        if(!m->rightsRead)
-            (void)g_strlcpy(line, rights_unread, sizeof(line));
-        else if(!(m->may & OGM_MAY_READ_REQUEST))
-            (void)g_strlcpy(line, "Only a RegistrationAuthorityAdmin can read and decide a request.", sizeof(line));
+        if(!(m->may & OGM_MAY_READ_REQUEST)) /* the cell is narrow */
+            (void)g_strlcpy(line, "Not shown to this user", sizeof(line));
         else if(q->detailStatus != UA_STATUSCODE_GOOD)
             ogui_status_line(q->detailStatus, "Reading the request", line, sizeof(line));
         cmp_row(st, "Request", "", "", line, FALSE);
@@ -375,7 +390,10 @@ static void show_detail(OgmPage *p) {
         cmp_row(st, "Request", "", "(not a certificate request)", "✕ Cannot be read", FALSE);
     } else {
         /* the certificate always takes its names from the registration
-         * (docs/architecture.md G5): what the device sent only informs */
+         * (docs/architecture.md G5): what the device sent only informs. The
+         * GDS refuses a request without the registration's URI, or with a
+         * key that does not fit, when it arrives (OPC 10000-12 §7.9.3); one
+         * that has waited since before it did can still show either. */
         gboolean uriSame = c.uri[0] && strcmp(c.uri, regUri) == 0;
         cmp_row(st, "Application URI", regUri, c.uri[0] ? c.uri : "(not in request)",
                 !c.uri[0] ? "ⓘ Registration is used" : uriSame ? "✓ Match" : "✕ Different",
@@ -387,10 +405,8 @@ static void show_detail(OgmPage *p) {
                 !c.dns[0]);
         char *subj = g_strdup_printf("CN=%s", name ? name : "");
         cmp_row(st, "Subject", subj, c.subject[0] ? c.subject : "(empty)", "ⓘ Registration is used", FALSE);
-        gboolean rsa = FALSE;
-        int minBits = 0;
-        const char *want = type_key(&d->certType, &rsa, &minBits);
-        gboolean keyOk = want && (rsa ? (!c.ec && c.keyBits >= minBits) : (c.ec && strcmp(c.key, want) == 0));
+        gboolean keyOk = FALSE;
+        const char *want = type_key(&d->certType, &c, &keyOk);
         cmp_row(st, "Key", want ? want : "", c.key, keyOk ? "✓ Match" : "✕ Does not fit the type", FALSE);
         cmp_row(st, "Signature of request", "Valid proof of key", c.signatureOk ? "Valid" : "Invalid",
                 c.signatureOk ? "✓ Match" : "✕ Does not verify", FALSE);

@@ -323,18 +323,6 @@ static char *csv_field(const char *s) {
     return g_string_free(o, FALSE);
 }
 
-static void on_saved(GObject *src, GAsyncResult *res, gpointer data) {
-    GBytes *csv = data;
-    GFile *f = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(src), res, NULL);
-    if(f) {
-        gsize len = 0;
-        const void *d = g_bytes_get_data(csv, &len);
-        (void)g_file_replace_contents(f, d, len, NULL, FALSE, G_FILE_CREATE_NONE, NULL, NULL, NULL);
-        g_object_unref(f);
-    }
-    g_bytes_unref(csv);
-}
-
 static void on_export(GSimpleAction *a, GVariant *v, gpointer data) {
     (void)a, (void)v;
     OgmPage *p = data;
@@ -359,11 +347,7 @@ static void on_export(GSimpleAction *a, GVariant *v, gpointer data) {
             g_date_time_unref(t);
         g_object_unref(r);
     }
-    GtkFileDialog *d = gtk_file_dialog_new();
-    gtk_file_dialog_set_title(d, "Export the audit log");
-    gtk_file_dialog_set_initial_name(d, "audit-log.csv");
-    gtk_file_dialog_save(d, ogm_window(p->m), NULL, on_saved, g_string_free_to_bytes(csv));
-    g_object_unref(d);
+    ogm_save_as(p->m, "Export the audit log", "audit-log.csv", g_string_free_to_bytes(csv));
 }
 
 static void on_filter(GObject *o, GParamSpec *ps, gpointer data) {

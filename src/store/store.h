@@ -80,6 +80,8 @@ typedef enum {
     GDS_REQ_PENDING = 5
 } gds_req_state;
 
+#define GDS_REQ_CALLER 32 /* SHA-256 of the caller's channel certificate */
+
 typedef struct {
     UA_Guid id, appId;
     uint32_t groupId;  /* numeric id in the GDS namespace */
@@ -88,6 +90,10 @@ typedef struct {
     gds_buf csr;
     gds_buf cert;
     UA_StatusCode error;
+    /* minor 10: who started the request; FinishRequest comes over the same
+     * certificate (OPC 10000-12 §7.9.5) */
+    bool hasCaller; /* false: made in process, or stored before schema 7 */
+    uint8_t caller[GDS_REQ_CALLER];
 } gds_request;
 
 void gds_request_clear(gds_request *r);
@@ -142,6 +148,13 @@ GDS_MUST_CHECK gds_status gds_store_cert_issue(gds_store *s, const UA_Guid *reqI
 GDS_MUST_CHECK gds_status gds_store_cert_latest(gds_store *s, const UA_Guid *appId,
                                                 uint32_t groupId, uint32_t certType, gds_buf *der,
                                                 int64_t *notAfter);
+/* The newest certificate, revoked or not (newest as in cert_latest): when it
+ * expires and whether it is revoked. GDS_ENOTFOUND if none was issued. On a
+ * backend before minor 10 the answer is cert_latest's: a revoked certificate
+ * is not seen there while an older one is not revoked. */
+GDS_MUST_CHECK gds_status gds_store_cert_newest(gds_store *s, const UA_Guid *appId,
+                                                uint32_t groupId, uint32_t certType,
+                                                int64_t *notAfter, bool *revoked);
 /* Mark the certificate `der` of application appId revoked and return its
  * serial. Idempotent: revoking it again succeeds. GDS_ENOTFOUND if appId
  * holds no such certificate (OPC 10000-12 §7.9.6 Bad_InvalidArgument). */
@@ -346,11 +359,12 @@ GDS_MUST_CHECK gds_status gds_store_user_scan(gds_store *s, gds_user_scan_cb cb,
  * transaction: it commits fully or changes nothing. The core calls a
  * backend from one thread at a time (see "Single-writer" above). */
 #define GDS_STORE_ABI_MAJOR 1u
-#define GDS_STORE_ABI_MINOR 8u /* 1: the audit log; 2: req_scan; 3: cert_revoke, cert_revoke_app,
-                                  cert_is_revoked; 4: cert_scan; 5: tl_get, tl_put;
-                                  6: push_target_put, push_target_delete,
-                                  push_target_scan; 7: cert_issue; 8: kc_*;
-                                  9: rule_*, user_* (OPC 10000-18) */
+#define GDS_STORE_ABI_MINOR 10u /* 1: the audit log; 2: req_scan; 3: cert_revoke, cert_revoke_app,
+                                   cert_is_revoked; 4: cert_scan; 5: tl_get, tl_put;
+                                   6: push_target_put, push_target_delete,
+                                   push_target_scan; 7: cert_issue; 8: kc_*;
+                                   9: rule_*, user_* (OPC 10000-18);
+                                   10: gds_request.hasCaller and caller, cert_newest */
 
 typedef struct {
     uint32_t abi_major;
@@ -417,6 +431,9 @@ typedef struct {
     gds_status (*user_put)(void *ctx, const gds_store_user *u, bool create);
     gds_status (*user_delete)(void *ctx, const char *name);
     gds_status (*user_scan)(void *ctx, gds_user_scan_cb cb, void *cbCtx);
+    /* minor 10 */
+    gds_status (*cert_newest)(void *ctx, const UA_Guid *appId, uint32_t groupId,
+                              uint32_t certType, int64_t *notAfter, bool *revoked);
 } gds_store_backend;
 
 /* A store on a plugin backend. The vtable is copied; ctx is taken, and
@@ -436,7 +453,12 @@ typedef struct {
  * 8 (or with any kc_* NULL) the KeyCredential calls return GDS_EUNSUPPORTED
  * and the server offers no KeyCredentialService. Before minor 9 the rule and
  * user calls return GDS_EUNSUPPORTED (OPC 10000-18 methods answer
- * Bad_NotSupported; the users file still works). */
+ * Bad_NotSupported; the users file still works). A backend of minor 10 keeps
+ * a request's hasCaller and caller and returns them from req_get,
+ * req_next_received and req_scan. Before minor 10 they are lost, and
+ * FinishRequest does not check that its caller started the request (OPC
+ * 10000-12 §7.9.5); with cert_newest NULL gds_store_cert_newest answers
+ * from cert_latest. */
 GDS_MUST_CHECK gds_status gds_store_open_backend(const gds_store_backend *be, void *ctx,
                                                  gds_store **out);
 

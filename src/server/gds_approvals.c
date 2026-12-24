@@ -286,6 +286,7 @@ typedef struct {
     bool kc;
     UA_Guid appId;
     char service[GDS_MAX_KC_SERVICE + 1]; /* of a KeyCredential request */
+    gds_request cert;                     /* of a certificate request; the caller clears it */
 } decided;
 
 /* The decision, in the store first. Bad_DialogNotActive when the request
@@ -312,14 +313,12 @@ static gds_status decide_kc(gds_server *s, const UA_Guid *reqId, UA_Int32 resp, 
 }
 
 static UA_StatusCode decide(gds_server *s, const UA_Guid *reqId, UA_Int32 resp, decided *d) {
-    gds_request q;
-    memset(&q, 0, sizeof(q));
     memset(d, 0, sizeof(*d));
     gds_lock(s);
-    gds_status st = gds_store_req_get(s->store, reqId, &q);
+    gds_status st = gds_store_req_get(s->store, reqId, &d->cert);
     if(st == GDS_OK)
-        d->appId = q.appId;
-    if(st == GDS_OK && q.state != GDS_REQ_PENDING)
+        d->appId = d->cert.appId;
+    if(st == GDS_OK && d->cert.state != GDS_REQ_PENDING)
         st = GDS_ESTATE;
     if(st == GDS_OK)
         st = resp == RESP_APPROVE
@@ -330,7 +329,6 @@ static UA_StatusCode decide(gds_server *s, const UA_Guid *reqId, UA_Int32 resp, 
     if(st == GDS_ENOTFOUND)
         st = decide_kc(s, reqId, resp, d);
     gds_unlock(s);
-    gds_request_clear(&q);
     if(st == GDS_ENOTFOUND || st == GDS_ESTATE)
         return UA_STATUSCODE_BADDIALOGNOTACTIVE;
     return st == GDS_OK ? UA_STATUSCODE_GOOD : gds_status_to_ua(st);
@@ -439,6 +437,10 @@ static UA_StatusCode respond(gds_server *s, const UA_NodeId *objectId, const voi
     rec.visibleToSize = 2;
     if(gds_audit_result(r))
         gds_respond_audit(s, &rec);
+    /* §7.9.12: the request is rejected now */
+    if(r == UA_STATUSCODE_GOOD && resp == RESP_REJECT && !d.kc)
+        gds_audit_rejected(s, rec.user, &d.cert, "an administrator rejected the request");
+    gds_request_clear(&d.cert);
     if(r == UA_STATUSCODE_GOOD) {
         /* committed: a failure from here on leaves a stale view, not a
          * wrong decision; the request's state is what FinishRequest reads */

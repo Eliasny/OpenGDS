@@ -60,11 +60,11 @@ the service Object, which is itself Optional.
 | FinishRequest (KeyCredential) | Method | M if service | §8.5.6 | `gds.kc.cancel` (pass), `gds.kc.finish_unknown` (pass), `gds.kc.request_flow` (pass) |
 | Revoke (KeyCredential) | Method | O | §8.5.7 | `gds.ev.keycred_revoked` (pass), `gds.kc.revoke` (pass), `gds.kc.revoke_unknown` (pass) |
 | KeyCredential audit events | Events | M if service | §8.5.8 - §8.5.11 | `gds.ev.keycred_requested_delivered` (pass), `gds.ev.keycred_revoked` (pass) |
-| AuthorizationServices / AuthorizationServiceType | Object | O | §9.6.4 | `gds.az.service` (pass) |
+| AuthorizationServices / AuthorizationServiceType | Object | O | §9.6.4 | `gds.az.service` (pass); the ServiceCertificate check before a token, SupportedRoles and the GeneratesEvent references: `unit_authz` |
 | RequestAccessToken | Method (deprecated) | O | §9.6.5 | **none** (not offered: deprecated) |
 | StartRequestToken | Method | O | §9.6.6 | `gds.az.sign_only` (pass), `gds.az.start_unknown_resource` (pass), `gds.az.token_flow` (pass); the AccessTokenRequestor Privilege (§9.2) ends when the certificate is revoked: `unit_revoked_app` (pass) |
-| FinishRequestToken | Method | O | §9.6.7 | `gds.az.finish_unknown` (pass), `gds.az.token_flow` (pass) |
-| RefreshToken | Method | O | §9.6.8 | `gds.az.refresh_rejected` (pass), `gds.az.token_refresh` (pass) |
+| FinishRequestToken | Method | O | §9.6.7 | `gds.az.finish_unknown` (pass), `gds.az.token_flow` (pass); the Roles of every kind of identity: `unit_authz` |
+| RefreshToken | Method | O | §9.6.8 | `gds.az.refresh_rejected` (pass), `gds.az.token_refresh` (pass); who gets a RefreshToken: `unit_authz` |
 | GetServiceDescription | Method | M if service | §9.6.9 | `gds.az.description` (pass) |
 | AccessTokenRequestedAuditEventType | Event | M if service | §9.6.10 | `gds.az.audit_requested` (pass) |
 | AccessTokenIssuedAuditEventType | Event | M if service | §9.6.11 | `gds.az.audit_issued` (pass) |
@@ -80,6 +80,19 @@ Security of the channel and sessions: `gds.sec.endpoints` (pass; Part 4
 `gds.acc.keypair_sign_only` (pass), `gds.kc.sign_only` (pass) and
 `gds.az.sign_only` (pass). FileType handles are per Session
 (Part 20 §4.2.2): `gds.tl.handle_other_session` (pass).
+
+What the profile does not ask for is covered by opengdsd's own tests
+(not Auditor tests). `unit_cert_requests` and `integration_pull_vs_opengdsd`
+step 2b (pass) both cover: Bad_CertificateUriInvalid and Bad_NotSupported of
+StartSigningRequest (§7.9.3); FinishRequest from another client certificate,
+for a key pair a second time and for an unknown ApplicationId (§7.9.5);
+GetCertificateStatus for a group the application is not in and after a
+revocation (§7.9.10). Only `unit_cert_requests` (pass) covers: FinishRequest
+for a request the signer refused (§7.9.5); who may call GetCertificateGroups
+(§7.9.7); the events of a request rejected later and of a failed
+RevokeCertificate (§7.9.12, §7.9.14); UnregisterApplication while a
+certificate is being signed (§6.5.8). The event of an administrator's
+rejection (§7.9.12) is in `unit_approval_audit` (pass).
 
 ## Roles and users (OPC 10000-18, phase W4)
 
@@ -178,7 +191,10 @@ These items have no test yet, and each needs work before it can have one:
 - AccessTokens for the UserName and X.509 UserTokenPolicies. The Auditor
   has no user credentials of the target, so `gds.az.token_flow` uses the
   Session's own identity (an Anonymous policy, §9.3 Implicit); opengdsd's
-  unit test `unit_authz` covers the other two policies and the lockout.
+  unit test `unit_authz` covers the other two policies and the lockout. It
+  also covers what the Auditor cannot bring about on a target: a bad
+  ServiceCertificate, a failed signing and the Roles of managed and rule-only
+  users.
 - RequestAccessToken (§9.6.5), which the spec deprecates; opengdsd does not
   offer it.
 - Groups without an RSA type. The Auditor requests

@@ -1,5 +1,10 @@
 # OpenGDS - T1 pull tracer: gdsaudit and pull_test_client against opengdsd
 # SPDX-License-Identifier: MPL-2.0
+# The codes of the certificate Methods, on two channels with different client
+# certificates (step 2b of the script)
+add_executable(test_cert_rules test_cert_rules.c)
+target_link_libraries(test_cert_rules PRIVATE gds_client)
+
 add_test(NAME integration_pull_vs_opengdsd
          COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_pull_vs_opengdsd.sh" "${PROJECT_BINARY_DIR}"
                  "${CMAKE_CURRENT_BINARY_DIR}/run" "${CMAKE_CURRENT_SOURCE_DIR}/expected/opengds.csv")
