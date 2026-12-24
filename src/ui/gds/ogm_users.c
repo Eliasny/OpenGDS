@@ -329,7 +329,6 @@ static void on_changed(OgmManager *m, UA_StatusCode status, gpointer job, gpoint
         reload(u);
     if(r)
         reload(r);
-    g_free(c);
 }
 
 static void run_changes(OgmPage *p, GPtrArray *jobs, const char *what) {
@@ -340,7 +339,7 @@ static void run_changes(OgmPage *p, GPtrArray *jobs, const char *what) {
     change_ctx *c = g_new0(change_ctx, 1);
     c->p = p;
     c->what = what;
-    ogm_run(p->m, run_all, jobs, (GDestroyNotify)g_ptr_array_unref, on_changed, c);
+    ogm_run_owned(p->m, run_all, jobs, (GDestroyNotify)g_ptr_array_unref, on_changed, c, g_free);
 }
 
 static GPtrArray *job_list(void) {
@@ -539,8 +538,10 @@ static void on_add(GSimpleAction *a, GVariant *v, gpointer data) {
 
 static void password_done(const char *password, gpointer data) {
     OgmPage *p = data;
+    if(!password) /* also when the form goes with its window: p is on its way out */
+        return;
     ident *u = selected_ident(p);
-    if(!password || !u)
+    if(!u)
         return;
     GPtrArray *jobs = job_list();
     ogm_user_job *j = ogm_user_job_new(OGM_USER_MODIFY, u->criteria);

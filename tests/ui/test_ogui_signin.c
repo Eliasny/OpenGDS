@@ -13,7 +13,16 @@
  *      failed, and no longer once a new reading starts (the failure is set
  *      by hand)
  * In 1 the page must never have said so.
- * Usage: test_ogui_signin URL CA_DER CRL_DER PASSWORD_FILE SERVER_PID
+ * With "close" as the last argument, instead:
+ *   5. a form open over the manager's pages goes with their window
+ *   6. the window of embedded pages is destroyed while their calls are not
+ *      answered; the session, which the embedder keeps, answers afterwards
+ *   7. the sign-in dialog is destroyed while its sign-in runs: no session
+ *   8. a sign-in without a session is cancelled, then accepted: no session
+ *   9. the dialog is cancelled under the question about the server's
+ *      certificate: answering it leaves the program's session alone
+ * 5 to 7 are about memory that is gone: they prove it under ASan.
+ * Usage: test_ogui_signin URL CA_DER CRL_DER PASSWORD_FILE SERVER_PID [close]
  * SPDX-License-Identifier: MPL-2.0 */
 #include <gtk/gtk.h>
 
@@ -24,6 +33,7 @@
 #include "check.h"
 #include "ogm.h"
 #include "ogm_internal.h"
+#include "ogui_props.h"
 #include "ogui_pki.h"
 #include "ogui_session.h"
 #include "ogui_shell.h"
@@ -42,6 +52,7 @@ static struct {
     const char *url, *ca, *crl;
     char *password;
     pid_t server;
+    gboolean close; /* steps 5 to 9 */
     GtkApplication *app;
     OguiShell *shell;
     OguiSession *session;
@@ -358,6 +369,179 @@ static void test_failed_reading(void) {
     CHECK(!window_says(READING));
 }
 
+/* ---- 5. and 6. the window goes first ---- */
+
+#define FORM "Register an application"
+
+typedef struct {
+    OguiShell *shell;
+    OgmManager *m;
+} pages;
+
+static void open_pages(GtkApplication *app, pages *p, gboolean embedded) {
+    p->shell = ogui_shell_new(app, PRODUCT);
+    if(!embedded) {
+        p->m = ogm_manager_new(app, p->shell, T.session);
+    } else {
+        GtkWidget *nav = ogui_nav_new(), *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+        OgmFrame frame = {.props = ogui_props_new(),
+                          .propsPanel = ogui_panel_new("Properties", box),
+                          .propsFooter = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8)};
+        gtk_box_append(GTK_BOX(box), frame.props);
+        gtk_box_append(GTK_BOX(box), frame.propsFooter);
+        ogui_shell_set_navigation(p->shell, ogui_panel_new("Plant", nav));
+        ogui_shell_set_properties(p->shell, frame.propsPanel);
+        p->m = ogm_manager_embed(app, p->shell, T.session, nav, &frame);
+    }
+    gtk_window_present(ogui_shell_window(p->shell));
+    ogm_manager_connected(p->m);
+}
+
+static pages other;
+
+static gboolean other_idle(void) {
+    return ogm_manager_idle(other.m);
+}
+
+static gboolean form_open(void) {
+    return dialog_titled(FORM) != NULL;
+}
+
+static void test_form(GtkApplication *app) {
+    printf("=== 5. a form goes with its window\n");
+    sign_out();
+    direct_sign_in();
+    CHECK(wait_for(idle));
+    open_pages(app, &other, FALSE);
+    CHECK(wait_for(other_idle));
+    CHECK(ogm_manager_open(other.m, "apps"));
+    g_action_group_activate_action(G_ACTION_GROUP(ogui_shell_window(other.shell)), "app-register",
+                                   NULL);
+    CHECK(form_open());
+    gtk_window_destroy(ogui_shell_window(other.shell));
+    CHECK(!form_open());
+}
+
+static UA_StatusCode nothing_to_do(UA_Client *c, gpointer data) {
+    (void)c, (void)data;
+    return UA_STATUSCODE_GOOD;
+}
+
+static gboolean drained;
+
+static void on_drained(OguiSession *s, guint32 status, gpointer data) {
+    (void)s, (void)status, (void)data;
+    drained = TRUE;
+}
+
+static gboolean is_drained(void) {
+    return drained;
+}
+
+static void test_closed_while_pending(GtkApplication *app) {
+    printf("=== 6. a window destroyed before the answers\n");
+    sign_out();
+    direct_sign_in();
+    CHECK(wait_for(idle));
+    open_pages(app, &other, TRUE);
+    CHECK(wait_for(other_idle));
+    if(!CHECK(kill(T.server, SIGSTOP) == 0))
+        return;
+    /* a call of every kind the pages make when they read */
+    for(guint i = 0; i < other.m->pages->len; i++) {
+        OgmPage *p = g_ptr_array_index(other.m->pages, i);
+        if(p->refresh)
+            p->refresh(p);
+    }
+    ogm_reload_apps(other.m);
+    ogm_manager_refresh(other.m);
+    CHECK(other.m->busy > 0);
+    gtk_window_destroy(ogui_shell_window(other.shell));
+    other.m = NULL;
+    drained = FALSE; /* behind the others in the session's queue */
+    ogui_session_run(T.session, nothing_to_do, NULL, NULL, on_drained, NULL);
+    CHECK(kill(T.server, SIGCONT) == 0);
+    CHECK(wait_for(is_drained));
+    CHECK(connected());
+}
+
+/* ---- 7. to 9. a sign-in nobody waits for ---- */
+
+static dialog pending;
+
+static gboolean finished(void) {
+    return !pending.win;
+}
+
+static void test_destroyed_dialog(void) {
+    printf("=== 7. the dialog destroyed while it signs in\n");
+    sign_out();
+    if(!CHECK(kill(T.server, SIGSTOP) == 0))
+        return;
+    gboolean started = sign_in(&pending, T.password);
+    if(started)
+        gtk_window_destroy(pending.win);
+    CHECK(kill(T.server, SIGCONT) == 0);
+    if(started) {
+        CHECK(wait_for(finished));
+        CHECK(!connected());
+    }
+    g_clear_weak_pointer(&pending.win);
+}
+
+static void test_cancelled(void) {
+    printf("=== 8. a cancelled sign-in that the server accepts\n");
+    sign_out();
+    if(!CHECK(kill(T.server, SIGSTOP) == 0))
+        return;
+    gboolean started = sign_in(&pending, T.password);
+    if(started)
+        press(pending.cancel);
+    CHECK(kill(T.server, SIGCONT) == 0);
+    if(started) {
+        CHECK(wait_for(finished));
+        CHECK(!connected());
+        CHECK(says_not_connected());
+    }
+    g_clear_weak_pointer(&pending.win);
+}
+
+static gboolean asked(void) {
+    return dialog_titled("Trust this server?") != NULL;
+}
+
+/* Cancel the dialog, then say "Trust this server" under it. */
+static void cancel_then_trust(void) {
+    gtk_window_close(pending.win); /* what the window manager sends */
+    GtkWidget *w = GTK_WIDGET(dialog_titled("Trust this server?"));
+    GtkWidget *label = first_widget(w, has_label, "Trust this server");
+    if(CHECK(label != NULL))
+        press(gtk_widget_get_ancestor(label, GTK_TYPE_BUTTON));
+    CHECK(wait_for(finished));
+}
+
+static void test_cancelled_question(void) {
+    printf("=== 9. cancelled under the question about the certificate\n");
+    sign_out();
+    direct_sign_in();
+    CHECK(wait_for(idle));
+    if(open_dialog(&pending, T.password)) {
+        GtkWidget *root = GTK_WIDGET(pending.win);
+        CHECK(fill(root, "CA certificate of the server (optional)", "") &&
+              fill(root, "Its revocation list (optional)", ""));
+        press(pending.connect);
+        if(CHECK(wait_for(asked))) {
+            cancel_then_trust();
+            drained = FALSE;
+            ogui_session_run(T.session, nothing_to_do, NULL, NULL, on_drained, NULL);
+            CHECK(wait_for(is_drained));
+            CHECK(connected());
+            CHECK(tool_is("Disconnect"));
+        }
+    }
+    g_clear_weak_pointer(&pending.win);
+}
+
 /* ---- the program ---- */
 
 static void nothing(GSimpleAction *a, GVariant *v, gpointer data) {
@@ -388,22 +572,32 @@ static void on_activate(GtkApplication *app, gpointer data) {
     (void)first_widget(GTK_WIDGET(ogui_shell_window(T.shell)), watch, NULL);
     CHECK(watched > 0);
 
-    test_cancel_and_retry();
-    CHECK_EQ_INT(saidFailed, 0);
-    test_failed_over_session();
-    test_overtaken();
-    test_failed_reading();
+    if(T.close) {
+        test_form(app);
+        test_closed_while_pending(app);
+        test_destroyed_dialog();
+        test_cancelled();
+        test_cancelled_question();
+    } else {
+        test_cancel_and_retry();
+        CHECK_EQ_INT(saidFailed, 0);
+        test_failed_over_session();
+        test_overtaken();
+        test_failed_reading();
+    }
 
     gtk_window_destroy(ogui_shell_window(T.shell));
     g_object_unref(T.session);
 }
 
 int main(int argc, char **argv) {
-    if(argc != 6) {
-        fprintf(stderr, "usage: test_ogui_signin URL CA_DER CRL_DER PASSWORD_FILE SERVER_PID\n");
+    if(argc != 6 && !(argc == 7 && strcmp(argv[6], "close") == 0)) {
+        fprintf(stderr,
+                "usage: test_ogui_signin URL CA_DER CRL_DER PASSWORD_FILE SERVER_PID [close]\n");
         return 2;
     }
     T.url = argv[1];
+    T.close = argc == 7;
     T.ca = argv[2];
     T.crl = argv[3];
     T.server = (pid_t)g_ascii_strtoll(argv[5], NULL, 10);

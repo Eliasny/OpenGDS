@@ -13,13 +13,17 @@
  * SPDX-License-Identifier: MPL-2.0 */
 #include <gtk/gtk.h>
 
+#include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "demo_certs.h"
 #include "ogui.h"
 
 #include "common/banned.h"
+
+#define END_MS 3000u /* how long the end waits for the session */
 
 typedef struct {
     GtkApplication *app;
@@ -621,10 +625,20 @@ int main(int argc, char **argv) {
     g_signal_connect(d.app, "handle-local-options", G_CALLBACK(on_local_options), NULL);
     g_signal_connect(d.app, "activate", G_CALLBACK(activate), &d);
     int rc = g_application_run(G_APPLICATION(d.app), argc, argv);
-    g_object_unref(d.app);
-    if(d.session)
+    rc = rc ? rc : d.rc;
+    if(d.session) {
+        ogui_shell_hide_all();
+        if(!ogui_session_shutdown(d.session, END_MS)) {
+            /* the worker still runs: no exit handler may run under it */
+            g_settings_sync();
+            (void)fflush(stdout);
+            (void)fflush(stderr);
+            _exit(rc);
+        }
         g_object_unref(d.session);
+    }
+    g_object_unref(d.app);
     if(d.certs)
         demo_certs_free(d.certs);
-    return rc ? rc : d.rc;
+    return rc;
 }

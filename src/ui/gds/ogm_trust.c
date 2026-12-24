@@ -269,15 +269,20 @@ static void on_select(GtkWidget *t, OguiRow *r, gpointer data) {
 /* ---- reading ---- */
 
 typedef struct {
-    OgmPage *p;
+    OgmPage *p; /* freed once `gone` is cancelled */
+    GCancellable *gone;
     guint generation;
 } read_ctx;
 
 static void on_read(UA_TrustListDataType *tl, guint32 status, gpointer data) {
     read_ctx *c = data;
     OgmPage *p = c->p;
-    p->m->busy--;
-    gboolean current = c->generation == P(p)->generation && c->generation == p->m->generation;
+    gboolean current = !g_cancellable_is_cancelled(c->gone);
+    if(current) {
+        p->m->busy--;
+        current = c->generation == P(p)->generation && c->generation == p->m->generation;
+    }
+    g_object_unref(c->gone);
     g_free(c);
     if(!current) {
         if(tl)
@@ -301,6 +306,7 @@ static void reload(OgmPage *p) {
     P(p)->generation = p->m->generation;
     read_ctx *c = g_new0(read_ctx, 1);
     c->p = p;
+    c->gone = g_object_ref(p->m->gone);
     c->generation = p->m->generation;
     p->m->busy++;
     ogui_session_read_trust_list(p->m->session, ogm_trust_list_id(p->m->ns), on_read, c);
@@ -410,7 +416,7 @@ static void on_cert_file(GObject *src, GAsyncResult *res, gpointer data) {
     add_ctx *ac = g_new0(add_ctx, 1);
     ac->p = p;
     ac->der = der;
-    gtk_alert_dialog_choose(dlg, ogm_window(p->m), NULL, on_add_choice, ac);
+    gtk_alert_dialog_choose(dlg, ogm_window(p->m), p->m->gone, on_add_choice, ac);
     g_object_unref(dlg);
     g_free(title);
 }
@@ -436,7 +442,7 @@ static void on_add_cert(GSimpleAction *a, GVariant *v, gpointer data) {
     (void)a, (void)v;
     OgmPage *p = data;
     GtkFileDialog *d = file_dialog("Add certificate", "*.der *.cer *.crt *.pem");
-    gtk_file_dialog_open(d, ogm_window(p->m), NULL, on_cert_file, p);
+    gtk_file_dialog_open(d, ogm_window(p->m), p->m->gone, on_cert_file, p);
     g_object_unref(d);
 }
 
@@ -501,7 +507,7 @@ static void on_add_crl(GSimpleAction *a, GVariant *v, gpointer data) {
     (void)a, (void)v;
     OgmPage *p = data;
     GtkFileDialog *d = file_dialog("Add revocation list", "*.crl *.der *.pem");
-    gtk_file_dialog_open(d, ogm_window(p->m), NULL, on_crl_file, p);
+    gtk_file_dialog_open(d, ogm_window(p->m), p->m->gone, on_crl_file, p);
     g_object_unref(d);
 }
 

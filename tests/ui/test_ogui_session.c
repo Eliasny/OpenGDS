@@ -16,6 +16,10 @@
  *   9. disconnect; a job then answers BadNotConnected
  *  10. the server certificate trusted one by one (the sign-in dialog's
  *      "Trust this server") is enough to connect, without the CA
+ *  11. the end of a program: no answer is taken on the worker thread while
+ *      no main loop runs, and ogui_session_shutdown ends the worker while
+ *      the session is still referenced, and says so while a server's
+ *      certificate is being read
  * Usage: test_ogui_session URL CA_DER CRL_DER PASSWORD_FILE
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/client_highlevel.h>
@@ -155,6 +159,74 @@ static gboolean blob_is(const UA_ByteString *b, GBytes *g) {
     gsize len = 0;
     const void *d = g_bytes_get_data(g, &len);
     return b->length == len && memcmp(b->data, d, len) == 0;
+}
+
+static GThread *answeredOn;
+static guint answers, freed;
+
+static void on_answer(OguiSession *s, guint32 status, gpointer data) {
+    (void)s, (void)status, (void)data;
+    answeredOn = g_thread_self();
+    answers++;
+}
+
+static UA_StatusCode slow(UA_Client *c, gpointer data) {
+    (void)c;
+    g_usleep(GPOINTER_TO_UINT(data) * 1000);
+    return UA_STATUSCODE_GOOD;
+}
+
+static void count_free(gpointer data) {
+    (void)data;
+    freed++;
+}
+
+static void on_quiet(GBytes *der, guint32 status, gpointer data) {
+    CHECK(!der && status != UA_STATUSCODE_GOOD);
+    *(gboolean *)data = TRUE;
+}
+
+/* The sign-in dialog reads the certificate of a server that takes the
+ * connection and says nothing, and the program ends. */
+static void test_shutdown_fetch(OguiSession *s) {
+    GSocketListener *quiet = g_socket_listener_new();
+    guint16 port = g_socket_listener_add_any_inet_port(quiet, NULL, NULL);
+    char *url = g_strdup_printf("opc.tcp://127.0.0.1:%u", port);
+    gboolean done = FALSE;
+    CHECK(port != 0);
+    ogui_fetch_server_cert(url, 3000, on_quiet, &done);
+    CHECK(!ogui_session_shutdown(s, 10000));
+    while(!done && g_main_context_iteration(NULL, TRUE)) {
+    }
+    CHECK(ogui_session_shutdown(s, 10000));
+    g_free(url);
+    g_object_unref(quiet);
+}
+
+static void test_shutdown(OguiSession *s) {
+    printf("=== 11. the end of a program\n");
+    while(g_main_context_iteration(NULL, FALSE)) {
+    }
+    ogui_session_run(s, read_state, NULL, NULL, on_answer, NULL);
+    g_usleep(G_USEC_PER_SEC); /* answered by now, and no loop has run */
+    CHECK_EQ_INT(answers, 0);
+    while(!answers && g_main_context_iteration(NULL, TRUE)) {
+    }
+    CHECK(answeredOn == g_thread_self());
+
+    /* a call that takes longer than the bound, and one behind it */
+    ogui_session_run(s, slow, GUINT_TO_POINTER(1500), NULL, on_answer, NULL);
+    ogui_session_run(s, read_state, &freed, count_free, on_answer, NULL);
+    g_usleep(200000);
+    CHECK(!ogui_session_shutdown(s, 100));
+    CHECK(!ogui_session_is_connected(s));
+    g_object_ref(s); /* a second reference, as a window holds one */
+    CHECK(ogui_session_shutdown(s, 10000));
+    CHECK(ogui_session_shutdown(s, 10000));
+    CHECK_EQ_INT(freed, 1);   /* the call that did not start: its data ... */
+    CHECK_EQ_INT(answers, 1); /* ... and no answer on any thread */
+    test_shutdown_fetch(s);
+    g_object_unref(s);
 }
 
 int main(int argc, char **argv) {
@@ -304,7 +376,7 @@ int main(int argc, char **argv) {
     wait_loop(30);
     printf("pinned with its issuer: %s\n", UA_StatusCode_name(lastStatus));
     CHECK(lastStatus == UA_STATUSCODE_GOOD);
-    ogui_session_disconnect(s);
+    test_shutdown(s);
 
     g_object_unref(s);
     if(dialog)

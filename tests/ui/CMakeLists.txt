@@ -106,6 +106,14 @@ if(TARGET ogui_net)
         set_tests_properties(integration_ui_signin PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE
                              ENVIRONMENT "${_ogui_env}"
                              PASS_REGULAR_EXPRESSION "UI SIGNIN TEST PASSED")
+        # windows and sign-ins that go before their answers; the same server
+        add_test(NAME integration_ui_close
+                 COMMAND "${XVFB_RUN}" -a -s "-screen 0 1600x1000x24"
+                         sh "${CMAKE_CURRENT_SOURCE_DIR}/run_ogui_signin.sh" "${CMAKE_BINARY_DIR}"
+                         "${CMAKE_CURRENT_BINARY_DIR}/close-run" close)
+        set_tests_properties(integration_ui_close PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE
+                             ENVIRONMENT "${_ogui_env}"
+                             PASS_REGULAR_EXPRESSION "UI SIGNIN TEST PASSED")
 
         # The OpenGDS Manager against a real opengdsd: every page once, and
         # a picture of each (docs/opengds-manager.md)
@@ -117,6 +125,21 @@ if(TARGET ogui_net)
             set_tests_properties(integration_ui_manager PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE
                                  ENVIRONMENT "LSAN_OPTIONS=suppressions=${PROJECT_SOURCE_DIR}/tools/auditor/ui/lsan.supp:print_suppressions=0"
                                  PASS_REGULAR_EXPRESSION "MANAGER TEST PASSED")
+        endif()
+
+        # The Manager's end, also with a server that does not answer: no
+        # session thread is left when the program's exit handlers run
+        if(TARGET opengds-manager AND XDOTOOL AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            add_library(atexit_threads MODULE atexit_threads.c)
+            target_include_directories(atexit_threads PRIVATE "${PROJECT_SOURCE_DIR}/src")
+            target_compile_definitions(atexit_threads PRIVATE _DEFAULT_SOURCE)
+            add_test(NAME integration_ui_quit
+                     COMMAND "${XVFB_RUN}" -a -s "-screen 0 1600x1000x24"
+                             sh "${CMAKE_CURRENT_SOURCE_DIR}/run_ogui_quit.sh" "${CMAKE_BINARY_DIR}"
+                             "${CMAKE_CURRENT_BINARY_DIR}/quit-run" "$<TARGET_FILE:atexit_threads>")
+            set_tests_properties(integration_ui_quit PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE
+                                 ENVIRONMENT "${_ogui_env}"
+                                 PASS_REGULAR_EXPRESSION "UI QUIT TEST PASSED")
         endif()
     else()
         message(STATUS "frontends: xvfb-run not found, ui_smoke test skipped")

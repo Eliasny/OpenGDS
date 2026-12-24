@@ -1,12 +1,14 @@
 #!/bin/sh
 # The frontends' sign-in dialog against opengdsd: see test_ogui_signin.c for
 # the steps. The test stops the server for a moment with SIGSTOP.
-# Usage: run_ogui_signin.sh <build-dir> <work-dir>
+# Usage: run_ogui_signin.sh <build-dir> <work-dir> [close]
+# "close": the steps about windows and sign-ins that go before their answers
 # SPDX-License-Identifier: MPL-2.0
 set -u
 . "$(dirname "$0")/../listening.sh" # listening()
 B=$(cd "${1:?build dir}" && pwd)
 W=${2:?work dir}
+PART=${3:-}
 PORT=${OPENGDS_PORT:-5902}
 GDSD="$B/src/daemon/opengdsd"
 SIGNER="$B/src/signer/opengds-signer"
@@ -60,7 +62,7 @@ until listening "$W/gds.log"; do
 done
 
 XDG_CONFIG_HOME="$W/config" "$TEST" "$URL" "$W/ca/ca.der" "$W/ca/ca.crl" "$W/admin.pw" "$PID" \
-    > "$W/test.log" 2>&1
+    ${PART:+"$PART"} > "$W/test.log" 2>&1
 RC=$?
 cat "$W/test.log"
 [ $RC = 0 ] || fail "test_ogui_signin"

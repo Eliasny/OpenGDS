@@ -19,6 +19,8 @@ static GtkWidget *form_new(form *f, GtkWindow *parent, const char *title, const 
     gtk_window_set_title(GTK_WINDOW(f->win), title);
     gtk_window_set_transient_for(GTK_WINDOW(f->win), parent);
     gtk_window_set_modal(GTK_WINDOW(f->win), TRUE);
+    /* a form left behind would act for a manager that is gone */
+    gtk_window_set_destroy_with_parent(GTK_WINDOW(f->win), TRUE);
     gtk_window_set_resizable(GTK_WINDOW(f->win), FALSE);
     gtk_window_set_default_size(GTK_WINDOW(f->win), 560, -1);
     gtk_widget_add_css_class(f->win, "ogui");
