@@ -323,12 +323,13 @@ gds_status testca_issue(const testca_t *ca, const char *commonName, const char *
     EVP_PKEY *key = EVP_RSA_gen(2048);
     X509 *x = X509_new();
     char san[GDS_MAX_APPLICATION_URI + 300];
+    /* a test server on this machine is dialled by either */
+    const char *ip = dnsName && strcmp(dnsName, "localhost") == 0 ? ",IP:127.0.0.1" : "";
     if(!key || !x)
         goto cleanup;
-    if((ret = set_name(X509_get_subject_name(x), commonName)) != GDS_OK ||
-       (ret = gds_path(san, sizeof(san), "URI:%s,DNS:%s%s", applicationUri, dnsName,
-                       /* a test server on this machine is dialled by either */
-                       strcmp(dnsName, "localhost") == 0 ? ",IP:127.0.0.1" : "")) != GDS_OK ||
+    ret = dnsName ? gds_path(san, sizeof(san), "URI:%s,DNS:%s%s", applicationUri, dnsName, ip)
+                  : gds_path(san, sizeof(san), "URI:%s", applicationUri);
+    if(ret != GDS_OK || (ret = set_name(X509_get_subject_name(x), commonName)) != GDS_OK ||
        (ret = build_leaf(ca, x, key, san, days)) != GDS_OK ||
        (ret = x509_cert_to_der(x, certOut)) != GDS_OK)
         goto cleanup;

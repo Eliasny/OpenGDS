@@ -31,7 +31,8 @@ GDS_MUST_CHECK gds_status testca_crl_der(const testca_t *ca, gds_buf *out);
 GDS_MUST_CHECK gds_status testca_sign_csr(const testca_t *ca, const gds_buf *csrDer,
                                           const char *applicationUri, int days,
                                           gds_buf *certOut);
-/* Fresh RSA-2048 key pair + certificate (fixture identities). */
+/* Fresh RSA-2048 key pair + certificate (fixture identities). dnsName NULL:
+ * the certificate names no host; "localhost" adds the address 127.0.0.1. */
 GDS_MUST_CHECK gds_status testca_issue(const testca_t *ca, const char *commonName,
                                        const char *applicationUri, const char *dnsName,
                                        int days, gds_buf *certOut, gds_buf *keyOut);
