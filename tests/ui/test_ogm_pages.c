@@ -1363,6 +1363,40 @@ static void test_rights_unread_listed(void) {
     close_extras();
 }
 
+/* A session that may answer a request and may not read it (a server can give
+ * the two Methods to different Roles) keeps the comment and its buttons. */
+static void test_answer_without_read(void) {
+    const char *only = "Only a RegistrationAuthorityAdmin can read and decide requests.";
+    sign_in("approver");
+    CHECK(wait_for(two_requests));
+    open_page("requests");
+    CHECK(wait_for(settled));
+    const guint may = T.m->may;
+    CHECK((may & OGM_MAY_RESPOND) != 0 && (may & OGM_MAY_READ_REQUEST) != 0);
+    T.m->may = may & ~OGM_MAY_READ_REQUEST;
+    GHashTableIter it;
+    gpointer v;
+    g_hash_table_iter_init(&it, T.m->pending);
+    while(g_hash_table_iter_next(&it, NULL, &v)) {
+        ogm_pending *q = v;
+        if(q->detail)
+            ogm_request_job_free(q->detail);
+        q->detail = NULL;
+    }
+    page("requests")->refresh(page("requests"));
+    CHECK(!shows(main_window(), only));
+    CHECK(shows(main_window(), "Not shown to this user"));
+    CHECK(can("req-approve") && can("req-reject"));
+    CHECK(nth_widget(GTK_WIDGET(main_window()), has_placeholder, "Written to the audit log", 0) != NULL);
+    /* with neither right the sentence stands in their place */
+    T.m->may = may & ~(OGM_MAY_READ_REQUEST | OGM_MAY_RESPOND);
+    page("requests")->refresh(page("requests"));
+    CHECK(shows(main_window(), only) && !can("req-approve"));
+    T.m->may = may;
+    page("requests")->refresh(page("requests"));
+    close_extras();
+}
+
 static void test_rights_unread(void) {
     printf("=== the rights could not be read\n");
     const char *others = "Waiting requests are shown to a RegistrationAuthorityAdmin or a "
@@ -1379,6 +1413,8 @@ static void test_rights_unread(void) {
     close_extras();
     sign_out();
     test_rights_unread_listed();
+    sign_out();
+    test_answer_without_read();
     sign_out();
     sign_in("admin");
 }

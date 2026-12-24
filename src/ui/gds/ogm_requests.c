@@ -339,8 +339,9 @@ static const char *empty_text(OgmManager *m) {
 static const char *instead_of_detail(OgmManager *m, const ogm_pending *q) {
     if(!q)
         return empty_text(m);
-    /* GetCertificateRequest is not this session's to call */
-    if(!q->detail && !(m->may & OGM_MAY_READ_REQUEST))
+    /* Neither GetCertificateRequest nor Respond2 is this session's to call.
+     * One that may answer and not read keeps the comment and its buttons. */
+    if(!q->detail && !(m->may & (OGM_MAY_READ_REQUEST | OGM_MAY_RESPOND)))
         return m->rightsRead ? "Only a RegistrationAuthorityAdmin can read and decide requests."
                              : rights_unread;
     return NULL;
@@ -368,7 +369,9 @@ static void show_detail(OgmPage *p) {
     g_free(head);
     if(!d) {
         char line[512] = "Reading the request…";
-        if(q->detailStatus != UA_STATUSCODE_GOOD)
+        if(!(m->may & OGM_MAY_READ_REQUEST)) /* the cell is narrow */
+            (void)g_strlcpy(line, "Not shown to this user", sizeof(line));
+        else if(q->detailStatus != UA_STATUSCODE_GOOD)
             ogui_status_line(q->detailStatus, "Reading the request", line, sizeof(line));
         cmp_row(st, "Request", "", "", line, FALSE);
         gtk_label_set_text(GTK_LABEL(rp->certType), "");
