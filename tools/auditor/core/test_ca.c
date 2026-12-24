@@ -223,7 +223,6 @@ static gds_status build_leaf(const testca_t *ca, X509 *x, EVP_PKEY *pub, const c
     return X509_sign(x, ca->key, EVP_sha256()) > 0 ? GDS_OK : GDS_ECRYPTO;
 }
 
-/* Append ",DNS:<name>" for each DNS entry of the CSR's SAN; first URI to uri. */
 /* ",IP:..." for an iPAddress entry. Written out here: no inet_ntop, which
  * the Windows build would need another header and library for */
 static gds_status ip_entry(const ASN1_OCTET_STRING *ip, char *out, size_t outLen) {
@@ -240,6 +239,8 @@ static gds_status ip_entry(const ASN1_OCTET_STRING *ip, char *out, size_t outLen
                     w[5], w[6], w[7]);
 }
 
+/* Append ",DNS:<name>" for each DNS entry of the CSR's SAN and ",IP:..." for
+ * each iPAddress entry to dns; the first URI to uri. */
 static gds_status csr_san(X509_REQ *req, char *dns, size_t dnsLen, char *uri, size_t uriLen) {
     dns[0] = '\0';
     uri[0] = '\0';
