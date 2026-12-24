@@ -741,21 +741,29 @@ static void case_moved_reset(void) {
 
 static const char *auditWanted;
 
-static bool audit_row(void *found, const gds_audit_row *row) {
+static bool audit_row(void *count, const gds_audit_row *row) {
     const size_t n = strlen(auditWanted);
     for(size_t i = 0; row->body.len >= n && i <= row->body.len - n; i++)
-        if(memcmp(row->body.data + i, auditWanted, n) == 0)
-            *(bool *)found = true;
+        if(memcmp(row->body.data + i, auditWanted, n) == 0) {
+            (*(size_t *)count)++;
+            break;
+        }
     return true;
 }
 
-static bool audited(const char *text) {
-    bool found = false;
+/* How many audit events hold text; SIZE_MAX: the store cannot be read */
+static size_t audit_count(const char *text) {
+    size_t count = 0;
     auditWanted = text;
     gds_lock(F.server);
-    const gds_status s = gds_store_audit_scan(F.store, 0, audit_row, &found);
+    const gds_status s = gds_store_audit_scan(F.store, 0, audit_row, &count);
     gds_unlock(F.server);
-    return s == GDS_OK && found;
+    return s == GDS_OK ? count : SIZE_MAX;
+}
+
+static bool audited(const char *text) {
+    const size_t n = audit_count(text);
+    return n > 0 && n != SIZE_MAX;
 }
 
 /* A new certificate for the device's TrustList: whether the push delivers it */
@@ -789,7 +797,8 @@ static void case_host_name_no_session(const char *bin, long port) {
     gdsc_session *held = ok ? open_at(url, &F.fullSelf, 1) : NULL;
     resultWanted = UA_STATUSCODE_BADTOOMANYSESSIONS;
     ok = held && !audited(words) && target(SERVER_URI, other) && wait_for(has_result, WAIT_S);
-    result("host-name-no-session", ok && audited(words) && audited("no session came up"),
+    /* one job has run (the next is a back-off away): one event */
+    result("host-name-no-session", ok && audit_count(words) == 1 && audited("no session came up"),
            UA_StatusCode_name(status_of(SERVER_URI).lastResult));
     /* and nothing was pushed: the GDS trusts the test CA, the device not */
     UA_TrustListDataType tl;
@@ -804,6 +813,12 @@ static void case_host_name_no_session(const char *bin, long port) {
     gdsc_session_close(held);
 }
 
+static const UA_ByteString *certWanted;
+
+static bool device_has_it(void) {
+    return device_trusts(certWanted);
+}
+
 /* "127.1" is the device's address and in no name of its certificate. By
  * default the push goes on and says so in the audit log; with
  * push_hostname_check = enforce nothing is pushed */
@@ -813,8 +828,10 @@ static void case_host_name(long port) {
     static const char words[] = "does not name the host 127.1";
     UA_ByteString first = UA_BYTESTRING_NULL, second = UA_BYTESTRING_NULL;
     bool ok = !audited(words) && target(SERVER_URI, other) && trust_new("by default", &first);
-    tlPushesWanted = status_of(SERVER_URI).trustListPushes + 1;
-    ok = ok && wait_for(tl_pushed, WAIT_S) && device_trusts(&first);
+    /* the device is asked, not the counts: a job under way when the target
+     * changed is on the device before, and counts as a push all the same */
+    certWanted = &first;
+    ok = ok && wait_for(device_has_it, WAIT_S);
     result("host-name-report", ok && audited(words) && audited("InvalidHostname"), NULL);
 
     resultWanted = UA_STATUSCODE_BADCERTIFICATEHOSTNAMEINVALID;
