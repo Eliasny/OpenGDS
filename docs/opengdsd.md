@@ -245,7 +245,7 @@ Past events are read with the standard HistoryRead service (OPC 10000-11 §6.5.3
 
 ## Importing applications
 
-`gdsadm apps import` registers many applications at once, as a user with DiscoveryAdmin. Each record is one standard RegisterApplication call (OPC 10000-12 §6.5.6), so the GDS checks it exactly as it checks any other registration. It works with any GDS.
+`gdsadm apps import` registers many applications at once. For each record it calls FindApplications, and for one the GDS does not have, the standard RegisterApplication (OPC 10000-12 §6.4 Table 3, §6.5.6), so the GDS checks it exactly as it checks any other registration. Only a new record needs a user with DiscoveryAdmin. It works with any GDS.
 
 ```sh
 gdsadm apps import plant.csv --dry-run      # check the file; nothing is sent
@@ -272,7 +272,7 @@ urn:plant:hmi,HMI,Client,,
 
 A JSON file is `{"Applications": [...]}` with each element an ApplicationRecordDataType in the OPC UA JSON encoding (OPC 10000-6 §5.4), for example `{"ApplicationUri": "urn:plant:hmi", "ApplicationType": 1, "ApplicationNames": [{"Locale": "en", "Text": "HMI"}]}`. An ApplicationId in the file is ignored, because the GDS assigns it.
 
-The report has one tab-separated line per record: the line number in the file (or the element number in JSON), the ApplicationUri, and `registered` with the new ApplicationId, `exists`, `invalid` or `failed` with the status code. A record whose ApplicationUri is registered already (the GDS answers Bad_EntryExists, §6.5.6; Bad_AlreadyExists, which earlier versions of `opengdsd` answered, counts too) is left as it is, so an import can be run again after fixing the failed rows. The exit code is 1 when any record was invalid or failed. The file may hold at most 100,000 records and 16 MiB.
+The report has one tab-separated line per record: the line number in the file (or the element number in JSON), the ApplicationUri, and `registered` with the new ApplicationId, `exists`, `differs`, `invalid` or `failed` with the status code. A record whose ApplicationUri is registered already is left as it is, so an import can be run again after fixing the failed rows. It is `exists` when the GDS's record matches the line, and `differs` when it does not, with the names of the fields in a third column: `ApplicationType`, `ApplicationNames` (a name of the line that the record lacks), `ProductUri`, `DiscoveryUrls`, `ServerCapabilities`. A field the line leaves empty is not compared. A difference has to be verified with a DiscoveryAdmin (§6.4 Table 3). When the GDS says that it has a record but does not show it, the line is `exists` with `not compared`. A GDS with more than one record for the ApplicationUri gives `failed` with Bad_TooManyMatches, also for a DiscoveryAdmin to look at. The last line counts the records that were registered, already registered, failed and different; the exit code is 1 when any record was invalid, failed or different. The file may hold at most 100,000 records and 16 MiB.
 
 ## Failed sign-ins
 

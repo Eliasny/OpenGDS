@@ -68,7 +68,7 @@ Approve and Reject.
 
 | Page | Reads | Changes |
 |------|-------|---------|
-| Applications | QueryApplications (paged), GetCertificates per application | RegisterApplication, UpdateApplication, UnregisterApplication (type the name to confirm), RevokeCertificate (cannot be undone) |
+| Applications | QueryApplications (paged), GetCertificates per application | RegisterApplication (after FindApplications: an application that has a record is not registered again, OPC 10000-12 §6.4 Table 3), UpdateApplication, UnregisterApplication (type the name to confirm), RevokeCertificate (cannot be undone) |
 | Certificate requests | the waiting requests' DialogConditions (ConditionRefresh), `Approvals.GetCertificateRequest` for the CSR, GetApplication | Respond2 with OK (approve) or Cancel (reject), with the request's comment, which goes to the audit log |
 | Trust list | the group's TrustList (Open/Read/Close) | AddCertificate, RemoveCertificate; a CA certificate or a CRL by Write + CloseAndUpdate |
 | Users | UserManagement.Users, the Identities of every Role | AddUser, ModifyUser (password, disable), RemoveUser, AddIdentity/RemoveIdentity |

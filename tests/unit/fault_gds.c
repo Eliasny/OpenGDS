@@ -12,6 +12,7 @@
 #include <open62541/plugin/create_certificate.h>
 #include <open62541/plugin/log_stdout.h>
 #include <open62541/server.h>
+#include <open62541/types_gds_generated.h>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -52,7 +53,7 @@ static struct {
     int listener;
     UA_Boolean running; /* written on the server thread only, after the start */
     /* the GDS's own Methods */
-    UA_MethodCallback start, finish, getCertificates, status, open, read;
+    UA_MethodCallback start, finish, getCertificates, status, open, read, find, reg;
     UA_ByteString emptyList; /* an encoded TrustListDataType */
 } G = {.listener = -1};
 
@@ -173,6 +174,58 @@ static UA_StatusCode get_status(METHOD_PARAMS) {
     return r;
 }
 
+/* The one record of output twice */
+static UA_StatusCode twice(UA_Variant *output) {
+    if(output->arrayLength != 1)
+        return UA_STATUSCODE_GOOD;
+    void *copy = NULL;
+    const UA_DataType *type = output->type;
+    UA_StatusCode r = UA_Array_copy(output->data, 1, &copy, type);
+    if(r == UA_STATUSCODE_GOOD)
+        r = UA_Array_appendCopy(&output->data, &output->arrayLength, copy, type);
+    UA_Array_delete(copy, copy ? 1 : 0, type);
+    return r;
+}
+
+static UA_StatusCode find_applications(METHOD_PARAMS) {
+    pthread_mutex_lock(&S.lock);
+    S.n.find++;
+    const gds_faults f = S.f;
+    if(S.f.hideFinds > 0)
+        S.f.hideFinds--;
+    pthread_mutex_unlock(&S.lock);
+    if(f.find != UA_STATUSCODE_GOOD)
+        return f.find;
+    if(f.cutFind)
+        cut_connection();
+    UA_StatusCode r = G.find(METHOD_ARGS);
+    if(r != UA_STATUSCODE_GOOD)
+        return r;
+    if(f.badFind) {
+        const UA_String text = UA_STRING_STATIC("no records");
+        UA_Variant_clear(&output[0]);
+        return UA_Variant_setScalarCopy(&output[0], &text, &UA_TYPES[UA_TYPES_STRING]);
+    }
+    if(f.hideFinds > 0) {
+        const UA_DataType *type = output[0].type;
+        UA_Variant_clear(&output[0]);
+        UA_Variant_setArray(&output[0], UA_EMPTY_ARRAY_SENTINEL, 0, type);
+        return UA_STATUSCODE_GOOD;
+    }
+    if(f.otherUri && output[0].arrayLength > 0) {
+        UA_ApplicationRecordDataType *rec = output[0].data;
+        rec->applicationUri.data[0] ^= 0x20; /* the scheme's first letter */
+    }
+    if(f.twoRecords)
+        return twice(&output[0]);
+    return f.findBits != UA_STATUSCODE_GOOD ? f.findBits : r;
+}
+
+static UA_StatusCode register_application(METHOD_PARAMS) {
+    (void)called(&S.n.reg);
+    return G.reg(METHOD_ARGS);
+}
+
 static UA_StatusCode tl_open(METHOD_PARAMS) {
     (void)called(&S.n.open);
     pthread_mutex_lock(&S.lock);
@@ -248,7 +301,9 @@ static bool wrap_all(void) {
            wrap(UA_GDSID_DIRECTORY_FINISHREQUEST, finish, &G.finish) &&
            wrap(UA_GDSID_DIRECTORY_GETCERTIFICATES, get_certificates, &G.getCertificates) &&
            wrap(UA_GDSID_DIRECTORY_GETCERTIFICATESTATUS, get_status, &G.status) &&
-           wrap(TL(_OPEN), tl_open, &G.open) && wrap(TL(_READ), tl_read, &G.read);
+           wrap(TL(_OPEN), tl_open, &G.open) && wrap(TL(_READ), tl_read, &G.read) &&
+           wrap(UA_GDSID_DIRECTORY_FINDAPPLICATIONS, find_applications, &G.find) &&
+           wrap(UA_GDSID_DIRECTORY_REGISTERAPPLICATION, register_application, &G.reg);
 }
 
 /* ---- the relay ---- */
