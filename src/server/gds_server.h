@@ -51,7 +51,9 @@ typedef struct {
      * ApplicationUri followed by "/AuthorizationService" */
     const char *serviceUri;
     /* the ServiceCertificate (§9.6.4): DER certificates back to back, the
-     * one whose key signs the tokens first, then its issuers */
+     * one whose key signs the tokens first, then its issuers. At most 8,
+     * and nothing after them: else gds_server_new fails (the log names
+     * Bad_CertificateInvalid). */
     gds_buf serviceCertificate;
     /* signs the JWS signing input with that key, for alg (RS256, ES256 or
      * ES384; gds_jwt.h) */
@@ -60,8 +62,13 @@ typedef struct {
     const char *alg;
     /* Optional, in place of serviceCertificate: fetches the chain for the
      * ServiceUri (signCtx as ctx), at start and again when fewer than 30
-     * days remain on the certificate (at most once an hour), so a renewed
-     * certificate takes over without a restart (gds_ca_token_chain). */
+     * days remain on the certificate or it is no good (at most once an
+     * hour), so a renewed certificate takes over without a restart
+     * (gds_ca_token_chain). The chain has the form of serviceCertificate;
+     * one with more than 8 or with anything after them is not taken (at the
+     * start gds_server_new fails). No token is signed while the
+     * certificate, its chain or the CA of the GDS that issued it is expired
+     * or not yet valid, or the certificate is revoked (§9.6.4). */
     gds_status (*chain)(void *ctx, const char *serviceUri, gds_buf *out);
     /* AccessToken and RefreshToken lifetimes in seconds; refresh 0: no
      * RefreshTokens are issued */
