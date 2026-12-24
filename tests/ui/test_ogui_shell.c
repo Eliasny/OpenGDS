@@ -24,6 +24,7 @@
  *   9. a file that cannot be written is said so (ogui_save_bytes)
  *  10. the event list is in time order, whatever order the events come in
  *  11. the application's status when its certificates are not given
+ *  12. a dialog fits the screen, whatever its names, and ends at its buttons
  *
  * With --keys the window waits for real key presses, which
  * run_ogui_keys.sh sends with xdotool. The program has a win.copy, a
@@ -37,6 +38,10 @@
  *   5. F5 and Ctrl+Q reach win.refresh and app.quit from a text field
  *   6. in a dialog (ogui_confirm) F5, Ctrl+F and Ctrl+Q do nothing, what is
  *      typed stays, and Ctrl+C copies the dialog's own text
+ *   7. to 12. Escape closes a message, a confirmation, the certificate
+ *      viewer, the question about a server, a form and the sign-in dialog
+ *  13. Tab leaves the Discovery URLs of the Register form
+ *  14. closing a tab in the background leaves the page shown as it was
  * Usage: test_ogui_shell [--keys]
  * SPDX-License-Identifier: MPL-2.0 */
 #include <gtk/gtk.h>
@@ -56,7 +61,9 @@
 #include "ogui_alarm.h"
 #include "ogui_dialog.h"
 #include "ogui_props.h"
+#include "ogui_certview.h"
 #include "ogui_shell.h"
+#include "ogui_signin.h"
 #include "ogui_table.h"
 
 #include "common/banned.h"
@@ -772,6 +779,121 @@ static void test_event_scroll(GtkApplication *app) {
     gtk_window_destroy(GTK_WINDOW(win));
 }
 
+/* ---- 12. the dialogs' size ---- */
+
+#define DIALOG_WIDTH_MAX 700
+
+static gboolean is_button_bar(GtkWidget *w) {
+    return gtk_widget_has_css_class(w, "ogui-button-bar");
+}
+
+/* The visible dialog over `parent`, or NULL. */
+static GtkWindow *dialog_over(GtkWindow *parent) {
+    GListModel *tops = gtk_window_get_toplevels();
+    GtkWindow *found = NULL;
+    for(guint i = 0; i < g_list_model_get_n_items(tops) && !found; i++) {
+        GtkWindow *w = g_list_model_get_item(tops, i);
+        if(gtk_window_get_transient_for(w) == parent && gtk_widget_get_visible(GTK_WIDGET(w)))
+            found = w;
+        g_object_unref(w);
+    }
+    return found;
+}
+
+/* The dialog that opened over `main`: not wider than a small screen has room
+ * for, and nothing but its button bar at the bottom. Destroys it. */
+static void fits(GtkWindow *main, const char *what) {
+    run_for(400);
+    GtkWindow *w = dialog_over(main);
+    if(!CHECK(w != NULL))
+        return;
+    int width = gtk_widget_get_width(GTK_WIDGET(w)), height = gtk_widget_get_height(GTK_WIDGET(w));
+    GtkWidget *bar = first_widget(GTK_WIDGET(w), is_button_bar);
+    graphene_rect_t r = GRAPHENE_RECT_INIT(0, 0, 0, 0);
+    CHECK(bar && gtk_widget_compute_bounds(bar, gtk_window_get_child(w), &r));
+    int child = gtk_widget_get_height(gtk_window_get_child(w));
+    int below = child - (int)(r.origin.y + r.size.height);
+    printf("%s: %d x %d, %d px below the buttons\n", what, width, height, below);
+    CHECK(width > 0 && width <= DIALOG_WIDTH_MAX);
+    CHECK(below <= 8);
+    /* the content needs no more than the window has: nothing is out of reach */
+    int least = 0;
+    gtk_widget_measure(gtk_window_get_child(w), GTK_ORIENTATION_VERTICAL, width, NULL, &least, NULL,
+                       NULL);
+    if(!CHECK(child - least <= 8))
+        printf("%s: the content is %d px high and needs %d\n", what, child, least);
+    gtk_window_destroy(w);
+}
+
+static void ignore_answer(gboolean confirmed, const char *comment, gpointer data) {
+    (void)confirmed, (void)comment, (void)data;
+}
+
+static char *repeated(char c, size_t n) {
+    char *s = g_malloc0(n + 1);
+    memset(s, c, n);
+    return s;
+}
+
+static void test_dialog_sizes(GtkApplication *app) {
+    printf("=== 12. the dialogs' size\n");
+    GBytes *none = g_bytes_new(NULL, 0);
+    OguiSession *session = ogui_session_new(none, none);
+    g_bytes_unref(none);
+    OguiShell *s = ogui_shell_new(app, PRODUCT);
+    OgmManager *m = ogm_manager_new(app, s, session);
+    GtkWindow *main = ogui_shell_window(s);
+    gtk_window_present(main);
+    run_for(300);
+
+    char *name = repeated('n', 330), *uri = repeated('u', 40);
+    ogm_app a = {.name = name, .uri = uri, .productUri = uri,
+                 .type = UA_APPLICATIONTYPE_SERVER};
+    ogm_app_form(m, &a, NULL, NULL);
+    run_for(100);
+    GtkWindow *w = dialog_over(main);
+    if(CHECK(w != NULL))
+        CHECK(g_utf8_strlen(gtk_window_get_title(w), -1) <= 61);
+    fits(main, "Edit with a long name");
+    ogm_app_form(m, NULL, NULL, NULL);
+    fits(main, "Register");
+    ogm_user_form(m, 15, 256, NULL, NULL);
+    fits(main, "Add a user");
+    ogm_password_form(m, "jo", 15, 256, NULL, NULL);
+    fits(main, "Set password");
+
+    /* as Unregister builds it (ogm_apps.c) */
+    char *word = repeated('w', 200);
+    char *title = g_strdup_printf("Unregister %s?", word);
+    ogui_confirm_spec spec = {.title = title,
+                              .body = "The GDS forgets <b>urn:a</b> and revokes its certificates.",
+                              .confirm = "Unregister",
+                              .cannotUndo = TRUE,
+                              .typeToConfirm = word};
+    ogui_confirm(main, &spec, ignore_answer, NULL);
+    fits(main, "Unregister a long name");
+    /* each part of a dialog on its own */
+    ogui_confirm_spec head = {.title = title, .body = "Short.", .confirm = "Remove"};
+    ogui_confirm(main, &head, ignore_answer, NULL);
+    fits(main, "a long heading");
+    ogui_confirm_spec typed = {.title = "Unregister?", .body = "Short.", .confirm = "Remove",
+                               .typeToConfirm = word};
+    ogui_confirm(main, &typed, ignore_answer, NULL);
+    fits(main, "a long name to type");
+    char *body = repeated('b', 1000);
+    ogui_confirm_spec long_body = {.title = "Remove?", .body = body, .confirm = "Remove"};
+    ogui_confirm(main, &long_body, ignore_answer, NULL);
+    fits(main, "a long word in the body");
+
+    g_free(body);
+    g_free(title);
+    g_free(word);
+    g_free(name);
+    g_free(uri);
+    gtk_window_destroy(main);
+    g_object_unref(session);
+}
+
 static void on_activate(GtkApplication *app, gpointer data) {
     (void)data;
     OguiShell *first = NULL, *second = NULL;
@@ -787,13 +909,14 @@ static void on_activate(GtkApplication *app, gpointer data) {
     test_save();
     test_event_order();
     test_event_scroll(app);
+    test_dialog_sizes(app);
     gtk_window_destroy(ogui_shell_window(second));
     gtk_window_destroy(ogui_shell_window(first));
 }
 
 /* ---- --keys: real key presses ---- */
 
-#define STEPS 6
+#define STEPS 14
 #define BEFORE "not copied"
 #define BY_ACTION "copied by win.copy"
 
@@ -805,6 +928,13 @@ typedef struct {
     int step;        /* the one whose keys are awaited */
     gboolean done;   /* every step was checked */
     int copies, refreshes, quits;
+    OguiSession *session;
+    OguiShell *shell, *shellOfKeys;
+    OgmManager *m;       /* for the forms; its window is not the one above */
+    GtkWindow *modal;    /* the window Escape must close; weak */
+    GtkWidget *urls;     /* the Register form's Discovery URLs */
+    int answers, noes;   /* what the closed window's caller was told */
+    GtkWidget *pages[3]; /* tabs to close */
 } keys_run;
 
 static keys_run K;
@@ -820,6 +950,132 @@ static void on_answer(gboolean confirmed, const char *comment, gpointer data) {
 }
 
 static gboolean on_next_key(GtkWidget *w, GVariant *args, gpointer data);
+
+static void add_f12(GtkWindow *w) {
+    GtkEventController *c = gtk_shortcut_controller_new();
+    gtk_shortcut_controller_add_shortcut(
+        GTK_SHORTCUT_CONTROLLER(c), gtk_shortcut_new(gtk_keyval_trigger_new(GDK_KEY_F12, 0),
+                                                     gtk_callback_action_new(on_next_key, NULL, NULL)));
+    gtk_widget_add_controller(GTK_WIDGET(w), c);
+}
+
+static GtkWindow *opened(void) {
+    return dialog_over(ogui_shell_window(K.shell));
+}
+
+static void on_confirm(gboolean confirmed, const char *comment, gpointer data) {
+    (void)comment, (void)data;
+    K.answers++;
+    K.noes += !confirmed;
+}
+
+static void on_trusted(gboolean trusted, gpointer data) {
+    (void)data;
+    K.answers++;
+    K.noes += !trusted;
+}
+
+static void on_signin(gboolean connected, gpointer data) {
+    (void)data;
+    K.answers++;
+    K.noes += !connected;
+}
+
+static gboolean is_text_view(GtkWidget *w) {
+    return GTK_IS_TEXT_VIEW(w);
+}
+
+/* A certificate for the viewer and the question about a server. */
+static GBytes *some_cert(void) {
+    EVP_PKEY *key = EVP_RSA_gen(2048);
+    GByteArray *der = key ? big_cert(key, 0) : g_byte_array_new();
+    EVP_PKEY_free(key);
+    return g_byte_array_free_to_bytes(der);
+}
+
+/* Steps 7 to 12: a modal window of each kind, which Escape closes. */
+static void open_modal(void) {
+    K.answers = K.noes = 0;
+    GtkWindow *parent = ogui_shell_window(K.shell);
+    GBytes *der = NULL;
+    switch(K.step) {
+    case 7: ogui_show_message(parent, "About", "What this program is."); break;
+    case 8: {
+        ogui_confirm_spec spec = {.title = "Remove?", .body = "It goes.", .confirm = "Remove"};
+        ogui_confirm(parent, &spec, on_confirm, NULL);
+        break;
+    }
+    case 9:
+        der = some_cert();
+        ogui_cert_dialog(parent, "Viewer", der);
+        break;
+    case 10:
+        der = some_cert();
+        ogui_cert_trust_dialog(parent, "opc.tcp://localhost:4840", der, on_trusted, NULL);
+        break;
+    case 11: ogm_app_form(K.m, NULL, NULL, NULL); break;
+    case 12: ogui_signin_dialog(parent, K.session, PRODUCT, "Sign in", on_signin, NULL); break;
+    default: break;
+    }
+    if(der)
+        g_bytes_unref(der);
+    GtkWindow *w = opened();
+    if(!CHECK(w != NULL))
+        return;
+    g_set_weak_pointer(&K.modal, w);
+    add_f12(w);
+}
+
+static const char *const modalTitles[] = {"About", "Remove", "Viewer", "Trust this server?",
+                                          "Register an application", "Sign in"};
+
+static void open_register(void) {
+    ogm_app_form(K.m, NULL, NULL, NULL);
+    GtkWindow *w = opened();
+    if(!CHECK(w != NULL))
+        return;
+    g_set_weak_pointer(&K.modal, w);
+    add_f12(w);
+    K.urls = first_widget(GTK_WIDGET(w), is_text_view);
+    if(CHECK(K.urls != NULL))
+        gtk_widget_grab_focus(K.urls);
+}
+
+static gboolean is_close(GtkWidget *w) {
+    return gtk_widget_has_css_class(w, "ogui-tab-close");
+}
+
+/* Three closable tabs after the first; the last of them is current. */
+static void add_tabs(void) {
+    for(guint i = 0; i < G_N_ELEMENTS(K.pages); i++) {
+        K.pages[i] = gtk_label_new("page");
+        ogui_shell_add_tab(K.shellOfKeys, NULL, i == 0 ? "One" : i == 1 ? "Two" : "Three",
+                           K.pages[i], TRUE);
+    }
+}
+
+/* Where the pointer must go, in the window: the x of the tab of `page`. */
+static void say_close_button(GtkWidget *page) {
+    GtkNotebook *nb = ogui_shell_tabs(K.shellOfKeys);
+    run_for(300);
+    GtkWidget *x = first_widget(gtk_notebook_get_tab_label(nb, page), is_close);
+    graphene_rect_t r = GRAPHENE_RECT_INIT(0, 0, 0, 0);
+    double dx = 0, dy = 0;
+    gtk_native_get_surface_transform(GTK_NATIVE(K.win), &dx, &dy);
+    if(!CHECK(x && gtk_widget_compute_bounds(x, GTK_WIDGET(K.win), &r)))
+        return;
+    printf("AT %d %d\n", (int)(r.origin.x + r.size.width / 2 + dx),
+           (int)(r.origin.y + r.size.height / 2 + dy));
+}
+
+static GtkWidget *current_page(void) {
+    GtkNotebook *nb = ogui_shell_tabs(K.shellOfKeys);
+    return gtk_notebook_get_nth_page(nb, gtk_notebook_get_current_page(nb));
+}
+
+static gboolean is_open(GtkWidget *page) {
+    return gtk_notebook_page_num(ogui_shell_tabs(K.shellOfKeys), page) >= 0;
+}
 
 static void open_dialog(void) {
     ogui_confirm_spec spec = {.title = "Unregister PLC 4?",
@@ -867,6 +1123,27 @@ static void prepare(void) {
         break;
     case 5: gtk_widget_grab_focus(K.entry); break;
     case 6: open_dialog(); break;
+    case 7:
+    case 8:
+    case 9:
+    case 10:
+    case 11:
+    case 12:
+        if(K.dialog)
+            gtk_window_destroy(K.dialog);
+        K.dialog = NULL;
+        open_modal();
+        break;
+    case 13: open_register(); break;
+    case 14:
+        if(K.modal)
+            gtk_window_destroy(K.modal);
+        add_tabs();
+        gtk_notebook_set_current_page(ogui_shell_tabs(K.shellOfKeys),
+                                      gtk_notebook_page_num(ogui_shell_tabs(K.shellOfKeys),
+                                                            K.pages[2]));
+        say_close_button(K.pages[0]);
+        break;
     default: break;
     }
     printf("READY %d\n", K.step);
@@ -899,6 +1176,35 @@ static void check_step(const char *clipboard) {
         break;
     case 5: CHECK(K.refreshes == 1 && K.quits == 1); break;
     case 6: check_dialog(clipboard, search); break;
+    case 7:
+    case 8:
+    case 9:
+    case 10:
+    case 11:
+    case 12:
+        if(!CHECK(K.modal == NULL))
+            printf("Escape did not close \"%s\"\n", modalTitles[K.step - 7]);
+        if(K.modal)
+            gtk_window_destroy(K.modal);
+        /* a confirmation, the question about a server and the sign-in say no */
+        if(K.step == 8 || K.step == 10 || K.step == 12) {
+            CHECK_EQ_INT(K.answers, 1);
+            CHECK_EQ_INT(K.noes, 1);
+        }
+        break;
+    case 13: {
+        if(!CHECK(K.modal && K.urls))
+            break;
+        GtkTextBuffer *b = gtk_text_view_get_buffer(GTK_TEXT_VIEW(K.urls));
+        CHECK_EQ_INT(gtk_text_buffer_get_char_count(b), 0);
+        CHECK(gtk_window_get_focus(K.modal) && !focus_in(K.modal, K.urls));
+        break;
+    }
+    case 14:
+        CHECK(!is_open(K.pages[0]) && is_open(K.pages[1]) && is_open(K.pages[2]));
+        if(!CHECK(current_page() == K.pages[2]))
+            printf("closing a background tab changed the page\n");
+        break;
     default: break;
     }
 }
@@ -916,6 +1222,8 @@ static void on_clipboard(GObject *src, GAsyncResult *res, gpointer data) {
     K.done = TRUE;
     if(K.dialog)
         gtk_window_destroy(K.dialog);
+    gtk_window_destroy(ogui_shell_window(K.shell));
+    g_clear_object(&K.session);
     gtk_window_destroy(K.win);
 }
 
@@ -955,7 +1263,14 @@ static GtkWidget *keys_page(void) {
 static void on_activate_keys(GtkApplication *app, gpointer data) {
     (void)data;
     K.app = app;
+    /* a second window with the Manager's pages: the forms are theirs */
+    GBytes *none = g_bytes_new(NULL, 0);
+    K.session = ogui_session_new(none, none);
+    g_bytes_unref(none);
+    K.shell = ogui_shell_new(app, "Forms");
+    K.m = ogm_manager_new(app, K.shell, K.session);
     OguiShell *s = ogui_shell_new(app, PRODUCT);
+    K.shellOfKeys = s;
     K.win = ogui_shell_window(s);
     K.search = GTK_WIDGET(ogui_shell_search(s, "Find thing"));
     ogui_shell_add_tab(s, NULL, "Things", keys_page(), FALSE);
