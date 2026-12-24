@@ -44,6 +44,13 @@ add_test(NAME srv_profile_ca_issued_target
                  "$<TARGET_FILE_DIR:push_test_server>" "${CMAKE_CURRENT_BINARY_DIR}/ca-issued-run" 5871)
 set_tests_properties(srv_profile_ca_issued_target PROPERTIES TIMEOUT 300)
 
+# --admin-cert with an ApplicationUri of its own: the URI of the certificate
+# in use is announced
+add_test(NAME srv_profile_admin_uri
+         COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_admin_uri.sh"
+                 "$<TARGET_FILE_DIR:push_test_server>" "${CMAKE_CURRENT_BINARY_DIR}/admin-uri-run" 6251)
+set_tests_properties(srv_profile_admin_uri PROPERTIES TIMEOUT 120)
+
 # The Auditor's own admin session does not open or is lost: Not tested, no Fail
 add_test(NAME srv_profile_own_connection
          COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_own_connection.sh"

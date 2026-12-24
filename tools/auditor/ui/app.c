@@ -82,6 +82,13 @@ static gboolean smoke_check(gpointer data) {
                           NULL);
     gboolean prompt = has_toplevel("Operator step"), allow = has_toplevel("Allow changes?");
     gboolean title = g_str_has_suffix(gtk_window_get_title(win), "OpenGDS Auditor");
+    GListModel *tops = gtk_window_get_toplevels();
+    for(guint i = 0; i < g_list_model_get_n_items(tops); i++) {
+        GtkWindow *t = g_list_model_get_item(tops, i);
+        if(t != win)
+            ok = win_main_check_letters(win, GTK_WIDGET(t)) && ok;
+        g_object_unref(t);
+    }
     if(!ok || !prompt || !allow || !title)
         g_printerr("smoke: window %d, operator step %d, allow changes %d, title %d\n", ok, prompt,
                    allow, title);

@@ -6,10 +6,12 @@
 # OPC UA clients has 1000 ports of its own and listens on the first one plus
 # its process id modulo 1000. All are below 32768: Linux gives clients the ports
 # from there up, and a server cannot listen on a port that a client holds.
-# (unit_approvals serves no client and lets the system choose its port.)
+# (unit_approvals, unit_owned_nodes and unit_store_slot serve no client and
+# let the system choose their port.)
 # A new test takes 1000 ports that are not in this list:
 #    7000 unit_host_check
 #    8000 unit_library_patches
+#    9000 unit_typed_objects
 #   10000 unit_directory_records
 #   11000 ui_trust_list (tests/ui)     12000 unit_pull_agent
 #   13000 unit_user_executable
@@ -143,6 +145,16 @@ set_tests_properties(unit_history PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
 add_executable(test_runtime_nodes test_runtime_nodes.c)
 target_link_libraries(test_runtime_nodes PRIVATE gds_server)
 add_test(NAME unit_runtime_nodes COMMAND test_runtime_nodes "${CMAKE_CURRENT_BINARY_DIR}/runtime-run")
+# issue #49: the nodes OpenGDS owns stay out of an embedder's reach
+add_executable(test_owned_nodes test_owned_nodes.c)
+target_link_libraries(test_owned_nodes PRIVATE gds_server)
+add_test(NAME unit_owned_nodes COMMAND test_owned_nodes "${CMAKE_CURRENT_BINARY_DIR}/owned-run")
+set_tests_properties(unit_owned_nodes PROPERTIES TIMEOUT 120)
+# issue #49: Properties and methods of an embedder's typed objects
+add_executable(test_typed_objects test_typed_objects.c)
+target_link_libraries(test_typed_objects PRIVATE gds_server)
+add_test(NAME unit_typed_objects COMMAND test_typed_objects "${CMAKE_CURRENT_BINARY_DIR}/typed-run")
+set_tests_properties(unit_typed_objects PROPERTIES TIMEOUT 120)
 
 add_executable(test_verify_audit test_verify_audit.c)
 target_link_libraries(test_verify_audit PRIVATE gds_verify_audit)

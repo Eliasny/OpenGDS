@@ -677,26 +677,26 @@ static GtkWidget *build_form(Aud *a, GtkWidget *box) {
     t->serverCert = path_row(g, &y, "Device _certificate (DER)", "pinned: Use this endpoint fills it",
                              PICK_FILE);
     t->tofu = GTK_CHECK_BUTTON(
-        gtk_check_button_new_with_mnemonic("_Trust on first use (test setups only)"));
+        gtk_check_button_new_with_mnemonic("Trust o_n first use (test setups only)"));
     gtk_grid_attach(GTK_GRID(g), GTK_WIDGET(t->tofu), 1, y++, 1, 1);
     t->adminCert = path_row(g, &y, "Administrator certificate",
                             "default: the Auditor's own admin identity", PICK_FILE);
     t->adminKey = path_row(g, &y, "Administrator key", NULL, PICK_FILE);
     t->adminUser = row(g, &y, "Administrator user", "instead of a certificate", FALSE);
     t->adminPasswordFile = path_row(g, &y, "Administrator password file", NULL, PICK_FILE);
-    t->restartCmd = row(g, &y, "_Restart command", "restarts the device, for the persistence tests",
+    t->restartCmd = row(g, &y, "Restart co_mmand", "restarts the device, for the persistence tests",
                         TRUE);
 
     y = 0;
     t->gdsRows = part(box, "GDS trust", &g);
-    t->trust = path_row(g, &y, "Trusted _CA certificates", "ca.der; separate several with ;",
+    t->trust = path_row(g, &y, "Truste_d CA certificates", "ca.der; separate several with ;",
                         PICK_FILES);
     t->crl = path_row(g, &y, "CA revocation list", "optional", PICK_FILE);
 
     y = 0;
     t->userRows = part(box, "Sign-in", &g);
     t->user = row(g, &y, "_User", "server profile: a user without SecurityAdmin", FALSE);
-    t->passwordFile = path_row(g, &y, "_Password file", "a file holding the password", PICK_FILE);
+    t->passwordFile = path_row(g, &y, "Password fi_le", "a file holding the password", PICK_FILE);
 
     y = 0;
     t->clientRows = part(box, "Fake GDS", &g);
@@ -707,14 +707,14 @@ static GtkWidget *build_form(Aud *a, GtkWidget *box) {
     gtk_label_set_mnemonic_widget(GTK_LABEL(pl), port);
     gtk_grid_attach(GTK_GRID(g), pl, 0, y, 1, 1);
     gtk_grid_attach(GTK_GRID(g), port, 1, y++, 1, 1);
-    t->trigger = row(g, &y, "_Trigger command", "runs one pull cycle of the client (no shell)",
+    t->trigger = row(g, &y, "Tri_gger command", "runs one pull cycle of the client (no shell)",
                      TRUE);
-    t->clientUser = row(g, &y, "Registrar _user", "registrar", FALSE);
+    t->clientUser = row(g, &y, "Reg_istrar user", "registrar", FALSE);
 
     y = 0;
     GtkWidget *wp = part(box, "Work folder", &g);
     (void)wp;
-    t->work = path_row(g, &y, "_Folder", "the Auditor's identity and test CA", PICK_FOLDER);
+    t->work = path_row(g, &y, "F_older", "the Auditor's identity and test CA", PICK_FOLDER);
 
     GtkEntry *all[] = {t->url, t->user, t->passwordFile, t->serverCert, t->trust, t->crl,
                        t->trigger, t->clientUser, t->work, t->adminCert, t->adminKey,

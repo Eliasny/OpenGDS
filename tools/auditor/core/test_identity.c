@@ -1,96 +1,119 @@
-/* OpenGDS Auditor - a stored test certificate (testca_identity, test_ca.h) is
- * kept only while it names 127.0.0.1, which the test servers give out. Its key
- * is kept, and stderr says that the certificate was issued anew.
- * Usage: test_identity <work-dir>
+/* The Auditor's test PKI is made anew when it has expired.
+ *   test_identity DIR
+ * and, for cli/test_identity.sh, a certificate with other dates:
+ *   test_identity redate CERT.der SIGNER.key.der FROM TO
+ * where FROM and TO are days from now, and SIGNER is the issuer's key.
  * SPDX-License-Identifier: MPL-2.0 */
-#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
-#include <unistd.h>
-
-#include <openssl/x509v3.h>
-
-#include "test_ca.h"
 
 #include "common/limits.h"
+#include "common/safeint.h"
+#include "test_ca.h"
 #include "common/banned.h"
 
-static int failures;
+#define CHECK(cond)                                                   \
+    do {                                                              \
+        if(!(cond)) {                                                 \
+            fprintf(stderr, "FAILED line %d: %s\n", __LINE__, #cond); \
+            return 1;                                                 \
+        }                                                             \
+    } while(0)
 
-static void check(bool ok, const char *what, int line) {
-    if(!ok) {
-        fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, line, what);
-        failures++;
-    }
-}
-#define CHECK(cond) check((cond), #cond, __LINE__)
+#define DAY (24 * 3600L)
 
-static bool names_loopback(const gds_buf *der) {
-    const unsigned char *p = der->data;
-    X509 *x = der->data ? d2i_X509(NULL, &p, (long)der->len) : NULL;
-    const bool ok = x && X509_check_ip_asc(x, "127.0.0.1", 0) == 1;
+static gds_status redate(const char *certPath, const char *keyPath, long from, long to) {
+    gds_buf c = {0}, k = {0}, out = {0};
+    gds_status r = gds_file_read(certPath, GDS_MAX_CERT_SIZE, &c);
+    if(r == GDS_OK)
+        r = gds_file_read(keyPath, GDS_MAX_KEY_SIZE, &k);
+    X509 *x = r == GDS_OK ? x509_parse_cert(&c) : NULL;
+    EVP_PKEY *key = r == GDS_OK ? x509_parse_key(&k) : NULL;
+    if(r == GDS_OK)
+        r = x && key && X509_gmtime_adj(X509_getm_notBefore(x), from * DAY) &&
+                    X509_gmtime_adj(X509_getm_notAfter(x), to * DAY) &&
+                    X509_sign(x, key, EVP_sha256()) > 0
+                ? x509_cert_to_der(x, &out)
+                : GDS_ECRYPTO;
+    if(r == GDS_OK)
+        r = gds_file_write_atomic(certPath, out.data, out.len, 0644);
     X509_free(x);
-    return ok;
-}
-
-/* testca_identity of "peer" in dir, its stderr in said (NUL-terminated) */
-static gds_status identity_said(const testca_t *ca, const char *dir, gds_buf *cert,
-                                gds_buf *key, gds_buf *said) {
-    char err[GDS_MAX_PATH];
-    CHECK(gds_path(err, sizeof(err), "%s/stderr.txt", dir) == GDS_OK);
-    const int fd = open(err, O_WRONLY | O_CREAT | O_TRUNC, 0600), was = dup(2);
-    CHECK(fd >= 0 && was >= 0 && dup2(fd, 2) == 2);
-    const gds_status r =
-        testca_identity(ca, dir, "peer", "peer", "urn:opengds:test:peer", cert, key);
-    CHECK(dup2(was, 2) == 2);
-    (void)close(was);
-    (void)close(fd);
-    CHECK(gds_file_read(err, 65536, said) == GDS_OK && gds_buf_append(said, "", 1, 65537) == GDS_OK);
+    EVP_PKEY_free(key);
+    gds_buf_free(&c);
+    gds_buf_free_secret(&k);
+    gds_buf_free(&out);
     return r;
 }
 
+/* The CA in dir and its certificate "peer", as a run of the Auditor loads
+ * them: their thumbprints */
+static gds_status load(const char *dir, char ca[X509_THUMBPRINT_LEN],
+                       char peer[X509_THUMBPRINT_LEN], bool *signedBy) {
+    testca_t t;
+    gds_buf caDer = {0}, cert = {0}, key = {0};
+    gds_status r = testca_load_or_create(&t, dir, "OpenGDS Auditor TEST CA");
+    if(r == GDS_OK)
+        r = testca_cert_der(&t, &caDer);
+    if(r == GDS_OK)
+        r = testca_identity(&t, dir, "peer", "OpenGDS Auditor TEST peer",
+                            "urn:opengds:test:peer", &cert, &key);
+    if(r == GDS_OK)
+        r = x509_thumbprint(&caDer, ca);
+    if(r == GDS_OK)
+        r = x509_thumbprint(&cert, peer);
+    if(r == GDS_OK)
+        *signedBy = x509_signed_by(&cert, &caDer);
+    gds_buf_free(&caDer);
+    gds_buf_free(&cert);
+    gds_buf_free_secret(&key);
+    testca_free(&t);
+    return r;
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): one linear script
 int main(int argc, char **argv) {
-    if(argc != 2) {
-        fprintf(stderr, "usage: %s <work-dir>\n", argv[0]);
-        return 2;
+    if(argc == 6 && !strcmp(argv[1], "redate")) {
+        long from = 0, to = 0;
+        CHECK(gds_parse_long(argv[4], -3000, 3000, &from));
+        CHECK(gds_parse_long(argv[5], -3000, 3000, &to));
+        CHECK(redate(argv[2], argv[3], from, to) == GDS_OK);
+        return 0;
     }
-    testca_t ca;
-    char cp[GDS_MAX_PATH], kp[GDS_MAX_PATH];
-    gds_buf cert = {0}, key = {0}, again = {0}, againKey = {0}, oldKey = {0}, said = {0};
-    CHECK(gds_mkdirs(argv[1], 0700) == GDS_OK);
-    CHECK(testca_load_or_create(&ca, argv[1], "OpenGDS Auditor TEST identity CA") == GDS_OK);
-    CHECK(gds_path(cp, sizeof(cp), "%s/peer.der", argv[1]) == GDS_OK);
-    CHECK(gds_path(kp, sizeof(kp), "%s/peer.key.der", argv[1]) == GDS_OK);
-    /* a stored certificate that names localhost alone (in capitals:
-     * testca_issue adds the address to "localhost") */
-    CHECK(testca_issue(&ca, "peer", "urn:opengds:test:peer", "LOCALHOST", 1, &cert, &key) ==
-          GDS_OK);
-    CHECK(!names_loopback(&cert));
-    CHECK(gds_file_write_atomic(cp, cert.data, cert.len, 0644) == GDS_OK);
-    CHECK(gds_file_write_atomic(kp, key.data, key.len, 0600) == GDS_OK);
-    CHECK(gds_buf_dup(key.data, key.len, &oldKey) == GDS_OK);
-    gds_buf_free(&cert);
-    gds_buf_free_secret(&key);
-    /* it is replaced, for the same key, and said */
-    CHECK(identity_said(&ca, argv[1], &cert, &key, &said) == GDS_OK);
-    CHECK(names_loopback(&cert));
-    CHECK(x509_key_matches(&cert, &oldKey));
-    CHECK(key.len == oldKey.len && key.data && memcmp(key.data, oldKey.data, key.len) == 0);
-    CHECK(said.data && strstr((const char *)said.data, "the certificate of peer in ") &&
-          strstr((const char *)said.data, argv[1]) &&
-          strstr((const char *)said.data, "issued anew for the same key"));
-    /* the new one is kept, without a word */
-    gds_buf_free(&said);
-    CHECK(identity_said(&ca, argv[1], &again, &againKey, &said) == GDS_OK);
-    CHECK(said.len == 1);
-    CHECK(again.len == cert.len && cert.data && memcmp(again.data, cert.data, cert.len) == 0);
-    gds_buf_free(&cert);
-    gds_buf_free_secret(&key);
-    gds_buf_free(&again);
-    gds_buf_free_secret(&againKey);
-    gds_buf_free_secret(&oldKey);
-    gds_buf_free(&said);
-    testca_free(&ca);
-    printf("%d failure(s)\n", failures);
-    return failures ? 1 : 0;
+    CHECK(argc == 2);
+    char ca[GDS_MAX_PATH], caKey[GDS_MAX_PATH], peer[GDS_MAX_PATH];
+    CHECK(gds_path(ca, sizeof(ca), "%s/ca.der", argv[1]) == GDS_OK);
+    CHECK(gds_path(caKey, sizeof(caKey), "%s/ca.key.der", argv[1]) == GDS_OK);
+    CHECK(gds_path(peer, sizeof(peer), "%s/peer.der", argv[1]) == GDS_OK);
+    remove(ca); /* a run before */
+    remove(caKey);
+
+    char ca0[X509_THUMBPRINT_LEN], peer0[X509_THUMBPRINT_LEN];
+    char ca1[X509_THUMBPRINT_LEN], peer1[X509_THUMBPRINT_LEN];
+    bool ok = false;
+    CHECK(load(argv[1], ca0, peer0, &ok) == GDS_OK && ok);
+    CHECK(load(argv[1], ca1, peer1, &ok) == GDS_OK && ok);
+    CHECK(!strcmp(ca0, ca1) && !strcmp(peer0, peer1)); /* valid: kept */
+
+    CHECK(redate(peer, caKey, -40, -10) == GDS_OK);
+    CHECK(load(argv[1], ca1, peer1, &ok) == GDS_OK && ok);
+    CHECK(!strcmp(ca0, ca1));       /* the CA stays */
+    CHECK(strcmp(peer0, peer1) != 0); /* the expired certificate does not */
+    x509_period p;
+    gds_buf b = {0};
+    CHECK(gds_file_read(peer, GDS_MAX_CERT_SIZE, &b) == GDS_OK);
+    CHECK(x509_validity(&b, &p) == GDS_OK && !p.expired && !p.early);
+    gds_buf_free(&b);
+    memcpy(peer0, peer1, sizeof(peer0));
+
+    /* an expired CA: a new one, and under it a new certificate although the
+     * old one has not expired */
+    CHECK(redate(ca, caKey, -40, -10) == GDS_OK);
+    CHECK(load(argv[1], ca1, peer1, &ok) == GDS_OK && ok);
+    CHECK(strcmp(ca0, ca1) != 0 && strcmp(peer0, peer1) != 0);
+    CHECK(gds_file_read(ca, GDS_MAX_CERT_SIZE, &b) == GDS_OK);
+    CHECK(x509_validity(&b, &p) == GDS_OK && !p.expired && !p.early);
+    gds_buf_free(&b);
+
+    printf("ok: an expired test CA and its certificates are made anew\n");
+    return 0;
 }

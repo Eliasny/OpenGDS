@@ -19,6 +19,12 @@ static int clamp_days(int days) {
     return days > TESTCA_MAX_DAYS ? TESTCA_MAX_DAYS : days;
 }
 
+/* The certificate is inside its validity period */
+static bool current(const gds_buf *certDer) {
+    x509_period p;
+    return x509_validity(certDer, &p) == GDS_OK && !p.early && !p.expired;
+}
+
 static gds_status add_ext(X509 *cert, X509 *issuer, int nid, const char *value) {
     X509V3_CTX ctx;
     X509V3_set_ctx_nodb(&ctx);
@@ -114,18 +120,25 @@ gds_status testca_load_or_create(testca_t *ca, const char *dir, const char *cn) 
     if(rc == GDS_OK && rk == GDS_OK) {
         ca->cert = x509_parse_cert(&c);
         ca->key = x509_parse_key(&k);
+        bool good = current(&c);
         gds_buf_free(&c);
         gds_buf_free_secret(&k);
-        if(ca->cert && ca->key && X509_check_private_key(ca->cert, ca->key) == 1)
+        if(!ca->cert || !ca->key || X509_check_private_key(ca->cert, ca->key) != 1) {
+            ERR_clear_error();
+            testca_free(ca);
+            return GDS_ECRYPTO;
+        }
+        if(good)
             return GDS_OK;
-        ERR_clear_error();
         testca_free(ca);
-        return GDS_ECRYPTO;
+        fprintf(stderr, "the test CA in %s is outside its validity period: a new one is made "
+                        "(whoever was told to trust the old one has to be told again)\n", dir);
+    } else {
+        gds_buf_free(&c);
+        gds_buf_free_secret(&k);
+        if(rc != GDS_ENOTFOUND || rk != GDS_ENOTFOUND)
+            return rc != GDS_OK && rc != GDS_ENOTFOUND ? rc : GDS_ENOTFOUND; /* half a CA: refuse */
     }
-    gds_buf_free(&c);
-    gds_buf_free_secret(&k);
-    if(rc != GDS_ENOTFOUND || rk != GDS_ENOTFOUND)
-        return rc != GDS_OK && rc != GDS_ENOTFOUND ? rc : GDS_ENOTFOUND; /* half a CA: refuse */
 
     gds_buf out = {0};
     if((r = gds_mkdirs(dir, 0700)) != GDS_OK || (r = testca_create(ca, cn)) != GDS_OK)
@@ -372,9 +385,15 @@ gds_status testca_identity(const testca_t *ca, const char *dir, const char *name
     if((r = gds_path(cp, sizeof(cp), "%s/%s.der", dir, name)) != GDS_OK ||
        (r = gds_path(kp, sizeof(kp), "%s/%s.key.der", dir, name)) != GDS_OK)
         return r;
+    gds_buf caDer = {0};
+    if((r = testca_cert_der(ca, &caDer)) != GDS_OK)
+        return r;
+    /* good only while it is valid and this CA's */
     const bool stored = gds_file_read(cp, GDS_MAX_CERT_SIZE, certOut) == GDS_OK &&
                         gds_file_read(kp, GDS_MAX_KEY_SIZE, keyOut) == GDS_OK &&
-                        x509_key_matches(certOut, keyOut);
+                        x509_key_matches(certOut, keyOut) && current(certOut) &&
+                        x509_signed_by(certOut, &caDer);
+    gds_buf_free(&caDer);
     if(stored && names_loopback(certOut))
         return GDS_OK;
     if(stored) {

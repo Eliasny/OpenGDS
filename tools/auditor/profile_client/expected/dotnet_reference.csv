@@ -7,10 +7,9 @@
 #   empty result is the end of the file (10000-20 §4.2.4).
 # - CLI-FLT-08 fail: the same loop takes a Read longer than requested as the
 #   end and installs that (rogue) list.
-# - CLI-TRU-02 fail: follows from CLI-FLT-08. After the rogue list the
-#   client's own certificate no longer validates, so it does not start;
-#   run alone (--only CLI-TRU-02) it passes. CLI-FLT-09 is Not tested here
-#   for the same reason; alone it passes.
+# - CLI-TRU-02 and CLI-FLT-09 are Not tested here: they follow from
+#   CLI-FLT-08. After the rogue list the client's own certificate no longer
+#   validates, so it does not start; run alone (--only) each passes.
 # CLI-CSR-05 and CLI-REG-03 are Not supported: the client is a pure Client.
 # The slow tests are Not tested: the hook has no own schedule.
 CLI-CSR-01,pass
@@ -61,7 +60,7 @@ CLI-FLT-07,pass
 CLI-FLT-08,fail
 CLI-FLT-09,not_tested
 CLI-TRU-01,pass
-CLI-TRU-02,fail
+CLI-TRU-02,not_tested
 CLI-TRU-03,pass
 CLI-TRU-04,pass
 CLI-TRU-05,pass

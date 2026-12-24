@@ -25,7 +25,7 @@ typedef struct {
     const char *url;
     const char *adminUser;     /* SecurityAdmin user (NULL: adminCert is the identity) */
     const char *userName;      /* the `user` fixture: authenticated, no SecurityAdmin (NULL: none) */
-    const char *appUri;        /* ApplicationUri in cert */
+    const char *appUri;        /* announced when the certificate names none */
     UA_Client *client;         /* the admin session; it holds the transaction across tests */
     gds_buf cert, key;         /* the Auditor's plain application identity (no SecurityAdmin) */
     gds_buf adminCert, adminKey; /* the application identity the target maps to SecurityAdmin */
