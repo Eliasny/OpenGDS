@@ -40,6 +40,11 @@ add_executable(test_ca_seal test_ca_seal.c)
 target_link_libraries(test_ca_seal PRIVATE gds_ca)
 add_test(NAME unit_ca_seal COMMAND test_ca_seal "${CMAKE_CURRENT_BINARY_DIR}/ca-seal-run")
 
+# what a record's certificate will name (common/url_host.h) against the CA
+add_executable(test_record_hosts test_record_hosts.c)
+target_link_libraries(test_record_hosts PRIVATE gds_ca)
+add_test(NAME unit_record_hosts
+         COMMAND test_record_hosts "${CMAKE_CURRENT_BINARY_DIR}/record-hosts-run")
 # the certificate's subjectPublicKeyInfo copied from the CSR (src/ca/ca_x509.c)
 add_executable(test_ca_pubkey test_ca_pubkey.c)
 target_link_libraries(test_ca_pubkey PRIVATE gds_ca)
