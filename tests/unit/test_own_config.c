@@ -675,8 +675,8 @@ int main(int argc, char **argv) {
     char pki[1024];
     if(make_fixture(&f, argv[1]) && write_users(argv[1], &users) &&
        make_pki(argv[1], &f, pki, sizeof(pki))) {
-        serve(&f, &users, (UA_UInt16)(53000 + getpid() % 1000), NULL);
-        serve(&f, &users, (UA_UInt16)(54000 + getpid() % 1000), pki);
+        serve(&f, &users, (UA_UInt16)(31500 + getpid() % 500), NULL);
+        serve(&f, &users, (UA_UInt16)(32000 + getpid() % 500), pki);
     }
     fixture_clear(&f);
     return CHECK_DONE();

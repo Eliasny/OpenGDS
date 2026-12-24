@@ -795,7 +795,7 @@ static void test_served(fixture *f, const char *dir) {
     az.refreshLifetime = 86400;
     gds_server_config cfg;
     memset(&cfg, 0, sizeof(cfg));
-    cfg.port = (UA_UInt16)(53000 + getpid() % 1000);
+    cfg.port = (UA_UInt16)(31100 + getpid() % 400);
     cfg.loopbackOnly = true;
     cfg.applicationUri = TEST_URI;
     cfg.productUri = "urn:opengds:test";
