@@ -526,6 +526,55 @@ static void test_preset_of_file(void) {
     g_free(dir);
 }
 
+/* The form takes one CRL; a plan with more keeps them all. */
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): flat checks
+static void test_two_crls(void) {
+    char *dir = g_dir_make_tmp("avm-crl-XXXXXX", NULL);
+    char *path = g_build_filename(dir, "plan.toml", NULL);
+    char *ini = g_build_filename(dir, "targets.ini", NULL);
+    char *a = g_build_filename(dir, "a.crl", NULL);
+    char *b = g_build_filename(dir, "b.crl", NULL);
+    char *want = g_strdup_printf("--crl %s --crl %s", a, b);
+    GError *e = NULL;
+    AvmPlan p, q;
+    avm_plan_init(&p);
+    load_text(&p, path, "profile = \"gds\"\n[target]\nurl = \"opc.tcp://gds:58810\"\n"
+                        "trust = [\"ca.der\"]\ncrl = [\"a.crl\", \"b.crl\"]\n");
+    char *s = plan_part(&p);
+    g_assert_nonnull(strstr(s, want)); /* the window's run */
+    g_free(s);
+    same_run(&p, path); /* saved, and opened again */
+    avm_plan_init(&q);
+    g_assert_true(avm_plan_load_file(&q, path, &e));
+    s = plan_part(&q);
+    g_assert_nonnull(strstr(s, want));
+    g_free(s);
+    avm_plan_clear(&q);
+    g_assert_true(avm_target_save(ini, "GDS", &p, &e));
+    avm_plan_init(&q);
+    g_assert_true(avm_target_load(ini, "GDS", &q, &e));
+    g_assert_no_error(e);
+    s = plan_part(&q);
+    g_assert_nonnull(strstr(s, want));
+    g_free(s);
+    avm_plan_clear(&q);
+    avm_plan_set(&p.crlFile, "/c/typed.crl"); /* the form's field replaces them */
+    s = plan_part(&p);
+    g_assert_nonnull(strstr(s, "--crl /c/typed.crl"));
+    g_assert_null(strstr(s, "a.crl"));
+    g_free(s);
+    avm_plan_clear(&p);
+    g_unlink(ini);
+    g_unlink(path);
+    g_rmdir(dir);
+    g_free(want);
+    g_free(b);
+    g_free(a);
+    g_free(ini);
+    g_free(path);
+    g_free(dir);
+}
+
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/avm/plan/presets", test_presets);
@@ -537,6 +586,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/avm/plan/no-tests", test_no_tests);
     g_test_add_func("/avm/plan/profile", test_profile);
     g_test_add_func("/avm/plan/target-name", test_target_name);
+    g_test_add_func("/avm/plan/two-crls", test_two_crls);
     g_test_add_func("/avm/plan/preset-of-file", test_preset_of_file);
     return g_test_run();
 }

@@ -166,7 +166,11 @@ ga_plan *avm_plan_to_ga(const AvmPlan *p, GError **error) {
     gboolean ok = g && put_form(g, p, error);
     for(guint i = 0; ok && p->extra && i < p->extra->len; i++) {
         const AvmPlanExtra *x = g_ptr_array_index(p->extra, i);
-        if(use_of(p->profile, x->key) != K_EXTRA ||
+        /* several CRLs have no place in the form's field (from_ga): they are
+         * written as long as the field is empty */
+        gboolean crls = p->profile == AVM_PROFILE_GDS && !set(p->crlFile) &&
+                        !strcmp(x->key, "target.crl");
+        if((use_of(p->profile, x->key) != K_EXTRA && !crls) ||
            !ga_plan_key_type(avm_profile_name(p->profile), x->key, NULL))
             continue; /* another profile's key, after a change of profile */
         for(guint j = 0; ok && x->values[j]; j++)
