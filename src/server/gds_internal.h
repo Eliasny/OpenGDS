@@ -39,6 +39,7 @@ typedef struct {
 } gds_alarm_op;
 
 typedef struct gds_ptl gds_ptl;
+typedef struct gds_cert_job gds_cert_job; /* gds_set_cert.c */
 
 /* A KeyCredentialService (gds_keycred.c); fixed before the server runs. */
 typedef struct {
@@ -85,6 +86,8 @@ typedef struct {
  * all unknown certificates share. Its own leaf lock; any thread. */
 #define GDS_MAX_LOCKOUTS 64 /* entries of each table */
 #define GDS_MARK_LEN     8  /* of the identity a failure was made with */
+/* what gds_server.c lets the server have, at most */
+#define GDS_MAX_CHANNELS (GDS_MAX_SESSIONS + GDS_MAX_SESSIONS / 10)
 typedef struct gds_lockout gds_lockout;
 typedef UA_DateTime (*gds_clock_fn)(void);
 gds_lockout *gds_lockout_new(void);
@@ -104,10 +107,18 @@ void gds_lockout_failed(gds_lockout *l, const uint8_t client[32], bool unknown,
                         const uint8_t mark[GDS_MARK_LEN], const char *who);
 void gds_lockout_succeeded(gds_lockout *l, const uint8_t client[32], bool unknown,
                            const uint8_t mark[GDS_MARK_LEN]);
+/* The client certificate of each open SecureChannel, for the failures that
+ * open62541 finds itself (gds_access.c). When the table is full the oldest
+ * goes. The server thread only, so no lock; the certificate is valid until
+ * the next opened or closed, NULL for a channel that is not there. */
+void gds_lockout_channel_opened(gds_lockout *l, uint32_t channel, const UA_ByteString *cert);
+void gds_lockout_channel_closed(gds_lockout *l, uint32_t channel);
+const UA_ByteString *gds_lockout_channel_cert(const gds_lockout *l, uint32_t channel);
 /* The same for a SecureChannel's client certificate; id is the user name as
- * it was sent, or the user certificate. refused: do not look at the identity
- * token. These take storeLock and may ask the CA. */
-typedef enum { GDS_ID_USERNAME = 1, GDS_ID_X509 = 2 } gds_id_kind;
+ * it was sent, or the user certificate. GDS_ID_NONE, with an empty id: a
+ * failure with no identity, which no success forgets. refused: do not look
+ * at the identity token. These take storeLock and may ask the CA. */
+typedef enum { GDS_ID_USERNAME = 1, GDS_ID_X509 = 2, GDS_ID_NONE = 3 } gds_id_kind;
 bool gds_signin_refused(gds_server *s, const UA_ByteString *cert);
 void gds_signin_failed(gds_server *s, const UA_ByteString *cert, gds_id_kind kind,
                        const UA_ByteString *id);
@@ -210,6 +221,10 @@ struct gds_server {
     pthread_mutex_t peerLock;
     UA_ApplicationDescription *peers;
     size_t nPeers;
+    /* queued gds_server_set_own_cert (gds_set_cert.c); certLock is a leaf
+     * lock */
+    pthread_mutex_t certLock;
+    gds_cert_job *certJobs;
     /* CertificateManager rights hook (UASM ask A14); fixed before run */
     gds_may_manage_fn mayManage;
     void *mayManageCtx;
@@ -245,9 +260,14 @@ struct gds_server {
     /* the AuthorizationService (gds_authz.c); NULL when not configured */
     struct gds_authz *authz;
     gds_lockout *lockout;
+    /* securityRejectedSessionCount before the ActivateSession in work, and
+     * whether the access control plugin was asked in it (gds_access.c); the
+     * server thread only */
+    size_t signinRejections;
     /* OPC 10000-18 (gds_roles.c, gds_users.c); fixed at gds_server_new */
     unsigned passwordMinLength;
     bool singleAdmin;
+    bool signinAsked;
     /* the GDS methods that not every session may call, for the UserExecutable
      * attribute (gds_bind_method); fixed before the server runs */
     gds_role_method roleMethods[GDS_MAX_ROLE_METHODS];
@@ -718,6 +738,10 @@ GDS_MUST_CHECK UA_StatusCode gds_add_directory_method(gds_server *s, UA_UInt32 i
 GDS_MUST_CHECK UA_StatusCode gds_authz_install(gds_server *s, const gds_authz_config *cfg,
                                                const gds_buf *ownCert);
 void gds_authz_free(gds_server *s);
+/* The GDS certificate was exchanged; takes *cert. Server thread. */
+void gds_authz_set_own_cert(gds_server *s, gds_buf *cert);
+/* The exchanges that never ran; after UA_Server_delete. */
+void gds_own_cert_jobs_free(gds_server *s);
 /* Add a method node under parent with these arguments; the
  * InputArguments and OutputArguments get inId / outId when not null. */
 GDS_MUST_CHECK UA_StatusCode gds_add_method(gds_server *s, UA_NodeId node, UA_NodeId parent,

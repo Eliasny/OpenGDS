@@ -22,6 +22,14 @@
  *     GDS CA through gds_server_sign_request, UpdateCertificate,
  *     ApplyChanges, §7.7.2, §7.7.4) when a third of its lifetime is left,
  *     or at once when it is not one the GDS CA issued;
+ *   - with enforceHostName holds that renewal back while the record's
+ *     certificate would not name the host of the endpoint: it could not
+ *     connect to the device again. The trust list is still pushed; the hold
+ *     is logged and audited when it begins, logged when it ends. Every tick
+ *     looks at the record of a held Server, without connecting, and renews at
+ *     its next job once the record names the host; a changed endpoint is
+ *     noticed at the next tick. Without a correction the next job comes
+ *     backoffMaxS, plus the jitter, after the last;
  *   - writes the DefaultApplicationGroup trust list again (§7.7.3) when
  *     it or one of its CRLs changes, always before a new certificate;
  *   - reads the Server's rejected list (§7.10.12) every rejectedS seconds
@@ -53,7 +61,9 @@
 
 typedef struct {
     gds_server *server;
-    gds_buf cert, key;          /* the GDS's own certificate and key (borrowed) */
+    /* the GDS's own certificate and key; copied at start, and replaced by
+     * push_engine_set_cert */
+    gds_buf cert, key;
     /* The GDS's issuing CA certificates (borrowed): a Server certificate
      * one of them issued is the GDS's; any other is replaced at once.
      * None: every CA in the trust list counts as the GDS's. */
@@ -79,8 +89,15 @@ typedef struct push_engine push_engine;
 GDS_MUST_CHECK gds_status push_engine_start(const push_engine_cfg *cfg, push_engine **out);
 /* Waits for running jobs, then stops. */
 void push_engine_stop(push_engine *e);
+/* The GDS's own certificate and key were renewed: the engine takes copies, and
+ * the jobs that start from now on present them; a running job finishes with
+ * the old pair. Any thread. On failure the old pair stays. */
+GDS_MUST_CHECK gds_status push_engine_set_cert(push_engine *e, const gds_buf *cert,
+                                               const gds_buf *key);
 /* Tick now (tests, SIGHUP). */
 void push_engine_kick(push_engine *e);
+
+#define PUSH_HELD_LEN 1024u
 
 /* What the engine knows about one target (tests, logs). A new endpoint
  * starts it again, except the counts: those are of the target, over every
@@ -93,6 +110,7 @@ typedef struct {
     uint32_t failures;
     UA_StatusCode lastResult;
     uint64_t jobs, trustListPushes, certificatePushes, rejectedHarvests;
+    char certHeld[PUSH_HELD_LEN]; /* why the renewal is held back; "": it is not */
 } push_target_status;
 /* GDS_ENOTFOUND: not a target (yet). */
 GDS_MUST_CHECK gds_status push_engine_status(push_engine *e, const char *applicationUri,

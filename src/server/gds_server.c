@@ -439,6 +439,7 @@ gds_status gds_server_new(const gds_server_config *cfg, gds_server **out) {
     pthread_mutex_init(&s->dialogLock, NULL);
     pthread_mutex_init(&s->holdLock, NULL);
     pthread_mutex_init(&s->peerLock, NULL);
+    pthread_mutex_init(&s->certLock, NULL);
     pthread_mutex_init(&s->kpLock, NULL);
     pthread_mutex_init(&s->crlLock, NULL);
     pthread_mutex_init(&s->tlLock, NULL);
@@ -573,6 +574,8 @@ void gds_server_delete(gds_server *s) {
     __atomic_store_n(&s->stopping, true, __ATOMIC_RELEASE);
     if(s->ua)
         UA_Server_delete(s->ua); /* closes every session, cancels plugin calls */
+    gds_own_cert_jobs_free(s);
+    pthread_mutex_destroy(&s->certLock);
     gds_embed_free(s);
     gds_alarms_free(s);
     gds_ptl_free(s);

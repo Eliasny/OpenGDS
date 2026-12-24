@@ -103,8 +103,8 @@ the Roles; opengdsd lets a SecurityAdmin configure them over SignAndEncrypt.
 
 | Spec item | Rule | Clause | Tests |
 |---|---|---|---|
-| Lock out a client application after five failures, in ActivateSession, FinishRequestToken and ChangePassword. Partly: at ActivateSession open62541 refuses a password that does not decrypt, a wrong user token signature and an untrusted user certificate before opengdsd is asked, and these are not counted | M | §7.40.2.1 | `unit_lockout`, `unit_authz` |
-| Protection against repeated attempts with invalid user identity tokens: lock-out per client (the ApplicationUri of a registered application, else the certificate), and one check every ten seconds for all unknown certificates together; the same tokens are not counted | M | §5.7.3.1 | `unit_lockout` |
+| Lock out a client application after five failures, in ActivateSession, FinishRequestToken and ChangePassword, including a password that does not decrypt, a wrong user token signature and an untrusted user certificate, which open62541 refuses itself. Not counted: a token that fits no UserTokenPolicy of the endpoint | M | §7.40.2.1 | `unit_lockout`, `unit_authz` |
+| Protection against repeated attempts with invalid user identity tokens: lock-out per client (the ApplicationUri of a registered application, else the certificate), and one check every ten seconds for all unknown certificates together | M | §5.7.3.1 | `unit_lockout` |
 
 ## Push side (Auditor server profile, `docs/auditor/server-profile.md`)
 
@@ -193,8 +193,8 @@ These items have no test yet, and each needs work before it can have one:
   Variable is read-only to sessions): open62541 1.5 has no public call
   to start or stop the announce at run time.
 - Push management of the GDS itself: not supported (§7.10.1). `opengdsd`
-  renews its own certificate when it starts (`docs/opengdsd.md`, "The GDS's
-  own certificate"), not while it runs. So the Methods of
+  renews its own certificate itself, at start and while it runs
+  (`docs/opengdsd.md`, "The GDS's own certificate"). So the Methods of
   ServerConfigurationType that are Mandatory there (§7.10.3) are left out on
   purpose, and so are CreateCredential and the KeyCredentialConfiguration
   folder (§8.6).
