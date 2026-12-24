@@ -246,16 +246,22 @@ void gds_lockout_failed(gds_lockout *l, const uint8_t client[32], bool unknown,
     pthread_mutex_lock(&l->lock);
     UA_DateTime now = l->now();
     entry *e = take(table(l, unknown), client, now);
-    if(e->until <= now) {
-        e->f[e->n].at = now;
-        memcpy(e->f[e->n].mark, mark, GDS_MARK_LEN);
-        if(++e->n >= LOCKOUT_FAILS) {
-            e->until = now + LOCKOUT_TIME;
-            e->n = 0;
-            fprintf(stderr, "opengds: sign-in: %s is locked out for %d minutes after %d failed "
-                            "identity checks\n", who,
-                    (int)(LOCKOUT_TIME / (60 * UA_DATETIME_SEC)), LOCKOUT_FAILS);
-        }
+    /* Locked out already: only what open62541 refuses itself still comes
+     * here (gds_access.c on_service). It counts for nothing, as an identity
+     * that is refused unseen: neither for the client's next lock-out nor for
+     * the count that unknown certificates share. */
+    if(e->until > now) {
+        pthread_mutex_unlock(&l->lock);
+        return;
+    }
+    e->f[e->n].at = now;
+    memcpy(e->f[e->n].mark, mark, GDS_MARK_LEN);
+    if(++e->n >= LOCKOUT_FAILS) {
+        e->until = now + LOCKOUT_TIME;
+        e->n = 0;
+        fprintf(stderr, "opengds: sign-in: %s is locked out for %d minutes after %d failed "
+                        "identity checks\n", who,
+                (int)(LOCKOUT_TIME / (60 * UA_DATETIME_SEC)), LOCKOUT_FAILS);
     }
     if(unknown) {
         limit_expire(l, now);

@@ -191,6 +191,37 @@ static void test_counts(void) {
     CHECK(!locked(l, 6));
     fail_n(l, 6, 1);
     CHECK(locked(l, 6));
+
+    /* a failure of a client that is locked out neither makes the time longer
+     * nor counts afterwards */
+    fail_n(l, 7, 5);
+    advance(240);
+    fail_n(l, 7, 1);
+    advance(60);
+    CHECK(!locked(l, 7));
+    fail_n(l, 7, 4);
+    CHECK(!locked(l, 7));
+    gds_lockout_free(l);
+}
+
+/* A stranger that is locked out and goes on sending what the library refuses
+ * does not keep the limit of the unknown certificates on. */
+static void test_locked_stranger(void) {
+    gds_lockout *l = new_table();
+    if(!l)
+        return;
+    uint8_t k[32];
+    key_n(k, 1);
+    fail_as(l, 1, true, 'a', 5);
+    CHECK(gds_lockout_locked(l, k, true));
+    CHECK(gds_lockout_limiting(l));
+    advance(100);
+    fail_as(l, 1, true, 'a', 3);
+    advance(199);
+    CHECK(gds_lockout_limiting(l));
+    advance(1); /* five minutes after the fifth failure */
+    CHECK(!gds_lockout_limiting(l));
+    CHECK(!gds_lockout_locked(l, k, true));
     gds_lockout_free(l);
 }
 
@@ -554,9 +585,11 @@ static void five_lock(fixture *f, refused_fn refused) {
     CHECK_EQ_INT(RIGHT(&f->app), UA_STATUSCODE_GOOD);
     refused(f, &f->app);
     REFUSED_UNSEEN(&f->app);
+    advance(240);
     refused(f, &f->app); /* the library still looks at it */
     CHECK_EQ_INT(RIGHT(&f->app2), UA_STATUSCODE_GOOD);
-    advance(300); /* that one did not extend it */
+    REFUSED_UNSEEN(&f->app);
+    advance(60); /* five minutes after the fifth: that one did not extend it */
     CHECK_EQ_INT(RIGHT(&f->app), UA_STATUSCODE_GOOD);
 }
 
@@ -848,6 +881,7 @@ int main(int argc, char **argv) {
     tzset();
     fakeNow = UA_DateTime_nowMonotonic();
     test_counts();
+    test_locked_stranger();
     test_table();
     test_channels();
     char db[1024], caDir[1024];
