@@ -90,6 +90,11 @@ add_test(NAME auditor_pause_resume
          COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/cli/test_pause.sh"
                  "$<TARGET_FILE_DIR:push_test_server>" "${CMAKE_CURRENT_BINARY_DIR}/pause-run")
 set_tests_properties(auditor_pause_resume PROPERTIES TIMEOUT 600 ENVIRONMENT "PUSH_PORT=4991")
+# The client profile's run names its target.
+add_test(NAME auditor_client_run_info
+         COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/cli/test_client_target.sh"
+                 "$<TARGET_FILE:gdsaudit>" "${CMAKE_CURRENT_BINARY_DIR}/client-target-run")
+set_tests_properties(auditor_client_run_info PROPERTIES TIMEOUT 120 ENVIRONMENT "GDS_PORT=6241")
 # "gdsaudit discover" (the Targets screen's discovery) against push_test_server.
 add_test(NAME auditor_discover
          COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/cli/test_discover.sh"
