@@ -44,13 +44,15 @@ plan() { # file, extra top-level lines, tests.only
     printf '[tests]\nonly = "%s"\n' "$3" >> "$1"
 }
 mkdir -p "$XDG_CONFIG_HOME/gdsaudit"
-plan "$XDG_CONFIG_HOME/gdsaudit/last-plan.toml" '' SRV-TL
+# (its name is one that the version before took from a saved target)
+plan "$XDG_CONFIG_HOME/gdsaudit/last-plan.toml" 'name = "Old box"' SRV-TL
 plan "$W/line3.toml" 'name = "Line 3"' SRV-SEC
 plan "$W/full.toml" 'preset = "full"' SRV
 echo 'allow_changes = true' >> "$W/full.toml"
 
-# saved targets, one for a device and one for a client
-printf '[Push box]\nprofile=server\nurl=%s\ntofu=true\nwork=%s\n\n' "$URL" "$W/auditor" \
+# saved targets, one for a device and one for a client; the device's as the
+# version before wrote it, with its name as the plan's
+printf '[Push box]\nprofile=server\nname=Push box\nurl=%s\ntofu=true\nwork=%s\n\n' "$URL" "$W/auditor" \
     > "$XDG_CONFIG_HOME/gdsaudit/targets.ini"
 printf '[Bench client]\nprofile=client\nlisten_port=4999\nwork=%s\n' "$W/auditor" \
     >> "$XDG_CONFIG_HOME/gdsaudit/targets.ini"

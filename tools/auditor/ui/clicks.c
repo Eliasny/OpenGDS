@@ -194,6 +194,7 @@ static gboolean run_ended(void) {
 typedef gboolean (*step_fn)(void);
 
 static gboolean every_tab(void) {
+    CHECK(!aud_own_name(c.a)); /* the restored plan is no file and no target */
     GtkNotebook *nb = ogui_shell_tabs(c.a->shell);
     for(int i = 0; i < AUD_TAB_COUNT; i++) {
         aud_show_tab(c.a, (AudTab)i);
@@ -545,6 +546,7 @@ static gboolean name_loaded(void) {
     c.url = g_strdup(c.a->plan.url);
     type_address("opc.tcp://127.0.0.1:1");
     CHECK(marked("saved") && !c.a->targetName && file_name_is("plan.toml"));
+    CHECK(!aud_own_name(c.a) && strstr(aud_target_name(c.a), "127.0.0.1:1"));
     pick("t:Push box");
     return TRUE;
 }

@@ -426,6 +426,28 @@ static void test_profile(void) {
     avm_plan_clear(&p);
 }
 
+/* The version before wrote a saved target's name as the plan's too. */
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): flat checks
+static void test_target_name(void) {
+    char *dir = g_dir_make_tmp("avm-name-XXXXXX", NULL);
+    char *ini = g_build_filename(dir, "targets.ini", NULL);
+    GError *e = NULL;
+    g_assert_true(g_file_set_contents(ini, "[PLC 7]\nprofile=server\nname=PLC 7\n\n"
+                                           "[PLC 8]\nprofile=server\nname=Line 3\n", -1, NULL));
+    AvmPlan p;
+    avm_plan_init(&p);
+    g_assert_true(avm_target_load(ini, "PLC 7", &p, &e));
+    g_assert_no_error(e);
+    eq_str(p.name, ""); /* the window holds the target's name itself */
+    g_assert_true(avm_target_load(ini, "PLC 8", &p, &e));
+    eq_str(p.name, "Line 3"); /* a plan file's name */
+    avm_plan_clear(&p);
+    g_unlink(ini);
+    g_rmdir(dir);
+    g_free(ini);
+    g_free(dir);
+}
+
 static void load_text(AvmPlan *p, const char *path, const char *text) {
     GError *e = NULL;
     g_assert_true(g_file_set_contents(path, text, -1, NULL));
@@ -470,6 +492,7 @@ int main(int argc, char **argv) {
     g_test_add_func("/avm/plan/files", test_plan_files);
     g_test_add_func("/avm/plan/no-tests", test_no_tests);
     g_test_add_func("/avm/plan/profile", test_profile);
+    g_test_add_func("/avm/plan/target-name", test_target_name);
     g_test_add_func("/avm/plan/preset-of-file", test_preset_of_file);
     return g_test_run();
 }
