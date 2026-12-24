@@ -33,7 +33,9 @@
  * Restore decrypts into new files next to the targets and checks the tag
  * before anything is used. It then runs the verify-audit check on the
  * restored store against the restored journal and any other journals given
- * (the other nodes' journals of a replicated deployment). Only a clean
+ * (the other nodes' journals of a replicated deployment), with the CRLs
+ * beside each of them (verify_audit.h). A CRL that cannot be used is a
+ * warning, and then none is used. Only a clean
  * result, or one whose only findings are "signed, not committed", is
  * moved into place; the targets must not exist, nor what SQLite keeps beside
  * a store (-wal, -shm, -journal). Restored files are 0600 and directories
@@ -68,6 +70,7 @@ typedef struct {
     gds_va_summary va; /* the verify-audit result */
     int64_t blocking;  /* findings other than "signed, not committed" */
     int schema;        /* of the archive's store, when this gdsctl cannot read it; else 0 */
+    int64_t revoked;   /* certificates "revoked, record removed", not in va.findings */
 } gds_restore_summary;
 
 /* journals: the other nodes' journals; the restored journal, when the

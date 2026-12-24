@@ -175,8 +175,8 @@ static gds_status on_crl(X509_CRL *crl, const gds_buf *serial, bool *listed) {
     return st;
 }
 
-static gds_status is_revoked(gds_server *s, gds_ca_issuer issuer, const gds_buf *serial,
-                             bool *revoked) {
+/* The store's mark alone. */
+static gds_status marked(gds_server *s, const gds_buf *serial, bool *revoked) {
     *revoked = false;
     if(serial->len == 0 || serial->len > GDS_MAX_SERIAL_SIZE)
         return GDS_EINVAL;
@@ -185,6 +185,12 @@ static gds_status is_revoked(gds_server *s, gds_ca_issuer issuer, const gds_buf 
     gds_unlock(s);
     if(st == GDS_EUNSUPPORTED)
         st = GDS_OK; /* a store plugin without that function: the CRL decides */
+    return st;
+}
+
+static gds_status is_revoked(gds_server *s, gds_ca_issuer issuer, const gds_buf *serial,
+                             bool *revoked) {
+    gds_status st = marked(s, serial, revoked);
     if(st != GDS_OK || *revoked)
         return st;
     gds_crl c;
@@ -194,6 +200,11 @@ static gds_status is_revoked(gds_server *s, gds_ca_issuer issuer, const gds_buf 
     st = on_crl(c.crl, serial, revoked);
     X509_CRL_free(c.crl);
     return st;
+}
+
+gds_status gds_serial_revoked(gds_server *s, const gds_ca_issuer *issuer, const gds_buf *serial,
+                              bool *revoked) {
+    return issuer ? is_revoked(s, *issuer, serial, revoked) : marked(s, serial, revoked);
 }
 
 bool gds_app_cert_ok(const gds_app_cert *c) {
