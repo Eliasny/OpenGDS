@@ -132,6 +132,13 @@ bool gds_access_cert_known(gds_server *s, const UA_ByteString *cert, char *appUr
  * to the DefaultApplicationGroup TrustList (gds_trustlist.c)? */
 bool gds_trustlist_holds(gds_server *s, const UA_ByteString *cert);
 
+/* A gds_server_sign_request that waits for the worker: a refusal is then
+ * its to record, with its actor. Lives on the caller's stack. */
+typedef struct gds_sign_waiter {
+    UA_Guid id;
+    struct gds_sign_waiter *next;
+} gds_sign_waiter;
+
 struct gds_server {
     UA_Server *ua;
     UA_UInt16 ns;
@@ -139,6 +146,7 @@ struct gds_server {
     /* The store is single-writer: the server thread and the signing worker
      * take this lock around store calls only, never across a CA call. */
     pthread_mutex_t storeLock;
+    gds_sign_waiter *signWaiters; /* under storeLock */
     gds_ca *ca;
     gds_buf caCert; /* the RSA issuer's certificate, read once at start */
     /* every issuer's certificate (gds_ca_issuer), empty when the CA slot
@@ -332,7 +340,9 @@ GDS_MUST_CHECK UA_StatusCode gds_embed_defer_approval(gds_server *s, UA_MethodCa
                                                       size_t outputSize, UA_Variant *output);
 /* The AuditUpdateMethodEvent of a GDS method (gds_registrar.c): MethodId,
  * InputArguments and the extra fields, visible to SecurityAdmin and the
- * GDS role gdsRole (a UA_GDSID_WELLKNOWNROLE_*), logged before it is raised. */
+ * GDS role gdsRole (a UA_GDSID_WELLKNOWNROLE_*), logged before it is raised.
+ * type: a UA_GDSID_*AUDITEVENTTYPE, or 0 for the AuditUpdateMethodEventType
+ * itself, when a call failed and its own type is for successful ones. */
 GDS_MUST_CHECK gds_status gds_method_audit(gds_server *s, const char *actor, UA_UInt32 type,
                                            UA_UInt32 method, unsigned gdsRole,
                                            const gds_event_field *extra, size_t nExtra,
@@ -352,6 +362,11 @@ GDS_MUST_CHECK gds_status gds_cert_audit(gds_server *s, const char *actor, UA_UI
                                          UA_UInt32 method, UA_UInt32 certType,
                                          const UA_Variant *args, size_t nArgs, bool ok,
                                          const char *msg);
+/* CertificateRequested with Status FALSE for a request that was accepted
+ * and ends without a certificate (gds_certmgr.c): the Message is
+ * "rejected: <reason>", actor the ClientUserId or NULL. Not under storeLock. */
+void gds_audit_rejected(gds_server *s, const char *actor, const gds_request *q,
+                        const char *reason);
 /* A core method that runs part of its work on a plugin worker (A19):
  * run(ctx, caller, inputs) on a worker, then done(s, ctx, run's status,
  * output) on the server thread, whose status completes the call (also
@@ -527,9 +542,11 @@ GDS_MUST_CHECK gds_status gds_audit_raise(gds_server *s, const char *user,
                                           const gds_audit_event *ev, int64_t *seq);
 /* RevokeCertificate (gds_revoke.c). */
 GDS_MUST_CHECK UA_StatusCode gds_revoke_install(gds_server *s);
-/* Revoke every certificate of appId: store first, then the CA's CRL.
- * Server thread; takes storeLock for the store part only. */
-GDS_MUST_CHECK UA_StatusCode gds_revoke_app_certs(gds_server *s, const UA_Guid *appId);
+/* UnregisterApplication: revoke every certificate of appId (store first,
+ * then the CA's CRL), then delete its record. If the CA fails, the
+ * application stays registered. Server thread; takes storeLock for the
+ * store parts only. */
+GDS_MUST_CHECK UA_StatusCode gds_revoke_and_delete_app(gds_server *s, const UA_Guid *appId);
 /* KeyCredentials (gds_keycred.c, OPC 10000-12 §8.5). copy: the services
  * of the config (GDS_EINVAL for a bad one); install: their Objects and
  * methods, before the server runs; free: after UA_Server_delete. */
@@ -646,6 +663,8 @@ bool gds_ptl_bound(gds_server *s, const UA_NodeId *methodId);
 /* Is name a FileType or TrustListType method of the plugin trust list with
  * this TrustList object? */
 bool gds_ptl_list_method(gds_server *s, const UA_NodeId *objectId, const UA_QualifiedName *name);
+/* Is this one of the plugins' CertificateGroups? Thread safe. */
+bool gds_ptl_is_group(gds_server *s, const UA_NodeId *groupId);
 /* The group's file store, a deep copy; *found false when no plugin list
  * has this group. Thread safe. */
 GDS_MUST_CHECK gds_status gds_ptl_get(gds_server *s, const UA_NodeId *groupId,

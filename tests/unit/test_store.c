@@ -89,6 +89,54 @@ static void test_requests(gds_store *s, const UA_Guid *appId) {
     CHECK(gds_store_req_set_state(s, &unknown, GDS_REQ_ISSUED, NULL, 0) == GDS_ENOTFOUND);
 }
 
+/* The caller of the only Received request, by every way to read one. */
+static bool caller_cb(void *ctx, const gds_request *r) {
+    *(gds_request *)ctx = *r; /* without the buffers: the caller only */
+    return true;
+}
+
+static void caller_checks(gds_store *s, const UA_Guid *appId, bool started, bool kept) {
+    gds_request q, got;
+    memset(&q, 0, sizeof(q));
+    q.id = rnd_guid();
+    q.appId = *appId;
+    q.groupId = 615;
+    q.certType = 12557;
+    q.state = GDS_REQ_RECEIVED;
+    q.hasCaller = started;
+    memset(q.caller, started ? 0xC5 : 0, sizeof(q.caller));
+    uint8_t want[GDS_REQ_CALLER];
+    memset(want, kept ? 0xC5 : 0, sizeof(want));
+    CHECK(gds_store_req_insert(s, &q) == GDS_OK);
+    CHECK(gds_store_req_get(s, &q.id, &got) == GDS_OK && UA_Guid_equal(&got.id, &q.id));
+    CHECK(got.hasCaller == kept && memcmp(got.caller, want, sizeof(want)) == 0);
+    gds_request_clear(&got);
+    CHECK(gds_store_req_next_received(s, &got) == GDS_OK && UA_Guid_equal(&got.id, &q.id));
+    CHECK(got.hasCaller == kept && memcmp(got.caller, want, sizeof(want)) == 0);
+    gds_request_clear(&got);
+    CHECK(gds_store_req_scan(s, GDS_REQ_RECEIVED, caller_cb, &got) == GDS_OK);
+    CHECK(UA_Guid_equal(&got.id, &q.id) && got.hasCaller == kept &&
+          memcmp(got.caller, want, sizeof(want)) == 0);
+    CHECK(gds_store_req_set_state(s, &q.id, GDS_REQ_FAILED, NULL, 0) == GDS_OK);
+}
+
+/* Schema 7, minor 10: who started a request (OPC 10000-12 §7.9.5); not from
+ * a backend that does not know the field. */
+static void test_caller(gds_store *s, const UA_Guid *appId, const char *path) {
+    caller_checks(s, appId, true, true);
+    caller_checks(s, appId, false, false); /* made in process */
+    gds_store_backend old = gds_store_sqlite_backend;
+    old.abi_minor = 9;
+    old.struct_size = offsetof(gds_store_backend, cert_newest);
+    void *ctx = NULL;
+    gds_store *o = NULL;
+    if(CHECK(gds_store_sqlite_open(path, false, &ctx) == GDS_OK) &&
+       CHECK(gds_store_open_backend(&old, ctx, &o) == GDS_OK) && o) {
+        caller_checks(o, appId, true, false);
+        gds_store_close(o);
+    }
+}
+
 /* A24: the certificate and Received -> Issued together, once. */
 static void issue_checks(gds_store *s, const UA_Guid *appId, const char *what, uint8_t tag) {
     gds_request q;
@@ -211,13 +259,39 @@ static bool count_serial_cb(void *ctx, const gds_buf *serial) {
     return true;
 }
 
-static void test_revoke(gds_store *s, const UA_Guid *id, const UA_Guid *id2) {
+/* The newest certificate, whether revoked or not (minor 10); a backend
+ * before that answers from cert_latest. */
+static void newest_checks(gds_store *s, const UA_Guid *id, int64_t wantAfter, bool wantRevoked) {
+    int64_t notAfter = -1;
+    bool revoked = !wantRevoked;
+    CHECK(gds_store_cert_newest(s, id, 615, 12557, &notAfter, &revoked) == GDS_OK);
+    CHECK_EQ_INT(notAfter, wantAfter);
+    CHECK(revoked == wantRevoked);
+    CHECK(gds_store_cert_newest(s, id, 616, 12557, &notAfter, &revoked) == GDS_ENOTFOUND);
+    CHECK(notAfter == 0 && !revoked);
+}
+
+static void newest_on_old_backend(const char *path, const UA_Guid *id, int64_t wantAfter) {
+    gds_store_backend old = gds_store_sqlite_backend;
+    old.abi_minor = 9;
+    old.struct_size = offsetof(gds_store_backend, cert_newest);
+    void *ctx = NULL;
+    gds_store *o = NULL;
+    if(CHECK(gds_store_sqlite_open(path, false, &ctx) == GDS_OK) &&
+       CHECK(gds_store_open_backend(&old, ctx, &o) == GDS_OK) && o) {
+        newest_checks(o, id, wantAfter, false);
+        gds_store_close(o);
+    }
+}
+
+static void test_revoke(gds_store *s, const UA_Guid *id, const UA_Guid *id2, const char *path) {
     uint8_t serial2[] = {4, 5, 6};
     uint8_t body2[] = {0x30, 0x03, 0x02, 0x01, 0x01};
     gds_buf ser2 = {serial2, sizeof(serial2)}, cert2 = {body2, sizeof(body2)};
     CHECK(gds_store_cert_add(s, id, 615, 12557, &ser2, &cert2, 150, 300) == GDS_OK);
     bool revoked = true;
     CHECK(gds_store_cert_is_revoked(s, &ser2, &revoked) == GDS_OK && !revoked);
+    newest_checks(s, id, 300, false);
     /* another application's certificate, or one never issued */
     gds_buf serial = {0};
     CHECK(gds_store_cert_revoke(s, id2, &cert2, &serial) == GDS_ENOTFOUND && !serial.data);
@@ -235,6 +309,8 @@ static void test_revoke(gds_store *s, const UA_Guid *id, const UA_Guid *id2) {
     int64_t notAfter = 0;
     CHECK(gds_store_cert_latest(s, id, 615, 12557, &der, &notAfter) == GDS_OK && notAfter == 200);
     gds_buf_free(&der);
+    newest_checks(s, id, 300, true); /* the revoked one is still the newest */
+    newest_on_old_backend(path, id, 200);
     /* every certificate of the application, listed again on a second call */
     int n = 0;
     CHECK(gds_store_cert_revoke_app(s, id, count_serial_cb, &n) == GDS_OK);
@@ -391,6 +467,7 @@ static void test_migrate_from_2(const char *dir) {
     if(!CHECK(sqlite3_open(path, &db) == SQLITE_OK))
         return;
     CHECK(sqlite3_exec(db,
+                       "ALTER TABLE requests DROP COLUMN caller; "
                        "DROP TABLE users; DROP TABLE role_rules; "
                        "DROP TABLE kc_credentials; DROP TABLE kc_requests; "
                        "DROP TABLE trust_lists; DROP TRIGGER applications_record_id_insert; "
@@ -401,7 +478,7 @@ static void test_migrate_from_2(const char *dir) {
     sqlite3_close(db);
     if(!CHECK(gds_store_open(path, &s) == GDS_OK) || !s)
         return;
-    CHECK_EQ_INT(gds_store_schema_version(s), 6);
+    CHECK_EQ_INT(gds_store_schema_version(s), 7);
     scan_ctx all = {0, 0};
     CHECK(gds_store_app_scan(s, 0, count_cb, &all) == GDS_OK);
     CHECK_EQ_INT(all.n, 2);
@@ -410,6 +487,50 @@ static void test_migrate_from_2(const char *dir) {
     scan_ctx newer = {0, all.last};
     CHECK(gds_store_app_scan(s, all.last, count_cb, &newer) == GDS_OK);
     CHECK_EQ_INT(newer.n, 1);
+    gds_store_close(s);
+}
+
+/* A schema 6 store (before the caller of a request) keeps its requests:
+ * they have no caller; new ones do. */
+static void test_migrate_from_6(const char *dir) {
+    char path[1024];
+    if(!CHECK(gds_path(path, sizeof(path), "%s/v6.db", dir) == GDS_OK))
+        return;
+    (void)unlink(path);
+    gds_store *s = NULL;
+    UA_ApplicationRecordDataType rec;
+    UA_LocalizedText name;
+    UA_Guid app = rnd_guid();
+    gds_request q, got;
+    memset(&q, 0, sizeof(q));
+    q.id = rnd_guid();
+    q.appId = app;
+    q.groupId = 615;
+    q.certType = 12557;
+    q.state = GDS_REQ_RECEIVED;
+    uint8_t csr[] = {0x30, 0x03, 0x02, 0x01, 0x06};
+    q.csr = (gds_buf){csr, sizeof(csr)};
+    if(!CHECK(gds_store_open(path, &s) == GDS_OK) || !s)
+        return;
+    make_record(&rec, "urn:opengds:test:v6", &name);
+    CHECK(gds_store_app_insert(s, &app, &rec) == GDS_OK);
+    CHECK(gds_store_req_insert(s, &q) == GDS_OK);
+    gds_store_close(s);
+    sqlite3 *db = NULL; /* back to schema 6 by hand */
+    if(!CHECK(sqlite3_open(path, &db) == SQLITE_OK))
+        return;
+    CHECK(sqlite3_exec(db, "ALTER TABLE requests DROP COLUMN caller; PRAGMA user_version = 6", NULL,
+                       NULL, NULL) == SQLITE_OK);
+    sqlite3_close(db);
+    if(!CHECK(gds_store_open(path, &s) == GDS_OK) || !s)
+        return;
+    CHECK_EQ_INT(gds_store_schema_version(s), 7);
+    CHECK(gds_store_req_get(s, &q.id, &got) == GDS_OK);
+    CHECK(got.state == GDS_REQ_RECEIVED && got.csr.len == sizeof(csr) &&
+          memcmp(got.csr.data, csr, sizeof(csr)) == 0 && !got.hasCaller);
+    gds_request_clear(&got);
+    CHECK(gds_store_req_set_state(s, &q.id, GDS_REQ_FAILED, NULL, 0) == GDS_OK);
+    caller_checks(s, &app, true, true);
     gds_store_close(s);
 }
 
@@ -540,7 +661,7 @@ int main(int argc, char **argv) {
     gds_store *s = NULL;
     if(!CHECK(gds_store_open(path, &s) == GDS_OK) || !s)
         return CHECK_DONE();
-    CHECK_EQ_INT(gds_store_schema_version(s), 6);
+    CHECK_EQ_INT(gds_store_schema_version(s), 7);
     struct stat sb;
     CHECK(stat(path, &sb) == 0 && (sb.st_mode & 0777) == 0640); /* group read: the signer */
 
@@ -548,8 +669,9 @@ int main(int argc, char **argv) {
     test_apps(s, &id, &id2);
     test_requests(s, &id);
     test_pending(s, &id);
+    test_caller(s, &id, path);
     test_certs(s, &id, &id2);
-    test_revoke(s, &id, &id2);
+    test_revoke(s, &id, &id2, path);
     test_update_delete(s);
     test_audit(s, path);
     test_trust_lists(s);
@@ -569,5 +691,6 @@ int main(int argc, char **argv) {
 
     test_reopen(path, &id);
     test_migrate_from_2(argv[1]);
+    test_migrate_from_6(argv[1]);
     return CHECK_DONE();
 }
