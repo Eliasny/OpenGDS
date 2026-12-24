@@ -193,8 +193,8 @@ These items have no test yet, and each needs work before it can have one:
   Variable is read-only to sessions): open62541 1.5 has no public call
   to start or stop the announce at run time.
 - Push management of the GDS itself: not supported (§7.10.1). `opengdsd`
-  renews its own certificate when it starts (`docs/opengdsd.md`, "The GDS's
-  own certificate"), not while it runs. So the Methods of
+  renews its own certificate itself, at start and while it runs
+  (`docs/opengdsd.md`, "The GDS's own certificate"). So the Methods of
   ServerConfigurationType that are Mandatory there (§7.10.3) are left out on
   purpose, and so are CreateCredential and the KeyCredentialConfiguration
   folder (§8.6).
