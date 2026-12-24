@@ -12,6 +12,7 @@
 #   validates, so it does not start; run alone (--only) each passes.
 # CLI-CSR-05 and CLI-REG-03 are Not supported: the client is a pure Client.
 # The slow tests are Not tested: the hook has no own schedule.
+# CLI-TRU-08 has no line: this client has not been run against it yet.
 CLI-CSR-01,pass
 CLI-CSR-02,pass
 CLI-CSR-03,pass

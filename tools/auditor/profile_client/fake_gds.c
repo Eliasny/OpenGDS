@@ -1164,6 +1164,8 @@ static gds_status make_identity(fg_identity id) {
         return r == GDS_OK ? make_expired(&G.ca, c) : r;
     case FG_ID_WRONGURI:
         return testca_issue(&G.ca, cn, "urn:opengds:auditor:not-the-gds", "localhost", 1, c, k);
+    case FG_ID_WRONGHOST: /* one dNSName, no iPAddress: the URL stays as it is */
+        return testca_issue(&G.ca, cn, FG_APP_URI, "other-host.invalid", 1, c, k);
     case FG_ID_MAIN:
     case FG_ID_COUNT:
     default:

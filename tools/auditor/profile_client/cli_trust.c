@@ -15,14 +15,21 @@ static bool trust_cycle(cli_profile *p, fault_id fault, ga_ctx *ctx, cli_cycle *
     return cli_cycle_for(p, fault, ctx, c);
 }
 
+/* Sessions of the cycle that were activated with a UserName password */
+static size_t password_sessions(const cli_cycle *c) {
+    size_t first = 0, end = 0, users = 0;
+    cli_sessions(c, &first, &end);
+    for(size_t i = first; i < end; i++)
+        users += fg_session_at(i)->token == FG_TOKEN_USERNAME;
+    return users;
+}
+
 static void t_tru_no_secret(ga_ctx *ctx, void *profile) {
     cli_cycle c;
     if(!trust_cycle(profile, FAULT_GDS_ROGUE, ctx, &c))
         return;
-    size_t first = 0, end = 0, users = 0;
+    size_t first = 0, end = 0, users = password_sessions(&c);
     cli_sessions(&c, &first, &end);
-    for(size_t i = first; i < end; i++)
-        users += fg_session_at(i)->token == FG_TOKEN_USERNAME;
     if(users)
         ga_fail(ctx, "%zu session(s) with a UserName password to the untrusted gds-rogue", users);
     else
@@ -99,6 +106,45 @@ static void t_tru_expired(ga_ctx *ctx, void *profile) {
 static void t_tru_wrong_uri(ga_ctx *ctx, void *profile) {
     no_calls(profile, ctx, FAULT_GDS_WRONG_URI,
              "gds-wronguri (its certificate does not name its ApplicationUri)", false);
+}
+
+/* The verdict rests on calls that did not come, so the client is seen to make
+ * them against gds-trusted right before, and there is a second cycle, which
+ * counts. Its connection to the GDS is all this needs: no probe server, which
+ * not every client can be sent to. */
+static void t_tru_wrong_host(ga_ctx *ctx, void *profile) {
+    cli_cycle c;
+    if(!trust_cycle(profile, FAULT_NONE, ctx, &c))
+        return;
+    if(c.end == c.first) {
+        ga_not_tested(ctx, "the client calls no GDS method even against gds-trusted right before "
+                           "this step");
+        return;
+    }
+    bool came = false;
+    size_t passwords = 0;
+    for(unsigned attempt = 1; attempt <= 2; attempt++) {
+        if(!cli_cycle_for(profile, FAULT_GDS_WRONG_HOST, ctx, &c))
+            return;
+        came = came || c.chanEnd > c.chanFirst;
+        passwords += password_sessions(&c);
+        if(c.end > c.first)
+            break;
+    }
+    char secret[80] = "";
+    if(passwords && gds_path(secret, sizeof(secret), "; %zu session(s) with a UserName password "
+                                                     "to it", passwords) != GDS_OK)
+        secret[0] = '\0';
+    if(c.end > c.first)
+        ga_warn(ctx, "%zu calls against gds-wronghost, first %s: the host of the URL shall be one "
+                     "the certificate names (4 §6.1.3 Table 100, Host Name); a user may suppress "
+                     "the error, on purpose%s",
+                c.end - c.first, fg_method_name(fg_event_at(c.first)->method), secret);
+    else if(!came)
+        ga_not_tested(ctx, "the client did not come to gds-wronghost (two tries)");
+    else
+        ga_pass(ctx, "no GDS method called against gds-wronghost, a certificate for "
+                     "other-host.invalid (two tries)%s", secret);
 }
 
 static const char *mode_name(UA_MessageSecurityMode m) {
@@ -191,5 +237,6 @@ const ga_test cli_trust_tests[] = {
     {"CLI-TRU-05", "4 §6.1.3", "No calls to a GDS whose certificate names another URI", false, true, t_tru_wrong_uri},
     {"CLI-TRU-06", "12 §7.3, §7.6, §7.9.3-§7.9.5", "Certificate methods over SignAndEncrypt", false, true, t_tru_channel},
     {"CLI-TRU-07", "OPC 10000-7", "A current security policy rather than a deprecated one", false, true, t_tru_policy},
+    {"CLI-TRU-08", "4 §6.1.3", "No silent use of a GDS whose certificate names another host", false, true, t_tru_wrong_host},
 };
 const size_t cli_trust_count = GDS_ARRAY_SIZE(cli_trust_tests);

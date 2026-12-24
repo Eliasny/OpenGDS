@@ -63,6 +63,7 @@
 
 #include "common/limits.h"
 #include "common/safeint.h"
+#include "common/url_host.h"
 #include "uaclient.h"
 #include "common/banned.h"
 
@@ -99,6 +100,7 @@ static const char *const mutants[] = {
     "pending-forget",     "register-bad-url",    "no-cycle-jitter",    "ignore-update-frequency",
     "no-expiry-renewal",  "persist-prompted-creds", "keep-connection-open", "csr-second-url-missing",
     "reverse-no-cap",     "reverse-plain-url",   "register-invalid-again", "register-new-uri",
+    "no-gds-host-check",
     /* not wrong: behaviour the spec allows, which must not get a Fail */
     "tool-registers",     "register-as-server",  "reverse-client",     "reverse-client-no-dns",
     "also-reverse",       "csr-null-group",      "find-over-sign", "keep-connection-calls",
@@ -968,9 +970,12 @@ static gds_status save_trustlist_time(const char *pki, UA_DateTime t) {
     return gds_file_write_atomic(p, v, strlen(v), 0644);
 }
 
-/* 4 §6.1.3: the GDS certificate must name the ApplicationUri the GDS
- * describes itself with; open62541 checks only the chain, so the server
- * certificate is recorded where the client verifies it. */
+/* 4 §6.1.3: the GDS certificate must name the host of the URL the client was
+ * given and the ApplicationUri the GDS describes itself with; open62541 checks
+ * only the chain, so the server certificate is looked at, and recorded, where
+ * the client verifies it. A wrong host ends the handshake, before any Session
+ * or password. */
+static char gdsHost[GDS_MAX_HOST + 1];
 static UA_ByteString gdsCert;
 static UA_StatusCode (*origVerify)(UA_CertificateGroup *, const UA_ByteString *);
 
@@ -978,7 +983,13 @@ static UA_StatusCode record_verify(UA_CertificateGroup *cg, const UA_ByteString 
     UA_ByteString_clear(&gdsCert);
     if(UA_ByteString_copy(cert, &gdsCert) != UA_STATUSCODE_GOOD)
         return UA_STATUSCODE_BADOUTOFMEMORY;
-    return origVerify(cg, cert);
+    UA_StatusCode r = origVerify(cg, cert);
+    if(r == UA_STATUSCODE_GOOD && !is_mutant("no-gds-host-check") &&
+       !gds_cert_names_host(cert->data, cert->length, gdsHost, false)) {
+        fprintf(stderr, "the GDS certificate does not name the host %s - not trusted\n", gdsHost);
+        return UA_STATUSCODE_BADCERTIFICATEHOSTNAMEINVALID;
+    }
+    return r;
 }
 
 static bool gds_uri_matches(UA_Client *c) {
@@ -1312,6 +1323,13 @@ int main(int argc, char **argv) {
         UA_StatusCode fr = find_over_sign(gds, &sent, &key, trust, trustN, crls, crlN);
         if(fr != UA_STATUSCODE_GOOD)
             return fail("FindApplications over Sign", fr);
+    }
+    {
+        const UA_String u = UA_STRING((char *)(uintptr_t)gds);
+        bool isIp = false;
+        gds_status s = gds_url_host(&u, gdsHost, sizeof(gdsHost), &isIp);
+        if(s != GDS_OK)
+            return failg("--gds URL", s);
     }
     static UA_Client *client;
     held.client = &client;
