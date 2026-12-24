@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "gds_internal.h"
+#include "common/monotonic.h"
 #include "common/no_prompt.h"
 #include "common/banned.h"
 
@@ -465,7 +466,6 @@ gds_status gds_server_new(const gds_server_config *cfg, gds_server **out) {
     pthread_mutex_init(&s->storeLock, NULL);
     pthread_mutex_init(&s->workLock, NULL);
     pthread_mutex_init(&s->roleLock, NULL);
-    pthread_cond_init(&s->workCond, NULL);
     pthread_mutex_init(&s->plugLock, NULL);
     pthread_mutex_init(&s->bindLock, NULL);
     pthread_mutex_init(&s->alarmLock, NULL);
@@ -479,7 +479,7 @@ gds_status gds_server_new(const gds_server_config *cfg, gds_server **out) {
     pthread_mutex_init(&s->tlLock, NULL);
     pthread_cond_init(&s->plugCond, NULL);
     s->lockout = gds_lockout_new();
-    if(!s->lockout) {
+    if(!s->lockout || gds_cond_init_monotonic(&s->workCond) != GDS_OK) {
         gds_server_delete(s);
         return GDS_ENOMEM;
     }
