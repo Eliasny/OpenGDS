@@ -4,6 +4,7 @@
 #define _GNU_SOURCE /* memmem */
 #include <open62541/client.h>
 #include <open62541/client_config_default.h>
+#include <open62541/plugin/log_stdout.h>
 
 #include <ftw.h>
 #include <string.h>
@@ -97,11 +98,20 @@ static void t_reg_again(ga_ctx *ctx, void *profile) {
  * in its endpoints (copied to `uri`), or an error */
 static UA_StatusCode endpoints_uri(const char *url, char *uri, size_t uriLen, size_t *mismatched,
                                    const char *want) {
-    UA_Client *c = UA_Client_new();
-    if(!c)
+    /* Quiet logger: stdout carries the TAP report */
+    UA_ClientConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.logging = UA_Log_Stdout_new(UA_LOGLEVEL_FATAL);
+    if(!cfg.logging || UA_ClientConfig_setDefault(&cfg) != UA_STATUSCODE_GOOD) {
+        UA_ClientConfig_clear(&cfg);
         return UA_STATUSCODE_BADOUTOFMEMORY;
-    UA_ClientConfig *cc = UA_Client_getConfig(c);
-    cc->timeout = 5000;
+    }
+    cfg.timeout = 5000;
+    UA_Client *c = UA_Client_newWithConfig(&cfg);
+    if(!c) {
+        UA_ClientConfig_clear(&cfg);
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    }
     size_t n = 0;
     UA_EndpointDescription *eps = NULL;
     UA_StatusCode r = UA_Client_getEndpoints(c, url, &n, &eps);

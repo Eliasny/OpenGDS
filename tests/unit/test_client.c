@@ -4,6 +4,8 @@
  *     §7.9.3): the hosts of a Server's DiscoveryUrls, each one once
  *   no session and no run of the pull agent without a trust list, and no
  *     connection either
+ *   the messages of the OPC UA library on standard error, none of them on
+ *     standard output, where programs print their results
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/plugin/create_certificate.h>
 #include <open62541/plugin/log_stdout.h>
@@ -15,12 +17,16 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "check.h"
+#include "client/gdsc_connect.h"
+#include "client/gdsc_log.h"
 #include "client/gdsc_pull_agent.h"
 #include "client/gdsc_session.h"
 #include "common/limits.h"
@@ -317,10 +323,156 @@ static void test_no_trust(void) {
     gdsc_pull_state_clear(&st);
 }
 
+/* ---- the library's messages ---- */
+
+/* What is written to standard output and standard error from here to
+ * caught() */
+typedef struct {
+    FILE *file[2];
+    int saved[2];
+} capture;
+
+static bool catch_output(capture *c) {
+    bool ok = fflush(stdout) == 0 && fflush(stderr) == 0;
+    for(int i = 0; i < 2; i++) {
+        c->file[i] = tmpfile();
+        c->saved[i] = dup(STDOUT_FILENO + i);
+        ok = ok && c->file[i] && c->saved[i] >= 0 &&
+             dup2(fileno(c->file[i]), STDOUT_FILENO + i) >= 0;
+    }
+    return ok;
+}
+
+static void caught(capture *c, char *out, char *err, size_t len) {
+    (void)fflush(stdout);
+    char *text[2] = {out, err};
+    for(int i = 0; i < 2; i++) {
+        (void)dup2(c->saved[i], STDOUT_FILENO + i);
+        (void)close(c->saved[i]);
+        CHECK(fseek(c->file[i], 0, SEEK_SET) == 0);
+        text[i][fread(text[i], 1, len - 1, c->file[i])] = '\0';
+        (void)fclose(c->file[i]);
+    }
+}
+
+/* A process that answers each client's Hello with a message of no type */
+static pid_t bad_server(int fd) {
+    pid_t pid = fork();
+    if(pid != 0)
+        return pid;
+    static const char answer[8] = {'X', 'X', 'X', 'F', 8, 0, 0, 0};
+    for(;;) {
+        int c = accept(fd, NULL, NULL);
+        char in[512];
+        if(c < 0 || read(c, in, sizeof(in)) <= 0 ||
+           write(c, answer, sizeof(answer)) != (ssize_t)sizeof(answer))
+            _exit(1);
+        while(read(c, in, sizeof(in)) > 0)
+            ; /* until the client closes */
+        (void)close(c);
+    }
+}
+
+typedef void (*client_call)(const char *url, const gdsc_session_cfg *c);
+
+static void call_session(const char *url, const gdsc_session_cfg *c) {
+    (void)url;
+    gdsc_session *s = NULL;
+    CHECK(gdsc_session_open(c, &s) != UA_STATUSCODE_GOOD);
+    CHECK(!s);
+}
+
+static void call_admin(const char *url, const gdsc_session_cfg *c) {
+    gdsc_admin_cfg ac;
+    memset(&ac, 0, sizeof(ac));
+    ac.url = url;
+    ac.user = c->userName;
+    ac.password = c->password;
+    ac.trust = c->trust;
+    ac.trustN = c->trustN;
+    UA_Client *client = NULL;
+    CHECK(gdsc_admin_connect(&ac, &client) != UA_STATUSCODE_GOOD);
+    CHECK(!client);
+}
+
+static void call_endpoints(const char *url, const gdsc_session_cfg *c) {
+    const UA_NodeId type =
+        UA_NODEID_NUMERIC(0, UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE);
+    CHECK(gdsc_wait_presents(url, &type, c->cert, 0) != UA_STATUSCODE_GOOD);
+}
+
+static void test_messages_on_stderr(void) {
+    char url[64];
+    gdsc_pull_state st;
+    int fd = listen_somewhere(url, sizeof(url));
+    if(fd < 0 || !self_signed(&st))
+        return;
+    static uint8_t pw[] = "secret";
+    const gds_buf password = {pw, sizeof(pw) - 1};
+    gdsc_session_cfg c;
+    memset(&c, 0, sizeof(c));
+    c.endpointUrl = url;
+    c.applicationUri = APP_URI;
+    c.cert = &st.cert;
+    c.key = &st.key;
+    c.trust = &st.cert;
+    c.trustN = 1;
+    c.identity = GDSC_IDENTITY_USERNAME;
+    c.userName = "registrar";
+    c.password = &password;
+    c.timeoutMs = 5000;
+    const pid_t pid = bad_server(fd);
+    if(!CHECK(pid > 0))
+        return;
+    static const client_call calls[] = {call_session, call_admin, call_endpoints};
+    for(size_t i = 0; i < GDS_ARRAY_SIZE(calls); i++) {
+        capture cap;
+        char out[4096], err[4096];
+        if(!CHECK(catch_output(&cap)))
+            break;
+        calls[i](url, &c);
+        caught(&cap, out, err, sizeof(out));
+        printf("call %zu, standard error:\n%s", i, err);
+        if(!CHECK(out[0] == '\0'))
+            fprintf(stderr, "  on standard output: %s\n", out);
+        CHECK(strstr(err, "error/client\tProcessing the message returned the error code"));
+    }
+    CHECK(kill(pid, SIGTERM) == 0 && waitpid(pid, NULL, 0) == pid);
+    (void)close(fd);
+    gdsc_pull_state_clear(&st);
+}
+
+/* The line itself: errors and worse only, one line each, a long text cut */
+static void test_log_line(void) {
+    char longText[2000];
+    memset(longText, 'x', sizeof(longText) - 1);
+    longText[sizeof(longText) - 1] = '\0';
+    const UA_Logger *log = gdsc_log_stderr();
+    capture cap;
+    char out[4096], err[4096];
+    if(!CHECK(catch_output(&cap)))
+        return;
+    UA_LOG_WARNING(log, UA_LOGCATEGORY_CLIENT, "a warning");
+    UA_LOG_ERROR(log, UA_LOGCATEGORY_NETWORK, "%s", "one\nline");
+    UA_LOG_FATAL(log, UA_LOGCATEGORY_SECURITY, "%s", longText);
+    caught(&cap, out, err, sizeof(out));
+    CHECK(out[0] == '\0');
+    CHECK(!strstr(err, "a warning"));
+    CHECK(strstr(err, "error/network\tone line\n"));
+    const char *fatal = strstr(err, "fatal/security\tx");
+    if(CHECK(fatal != NULL)) {
+        const size_t n = strlen(fatal);
+        CHECK(n > 400 && n < 600 && strchr(fatal, '\n') == fatal + n - 1);
+    }
+    CHECK(err[0] == '[');
+}
+
 int main(void) {
     test_url_host();
     test_csr_names();
     test_csr_many_hosts();
     test_no_trust();
+    test_messages_on_stderr();
+    test_log_line();
     return CHECK_DONE();
 }

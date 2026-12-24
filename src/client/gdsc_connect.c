@@ -4,7 +4,6 @@
 
 #include <open62541/client_config_default.h>
 #include <open62541/plugin/create_certificate.h>
-#include <open62541/plugin/log_stdout.h>
 #include <openssl/crypto.h>
 
 #include <stdlib.h>
@@ -12,6 +11,7 @@
 #include <unistd.h>
 
 #include "common/limits.h"
+#include "gdsc_log.h"
 #include "common/banned.h"
 
 #define DEFAULT_TIMEOUT_MS 10000
@@ -33,15 +33,15 @@ static UA_ByteString *borrow_list(const gds_buf *items, size_t n) {
 static UA_StatusCode channel_cert(UA_ByteString *cert, UA_ByteString *key) {
     UA_String subject[] = {UA_STRING_STATIC("CN=gdsadm"), UA_STRING_STATIC("O=OpenGDS")};
     UA_String san[] = {UA_STRING_STATIC("URI:" CLIENT_URI), UA_STRING_STATIC("DNS:localhost")};
-    return UA_CreateCertificate(UA_Log_Stdout, subject, 2, san, 2, UA_CERTIFICATEFORMAT_DER, NULL,
-                                key, cert);
+    return UA_CreateCertificate(gdsc_log_stderr(), subject, 2, san, 2, UA_CERTIFICATEFORMAT_DER,
+                                NULL, key, cert);
 }
 
 static UA_Client *client_new(const gdsc_admin_cfg *ac) {
     UA_ClientConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
-    cfg.logging = UA_Log_Stdout_new(UA_LOGLEVEL_ERROR);
-    if(!cfg.logging || UA_ClientConfig_setDefault(&cfg) != UA_STATUSCODE_GOOD) {
+    cfg.logging = gdsc_log_stderr();
+    if(UA_ClientConfig_setDefault(&cfg) != UA_STATUSCODE_GOOD) {
         UA_ClientConfig_clear(&cfg);
         return NULL;
     }
