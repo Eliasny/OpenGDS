@@ -673,6 +673,28 @@ static UA_StatusCode is_type_method(UA_Server *ua, const UA_NodeId *object,
     return r;
 }
 
+/* An object of its own: no type, and no part of a type's declaration. */
+static UA_StatusCode is_instance(UA_Server *ua, const UA_NodeId *id, bool *yes) {
+    *yes = false;
+    UA_NodeClass nc = UA_NODECLASS_UNSPECIFIED;
+    UA_StatusCode r = UA_Server_readNodeClass(ua, *id, &nc);
+    if(r != UA_STATUSCODE_GOOD || nc != UA_NODECLASS_OBJECT)
+        return r;
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = *id;
+    bd.browseDirection = UA_BROWSEDIRECTION_INVERSE;
+    bd.referenceTypeId = UA_NS0ID(AGGREGATES);
+    bd.includeSubtypes = true;
+    bd.nodeClassMask = UA_NODECLASS_OBJECTTYPE | UA_NODECLASS_VARIABLETYPE;
+    size_t n = 0;
+    UA_ExpandedNodeId *types = NULL;
+    r = UA_Server_browseRecursive(ua, &bd, &n, &types);
+    *yes = r == UA_STATUSCODE_GOOD && n == 0;
+    UA_Array_delete(types, n, &UA_TYPES[UA_TYPES_EXPANDEDNODEID]);
+    return r;
+}
+
 /* The embedder's method takes the place of the type's one with the same
  * BrowseName. open62541 runs the first method of that BrowseName that the
  * object references, also when the client names the type's method, as it
@@ -729,7 +751,11 @@ gds_status gds_server_add_method(gds_server *s, const gds_method_def *d) {
         call_cb, d->inputArgumentsSize, d->inputArguments, d->outputArgumentsSize,
         d->outputArguments, b, NULL);
     if(r == UA_STATUSCODE_GOOD) {
-        r = replace_type_method(s->ua, &d->parentId, &d->methodId, &bn);
+        /* a type keeps its methods: every later instance gets them */
+        bool instance = false;
+        r = is_instance(s->ua, &d->parentId, &instance);
+        if(r == UA_STATUSCODE_GOOD && instance)
+            r = replace_type_method(s->ua, &d->parentId, &d->methodId, &bn);
         if(r != UA_STATUSCODE_GOOD)
             (void)UA_Server_deleteNode(s->ua, d->methodId, true);
     }

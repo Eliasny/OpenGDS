@@ -465,6 +465,140 @@ static void test_own_dialog(gds_server *s, const UA_NodeId *reqId) {
     UA_NodeId_clear(&id);
 }
 
+static bool has_method(gds_server *s, UA_NodeId parent, UA_NodeId method) {
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = parent;
+    bd.referenceTypeId = UA_NS0ID(HASCOMPONENT);
+    bd.includeSubtypes = true;
+    UA_BrowseResult br = UA_Server_browse(gds_server_ua(s), 0, &bd);
+    bool found = false;
+    for(size_t i = 0; i < br.referencesSize; i++)
+        found = found || UA_NodeId_equal(&br.references[i].nodeId.nodeId, &method);
+    UA_BrowseResult_clear(&br);
+    return found;
+}
+
+static UA_StatusCode respond(gds_server *s, const UA_NodeId *reqId) {
+    UA_Int32 resp = 0;
+    UA_Variant in;
+    UA_Variant_setScalar(&in, &resp, &UA_TYPES[UA_TYPES_INT32]);
+    UA_CallMethodResult res =
+        call_on(s, &approver, dialog_of(reqId), UA_NS0ID(DIALOGCONDITIONTYPE_RESPOND), &in, 1);
+    UA_StatusCode r = res.statusCode;
+    UA_CallMethodResult_clear(&res);
+    return r;
+}
+
+/* A method added to a type under the BrowseName of one of its own leaves
+ * that one: later dialogs are answered with Respond and Respond2. */
+static void test_method_under_type(gds_server *s, const UA_NodeId *appId) {
+    UA_NodeId type = UA_NS0ID(DIALOGCONDITIONTYPE);
+    gds_method_def m = method_def(UA_NODEID_NUMERIC(ns, 101), type);
+    m.browseName = "Respond";
+    m.flags = GDS_METHOD_BROWSENAME_NS(0);
+    CHECK(gds_server_add_method(s, &m) == GDS_OK);
+    CHECK(has_method(s, type, UA_NS0ID(DIALOGCONDITIONTYPE_RESPOND)));
+    UA_NodeId second = UA_NODEID_NULL, third = UA_NODEID_NULL;
+    if(CHECK(start_signing(s, appId, &second)) && CHECK(start_signing(s, appId, &third))) {
+        CHECK_EQ_INT(respond(s, &second), UA_STATUSCODE_GOOD);
+        CHECK_EQ_INT(finish(s, appId, &second), UA_STATUSCODE_GOOD);
+        CHECK_EQ_INT(approve(s, &third), UA_STATUSCODE_GOOD);
+        CHECK_EQ_INT(finish(s, appId, &third), UA_STATUSCODE_GOOD);
+    }
+    UA_NodeId_clear(&second);
+    UA_NodeId_clear(&third);
+}
+
+static UA_StatusCode acknowledge(gds_server *s, const UA_NodeId *condition, gds_alarm *a) {
+    static gds_session secAdmin;
+    secAdmin = admin;
+    secAdmin.roles = GDS_ROLE_SECURITY_ADMIN;
+    UA_ByteString eventId = UA_BYTESTRING_NULL;
+    UA_LocalizedText comment = UA_LOCALIZEDTEXT("en", "seen");
+    CHECK(gds_alarm_last_event_id(a, &eventId) == UA_STATUSCODE_GOOD);
+    UA_Variant in[2];
+    UA_Variant_setScalar(&in[0], &eventId, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    UA_Variant_setScalar(&in[1], &comment, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]);
+    UA_CallMethodResult res = call_on(s, &secAdmin, *condition,
+                                      UA_NS0ID(ACKNOWLEDGEABLECONDITIONTYPE_ACKNOWLEDGE), in, 2);
+    UA_StatusCode r = res.statusCode;
+    UA_CallMethodResult_clear(&res);
+    UA_ByteString_clear(&eventId);
+    return r;
+}
+
+static gds_alarm *active_alarm(gds_server *s, UA_NodeId id, const char *name) {
+    static const UA_NodeId secAdmin = {0, UA_NODEIDTYPE_NUMERIC,
+                                       {UA_NS0ID_WELLKNOWNROLE_SECURITYADMIN}};
+    gds_alarm_def d;
+    memset(&d, 0, sizeof(d));
+    d.abi_major = GDS_PLUGIN_ABI_MAJOR;
+    d.abi_minor = GDS_PLUGIN_ABI_MINOR;
+    d.struct_size = sizeof(d);
+    d.alarmId = id;
+    d.sourceNode = UA_NODEID_NUMERIC(ns, OWN_OBJ);
+    d.name = name;
+    d.ackRoles = &secAdmin;
+    d.ackRolesSize = 1;
+    gds_alarm *a = NULL;
+    if(!CHECK(gds_server_add_alarm(s, &d, &a) == GDS_OK) ||
+       !CHECK(gds_server_set_alarm(a, true, 500, "Raised") == GDS_OK))
+        return NULL;
+    iterate(s);
+    return a;
+}
+
+/* The same for an alarm's Acknowledge. */
+static void test_acknowledge_under_type(gds_server *s) {
+    UA_NodeId type = UA_NS0ID(ACKNOWLEDGEABLECONDITIONTYPE);
+    UA_NodeId first = UA_NODEID_NUMERIC(ns, 102), later = UA_NODEID_NUMERIC(ns, 103);
+    if(!active_alarm(s, first, "First"))
+        return;
+    gds_method_def m = method_def(UA_NODEID_NUMERIC(ns, 104), type);
+    m.browseName = "Acknowledge";
+    m.flags = GDS_METHOD_BROWSENAME_NS(0);
+    CHECK(gds_server_add_method(s, &m) == GDS_OK);
+    CHECK(has_method(s, type, UA_NS0ID(ACKNOWLEDGEABLECONDITIONTYPE_ACKNOWLEDGE)));
+    gds_alarm *a = active_alarm(s, later, "Later");
+    if(a)
+        CHECK_EQ_INT(acknowledge(s, &later, a), UA_STATUSCODE_GOOD);
+}
+
+/* An object of a type's declaration keeps its method too, although its
+ * NodeClass is Object. */
+static void test_method_under_declaration(gds_server *s) {
+    UA_Server *ua = gds_server_ua(s);
+    UA_NodeId type = UA_NODEID_NUMERIC(ns, 110), part = UA_NODEID_NUMERIC(ns, 111);
+    UA_NodeId go = UA_NODEID_NUMERIC(ns, 112), instance = UA_NODEID_NUMERIC(ns, 113);
+    UA_NodeId objects = UA_NS0ID(OBJECTSFOLDER), mandatory = UA_NS0ID(MODELLINGRULE_MANDATORY);
+    UA_ExpandedNodeId rule = {mandatory, UA_STRING_NULL, 0};
+    UA_ObjectTypeAttributes ta = UA_ObjectTypeAttributes_default;
+    UA_ObjectAttributes oa = UA_ObjectAttributes_default;
+    UA_MethodAttributes ma = UA_MethodAttributes_default;
+    CHECK(UA_Server_addObjectTypeNode(ua, type, UA_NS0ID(BASEOBJECTTYPE), UA_NS0ID(HASSUBTYPE),
+                                      UA_QUALIFIEDNAME(ns, "DeviceType"), ta, NULL, NULL) ==
+          UA_STATUSCODE_GOOD);
+    CHECK(UA_Server_addObjectNode(ua, part, type, UA_NS0ID(HASCOMPONENT),
+                                  UA_QUALIFIEDNAME(ns, "Part"), UA_NS0ID(BASEOBJECTTYPE), oa,
+                                  NULL, NULL) == UA_STATUSCODE_GOOD);
+    CHECK(UA_Server_addReference(ua, part, UA_NS0ID(HASMODELLINGRULE), rule, true) ==
+          UA_STATUSCODE_GOOD);
+    CHECK(UA_Server_addMethodNode(ua, go, part, UA_NS0ID(HASCOMPONENT),
+                                  UA_QUALIFIEDNAME(ns, "Go"), ma, NULL, 0, NULL, 0, NULL, NULL,
+                                  NULL) == UA_STATUSCODE_GOOD);
+    CHECK(UA_Server_addReference(ua, go, UA_NS0ID(HASMODELLINGRULE), rule, true) ==
+          UA_STATUSCODE_GOOD);
+    /* the instance's Part shares the method */
+    CHECK(UA_Server_addObjectNode(ua, instance, objects, UA_NS0ID(ORGANIZES),
+                                  UA_QUALIFIEDNAME(ns, "Device"), type, oa, NULL, NULL) ==
+          UA_STATUSCODE_GOOD);
+    gds_method_def m = method_def(UA_NODEID_NUMERIC(ns, 114), part);
+    m.browseName = "Go";
+    CHECK(gds_server_add_method(s, &m) == GDS_OK);
+    CHECK(has_method(s, part, go));
+}
+
 /* ---- setup ---- */
 
 static void setup(gds_server *s, const char *dir) {
@@ -506,6 +640,9 @@ static void run(gds_server *s, const char *dir) {
         test_own_nodes(s);
         test_shared_children(s, &reqId);
         test_own_dialog(s, &reqId);
+        test_method_under_type(s, &appId);
+        test_acknowledge_under_type(s);
+        test_method_under_declaration(s);
         /* nothing of this changed how a request is decided, or by whom */
         CHECK_EQ_INT(get_request(s, &reqId), UA_STATUSCODE_GOOD);
         CHECK_EQ_INT(approve(s, &reqId), UA_STATUSCODE_GOOD);

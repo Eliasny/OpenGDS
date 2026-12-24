@@ -238,7 +238,9 @@ GDS_MUST_CHECK gds_status gds_server_add_object(struct gds_server *s, const UA_N
  * place: that reference is removed from the object (the type keeps its
  * method), and a client that calls the object with the type's MethodId
  * reaches the new method too (OPC 10000-4 §5.12.2). Removing the new method
- * does not bring the type's back. */
+ * does not bring the type's back. Nothing takes the place of a method of a
+ * type or of an object that is part of a type's declaration: there the new
+ * method is only added. */
 GDS_MUST_CHECK gds_status gds_server_add_method(struct gds_server *s, const gds_method_def *def);
 /* Binds def->fn to an existing method node (from a NodeSet, or a
  * namespace 0 method such as the OPC 10000-14 GetSecurityKeys once it is
