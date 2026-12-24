@@ -116,7 +116,7 @@ GetCertificateStatus (OPC 10000-12 §7.9.10) answers UpdateRequired TRUE when th
 
 | `approval` | Approved on arrival | Waits for an administrator |
 |---|---|---|
-| `renewals` (default) | a request from an application over a secure channel that uses its newest valid certificate of that group and type (the holder of the prior certificate), when the new certificate would name nothing that one lacks, or that makes a Client's certificate one for a server | every other request |
+| `renewals` (default) | a request from an application over a secure channel that uses its newest valid certificate of that group and type (the holder of the prior certificate), when the new certificate would name nothing that one lacks and would not turn a Client's certificate into one for a server | every other request |
 | `manual` | none | every request |
 | `auto` | every request (test benches) | none |
 

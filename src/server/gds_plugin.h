@@ -592,7 +592,8 @@ GDS_MUST_CHECK gds_status gds_server_set_application_rights_hook(struct gds_serv
  * While a hook is set, an application cannot add names to its own record
  * (§6.5.7; UpdateApplication answers Bad_UserAccessDenied, unless approval
  * is "auto"), because the certificate is built from the record and the hook
- * is not told the names. */
+ * is not told the names. Names that an application added earlier, while no
+ * hook was set, stay in its record. */
 typedef bool (*gds_approve_fn)(void *ctx, const gds_caller *caller,
                                const UA_NodeId *applicationId);
 GDS_MUST_CHECK gds_status gds_server_set_approval_hook(struct gds_server *s, gds_approve_fn fn,
