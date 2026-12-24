@@ -54,6 +54,11 @@ void ogui_show_error_text(GtkWindow *parent, const char *heading, const char *te
 /* The same with an own text (no StatusCode). */
 void ogui_show_message(GtkWindow *parent, const char *title, const char *text);
 
+/* Writes bytes to f, a file the user chose (g_file_replace_contents). On
+ * failure shows "The file was not written" with the error's text on parent
+ * (NULL allowed) and returns FALSE. */
+gboolean ogui_save_bytes(GFile *f, GBytes *bytes, GtkWindow *parent);
+
 G_END_DECLS
 
 #endif

@@ -57,7 +57,8 @@ gboolean ogui_event_is_audit(const char *eventType);
 char *ogui_event_time_text(const OguiEvent *e);
 
 /* The event list ("Events" panel): newest first, at most `max` rows.
- * Columns: marker, Time, Source, Message, User. */
+ * Columns: marker, Time, Source, Message, User. The rows are in the order of
+ * the events' Time, whatever order they are added in. */
 GtkWidget *ogui_event_list_new(guint max);
 void ogui_event_list_add(GtkWidget *list, const OguiEvent *e);
 void ogui_event_list_clear(GtkWidget *list);

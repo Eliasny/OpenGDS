@@ -61,7 +61,10 @@ open62541 build as well, so the Auditor's GUI-only Windows build
   use right now is greyed out, not hidden.
 - One button can stand for the two sides of a state and change with it
   (`ogui_shell_set_tool`): the OpenGDS Manager's first button is Connect
-  without a session and Disconnect with one.
+  without a session and Disconnect with one. The button that disables a user
+  there reads Enable while a disabled user is selected.
+- `ogui_nav_is_shown` says whether a tree item has a row now, that is, no
+  parent of it is collapsed.
 
 ## Keyboard shortcuts
 
@@ -133,7 +136,9 @@ waiting certificate request shows as priority 3.
 The alarm list (`ogui_alarm_list_new`) keeps one row per ConditionId and
 removes it when the Condition's Retain turns FALSE (OPC 10000-9 §5.5.2).
 It sorts by priority, then time. The event list shows the newest event
-first. The session subscribes to events of the Server object and calls
+first, by the events' Time: a replay that arrives oldest first is put in the
+same order. It stays where the user scrolled to, unless a new row goes on top.
+The session subscribes to events of the Server object and calls
 ConditionRefresh (OPC 10000-9 §5.5.7) after it connects. Events between
 RefreshStartEvent and RefreshEndEvent are marked as a refresh, so a list
 does not show them as new.
@@ -167,6 +172,9 @@ certificate checks return. A code without a text shows its name. The test
 checks every name against open62541's. `ogui_show_error` shows the same as a
 message window; `ogui_show_error_text` takes the caller's heading and
 sentence instead of the table's.
+
+A file the user chose is written with `ogui_save_bytes`: when that fails, a
+window says "The file was not written" with the system's text.
 
 ## Connection and sign-in
 
@@ -265,9 +273,9 @@ reads a TrustList object with Open, Read and Close (OPC 10000-12 §7.8.2.2).
 | `ui_smoke` | every part on a display (xvfb-run) |
 | `ui_screenshots` | the gallery pictures |
 | `integration_ui_signin` | the sign-in dialog in a window with the Manager's pages against a real `opengdsd`, which is stopped for a moment to hold an answer back: a sign-in cancelled while it runs, then a second one; a failed sign-in while the program signs in by itself; the text of the page Applications while and after a reading; the dialog's error texts (display needed) |
-| `ui_shell` | the shortcuts and tools of the window, on a display (xvfb-run); the first tool of the OpenGDS Manager's pages in a window of their own and embedded; the trust list's choices, messages and files, and the password length range |
+| `ui_shell` | the shortcuts and tools of the window, on a display (xvfb-run); the first tool of the OpenGDS Manager's pages in a window of their own and embedded; the trust list's choices, messages and files, the password length range, a file that cannot be written, the order of the event list and the status of an application whose certificates are not given |
 | `ui_shell_keys` | real key presses (`xdotool`; left out without it): Ctrl+C in a text field, a property and a table, typing around Ctrl+F, F5 and Ctrl+Q from a text field, and the keys in a dialog |
 | `integration_ui_close` | the same window and server: a form that goes with its window; the pages' window and the sign-in dialog destroyed before their answers; a sign-in cancelled, also under the trust question (display needed; the memory faults show under ASan) |
 | `integration_ui_quit` | the OpenGDS Manager is quit with Ctrl+Q while the server answers, while it is stopped, and while a call is not answered: gone soon, with no session thread left for the exit handlers (display, `xdotool`, Linux) |
 | `integration_ui_manager` | the OpenGDS Manager against a real `opengdsd` (`docs/opengds-manager.md`) |
-| `integration_ui_pages` | the forms, the trust list, search, Pause, the request comment (`docs/opengds-manager.md`) |
+| `integration_ui_pages` | the forms, the trust list, search, Pause, the request comment, the exports, empty views (`docs/opengds-manager.md`) |

@@ -109,7 +109,9 @@ static void show_props(OgmPage *p) {
     }
     if(a->certs->len == 0) {
         ogui_props_group(g, "Certificate");
-        if(a->certsStatus != UA_STATUSCODE_GOOD) {
+        if(a->certsStatus == UA_STATUSCODE_BADUSERACCESSDENIED) {
+            ogui_props_note(g, "The server does not show this application's certificates to this user.");
+        } else if(a->certsStatus != UA_STATUSCODE_GOOD) {
             char line[512];
             ogui_status_line(a->certsStatus, "Reading the certificate", line, sizeof(line));
             ogui_props_note(g, line);

@@ -50,6 +50,16 @@ shows after a Refresh.
 A form stays open until the server has accepted it, so a refused entry can
 be corrected, and it closes when the connection ends.
 
+An empty view says why where the server does: the users are shown to a
+SecurityAdmin only, and a search without a hit says that nothing matches. A
+waiting request can be read and decided by a RegistrationAuthorityAdmin only;
+a SecurityAdmin sees that it waits, and its row holds no more than the time.
+An application whose certificates the server does not give this user reads
+"Certificate not shown". An export that cannot write its file says so.
+
+Collapsing **Applications** while Servers, Clients or Client and server is
+open shows all applications again.
+
 In brackets after the user name stand only the administrator Roles that
 these answers prove, such as `dana (DiscoveryAdmin, SecurityAdmin)`:
 DiscoveryAdmin from RegisterApplication, RegistrationAuthorityAdmin from
@@ -157,8 +167,9 @@ chain is intact (`gdsctl verify-audit` on the server's host).
 ## Tests
 
 `integration_ui_pages` (`tests/ui/run_ogm_pages.sh`) drives the forms, the
-trust list, the search field, Pause, the comment of a request and a form
-that loses its server, against a real `opengdsd` (display needed; port
+trust list, the search field, Pause, the comment of a request, the exports
+(one into `/proc`, where no file can be made), the views with nothing to show
+and a form that loses its server, against a real `opengdsd` (display needed; port
 4865). Its first sign-in tells the pages about the session only after the
 server has reported the waiting requests, as an embedding program may. With `OGM_SHOTS=dir` it writes pictures of the forms and messages.
 
