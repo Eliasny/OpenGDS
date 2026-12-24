@@ -879,6 +879,16 @@ static void audit_trust_list(gds_server *s, refusing *rf, const UA_ByteString *d
     CHECK(same_list(rf, &was, when));
     recorded(s, rf, "no thumbprint", remCert, remBad, 2, UA_STATUSCODE_BADINVALIDARGUMENT);
 
+    /* Bad_InvalidState that is no refusal of the store keeps its record:
+     * the list is open for writing (§7.8.2.6, §7.8.2.7) */
+    UA_ByteString none = UA_BYTESTRING_NULL;
+    UA_UInt32 writing = open_written(s, &none);
+    UA_Variant wv = scalar(&writing, UA_TYPES_UINT32);
+    recorded(s, rf, "AddCertificate while open", addCert, add, 2, UA_STATUSCODE_BADINVALIDSTATE);
+    recorded(s, rf, "RemoveCertificate while open", remCert, rem, 2,
+             UA_STATUSCODE_BADINVALIDSTATE);
+    CHECK_EQ_INT(status_of(s, trust_list(s, TL(CLOSE)), &wv, 1), UA_STATUSCODE_GOOD);
+
     UA_TrustListDataType empty;
     UA_TrustListDataType_init(&empty);
     empty.specifiedLists = UA_TRUSTLISTMASKS_TRUSTEDCERTIFICATES;
