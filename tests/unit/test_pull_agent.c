@@ -25,6 +25,7 @@
 #include "client/gdsc_pull_agent.h"
 #include "client/gdsc_push.h"
 #include "client/gdsc_session.h"
+#include "client_timeout.h"
 #include "common/limits.h"
 #include "fault_gds.h"
 #include "common/banned.h"
@@ -32,9 +33,6 @@
 /* The Reads of one TrustList: 4 MiB in blocks of 1 KiB, and the one that finds
  * the end (gdsc_trustlist_read) */
 #define MAX_READS (GDS_MAX_TRUSTLIST_SIZE / 1024u + 1u)
-
-/* The library's 5 s are less than a busy machine's disk may stall */
-#define CLIENT_TIMEOUT_MS 30000u
 
 /* ---- an application and its storage ---- */
 
