@@ -22,6 +22,7 @@
 #include <openssl/x509.h>
 
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -60,7 +61,7 @@ static bool result(const char *name, bool ok, const char *detail) {
 
 static struct {
     const char *gdsd, *signer;
-    char work[512], url[64];
+    char work[PATH_MAX], url[64];
     long port;
     pid_t pid;
     gds_buf clientCert, clientKey;
