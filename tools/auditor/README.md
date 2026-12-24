@@ -8,7 +8,7 @@ brought under the rules in `docs/architecture.md`.
 | --- | --- |
 | `core/` | X.509 helpers, test CA (`TEST` subjects, 30-day validity), OPC UA client helpers with checked results; `plan.c`: plan files (libc only, CTests `auditor_plan_files` and `auditor_run_plan`) |
 | `selftest/` | Known-good targets: `push_test_server` (its PushManagement methods and `--break` mutants in `push_mgmt.c`; `--lose-admin` ends the Auditor's admin session during a run, `--max-sessions` limits the Sessions), `pull_test_client`, and `run_demo.sh` (CTest `selftest_demo_flow`) |
-| `profile_server/` | `gdsaudit server`: the server profile of [docs/auditor/server-profile.md](../../docs/auditor/server-profile.md), with `run_vs_push.sh` (CTest `srv_profile_vs_push_test_server`: pinned verdicts against the good target, every mutant caught) and `run_own_connection.sh` (CTest `srv_profile_own_connection`: trouble with the Auditor's own connection, such as an admin session that is refused, lost or without SecurityAdmin, is Not tested, never a verdict about the target). `push_driver`: the demo's CertificateManager script |
+| `profile_server/` | `gdsaudit server`: the server profile of [docs/auditor/server-profile.md](../../docs/auditor/server-profile.md), with `run_vs_push.sh` (CTest `srv_profile_vs_push_test_server`: pinned verdicts against the good target, every mutant caught) and `run_own_connection.sh` (CTest `srv_profile_own_connection` and `_writes`: trouble with the Auditor's own connection, such as an admin session that is refused, lost or without SecurityAdmin, is Not tested, never a verdict about the target) and `run_variants.sh` (CTest `srv_profile_variants`: behaviour the spec allows is never a Fail). `push_driver`: the demo's CertificateManager script |
 | `profile_client/` | `gdsaudit client`: the client profile of [docs/auditor/client-profile.md](../../docs/auditor/client-profile.md), with `run_client_profile.sh` (CTests `client_profile_*`: pinned verdicts against the good client, every mutant caught, no Fail for allowed behaviour). `mock_gds`: plays a minimal GDS for pull clients, loopback only by default; with `--break` also faulty GDSs and ones that use what the spec leaves open (`mock_gds.h` lists them) |
 | `profile_gds/` | `gdsaudit gds`: OpenGDS's T0 spec test programs ([docs/spec-coverage.md](../../docs/spec-coverage.md)), with `run_vs_mock.sh` (CTests `gds_spec_vs_mock_gds*`: pinned verdicts against `mock_gds`) and `run_mock_variants.sh` (CTest `gds_spec_vs_mock_variants`: its `--break` variants) |
 | `include/gdsaudit/plan.h` | Plan files: load, save, edit by `table.key`, and the command line a plan stands for ([docs/auditor/plan-files.md](../../docs/auditor/plan-files.md)) |
@@ -109,8 +109,9 @@ gdsaudit run plans/plc.toml               # relative paths are relative to the p
 gdsaudit run plans/plc.toml --only SRV-TL # options after the plan add to it
 ```
 
-Server profile against a push-managed Server (the Auditor's own certificate,
-`<work>/own/cert.der`, must be trusted by the target and mapped to SecurityAdmin):
+Server profile against a push-managed Server. The target must trust both
+certificates of the Auditor, `<work>/own/cert.der` and
+`<work>/admin/own/cert.der`, and map the second one to SecurityAdmin:
 
 ```sh
 gdsaudit server --work ./w --init-only            # create the identity and test PKI

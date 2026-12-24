@@ -25,7 +25,7 @@ SRV-TL-04,pass
 SRV-TL-05,pass
 SRV-TL-06,pass
 SRV-TL-07,pass
-SRV-TL-08,pass
+SRV-TL-08,warn   # D2: an expired certificate is Warn whether refused or accepted
 SRV-TL-09,pass
 SRV-TL-10,pass
 SRV-TL-11,pass
@@ -53,7 +53,7 @@ SRV-UPD-04,pass
 SRV-UPD-05,pass
 SRV-UPD-06,pass
 SRV-UPD-07,pass
-SRV-UPD-08,pass
+SRV-UPD-08,warn   # D2, as SRV-TL-08
 SRV-UPD-09,not_supported   # no SupportedPrivateKeyFormats; push_test_server_keys.csv covers it
 SRV-UPD-10,not_supported
 SRV-UPD-11,pass

@@ -489,6 +489,7 @@ static int server_main(int argc, char **argv) {
     }
     printf("# target %s%s%s\n", t.url, tofu ? " (trusted on first use: test setups only)" : "",
            opt.allowChanges ? "" : " (read-only: tests that change the target are Not tested)");
+    opt.unanswered = st_unanswered;
     rc = ga_run(all, nTests, &t, &opt);
     /* --only can leave SRV-RESTORE out: never leave the target changed */
     if(t.snapTaken && !t.restored) {

@@ -76,6 +76,7 @@ start_server() {
         PORT=$((PORT + 1))
     done
     NAME=$name
+    rm -rf "$W/pki-$name"
     # restart-<name>.sh stops the server and starts it again on the same PKI
     {
         echo '#!/bin/sh'

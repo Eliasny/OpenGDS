@@ -71,13 +71,6 @@ static bool restarted(ga_ctx *ctx, srv_target *t) {
     return r == UA_STATUSCODE_GOOD;
 }
 
-static bool supports_transactions(srv_target *t) {
-    bool present = false, value = false;
-    if(st_admin(t) == UA_STATUSCODE_GOOD)
-        st_supports_transactions(t->client, &present, &value);
-    return present && value;
-}
-
 /* SRV-PER-01 (12 §7.10.9; decision D1): what SRV-TXN-03 and the wire tests
  * applied is still in use after a restart. Part 12 states no persistence
  * rule, so a revert is a Warn. */
@@ -141,13 +134,7 @@ static void t_per_lut(ga_ctx *ctx, void *p) {
 }
 
 static UA_StatusCode cancel(UA_Client *c) {
-    size_t outN = 0;
-    UA_Variant *out = NULL;
-    UA_StatusCode r = UA_Client_call(c, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION),
-                                     UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION_CANCELCHANGES),
-                                     0, NULL, &outN, &out);
-    UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
-    return r;
+    return st_cancel(c);
 }
 
 /* SRV-PER-03 (12 §7.10.10): the new key pair of a CreateSigningRequest
@@ -187,15 +174,20 @@ static void t_per_csr_key(ga_ctx *ctx, void *p) {
         gds_buf_free(&cert);
         return;
     }
-    bool txn = supports_transactions(t);
     bool acr = false;
     r = st_admin(t);
     if(r == UA_STATUSCODE_GOOD)
         r = st_update_cert(t, t->client, &cert, &t->caDer, 1, &acr);
-    if(r == UA_STATUSCODE_GOOD && txn) {
+    /* ApplyChangesRequired TRUE: nothing is in use yet, take it back. Without
+     * CancelChanges it is applied and the restore step undoes what it can. */
+    bool used = r == UA_STATUSCODE_GOOD && !acr;
+    if(r == UA_STATUSCODE_GOOD && acr) {
         UA_StatusCode c = cancel(t->client);
         ga_note(ctx, "CancelChanges -> %s (the target keeps its key)", UA_StatusCode_name(c));
-    } else if(r == UA_STATUSCODE_GOOD) {
+        if(c != UA_STATUSCODE_GOOD)
+            used = st_finish(t, ctx, t->client) == UA_STATUSCODE_GOOD;
+    }
+    if(used) {
         t->keyReplaced = true; /* in use at once: the restore cannot bring the old key back */
         gds_buf_free(&t->tGood);
         t->tGood = cert;
@@ -210,16 +202,34 @@ static void t_per_csr_key(ga_ctx *ctx, void *p) {
                 UA_StatusCode_name(r));
 }
 
+/* SRV-PER-04's verdict; r: reading the state after the restart */
+static void uncommitted_verdict(ga_ctx *ctx, UA_StatusCode r, const state *before,
+                                const state *after, const gds_buf *cert) {
+    char why[160] = "";
+    bool certQueued = same(&after->cert, cert);
+    bool certKept = same(&after->cert, &before->cert);
+    bool listKept = r == UA_STATUSCODE_GOOD && st_lists_equal(&before->list, &after->list, why,
+                                                              sizeof(why));
+    if(r != UA_STATUSCODE_GOOD)
+        ga_fail(ctx, "after the restart the trust list cannot be read as admin: %s",
+                UA_StatusCode_name(r));
+    else if(certQueued || !listKept)
+        ga_fail(ctx, "a change queued but never applied is in use after the restart: %s%s%s",
+                certQueued ? "t-per-04 is presented" : "",
+                certQueued && !listKept ? "; " : "", listKept ? "" : why);
+    else if(!certKept)
+        ga_not_tested(ctx, "after the restart neither the old certificate nor t-per-04 is "
+                           "presented (SRV-PER-01 covers a revert)");
+    else
+        ga_pass(ctx, "after the restart the old certificate and trust list are in use");
+}
+
 /* SRV-PER-04 (12 §7.10.2): a transaction not applied is gone after a
  * restart. */
 static void t_per_uncommitted(ga_ctx *ctx, void *p) {
     srv_target *t = p;
     if(!t->applied) {
         ga_not_tested(ctx, "builds on SRV-TXN-03 (the test CA trusted, t-good in use)");
-        return;
-    }
-    if(!supports_transactions(t)) {
-        ga_not_tested(ctx, "SupportsTransactions is not TRUE: changes are in use at once");
         return;
     }
     state before, after;
@@ -240,7 +250,16 @@ static void t_per_uncommitted(ga_ctx *ctx, void *p) {
     UA_TrustListDataType_init(&l);
     bool acr = false;
     if(r == UA_STATUSCODE_GOOD)
+        r = st_admin(t);
+    if(r == UA_STATUSCODE_GOOD)
         r = st_update_cert(t, t->client, &cert, &t->caDer, 1, &acr);
+    if(r == UA_STATUSCODE_GOOD && !acr) { /* the certificate keeps the key: harmless */
+        gds_buf_free(&extra);
+        gds_buf_free(&cert);
+        state_clear(&before);
+        ga_not_tested(ctx, "ApplyChangesRequired FALSE: a change is in use at once");
+        return;
+    }
     if(r == UA_STATUSCODE_GOOD)
         r = st_list_copy_add(&before.list, &extra, NULL, &l);
     if(r == UA_STATUSCODE_GOOD) {
@@ -263,23 +282,7 @@ static void t_per_uncommitted(ga_ctx *ctx, void *p) {
         return;
     }
     r = state_read(t, &after);
-    char why[160] = "";
-    bool certQueued = same(&after.cert, &cert);
-    bool certKept = same(&after.cert, &before.cert);
-    bool listKept = r == UA_STATUSCODE_GOOD && st_lists_equal(&before.list, &after.list, why,
-                                                              sizeof(why));
-    if(r != UA_STATUSCODE_GOOD)
-        ga_fail(ctx, "after the restart the trust list cannot be read as admin: %s",
-                UA_StatusCode_name(r));
-    else if(certQueued || !listKept)
-        ga_fail(ctx, "a change queued but never applied is in use after the restart: %s%s%s",
-                certQueued ? "t-per-04 is presented" : "",
-                certQueued && !listKept ? "; " : "", listKept ? "" : why);
-    else if(!certKept)
-        ga_not_tested(ctx, "after the restart neither the old certificate nor t-per-04 is "
-                           "presented (SRV-PER-01 covers a revert)");
-    else
-        ga_pass(ctx, "after the restart the old certificate and trust list are in use");
+    uncommitted_verdict(ctx, r, &before, &after, &cert);
     gds_buf_free(&cert);
     state_clear(&before);
     state_clear(&after);

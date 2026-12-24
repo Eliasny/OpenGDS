@@ -54,7 +54,9 @@ static void check_endpoint(ga_ctx *ctx, const srv_target *t, const UA_EndpointDe
     }
     w->checked++;
     UA_ByteString good = {t->tGood.len, t->tGood.data};
-    if(!UA_ByteString_equal(&e->serverCertificate, &good)) {
+    UA_ByteString leaf = e->serverCertificate; /* it may carry the chain */
+    leaf.length = uac_first_cert_len(&leaf);
+    if(!UA_ByteString_equal(&leaf, &good)) {
         w->stale++;
         first_problem(w, pol, mode, "GetEndpoints advertises another certificate",
                       UA_STATUSCODE_GOOD);
@@ -164,7 +166,8 @@ static void chan_free(UA_Client *c) {
 /* A new certificate from ca for the key in use, put in use on c with
  * UpdateCertificate and ApplyChanges; t->tGood follows it. *setup is false
  * if the failure came before ApplyChanges. */
-static UA_StatusCode chan_renew(srv_target *t, UA_Client *c, const char *cn, bool *setup) {
+static UA_StatusCode chan_renew(srv_target *t, UA_Client *c, const char *cn, bool *setup,
+                                bool *acr) {
     *setup = true;
     EVP_PKEY *pub = st_tgood_key(t);
     gds_buf cert = {0};
@@ -173,17 +176,16 @@ static UA_StatusCode chan_renew(srv_target *t, UA_Client *c, const char *cn, boo
                         : GDS_ECRYPTO;
     EVP_PKEY_free(pub);
     UA_StatusCode r = gds_status_to_ua(gs);
-    bool acr = false;
+    *acr = false;
     if(r == UA_STATUSCODE_GOOD)
-        r = st_update_cert(t, c, &cert, &t->caDer, 1, &acr);
+        r = st_update_cert(t, c, &cert, &t->caDer, 1, acr);
     if(r != UA_STATUSCODE_GOOD) {
         gds_buf_free(&cert);
         return r;
     }
     *setup = false;
-    r = st_apply(c);
-    if(r == UA_STATUSCODE_BADNOTHINGTODO && !acr)
-        r = UA_STATUSCODE_GOOD; /* no transactions: in use at once */
+    if(*acr)
+        r = st_apply(c);
     if(r == UA_STATUSCODE_GOOD) {
         gds_buf_free(&t->tGood);
         t->tGood = cert;
@@ -218,10 +220,16 @@ static void t_wire_channels(ga_ctx *ctx, void *p) {
     }
     st_close(t); /* nothing else holds a transaction */
     UA_Client *c = NULL;
-    bool setup = true;
+    bool setup = true, acr = false;
     UA_StatusCode r = chan_open(t, &c);
     if(r == UA_STATUSCODE_GOOD)
-        r = chan_renew(t, c, "t-wire-02", &setup);
+        r = chan_renew(t, c, "t-wire-02", &setup, &acr);
+    if(r == UA_STATUSCODE_GOOD && !acr) {
+        chan_free(c);
+        ga_not_tested(ctx, "ApplyChangesRequired FALSE: no ApplyChanges after which §7.10.9 has "
+                           "the channels renegotiate");
+        return;
+    }
     if(r != UA_STATUSCODE_GOOD) {
         bool early = W.closed;
         chan_free(c);
@@ -295,9 +303,50 @@ static UA_StatusCode notice_subscribe(UA_Client *c) {
     return r;
 }
 
-/* SRV-WIRE-03 (12 §7.10.9): a server that interrupts connections advertises
- * it first in ServerStatus SecondsTillShutdown and ShutdownReason. A Warn
- * at most: a notice published too late for the client to see is timing. */
+static void nap_ms(long ms) {
+    struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
+    nanosleep(&ts, NULL);
+}
+
+/* SRV-WIRE-03 (12 §7.10.9): a server that shuts down to apply a change
+ * advertises it first in ServerStatus SecondsTillShutdown and
+ * ShutdownReason. Closing the channels alone needs no notice. A Warn at
+ * most: a notice published too late for the client to see is timing. */
+static UA_StatusCode start_time(UA_Client *c, UA_DateTime *out) {
+    *out = 0;
+    UA_Variant v;
+    UA_Variant_init(&v);
+    UA_StatusCode r = UA_Client_readValueAttribute(
+        c, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_STARTTIME), &v);
+    if(r == UA_STATUSCODE_GOOD && (v.type != &UA_TYPES[UA_TYPES_DATETIME] &&
+                                   v.type != &UA_TYPES[UA_TYPES_UTCTIME]))
+        r = UA_STATUSCODE_BADTYPEMISMATCH;
+    if(r == UA_STATUSCODE_GOOD && UA_Variant_isScalar(&v))
+        *out = *(const UA_DateTime *)v.data;
+    UA_Variant_clear(&v);
+    return r;
+}
+
+/* Did the server go down after closing the channel: a GetEndpoints without
+ * an answer for a few seconds, or another StartTime afterwards? */
+static bool went_down(srv_target *t, UA_DateTime before) {
+    bool refused = false;
+    UA_StatusCode kept = st_poll_begin();
+    for(int i = 0; i < 6 && !refused; i++) {
+        UA_EndpointDescription *eps = NULL;
+        size_t n = 0;
+        refused = st_endpoints(t, &eps, &n) != UA_STATUSCODE_GOOD;
+        UA_Array_delete(eps, n, &UA_TYPES[UA_TYPES_ENDPOINTDESCRIPTION]);
+        nap_ms(500);
+    }
+    st_wait_server(t);
+    st_poll_end(kept);
+    UA_DateTime after = 0;
+    if(st_admin(t) == UA_STATUSCODE_GOOD && start_time(t->client, &after) == UA_STATUSCODE_GOOD)
+        return refused || (before && after != before);
+    return refused;
+}
+
 static void t_wire_notice(ga_ctx *ctx, void *p) {
     srv_target *t = p;
     if(!t->applied) {
@@ -305,9 +354,13 @@ static void t_wire_notice(ga_ctx *ctx, void *p) {
         return;
     }
     st_close(t);
+    st_wait_server(t); /* the change before may have restarted it */
     UA_Client *c = NULL;
-    bool setup = true;
+    bool setup = true, acr = false;
+    UA_DateTime started = 0;
     UA_StatusCode r = chan_open(t, &c);
+    if(r == UA_STATUSCODE_GOOD)
+        r = start_time(c, &started);
     if(r == UA_STATUSCODE_GOOD)
         r = notice_subscribe(c);
     if(r == UA_STATUSCODE_GOOD && W.notice) {
@@ -317,7 +370,7 @@ static void t_wire_notice(ga_ctx *ctx, void *p) {
         return;
     }
     if(r == UA_STATUSCODE_GOOD)
-        r = chan_renew(t, c, "t-wire-03", &setup);
+        r = chan_renew(t, c, "t-wire-03", &setup, &acr);
     if(r != UA_STATUSCODE_GOOD) {
         chan_free(c);
         ga_not_tested(ctx, "setup: admin session subscribed to ServerStatus, t-wire-03 applied "
@@ -327,14 +380,24 @@ static void t_wire_notice(ga_ctx *ctx, void *p) {
     }
     (void)chan_watch(t, c);
     bool closed = W.closed, notice = W.notice;
+    UA_UInt32 announced = W.seconds;
     chan_free(c);
     if(!closed)
         ga_pass(ctx, "the connection stayed open: nothing to announce (SRV-WIRE-02 checks it)");
     else if(notice)
         ga_pass(ctx, "before the channel closed: SecondsTillShutdown %u, ShutdownReason \"%s\"",
                 W.seconds, W.reason);
+    else if(went_down(t, started))
+        ga_warn(ctx, "the server went down with no SecondsTillShutdown or ShutdownReason first");
     else
-        ga_warn(ctx, "the channel closed with no SecondsTillShutdown or ShutdownReason first");
+        ga_pass(ctx, "the channel was closed and the server stayed up: nothing to announce");
+    if(notice) { /* wait out the announced shutdown before the next test */
+        UA_StatusCode kept = st_poll_begin();
+        nap_ms(1000L * (long)(announced < (UA_UInt32)t->settleSec ? announced + 1
+                                                                  : (UA_UInt32)t->settleSec));
+        st_wait_server(t);
+        st_poll_end(kept);
+    }
 }
 
 /* ---------------- SRV-WIRE-04 to -06: client certificates ---------------- */
@@ -426,6 +489,23 @@ static UA_StatusCode swap_crl(UA_TrustListDataType *l, const gds_buf *old, const
     return swapped ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADNOTFOUND;
 }
 
+/* Write l on the admin session, finish it and wait until it is read back */
+static UA_StatusCode push_apply(srv_target *t, const UA_TrustListDataType *l, ga_ctx *ctx) {
+    UA_StatusCode r = st_admin(t);
+    bool acr = false;
+    if(r == UA_STATUSCODE_GOOD)
+        r = st_write_trustlist(t->client, l, 4096, &acr, ctx);
+    if(r == UA_STATUSCODE_GOOD)
+        r = st_finish(t, ctx, t->client);
+    long sec = 0;
+    char why[160] = "";
+    if(r == UA_STATUSCODE_GOOD && !st_wait_trustlist(t, l, &sec, why, sizeof(why))) {
+        ga_note(ctx, "%s", why);
+        r = UA_STATUSCODE_BADINVALIDSTATE;
+    }
+    return r;
+}
+
 /* SRV-WIRE-05: ca's CRL listing peer-revoked applied; peer-revoked is refused. */
 static void t_wire_revoked(ga_ctx *ctx, void *p) {
     srv_target *t = p;
@@ -446,11 +526,8 @@ static void t_wire_revoked(ga_ctx *ctx, void *p) {
         r = st_read_trustlist(t->client, ST_MASK_ALL, &l);
     if(r == UA_STATUSCODE_GOOD)
         r = swap_crl(&l, &t->caCrl, &crl);
-    bool acr = false;
     if(r == UA_STATUSCODE_GOOD)
-        r = st_write_trustlist(t->client, &l, 4096, &acr, ctx);
-    if(r == UA_STATUSCODE_GOOD)
-        r = st_apply(t->client);
+        r = push_apply(t, &l, ctx);
     UA_TrustListDataType_clear(&l);
     gds_buf_free(&crl);
     if(r != UA_STATUSCODE_GOOD) {
@@ -509,23 +586,6 @@ static void t_wire_unknown(ga_ctx *ctx, void *p) {
 
 #define WATCH_WARN_SEC 30
 #define TL_OBJ UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST
-
-static void nap_ms(long ms) {
-    struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
-    nanosleep(&ts, NULL);
-}
-
-/* Write l on the admin session and apply it (Bad_NothingToDo: the target
- * has no transactions and put it in use at once). */
-static UA_StatusCode push_apply(srv_target *t, const UA_TrustListDataType *l, ga_ctx *ctx) {
-    UA_StatusCode r = st_admin(t);
-    bool acr = false;
-    if(r == UA_STATUSCODE_GOOD)
-        r = st_write_trustlist(t->client, l, 4096, &acr, ctx);
-    if(r == UA_STATUSCODE_GOOD)
-        r = st_apply(t->client);
-    return r == UA_STATUSCODE_BADNOTHINGTODO ? UA_STATUSCODE_GOOD : r;
-}
 
 /* The request limit while watching: short, so that one Read that gets no
  * answer does not use up the settle timeout */
@@ -613,10 +673,11 @@ static void t_wire_removed(ga_ctx *ctx, void *p) {
     UA_Client *c = NULL;
     if(r == UA_STATUSCODE_GOOD)
         r = st_peer_connect(t, &t->peerCert, &t->peerKey, &c);
+    if(r == UA_STATUSCODE_GOOD)
+        r = st_admin(t);
     UA_StatusCode rm = r == UA_STATUSCODE_GOOD ? remove_trusted(t->client, &t->peerCert) : r;
-    UA_StatusCode ra = rm == UA_STATUSCODE_GOOD ? st_apply(t->client) : rm;
-    if(ra == UA_STATUSCODE_BADNOTHINGTODO)
-        ra = UA_STATUSCODE_GOOD; /* RemoveCertificate was in use at once */
+    /* RemoveCertificate is in use at once unless a change is still queued */
+    UA_StatusCode ra = rm == UA_STATUSCODE_GOOD ? st_finish(t, ctx, t->client) : rm;
     if(r != UA_STATUSCODE_GOOD || rm != UA_STATUSCODE_GOOD || ra != UA_STATUSCODE_GOOD) {
         st_client_free(c);
         ga_not_tested(ctx, "setup: peer-good trusted and connected -> %s; RemoveCertificate -> "

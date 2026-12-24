@@ -142,7 +142,8 @@ Optional identities widen the run: `--user U --user-password-file F` (an
 authenticated user without SecurityAdmin; tests that need it are Not tested
 otherwise), and `--slow` for tests that take more than a minute.
 `--settle-timeout S` (default 300) is how long the Auditor waits for the
-target to re-key channels and close sessions after a change; past 30 s it
+target to put a change in use (after ApplyChanges a target may close
+channels or restart), to re-key channels and to close sessions; past 30 s it
 warns, past S it fails.
 `--request-timeout S` (default 30, 1 to 600) is how long the Auditor waits
 for the answer to one request. The target learns the limit: it is the
@@ -307,7 +308,9 @@ gives the same verdicts, with these differences:
 | `gds.acc.*` tests are Not tested: no Anonymous Session | Give `--outsider-user` and `--outsider-password-file` |
 | `gds.acc.*` tests fail because a call succeeded | First check that the GDS gave `<work>/own/cert.der` no Role and no Privilege (section 6) |
 | Client tests are all Not tested | No trigger after `--`, or the trigger exits nonzero; see `<work>/trigger.log` |
-| A wire test warns after 30 s | The target took longer than 30 s to re-key; it fails only past `--settle-timeout` |
+| A test warns after 30 s | The target took longer than 30 s to put a change in use; it fails only past `--settle-timeout` |
+| Tests Not tested with `no answer on the Auditor's own connection (...)` | In a test that changes the target, a call got no answer, the connection was lost or no Session was free. The evidence line `without the loss:` keeps what the verdict would have been |
+| `Bad_TooManySessions` | The target allows few Sessions. The Auditor's old ones go after 2 minutes; close other clients and repeat |
 | The run ends with `restore FAILED` | Check and fix the target's trust list and certificate by hand before reuse |
 
 To check the Auditor itself, run it against its self-test targets:

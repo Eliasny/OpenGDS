@@ -1,0 +1,22 @@
+# push_test_server --variant apply-at-once (run_variants.sh)
+# Behaviour that OPC 10000-12 allows: no Fail.
+SRV-CAP-08,not_supported
+SRV-TL-02,pass
+SRV-TL-04,pass
+SRV-TL-07,pass
+SRV-TL-12,pass
+SRV-UPD-01,pass
+SRV-UPD-03,pass
+SRV-UPD-09,not_supported
+SRV-UPD-11,pass
+SRV-UPD-13,pass
+SRV-TXN-01,not_supported
+SRV-TXN-03,pass
+SRV-TXN-08,not_tested
+SRV-TXN-10,not_supported
+SRV-TXN-11,not_supported
+SRV-TXN-12,not_supported
+SRV-WIRE-01,pass
+SRV-WIRE-02,not_tested
+SRV-WIRE-05,pass
+SRV-WIRE-07,pass

@@ -50,3 +50,15 @@ add_test(NAME srv_profile_own_connection
                  "$<TARGET_FILE_DIR:push_test_server>" "${CMAKE_CURRENT_BINARY_DIR}/own-connection-run"
                  "${CMAKE_CURRENT_SOURCE_DIR}/expected" 5910)
 set_tests_properties(srv_profile_own_connection PROPERTIES TIMEOUT 600)
+add_test(NAME srv_profile_own_connection_writes
+         COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_own_connection.sh"
+                 "$<TARGET_FILE_DIR:push_test_server>" "${CMAKE_CURRENT_BINARY_DIR}/own-connection-writes"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/expected" 5920 writes)
+set_tests_properties(srv_profile_own_connection_writes PROPERTIES TIMEOUT 600)
+
+# Behaviour the spec allows that the good target does not have: never a Fail
+add_test(NAME srv_profile_variants
+         COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_variants.sh"
+                 "$<TARGET_FILE_DIR:push_test_server>" "${CMAKE_CURRENT_BINARY_DIR}/variants-run"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/expected" 6260)
+set_tests_properties(srv_profile_variants PROPERTIES TIMEOUT 1500)

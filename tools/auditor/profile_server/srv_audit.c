@@ -40,34 +40,143 @@ static bool same(const gds_buf *a, const gds_buf *b) {
 
 /* ---------------- The event watcher ---------------- */
 
+#define MAX_EVENTS 32
+
+/* The fields selected, in this order. The last ones are those every event of
+ * an AuditUpdateMethodEventType carries (OPC 10000-5). */
+enum {
+    F_TYPE,
+    F_SOURCE,
+    F_TRUSTLIST,
+    F_GROUP,
+    F_CERTTYPE,
+    F_METHOD,
+    F_INPUT,
+    F_ACTIONTIME,
+    F_STATUS,
+    F_SERVER,
+    F_AUDITENTRY,
+    F_USER,
+    F_COUNT
+};
+static const char *const fieldNames[F_COUNT] = {
+    "EventType",       "SourceNode",     "TrustListId",     "CertificateGroup",
+    "CertificateType", "MethodId",       "InputArguments",  "ActionTimeStamp",
+    "Status",          "ServerId",       "ClientAuditEntryId", "ClientUserId"};
+
+typedef struct {
+    UA_NodeId type;
+    unsigned have; /* bit k: field k came with a value */
+    bool sourceIsConfig, tlIsDefault;
+} event;
+
 typedef struct {
     UA_Client *c;
-    size_t tl, cert, certWrongSource, other;
+    event ev[MAX_EVENTS];
+    size_t n;
+    UA_UInt32 subId;
+    /* counted from ev by tally() */
+    size_t tl, cert, certWrongSource;
+    unsigned tlMissing, certMissing; /* fields an event lacked */
+    bool tlWrongList;
 } watcher;
 
-/* The fields come in the order of the select clauses: EventType, SourceNode */
 static void on_event(UA_Client *client, UA_UInt32 subId, void *subContext, UA_UInt32 monId,
                      void *monContext, const UA_KeyValueMap fields) {
     (void)client, (void)subId, (void)subContext, (void)monId;
     watcher *w = monContext;
-    if(fields.mapSize < 2 || !UA_Variant_hasScalarType(&fields.map[0].value, &UA_TYPES[UA_TYPES_NODEID]))
+    if(w->n >= MAX_EVENTS || fields.mapSize < F_COUNT ||
+       !UA_Variant_hasScalarType(&fields.map[F_TYPE].value, &UA_TYPES[UA_TYPES_NODEID]))
         return;
-    const UA_NodeId *type = fields.map[0].value.data;
-    const UA_NodeId *src = UA_Variant_hasScalarType(&fields.map[1].value, &UA_TYPES[UA_TYPES_NODEID])
-                               ? fields.map[1].value.data
-                               : NULL;
+    event *e = &w->ev[w->n];
+    memset(e, 0, sizeof(*e));
+    if(UA_NodeId_copy(fields.map[F_TYPE].value.data, &e->type) != UA_STATUSCODE_GOOD)
+        return;
+    for(size_t k = 0; k < F_COUNT; k++)
+        if(fields.map[k].value.type)
+            e->have |= 1u << k;
     UA_NodeId sc = ns0(UA_NS0ID_SERVERCONFIGURATION);
-    if(UA_NodeId_equal(type, &(UA_NodeId){0, UA_NODEIDTYPE_NUMERIC,
-                                          {UA_NS0ID_TRUSTLISTUPDATEDAUDITEVENTTYPE}})) {
-        w->tl++;
-    } else if(UA_NodeId_equal(type, &(UA_NodeId){0, UA_NODEIDTYPE_NUMERIC,
-                                                 {UA_NS0ID_CERTIFICATEUPDATEDAUDITEVENTTYPE}})) {
-        w->cert++;
-        if(!src || !UA_NodeId_equal(src, &sc))
-            w->certWrongSource++;
-    } else {
-        w->other++;
+    UA_NodeId tl =
+        ns0(UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST);
+    const UA_Variant *v = &fields.map[F_SOURCE].value;
+    e->sourceIsConfig = UA_Variant_hasScalarType(v, &UA_TYPES[UA_TYPES_NODEID]) &&
+                        UA_NodeId_equal(v->data, &sc);
+    v = &fields.map[F_TRUSTLIST].value;
+    e->tlIsDefault = UA_Variant_hasScalarType(v, &UA_TYPES[UA_TYPES_NODEID]) &&
+                     UA_NodeId_equal(v->data, &tl);
+    w->n++;
+}
+
+/* Is type `want` or a subtype of it (OfType)? Both event types are abstract,
+ * so a Server raises a subtype or, as some do, the type itself. */
+static bool of_type(UA_Client *c, const UA_NodeId *type, UA_UInt32 want) {
+    UA_NodeId cur, target = ns0(want);
+    if(UA_NodeId_copy(type, &cur) != UA_STATUSCODE_GOOD)
+        return false;
+    bool found = false;
+    for(int depth = 0; depth < 8 && !(found = UA_NodeId_equal(&cur, &target)); depth++) {
+        UA_BrowseDescription bd;
+        UA_BrowseDescription_init(&bd);
+        bd.nodeId = cur;
+        bd.browseDirection = UA_BROWSEDIRECTION_INVERSE;
+        bd.referenceTypeId = ns0(UA_NS0ID_HASSUBTYPE);
+        UA_BrowseRequest req;
+        UA_BrowseRequest_init(&req);
+        req.nodesToBrowse = &bd;
+        req.nodesToBrowseSize = 1;
+        UA_BrowseResponse resp = UA_Client_Service_browse(c, req);
+        UA_NodeId parent;
+        bool up = st_seen(c, resp.responseHeader.serviceResult) == UA_STATUSCODE_GOOD &&
+                  resp.resultsSize == 1 && resp.results[0].referencesSize == 1 &&
+                  UA_NodeId_copy(&resp.results[0].references[0].nodeId.nodeId, &parent) ==
+                      UA_STATUSCODE_GOOD;
+        UA_BrowseResponse_clear(&resp);
+        if(!up)
+            break;
+        UA_NodeId_clear(&cur);
+        cur = parent;
     }
+    UA_NodeId_clear(&cur);
+    return found;
+}
+
+static void counts_reset(watcher *w) {
+    for(size_t i = 0; i < w->n; i++)
+        UA_NodeId_clear(&w->ev[i].type);
+    w->n = w->tl = w->cert = w->certWrongSource = 0;
+}
+
+#define INHERITED ((1u << F_COUNT) - (1u << F_METHOD))
+
+/* Count the events received so far, by type */
+static void tally(watcher *w) {
+    w->tl = w->cert = w->certWrongSource = 0;
+    for(size_t i = 0; i < w->n; i++) {
+        const event *e = &w->ev[i];
+        if(of_type(w->c, &e->type, UA_NS0ID_TRUSTLISTUPDATEDAUDITEVENTTYPE)) {
+            w->tl++;
+            w->tlMissing |= ~e->have & (INHERITED | 1u << F_TRUSTLIST);
+            w->tlWrongList = w->tlWrongList || ((e->have & 1u << F_TRUSTLIST) && !e->tlIsDefault);
+        } else if(of_type(w->c, &e->type, UA_NS0ID_CERTIFICATEUPDATEDAUDITEVENTTYPE)) {
+            w->cert++;
+            w->certWrongSource += !e->sourceIsConfig;
+            w->certMissing |= ~e->have & (INHERITED | 1u << F_GROUP | 1u << F_CERTTYPE);
+        }
+    }
+}
+
+/* The names of the fields in `missing`, for the evidence */
+static const char *field_list(unsigned missing) {
+    static char list[200];
+    list[0] = '\0';
+    for(size_t k = 0; k < F_COUNT; k++) {
+        size_t used = strlen(list);
+        if((missing & 1u << k) &&
+           gds_path(list + used, sizeof(list) - used, "%s%s", used ? ", " : "", fieldNames[k]) !=
+               GDS_OK)
+            list[used] = '\0';
+    }
+    return list;
 }
 
 /* Pump the watcher's connection for ms (it reconnects after a certificate
@@ -124,10 +233,6 @@ static UA_StatusCode apply_watching(UA_Client *c, watcher *w) {
     return r;
 }
 
-static void counts_reset(watcher *w) {
-    w->tl = w->cert = w->certWrongSource = w->other = 0;
-}
-
 static UA_StatusCode watch(srv_target *t, watcher *w) {
     memset(w, 0, sizeof(*w));
     UA_StatusCode r = st_admin_fresh(t, true, &w->c);
@@ -137,13 +242,14 @@ static UA_StatusCode watch(srv_target *t, watcher *w) {
     sreq.requestedPublishingInterval = 100.0;
     UA_CreateSubscriptionResponse sres = UA_Client_Subscriptions_create(w->c, sreq, NULL, NULL, NULL);
     r = sres.responseHeader.serviceResult;
-    UA_UInt32 subId = sres.subscriptionId;
+    UA_UInt32 subId = w->subId = sres.subscriptionId;
     UA_CreateSubscriptionResponse_clear(&sres);
     if(r != UA_STATUSCODE_GOOD)
         return r;
-    UA_SimpleAttributeOperand sel[2];
-    UA_QualifiedName names[2] = {UA_QUALIFIEDNAME(0, "EventType"), UA_QUALIFIEDNAME(0, "SourceNode")};
-    for(size_t i = 0; i < 2; i++) {
+    UA_SimpleAttributeOperand sel[F_COUNT];
+    UA_QualifiedName names[F_COUNT];
+    for(size_t i = 0; i < F_COUNT; i++) {
+        names[i] = UA_QUALIFIEDNAME(0, (char *)(uintptr_t)fieldNames[i]);
         UA_SimpleAttributeOperand_init(&sel[i]);
         sel[i].typeDefinitionId = ns0(UA_NS0ID_BASEEVENTTYPE);
         sel[i].browsePathSize = 1;
@@ -153,7 +259,7 @@ static UA_StatusCode watch(srv_target *t, watcher *w) {
     UA_EventFilter filter;
     UA_EventFilter_init(&filter);
     filter.selectClauses = sel;
-    filter.selectClausesSize = 2;
+    filter.selectClausesSize = F_COUNT;
     UA_MonitoredItemCreateRequest item;
     UA_MonitoredItemCreateRequest_init(&item);
     item.itemToMonitor.nodeId = ns0(UA_NS0ID_SERVER);
@@ -175,6 +281,7 @@ static UA_StatusCode watch(srv_target *t, watcher *w) {
 static void unwatch(watcher *w) {
     st_client_free(w->c);
     w->c = NULL;
+    counts_reset(w);
 }
 
 /* Server.Auditing (OPC 10000-5): the group is Not supported without it. */
@@ -200,14 +307,6 @@ static const char *how_many(size_t n) {
 
 /* ---------------- Tests ---------------- */
 
-static UA_StatusCode call2(UA_Client *c, UA_UInt32 method, const UA_Variant *in) {
-    size_t outN = 0;
-    UA_Variant *out = NULL;
-    UA_StatusCode r = UA_Client_call(c, ns0(TLOBJ), ns0(method), 2, in, &outN, &out);
-    UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
-    return r;
-}
-
 /* A self-signed certificate to add as trusted and remove again. */
 static gds_status aud_peer(gds_buf *cert) {
     EVP_PKEY *k = EVP_RSA_gen(2048);
@@ -217,6 +316,85 @@ static gds_status aud_peer(gds_buf *cert) {
     EVP_PKEY_free(k);
     ERR_clear_error();
     return gs;
+}
+
+static UA_StatusCode call2(UA_Client *c, UA_UInt32 method, const UA_Variant *in) {
+    size_t outN = 0;
+    UA_Variant *out = NULL;
+    UA_StatusCode r = UA_Client_call(c, ns0(TLOBJ), ns0(method), 2, in, &outN, &out);
+    UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
+    return r;
+}
+
+/* A change: the applied list plus a new TEST certificate, then the list as it
+ * was. *write: the events of the first. */
+static UA_StatusCode aud_change_list(srv_target *t, ga_ctx *ctx, watcher *w, size_t *write) {
+    UA_TrustListDataType l, more;
+    UA_TrustListDataType_init(&l);
+    UA_TrustListDataType_init(&more);
+    gds_buf extra = {0};
+    bool acr = false;
+    UA_StatusCode r = st_admin(t);
+    if(r == UA_STATUSCODE_GOOD)
+        r = st_read_trustlist(t->client, ST_MASK_ALL, &l);
+    if(r == UA_STATUSCODE_GOOD)
+        r = gds_status_to_ua(aud_peer(&extra));
+    if(r == UA_STATUSCODE_GOOD)
+        r = st_list_copy_add(&l, &extra, NULL, &more);
+    gds_buf_free(&extra);
+    for(int step = 0; r == UA_STATUSCODE_GOOD && step < 2; step++) {
+        r = st_admin(t);
+        if(r == UA_STATUSCODE_GOOD)
+            r = st_write_trustlist(t->client, step ? &l : &more, 16384, &acr, ctx);
+        if(r == UA_STATUSCODE_GOOD && acr)
+            r = apply_watching(t->client, w);
+        st_close(t);
+        pump(w, SETTLE_MS);
+        if(step == 0) {
+            tally(w);
+            *write = w->tl;
+        }
+        counts_reset(w);
+    }
+    UA_TrustListDataType_clear(&l);
+    UA_TrustListDataType_clear(&more);
+    if(r == UA_STATUSCODE_GOOD)
+        r = st_admin(t);
+    return r;
+}
+
+/* AddCertificate and RemoveCertificate of a TEST certificate, and the events
+ * of each. False: not both done. */
+static bool aud_add_remove(srv_target *t, ga_ctx *ctx, watcher *w, size_t *add, size_t *rem) {
+    gds_buf peer = {0};
+    bool addDone = false;
+    if(aud_peer(&peer) == GDS_OK) {
+        UA_ByteString b = {peer.len, peer.data};
+        UA_Boolean trusted = true;
+        UA_Variant in[2];
+        UA_Variant_setScalar(&in[0], &b, &UA_TYPES[UA_TYPES_BYTESTRING]);
+        UA_Variant_setScalar(&in[1], &trusted, &UA_TYPES[UA_TYPES_BOOLEAN]);
+        UA_StatusCode ra = call2(t->client, TLM(ADDCERTIFICATE), in);
+        pump(w, SETTLE_MS);
+        tally(w);
+        *add = w->tl;
+        counts_reset(w);
+        char tp[X509_THUMBPRINT_LEN] = "";
+        UA_StatusCode rr = UA_STATUSCODE_BADNOTHINGTODO;
+        if(ra == UA_STATUSCODE_GOOD && x509_thumbprint(&peer, tp) == GDS_OK) {
+            UA_String thumb = UA_STRING(tp);
+            UA_Variant_setScalar(&in[0], &thumb, &UA_TYPES[UA_TYPES_STRING]);
+            rr = call2(t->client, TLM(REMOVECERTIFICATE), in);
+            pump(w, SETTLE_MS);
+            tally(w);
+            *rem = w->tl;
+        }
+        ga_note(ctx, "AddCertificate -> %s, RemoveCertificate -> %s", UA_StatusCode_name(ra),
+                UA_StatusCode_name(rr));
+        addDone = ra == UA_STATUSCODE_GOOD && rr == UA_STATUSCODE_GOOD;
+    }
+    gds_buf_free(&peer);
+    return addDone;
 }
 
 /* SRV-AUD-01 (12 §7.8.2.13): one TrustListUpdatedAuditEventType per
@@ -237,61 +415,28 @@ static void t_aud_trustlist(ga_ctx *ctx, void *p) {
     }
     pump(&w, 300);
     counts_reset(&w);
-    /* 1. the applied list written back */
-    UA_TrustListDataType l;
-    UA_TrustListDataType_init(&l);
-    bool acr = false;
-    r = st_admin(t);
-    if(r == UA_STATUSCODE_GOOD)
-        r = st_read_trustlist(t->client, ST_MASK_ALL, &l);
-    if(r == UA_STATUSCODE_GOOD) {
-        l.specifiedLists = ST_MASK_ALL;
-        r = st_write_trustlist(t->client, &l, 16384, &acr, ctx);
-    }
-    UA_TrustListDataType_clear(&l);
-    if(r == UA_STATUSCODE_GOOD && acr)
-        r = st_apply(t->client);
+    size_t write = 0, add = 0, rem = 0;
+    r = aud_change_list(t, ctx, &w, &write);
     if(r != UA_STATUSCODE_GOOD) {
         unwatch(&w);
-        ga_not_tested(ctx, "setup: write the trust list back and apply -> %s (SRV-TL-02 checks it)",
+        ga_not_tested(ctx, "setup: change the trust list and put it back -> %s (SRV-TL-02 checks "
+                           "it)",
                       UA_StatusCode_name(r));
         return;
     }
-    pump(&w, SETTLE_MS);
-    size_t write = w.tl;
-    counts_reset(&w);
-    /* 2. AddCertificate and RemoveCertificate */
-    gds_buf peer = {0};
-    size_t add = 0, rem = 0;
-    bool addDone = false;
-    if(aud_peer(&peer) == GDS_OK) {
-        UA_ByteString b = {peer.len, peer.data};
-        UA_Boolean trusted = true;
-        UA_Variant in[2];
-        UA_Variant_setScalar(&in[0], &b, &UA_TYPES[UA_TYPES_BYTESTRING]);
-        UA_Variant_setScalar(&in[1], &trusted, &UA_TYPES[UA_TYPES_BOOLEAN]);
-        UA_StatusCode ra = call2(t->client, TLM(ADDCERTIFICATE), in);
-        pump(&w, SETTLE_MS);
-        add = w.tl;
-        counts_reset(&w);
-        char tp[X509_THUMBPRINT_LEN] = "";
-        UA_StatusCode rr = UA_STATUSCODE_BADNOTHINGTODO;
-        if(ra == UA_STATUSCODE_GOOD && x509_thumbprint(&peer, tp) == GDS_OK) {
-            UA_String thumb = UA_STRING(tp);
-            UA_Variant_setScalar(&in[0], &thumb, &UA_TYPES[UA_TYPES_STRING]);
-            rr = call2(t->client, TLM(REMOVECERTIFICATE), in);
-            pump(&w, SETTLE_MS);
-            rem = w.tl;
-        }
-        ga_note(ctx, "AddCertificate -> %s, RemoveCertificate -> %s", UA_StatusCode_name(ra),
-                UA_StatusCode_name(rr));
-        addDone = ra == UA_STATUSCODE_GOOD && rr == UA_STATUSCODE_GOOD;
-    }
-    gds_buf_free(&peer);
+    bool addDone = aud_add_remove(t, ctx, &w, &add, &rem);
+    unsigned missing = w.tlMissing;
+    bool wrongList = w.tlWrongList;
     unwatch(&w);
     ga_note(ctx, "TrustListUpdatedAuditEventType: write %zu, add %zu, remove %zu", write, add, rem);
     bool ok = write == 1 && (!addDone || (add == 1 && rem == 1));
-    if(ok)
+    if(ok && (missing & 1u << F_TRUSTLIST))
+        ga_fail(ctx, "the TrustListUpdatedAuditEventType has no TrustListId (§7.8.2.13)");
+    else if(ok && wrongList)
+        ga_fail(ctx, "TrustListId does not name the TrustList that was changed");
+    else if(ok && missing)
+        ga_warn(ctx, "one event per update, but without %s", field_list(missing));
+    else if(ok)
         ga_pass(ctx, "one TrustListUpdatedAuditEventType per update (write%s)",
                 addDone ? ", AddCertificate, RemoveCertificate" : "; Add/RemoveCertificate not done");
     else
@@ -333,6 +478,20 @@ static bool wait_presented(srv_target *t, watcher *w, const gds_buf *cert) {
     return inUse;
 }
 
+/* Does the watcher's Session still hold its subscription? */
+static bool subscribed(watcher *w) {
+    UA_ModifySubscriptionRequest req;
+    UA_ModifySubscriptionRequest_init(&req);
+    req.subscriptionId = w->subId;
+    req.requestedPublishingInterval = 100.0;
+    req.requestedLifetimeCount = 1000;
+    req.requestedMaxKeepAliveCount = 10;
+    UA_ModifySubscriptionResponse res = UA_Client_Subscriptions_modify(w->c, req);
+    bool ok = res.responseHeader.serviceResult == UA_STATUSCODE_GOOD;
+    UA_ModifySubscriptionResponse_clear(&res);
+    return ok;
+}
+
 /* SRV-AUD-02 (12 §7.10.27): one CertificateUpdatedAuditEventType per
  * changed certificate, with SourceNode the ServerConfiguration Object, and
  * none for a failed UpdateCertificate. */
@@ -364,6 +523,7 @@ static void t_aud_cert(ga_ctx *ctx, void *p) {
         return;
     }
     pump(&w, SETTLE_MS);
+    tally(&w);
     size_t onFailure = w.cert;
     counts_reset(&w);
     /* 2. a new certificate for the target's key, applied */
@@ -388,6 +548,7 @@ static void t_aud_cert(ga_ctx *ctx, void *p) {
                       UA_StatusCode_name(r));
         return;
     }
+    st_wait_server(t); /* the change may have restarted it */
     bool inUse = wait_presented(t, &w, &good);
     if(inUse) { /* the target's certificate from here on */
         gds_buf_free(&t->tGood);
@@ -398,10 +559,14 @@ static void t_aud_cert(ga_ctx *ctx, void *p) {
     pump(&w, 200);
     UA_StatusCode rc = rechannel(&w, t->url);
     ga_note(ctx, "event session on a new channel -> %s", UA_StatusCode_name(rc));
-    for(long waited = 0; waited < APPLY_WAIT_MS && w.cert == 0; waited += 200)
+    for(long waited = 0; waited < APPLY_WAIT_MS && w.n == 0; waited += 200)
         pump(&w, 200);
     pump(&w, SETTLE_MS);
+    tally(&w);
     size_t changed = w.cert, wrongSource = w.certWrongSource;
+    unsigned missing = w.certMissing;
+    /* an event lost with the channel or the Session is no fault of the server */
+    bool cannotTell = changed == 0 && (rc != UA_STATUSCODE_GOOD || !subscribed(&w));
     unwatch(&w);
     ga_note(ctx, "CertificateUpdatedAuditEventType: failed call %zu, change %zu (SourceNode not "
                  "ServerConfiguration: %zu)",
@@ -410,11 +575,19 @@ static void t_aud_cert(ga_ctx *ctx, void *p) {
         ga_not_tested(ctx, "t-aud-02 is not presented after ApplyChanges (SRV-TXN-03 checks it)");
     else if(onFailure)
         ga_fail(ctx, "a CertificateUpdatedAuditEventType for the failed UpdateCertificate");
+    else if(cannotTell)
+        ga_not_tested(ctx, "no event, but the event session or its subscription did not survive "
+                           "the certificate change: it may be lost");
     else if(changed != 1)
         ga_fail(ctx, "%s CertificateUpdatedAuditEventType for one changed certificate",
                 how_many(changed));
     else if(wrongSource)
         ga_fail(ctx, "the CertificateUpdatedAuditEventType's SourceNode is not ServerConfiguration");
+    else if(missing & (1u << F_GROUP | 1u << F_CERTTYPE))
+        ga_fail(ctx, "the CertificateUpdatedAuditEventType has no %s (Mandatory, §7.10.27)",
+                field_list(missing & (1u << F_GROUP | 1u << F_CERTTYPE)));
+    else if(missing)
+        ga_warn(ctx, "one CertificateUpdatedAuditEventType, but without %s", field_list(missing));
     else
         ga_pass(ctx, "one CertificateUpdatedAuditEventType from ServerConfiguration; none for the "
                      "failed call");

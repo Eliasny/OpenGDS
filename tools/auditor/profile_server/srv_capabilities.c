@@ -14,6 +14,7 @@
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <openssl/rand.h>
 #include <openssl/rsa.h>
 
 #include <stdint.h>
@@ -370,11 +371,15 @@ static void t_cap_groups(ga_ctx *ctx, void *p) {
 
 /* ---------------- SRV-CAP-04 and -05 ---------------- */
 
-/* Annex D Table D.1 (the normative set is the ServerCapabilities.csv the
- * annex links to; Table D.1 lists the same identifiers). */
-static const char *const capabilityIds[] = {"NA",  "DA",  "HD",   "AC",  "HE",  "GDS",   "LDS",
-                                            "DI",  "ADI", "FDI",  "FDIC", "PLC", "S95",  "RCP",
-                                            "PUB", "PSC", "ALIAS", "SKS", "REG", "DCA"};
+/* Annex D: the normative list is the ServerCapabilities.csv the annex links
+ * to, which is not part of this project. These are the identifiers of Table
+ * D.1 (the first 20) and those the list adds to them. */
+static const char *const capabilityIds[] = {
+    "NA",     "DA",     "HD",      "AC",    "HE",     "GDS",    "LDS",    "DI",     "ADI",
+    "FDI",    "FDIC",   "PLC",     "S95",   "RCP",    "PUB",    "PSC",    "ALIAS",  "SKS",
+    "REG",    "DCA",    "NTRS",    "AUTOID", "MDIS",  "CNC",    "PLK",    "FDT",    "TMC",
+    "CSPP",   "61850",  "PACKML",  "MTC",   "AUTOML", "SERCOS", "MIMOSA", "WITSML", "DEXPI",
+    "IOLINK", "VROBOT", "PNO",     "PADIM", "FXAC",   "FXCM"};
 static const char *const keyFormats[] = {"PEM", "PFX", "PKCS8"};
 
 static bool in_set(const UA_String *s, const char *const *set, size_t n) {
@@ -416,6 +421,23 @@ static long unknown_strings(ga_ctx *ctx, UA_Client *c, UA_UInt32 id, const char 
     return bad;
 }
 
+/* Is NA or LDS among the ServerCapabilities? */
+static bool alone_capability(UA_Client *c) {
+    UA_Variant v;
+    UA_Variant_init(&v);
+    bool found = false;
+    if(st_seen(c, UA_Client_readValueAttribute(
+                      c, ns0(UA_NS0ID_SERVERCONFIGURATION_SERVERCAPABILITIES), &v)) ==
+           UA_STATUSCODE_GOOD &&
+       UA_Variant_hasArrayType(&v, &UA_TYPES[UA_TYPES_STRING])) {
+        static const char *const alone[] = {"NA", "LDS"};
+        for(size_t i = 0; i < v.arrayLength && !found; i++)
+            found = in_set(&((const UA_String *)v.data)[i], alone, GDS_ARRAY_SIZE(alone));
+    }
+    UA_Variant_clear(&v);
+    return found;
+}
+
 static void t_cap_capabilities(ga_ctx *ctx, void *p) {
     srv_target *t = p;
     if(!st_admin_or_not_tested(ctx, t))
@@ -429,6 +451,9 @@ static void t_cap_capabilities(ga_ctx *ctx, void *p) {
         ga_warn(ctx, "ServerCapabilities cannot be read as a String[]");
     else if(bad)
         ga_warn(ctx, "%ld of %zu ServerCapabilities not in Annex D: %s", bad, n, list);
+    else if(n > 1 && alone_capability(t->client))
+        ga_warn(ctx, "NA or LDS listed with other capabilities (Annex D Table D.1: NA cannot be "
+                     "used with any other, LDS is for a standalone LDS)");
     else
         ga_pass(ctx, "%zu ServerCapabilities, all from Annex D", n);
 }
@@ -444,8 +469,8 @@ static void t_cap_key_formats(ga_ctx *ctx, void *p) {
                                GDS_ARRAY_SIZE(keyFormats), list, sizeof(list), &n);
     if(bad < 0)
         ga_fail(ctx, "SupportedPrivateKeyFormats cannot be read as a String[]");
-    else if(bad)
-        ga_fail(ctx, "SupportedPrivateKeyFormats has a value other than PEM, PFX, PKCS8: %s",
+    else if(bad) /* "Possible values include" (§7.10.4) */
+        ga_warn(ctx, "SupportedPrivateKeyFormats has a value other than PEM, PFX, PKCS8: %s",
                 list);
     else
         ga_pass(ctx, "SupportedPrivateKeyFormats: %zu value(s), all PEM, PFX or PKCS8", n);
@@ -673,6 +698,59 @@ static void t_cap_cancel(ga_ctx *ctx, void *p) {
 
 /* ---------------- SRV-CAP-09 ---------------- */
 
+/* Does GetCertificates (§7.10.8, Optional) say that the group has no
+ * certificate of this type? */
+static bool empty_slot(UA_Client *c, const UA_NodeId *group, const UA_NodeId *type) {
+    UA_NodeId m;
+    if(uac_find_child(c, ns0(UA_NS0ID_SERVERCONFIGURATION), "GetCertificates", &m) !=
+       UA_STATUSCODE_GOOD)
+        return false;
+    UA_Variant in;
+    UA_Variant_setScalar(&in, (void *)(uintptr_t)group, &UA_TYPES[UA_TYPES_NODEID]);
+    size_t outN = 0;
+    UA_Variant *out = NULL;
+    UA_StatusCode r = st_seen(c, UA_Client_call(c, ns0(UA_NS0ID_SERVERCONFIGURATION), m, 1, &in,
+                                                &outN, &out));
+    UA_NodeId_clear(&m);
+    bool held = false;
+    bool shape = r == UA_STATUSCODE_GOOD && outN == 2 &&
+                 UA_Variant_hasArrayType(&out[0], &UA_TYPES[UA_TYPES_NODEID]) &&
+                 UA_Variant_hasArrayType(&out[1], &UA_TYPES[UA_TYPES_BYTESTRING]) &&
+                 out[0].arrayLength == out[1].arrayLength;
+    for(size_t i = 0; shape && i < out[0].arrayLength; i++)
+        held = held || (UA_NodeId_equal(&((const UA_NodeId *)out[0].data)[i], type) &&
+                        ((const UA_ByteString *)out[1].data)[i].length > 0);
+    UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
+    return shape && !held;
+}
+
+/* CreateSigningRequest with a SubjectName, a new key and a 32-byte Nonce.
+ * The key stays unused until a certificate for it is applied. */
+static UA_StatusCode new_key_csr(UA_Client *c, UA_NodeId group, UA_NodeId type) {
+    UA_Byte buf[32];
+    if(RAND_bytes(buf, sizeof(buf)) != 1) {
+        ERR_clear_error();
+        return UA_STATUSCODE_BADINTERNALERROR;
+    }
+    UA_String subject = UA_STRING("CN=OpenGDS Auditor TEST");
+    UA_Boolean regen = true;
+    UA_ByteString nonce = {sizeof(buf), buf};
+    UA_Variant in[5];
+    UA_Variant_setScalar(&in[0], &group, &UA_TYPES[UA_TYPES_NODEID]);
+    UA_Variant_setScalar(&in[1], &type, &UA_TYPES[UA_TYPES_NODEID]);
+    UA_Variant_setScalar(&in[2], &subject, &UA_TYPES[UA_TYPES_STRING]);
+    UA_Variant_setScalar(&in[3], &regen, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    UA_Variant_setScalar(&in[4], &nonce, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    size_t outN = 0;
+    UA_Variant *out = NULL;
+    UA_StatusCode r = st_seen(c, UA_Client_call(
+                                     c, ns0(UA_NS0ID_SERVERCONFIGURATION),
+                                     ns0(UA_NS0ID_SERVERCONFIGURATION_CREATESIGNINGREQUEST), 5, in,
+                                     &outN, &out));
+    UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
+    return r;
+}
+
 static void t_cap_csr_types(ga_ctx *ctx, void *p) {
     srv_target *t = p;
     if(!st_admin_or_not_tested(ctx, t))
@@ -695,7 +773,7 @@ static void t_cap_csr_types(ga_ctx *ctx, void *p) {
         ga_not_tested(ctx, "setup: second admin session -> %s", UA_StatusCode_name(r));
         return;
     }
-    size_t tried = 0, invalid = 0, other = 0;
+    size_t tried = 0, invalid = 0, other = 0, empty = 0;
     for(size_t i = 0; i < g.n; i++) {
         UA_NodeId types[MAX_TYPES];
         size_t n = 0;
@@ -704,8 +782,13 @@ static void t_cap_csr_types(ga_ctx *ctx, void *p) {
         for(size_t k = 0; k < n; k++) {
             char tx[224];
             id_text(&types[k], tx, sizeof(tx));
+            /* A type "may be assigned" to a certificate (§7.8.3.1): an
+             * empty slot has no key to sign with, so it takes a new one */
+            bool slotEmpty = empty_slot(c, &g.id[i], &types[k]);
+            empty += slotEmpty;
             gds_buf csr = {NULL, 0};
-            r = st_csr_for(c, g.id[i], types[k], false, NULL, &csr);
+            r = slotEmpty ? new_key_csr(c, g.id[i], types[k])
+                          : st_csr_for(c, g.id[i], types[k], false, NULL, &csr);
             gds_buf_free(&csr);
             ga_note(ctx, "%s / %s: CreateSigningRequest -> %s", g.name[i], tx,
                     UA_StatusCode_name(r));
@@ -724,7 +807,9 @@ static void t_cap_csr_types(ga_ctx *ctx, void *p) {
     else if(other)
         ga_warn(ctx, "%zu of %zu CreateSigningRequest calls refused", other, tried);
     else
-        ga_pass(ctx, "CreateSigningRequest Good for all %zu advertised CertificateType(s)", tried);
+        ga_pass(ctx, "CreateSigningRequest Good for all %zu advertised CertificateType(s) "
+                     "(%zu without a certificate, asked for a new key)",
+                tried, empty);
 }
 
 const ga_test srv_capabilities_tests[] = {

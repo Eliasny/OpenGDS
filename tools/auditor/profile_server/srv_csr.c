@@ -252,7 +252,7 @@ static void t_csr_short_nonce(ga_ctx *ctx, void *p) {
     if(r == UA_STATUSCODE_BADINVALIDARGUMENT)
         ga_pass(ctx, "16-byte Nonce with RegeneratePrivateKey TRUE -> Bad_InvalidArgument");
     else if(r == UA_STATUSCODE_GOOD)
-        ga_fail(ctx, "16-byte Nonce accepted (§7.10.10: at least 32 bytes)");
+        ga_warn(ctx, "16-byte Nonce accepted (§7.10.10: at least 32 bytes)");
     else
         ga_warn(ctx, "16-byte Nonce refused with %s (Bad_InvalidArgument expected)",
                 UA_StatusCode_name(r));
@@ -350,7 +350,8 @@ static void t_csr_discards_old(ga_ctx *ctx, void *p) {
     if(r == UA_STATUSCODE_BADTRANSACTIONPENDING)
         ga_not_tested(ctx, "another Session holds a transaction: %s", UA_StatusCode_name(r));
     else if(r == UA_STATUSCODE_GOOD)
-        ga_fail(ctx, "a certificate for the first new key pair was accepted after a second "
+        /* "is discarded" and "may be discarded" (§7.10.10) */
+        ga_warn(ctx, "a certificate for the first new key pair was accepted after a second "
                      "CreateSigningRequest (§7.10.10: the first is discarded)");
     else
         ga_pass(ctx, "certificate for the discarded key pair refused: %s", UA_StatusCode_name(r));

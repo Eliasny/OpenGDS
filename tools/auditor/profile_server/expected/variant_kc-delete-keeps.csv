@@ -1,0 +1,7 @@
+# push_test_server --variant kc-delete-keeps (run_variants.sh)
+# Behaviour that OPC 10000-12 allows: no Fail.
+SRV-KC-01,pass
+SRV-KC-04,pass
+SRV-KC-05,pass
+SRV-KC-09,pass
+SRV-KC-10,pass

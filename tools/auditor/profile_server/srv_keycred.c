@@ -70,8 +70,8 @@ static UA_StatusCode kc_create(UA_Client *c, const char *name, const char *res,
     UA_Variant_setArray(&in[3], urls, 1, &UA_TYPES[UA_TYPES_STRING]);
     size_t outN = 0;
     UA_Variant *out = NULL;
-    UA_StatusCode r =
-        uac_call(c, "CreateCredential", ns0(KC_FOLDER), ns0(KC_CREATE), 4, in, 1, &outN, &out);
+    UA_StatusCode r = st_seen(
+        c, uac_call(c, "CreateCredential", ns0(KC_FOLDER), ns0(KC_CREATE), 4, in, 1, &outN, &out));
     if(r == UA_STATUSCODE_GOOD) {
         const UA_NodeId *n = uac_out_scalar(out, outN, 0, &UA_TYPES[UA_TYPES_NODEID]);
         r = n ? UA_NodeId_copy(n, node) : UA_STATUSCODE_BADTYPEMISMATCH;
@@ -91,7 +91,7 @@ static UA_StatusCode kc_call(UA_Client *c, const UA_NodeId *node, const char *na
     if(r == UA_STATUSCODE_GOOD)
         r = uac_call(c, name, *node, m, inN, in, minOut, outN, out);
     UA_NodeId_clear(&m);
-    return r;
+    return st_seen(c, r);
 }
 
 static UA_StatusCode kc_delete(UA_Client *c, const UA_NodeId *node) {
@@ -160,45 +160,127 @@ static UA_StatusCode kc_read(UA_Client *c, const UA_NodeId *node, const char *pr
     if(r == UA_STATUSCODE_GOOD)
         r = UA_Client_readValueAttribute(c, n, v);
     UA_NodeId_clear(&n);
-    return r;
+    return st_seen(c, r);
 }
 
 static bool kc_string_is(const UA_Variant *v, const char *want) {
-    if(!UA_Variant_hasScalarType(v, &UA_TYPES[UA_TYPES_STRING]))
-        return false;
     const UA_String *s = v->data;
+    if(!s || !UA_Variant_hasScalarType(v, &UA_TYPES[UA_TYPES_STRING]))
+        return false;
     return s->length == strlen(want) && (!s->length || memcmp(s->data, want, s->length) == 0);
 }
 
-/* Is the HasTypeDefinition of node KeyCredentialConfigurationType? */
-static bool kc_typed(UA_Client *c, const UA_NodeId *node) {
+/* What CreateCredential is called with */
+typedef struct {
+    char res[256], prof[256], url[256];
+} kc_args;
+
+/* A String Property (or the first entry of a String[]) of node, into out */
+static bool kc_text(UA_Client *c, const UA_NodeId *node, const char *prop, char *out,
+                    size_t len) {
+    UA_Variant v;
+    UA_StatusCode r = kc_read(c, node, prop, &v);
+    bool ok = r == UA_STATUSCODE_GOOD && v.type == &UA_TYPES[UA_TYPES_STRING] &&
+              (UA_Variant_isScalar(&v) || v.arrayLength > 0);
+    if(ok) {
+        const UA_String *s = v.data;
+        ok = s->length > 0 && s->length < len;
+        if(ok) {
+            memcpy(out, s->data, s->length);
+            out[s->length] = '\0';
+        }
+    }
+    UA_Variant_clear(&v);
+    return ok;
+}
+
+/* The arguments of an Object the target already has: values it takes. The
+ * Auditor's own where it has none. */
+static void kc_known_args(UA_Client *c, kc_args *a) {
+    (void)snprintf(a->res, sizeof(a->res), "%s", KC_RESOURCE);
+    (void)snprintf(a->prof, sizeof(a->prof), "%s", KC_PROFILE);
+    (void)snprintf(a->url, sizeof(a->url), "%s", KC_ENDPOINT);
+    UA_BrowseRequest req;
+    UA_BrowseRequest_init(&req);
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = ns0(KC_FOLDER);
+    bd.browseDirection = UA_BROWSEDIRECTION_FORWARD;
+    bd.referenceTypeId = ns0(UA_NS0ID_HIERARCHICALREFERENCES);
+    bd.includeSubtypes = true;
+    bd.nodeClassMask = UA_NODECLASS_OBJECT;
+    bd.resultMask = UA_BROWSERESULTMASK_NONE;
+    req.nodesToBrowse = &bd;
+    req.nodesToBrowseSize = 1;
+    UA_BrowseResponse resp = UA_Client_Service_browse(c, req);
+    UA_NodeId first;
+    bool any = resp.responseHeader.serviceResult == UA_STATUSCODE_GOOD && resp.resultsSize == 1 &&
+               resp.results[0].referencesSize > 0 &&
+               UA_NodeId_copy(&resp.results[0].references[0].nodeId.nodeId, &first) ==
+                   UA_STATUSCODE_GOOD;
+    UA_BrowseResponse_clear(&resp);
+    if(!any)
+        return;
+    kc_args k = {0};
+    if(kc_text(c, &first, "ResourceUri", k.res, sizeof(k.res)) &&
+       kc_text(c, &first, "ProfileUri", k.prof, sizeof(k.prof)) &&
+       kc_text(c, &first, "EndpointUrls", k.url, sizeof(k.url)))
+        *a = k;
+    UA_NodeId_clear(&first);
+}
+
+/* The one Node a Reference of this type from node leads to */
+static bool one_reference(UA_Client *c, const UA_NodeId *node, UA_UInt32 refType,
+                          UA_BrowseDirection dir, UA_NodeId *out) {
     UA_BrowseRequest req;
     UA_BrowseRequest_init(&req);
     UA_BrowseDescription bd;
     UA_BrowseDescription_init(&bd);
     bd.nodeId = *node;
-    bd.browseDirection = UA_BROWSEDIRECTION_FORWARD;
-    bd.referenceTypeId = ns0(UA_NS0ID_HASTYPEDEFINITION);
+    bd.browseDirection = dir;
+    bd.referenceTypeId = ns0(refType);
     bd.resultMask = UA_BROWSERESULTMASK_NONE;
     req.nodesToBrowse = &bd;
     req.nodesToBrowseSize = 1;
     UA_BrowseResponse resp = UA_Client_Service_browse(c, req);
-    bool ok = resp.responseHeader.serviceResult == UA_STATUSCODE_GOOD && resp.resultsSize == 1 &&
-              resp.results[0].referencesSize == 1 &&
-              UA_NodeId_equal(&resp.results[0].references[0].nodeId.nodeId, &(UA_NodeId){
-                                  0, UA_NODEIDTYPE_NUMERIC, {KC_TYPE}});
+    bool ok = st_seen(c, resp.responseHeader.serviceResult) == UA_STATUSCODE_GOOD &&
+              resp.resultsSize == 1 && resp.results[0].referencesSize == 1 &&
+              UA_NodeId_copy(&resp.results[0].references[0].nodeId.nodeId, out) ==
+                  UA_STATUSCODE_GOOD;
     UA_BrowseResponse_clear(&resp);
     return ok;
 }
 
+/* Is node typed KeyCredentialConfigurationType or a subtype of it? */
+static bool kc_typed(UA_Client *c, const UA_NodeId *node) {
+    const UA_NodeId want = {0, UA_NODEIDTYPE_NUMERIC, {KC_TYPE}};
+    UA_NodeId type;
+    bool more = one_reference(c, node, UA_NS0ID_HASTYPEDEFINITION, UA_BROWSEDIRECTION_FORWARD,
+                              &type);
+    bool found = false;
+    for(int depth = 0; more && depth < 8; depth++) {
+        if((found = UA_NodeId_equal(&type, &want)))
+            break;
+        UA_NodeId parent;
+        more = one_reference(c, &type, UA_NS0ID_HASSUBTYPE, UA_BROWSEDIRECTION_INVERSE, &parent);
+        UA_NodeId_clear(&type);
+        if(more)
+            type = parent;
+    }
+    if(more)
+        UA_NodeId_clear(&type);
+    return found;
+}
+
 /* The Object of a Good CreateCredential: why says what is wrong (empty: fine) */
-static void kc_check_object(UA_Client *c, const UA_NodeId *node, char *why, size_t len) {
+static void kc_check_object(UA_Client *c, const UA_NodeId *node, const kc_args *a, char *why,
+                            size_t len) {
     why[0] = '\0';
     UA_Variant v;
     UA_StatusCode r = kc_read(c, node, "ResourceUri", &v);
     if(r != UA_STATUSCODE_GOOD)
         (void)snprintf(why, len, "ResourceUri of the new Object -> %s", UA_StatusCode_name(r));
-    else if(!kc_string_is(&v, KC_RESOURCE))
+    else if(!kc_string_is(&v, a->res))
         (void)snprintf(why, len, "ResourceUri is not the one given");
     UA_Variant_clear(&v);
     if(why[0])
@@ -206,7 +288,7 @@ static void kc_check_object(UA_Client *c, const UA_NodeId *node, char *why, size
     r = kc_read(c, node, "ProfileUri", &v);
     if(r != UA_STATUSCODE_GOOD)
         (void)snprintf(why, len, "ProfileUri of the new Object -> %s", UA_StatusCode_name(r));
-    else if(!kc_string_is(&v, KC_PROFILE))
+    else if(!kc_string_is(&v, a->prof))
         (void)snprintf(why, len, "ProfileUri is not the one given");
     UA_Variant_clear(&v);
     if(!why[0] && !kc_typed(c, node))
@@ -218,12 +300,7 @@ static bool admin_ready(ga_ctx *ctx, srv_target *t) {
         ga_not_supported(ctx, "the target offers no CreateCredential (SRV-KC-01)");
         return false;
     }
-    UA_StatusCode r = st_admin(t);
-    if(r != UA_STATUSCODE_GOOD) {
-        ga_not_tested(ctx, "setup: admin session -> %s", UA_StatusCode_name(r));
-        return false;
-    }
-    return true;
+    return st_admin_or_not_tested(ctx, t);
 }
 
 static bool have_object(ga_ctx *ctx, srv_target *t) {
@@ -239,16 +316,22 @@ static bool have_object(ga_ctx *ctx, srv_target *t) {
 /* SRV-KC-01 (12 §8.6.3, §8.6.5) */
 static void t_kc_create(ga_ctx *ctx, void *p) {
     srv_target *t = p;
-    UA_StatusCode r = st_admin(t);
-    if(r != UA_STATUSCODE_GOOD) {
-        ga_not_tested(ctx, "setup: admin session -> %s", UA_StatusCode_name(r));
+    if(!st_admin_or_not_tested(ctx, t))
         return;
-    }
     char name[64], why[160];
     kc_name(name, sizeof(name), "kc");
     UA_NodeId node;
-    r = kc_create(t->client, name, KC_RESOURCE, KC_PROFILE, KC_ENDPOINT, &node);
-    ga_note(ctx, "CreateCredential(%s) -> %s", name, UA_StatusCode_name(r));
+    kc_args a;
+    kc_known_args(t->client, &a);
+    UA_StatusCode r = kc_create(t->client, name, a.res, a.prof, a.url, &node);
+    ga_note(ctx, "CreateCredential(%s, %s, %s, %s) -> %s", name, a.res, a.prof, a.url,
+            UA_StatusCode_name(r));
+    if(r == UA_STATUSCODE_BADINVALIDARGUMENT) { /* a server takes the profiles it knows */
+        ga_not_tested(ctx, "CreateCredential with ProfileUri %s and EndpointUrl %s -> %s: the "
+                           "target need not offer them",
+                      a.prof, a.url, UA_StatusCode_name(r));
+        return;
+    }
     if(absent(r)) {
         t->kcAbsent = true;
         ga_not_supported(ctx, "CreateCredential -> %s", UA_StatusCode_name(r));
@@ -258,7 +341,7 @@ static void t_kc_create(ga_ctx *ctx, void *p) {
         ga_fail(ctx, "CreateCredential with valid arguments -> %s", UA_StatusCode_name(r));
         return;
     }
-    kc_check_object(t->client, &node, why, sizeof(why));
+    kc_check_object(t->client, &node, &a, why, sizeof(why));
     if(why[0]) {
         ga_fail(ctx, "CreateCredential returned Good, but %s", why);
         UA_NodeId_clear(&node);
@@ -347,7 +430,7 @@ static void t_kc_user(ga_ctx *ctx, void *p) {
         if(rc[i] == UA_STATUSCODE_GOOD && good == 3)
             good = i;
         else if(rc[i] != UA_STATUSCODE_GOOD && rc[i] != UA_STATUSCODE_BADUSERACCESSDENIED &&
-                other == 3)
+                !absent(rc[i]) && other == 3)
             other = i;
     }
     if(good < 3)
@@ -355,6 +438,9 @@ static void t_kc_user(ga_ctx *ctx, void *p) {
     else if(other < 3)
         ga_warn(ctx, "%s as user -> %s, not Bad_UserAccessDenied", what[other],
                 UA_StatusCode_name(rc[other]));
+    else if(absent(rc[0]) || absent(rc[1]) || absent(rc[2]))
+        ga_not_supported(ctx, "an Optional KeyCredential Method is missing; the others refused "
+                              "the user");
     else if(!t->kcCreated)
         ga_pass(ctx, "CreateCredential as user -> Bad_UserAccessDenied (no Object for the others)");
     else
@@ -373,6 +459,8 @@ static void t_kc_key(ga_ctx *ctx, void *p) {
     ga_note(ctx, "GetEncryptingKey(%s, \"\") -> %s", KC_CREDID, UA_StatusCode_name(r));
     if(absent(r))
         ga_not_supported(ctx, "GetEncryptingKey -> %s", UA_StatusCode_name(r));
+    else if(r == UA_STATUSCODE_BADINVALIDARGUMENT)
+        ga_warn(ctx, "GetEncryptingKey -> %s", UA_StatusCode_name(r));
     else if(r != UA_STATUSCODE_GOOD)
         ga_fail(ctx, "GetEncryptingKey -> %s", UA_StatusCode_name(r));
     else if(!t->kcKey.len)
@@ -521,15 +609,25 @@ static void t_kc_delete(ga_ctx *ctx, void *p) {
     }
     UA_QualifiedName bn;
     UA_QualifiedName_init(&bn);
-    UA_StatusCode rb = UA_Client_readBrowseNameAttribute(t->client, t->kcNode, &bn);
+    UA_StatusCode rb = st_seen(t->client,
+                               UA_Client_readBrowseNameAttribute(t->client, t->kcNode, &bn));
     UA_QualifiedName_clear(&bn);
     ga_note(ctx, "Read BrowseName of the Object -> %s", UA_StatusCode_name(rb));
-    if(rb == UA_STATUSCODE_GOOD) {
-        ga_fail(ctx, "DeleteCredential returned Good, but the Object is still there");
+    if(rb != UA_STATUSCODE_GOOD) {
+        t->kcCreated = false;
+        ga_pass(ctx, "DeleteCredential -> Good and the Object is gone");
         return;
     }
+    /* the Object may stay, without the credential */
+    UA_Variant v;
+    UA_StatusCode ri = kc_read(t->client, &t->kcNode, "CredentialId", &v);
+    bool old = ri == UA_STATUSCODE_GOOD && kc_string_is(&v, KC_CREDID);
+    UA_Variant_clear(&v);
     t->kcCreated = false;
-    ga_pass(ctx, "DeleteCredential -> Good and the Object is gone");
+    if(old)
+        ga_fail(ctx, "DeleteCredential returned Good, but the Object still has the CredentialId");
+    else
+        ga_pass(ctx, "DeleteCredential -> Good; the Object stays without the CredentialId");
 }
 
 /* SRV-KC-10 (12 §8.6.5): ServiceStatus of a credential whose endpoint is
@@ -537,10 +635,12 @@ static void t_kc_delete(ga_ctx *ctx, void *p) {
 static UA_StatusCode kc_status(UA_Client *c, const UA_NodeId *node, UA_StatusCode *st) {
     UA_Variant v;
     UA_StatusCode r = kc_read(c, node, "ServiceStatus", &v);
-    if(r == UA_STATUSCODE_GOOD && !UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_STATUSCODE]))
+    const UA_StatusCode *value = v.data;
+    if(r == UA_STATUSCODE_GOOD &&
+       (!value || !UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_STATUSCODE])))
         r = UA_STATUSCODE_BADTYPEMISMATCH;
-    if(r == UA_STATUSCODE_GOOD)
-        *st = *(const UA_StatusCode *)v.data;
+    if(r == UA_STATUSCODE_GOOD && value)
+        *st = *value;
     UA_Variant_clear(&v);
     return r;
 }
@@ -574,7 +674,7 @@ static void t_kc_status(ga_ctx *ctx, void *p) {
     UA_StatusCode st = UA_STATUSCODE_GOOD;
     for(long i = 0; i <= KC_STATUS_WAIT_S; i++) {
         r = kc_status(t->client, &node, &st);
-        if(r != UA_STATUSCODE_GOOD || st == UA_STATUSCODE_BADNOCOMMUNICATION)
+        if(r != UA_STATUSCODE_GOOD || st != UA_STATUSCODE_GOOD)
             break;
         nap_ms(1000);
     }
@@ -583,6 +683,8 @@ static void t_kc_status(ga_ctx *ctx, void *p) {
         ga_not_supported(ctx, "no ServiceStatus Property (%s)", UA_StatusCode_name(r));
     else if(r != UA_STATUSCODE_GOOD)
         ga_warn(ctx, "ServiceStatus read -> %s", UA_StatusCode_name(r));
+    else if(st != UA_STATUSCODE_GOOD && st != UA_STATUSCODE_BADNOCOMMUNICATION)
+        ga_pass(ctx, "ServiceStatus %s for an unreachable endpoint", UA_StatusCode_name(st));
     else if(st != UA_STATUSCODE_BADNOCOMMUNICATION)
         ga_warn(ctx, "after %ld s ServiceStatus is %s, not Bad_NoCommunication", KC_STATUS_WAIT_S,
                 UA_StatusCode_name(st));
