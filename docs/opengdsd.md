@@ -377,7 +377,7 @@ It does not hold:
 - **`opengds.conf` and the users file.** Keep copies of them.
 - **`data_dir/own/`**, the GDS's own certificate and key. A restore does not need them: `opengdsd` gets a new certificate from the restored CA when it starts.
 
-The archive of a GDS that runs without a signer (neither `signer` nor `signer_socket` set, for development only), or once did, cannot be restored. The CA inside `opengdsd` keeps no issuance journal, so `gdsctl restore` finds the certificates from that time in no journal and stops with exit code 1.
+The archive of a GDS that runs without a signer (neither `signer` nor `signer_socket` set, for development only), or once did, cannot be restored. The CA inside `opengdsd` keeps no issuance journal, so `gdsctl restore` finds the certificates from that time in no journal and stops with exit code 1. `gdsctl backup` runs that check on what it has written and warns when certificates are in no journal of the CA directory; the archive is written all the same, with exit code 0.
 
 ### Restoring
 

@@ -312,13 +312,18 @@ static gds_status snapshot(const char *storePath, const char *out, int fd) {
 }
 
 /* The copy of the store in the new file path, open as *fd. SQLite needs the
- * name while it writes. Then the name goes: the copy is not encrypted, and
- * without a name it is gone when this process ends, however it ends. */
-static gds_status copy_store(const char *storePath, const char *path, int *fd) {
+ * name while it writes and to open it. Then the name goes: the copy is not
+ * encrypted, and without a name it is gone when this process ends, however it
+ * ends. *copy reads it as a store, after the name has gone too; when it
+ * cannot be opened, *opened says why. */
+static gds_status copy_store(const char *storePath, const char *path, int *fd, gds_store **copy,
+                             gds_status *opened) {
     gds_status r = create_new(path, O_RDWR, fd);
     if(r != GDS_OK)
         return r;
     r = snapshot(storePath, path, *fd);
+    if(r == GDS_OK)
+        *opened = gds_store_open_readonly(path, copy);
     if(unlink(path) != 0 && r == GDS_OK)
         r = failed(path, GDS_EIO);
     return r;
@@ -478,7 +483,8 @@ static gds_status list_ca(const char *caDir, ca_list *l) {
     return r;
 }
 
-static gds_status seal_body(sealer *s, int snap, const char *caDir) {
+/* *journal: the archive has the signer's issuance journal. */
+static gds_status seal_body(sealer *s, int snap, const char *caDir, bool *journal) {
     gds_status r = seal_fd(s, T_STORE, STORE_NAME, snap, false);
     ca_list l;
     if(r == GDS_OK)
@@ -490,7 +496,9 @@ static gds_status seal_body(sealer *s, int snap, const char *caDir) {
         if(i > 0 && strcmp(name, l.f[i - 1].name) == 0)
             continue; /* listed twice: replaced while the directory was read */
         /* the journal is the one the signer keeps in the CA directory itself */
-        r = seal_fd(s, T_CA, name, l.f[i].fd, strcmp(name, GDS_JOURNAL_FILE) == 0);
+        bool isJournal = strcmp(name, GDS_JOURNAL_FILE) == 0;
+        *journal = *journal || isJournal;
+        r = seal_fd(s, T_CA, name, l.f[i].fd, isJournal);
     }
     list_free(&l);
     uint8_t end = T_END;
@@ -514,7 +522,7 @@ static gds_status cipher_init(EVP_CIPHER_CTX *ctx, bool enc, const uint8_t *key,
 
 /* Header, entries and tag into the new file out. */
 static gds_status write_archive(int out, const uint8_t *header, const uint8_t *key, int snap,
-                                const char *caDir) {
+                                const char *caDir, bool *journal) {
     sealer s;
     s.fd = out;
     s.ctx = EVP_CIPHER_CTX_new();
@@ -522,7 +530,7 @@ static gds_status write_archive(int out, const uint8_t *header, const uint8_t *k
     if(r == GDS_OK && !write_all(out, header, HEADER_LEN))
         r = GDS_EIO;
     if(r == GDS_OK)
-        r = seal_body(&s, snap, caDir);
+        r = seal_body(&s, snap, caDir, journal);
     uint8_t tag[TAG_LEN];
     int outLen = 0;
     if(r == GDS_OK && (EVP_EncryptFinal_ex(s.ctx, s.out, &outLen) != 1 || outLen != 0 ||
@@ -537,7 +545,7 @@ static gds_status write_archive(int out, const uint8_t *header, const uint8_t *k
 /* The archive into the new file out: a new header, the key for it from the
  * passphrase, then the store copy snap and the CA directory. */
 static gds_status fill_archive(const char *caDir, int snap, int out, const gds_buf *passphrase,
-                               unsigned log2N) {
+                               unsigned log2N, bool *journal) {
     uint8_t header[HEADER_LEN], key[KEY_LEN];
     memcpy(header, magic, MAGIC_LEN);
     header[MAGIC_LEN] = KDF_SCRYPT;
@@ -549,9 +557,42 @@ static gds_status fill_archive(const char *caDir, int snap, int out, const gds_b
     if(r == GDS_OK)
         r = derive(passphrase, salt, log2N, SCRYPT_R, SCRYPT_P, key);
     if(r == GDS_OK)
-        r = write_archive(out, header, key, snap, caDir);
+        r = write_archive(out, header, key, snap, caDir, journal);
     OPENSSL_cleanse(key, sizeof(key));
     return r;
+}
+
+static void count_unjournalled(void *ctx, const gds_va_finding *f) {
+    if(f->kind == GDS_VA_NOT_JOURNALLED)
+        (*(int64_t *)ctx)++;
+}
+
+/* The restore's check on what went into the archive: the store's copy and
+ * the journal, which has only grown since. A warning, not an error: with
+ * several signers for one store, each CA directory has its own journal. */
+static void warn_unrestorable(gds_store *copy, gds_status opened, const char *caDir,
+                              bool journal) {
+    char path[GDS_MAX_PATH];
+    const char *journals[1] = {path};
+    int64_t missing = 0;
+    gds_va_summary sum;
+    gds_status r = opened;
+    if(r == GDS_OK && journal)
+        r = gds_path(path, sizeof(path), "%s/%s", caDir, GDS_JOURNAL_FILE);
+    if(r == GDS_OK)
+        r = gds_verify_audit(copy, journals, journal ? 1 : 0, count_unjournalled, &missing, &sum);
+    if(r != GDS_OK)
+        fprintf(stderr, "gdsctl: backup: warning: the archive could not be checked for a "
+                        "restore: %s\n", gds_status_name(r));
+    else if(missing > 0 && journal)
+        fprintf(stderr,
+                "gdsctl: backup: warning: %lld certificate%s in no issuance journal of this CA "
+                "directory; gdsctl restore will refuse this archive unless you give the journals "
+                "of the signers that made them (--journal)\n",
+                (long long)missing, missing == 1 ? " is" : "s are");
+    else if(missing > 0)
+        fprintf(stderr, "gdsctl: backup: warning: there is no issuance journal: the CA ran inside "
+                        "opengdsd without a signer, and this archive cannot be restored\n");
 }
 
 gds_status gds_backup_create(const char *storePath, const char *caDir, const char *archive,
@@ -561,6 +602,9 @@ gds_status gds_backup_create(const char *storePath, const char *caDir, const cha
         return GDS_EINVAL;
     char partial[GDS_MAX_PATH], snapPath[GDS_MAX_PATH];
     int snap = -1, out = -1;
+    gds_store *copy = NULL;
+    gds_status opened = GDS_OK;
+    bool journal = false;
     gds_status r = gds_path(partial, sizeof(partial), "%s.partial", archive);
     if(r == GDS_OK)
         r = gds_path(snapPath, sizeof(snapPath), "%s.store", archive);
@@ -569,15 +613,18 @@ gds_status gds_backup_create(const char *storePath, const char *caDir, const cha
     if(r == GDS_OK)
         r = create_new(partial, O_WRONLY, &out);
     if(r == GDS_OK)
-        r = copy_store(storePath, snapPath, &snap);
+        r = copy_store(storePath, snapPath, &snap, &copy, &opened);
     if(r == GDS_OK)
-        r = fill_archive(caDir, snap, out, passphrase, log2N);
+        r = fill_archive(caDir, snap, out, passphrase, log2N, &journal);
     if(out >= 0 && close(out) != 0 && r == GDS_OK)
         r = GDS_EIO;
     if(r == GDS_OK && rename(partial, archive) != 0)
         r = GDS_EIO;
-    if(r == GDS_OK)
+    if(r == GDS_OK) {
         sync_parent(archive);
+        warn_unrestorable(copy, opened, caDir, journal);
+    }
+    gds_store_close(copy);
     /* only what was made here is removed */
     if(r != GDS_OK && out >= 0)
         (void)unlink(partial);

@@ -15,6 +15,11 @@
  * an empty sub-directory. A file that is gone when its turn comes was
  * temporary (the CA writes <file>.tmp and renames it).
  *
+ * Once the archive is written, backup runs the restore's check on the copy
+ * of the store and the journal, and warns on stderr when certificates are in
+ * no journal: a restore of this archive needs more journals, or cannot be
+ * done (a CA that ran without a signer has none).
+ *
  * Archive: "OGDSBAK1", scrypt parameters (log2 N, r, p), a 16-byte salt and
  * a 12-byte nonce, then the AES-256-GCM ciphertext of the entries and the
  * 16-byte tag; the header is the GCM additional data. The key is scrypt of

@@ -1081,6 +1081,51 @@ static void test_other_schema(const paths *p) {
     (void)unlink(err);
 }
 
+/* A backup says when a restore of its archive will be refused. It is written
+ * all the same, with exit code 0. */
+static void test_backup_warns(const paths *p) {
+    path dir, db, ca, journal, archive, pf, err;
+    join(dir, p->dest, "/warn");
+    in(db, dir, "store.db");
+    in(ca, dir, "ca");
+    in(journal, ca, GDS_JOURNAL_FILE);
+    in(archive, dir, "a.ogdsbak");
+    in(pf, dir, "pass");
+    in(err, dir, "stderr");
+    CHECK(gds_mkdirs(ca, 0700) == GDS_OK);
+    put_file(pf, passBytes, sizeof(passBytes) - 1);
+    gds_store *st = NULL;
+    UA_Guid app;
+    seed(db, journal, &st, &app);
+    char *argv[] = {ARG(p->gdsctl), ARG("backup"), ARG("--store"), ARG(db), ARG("--ca-dir"),
+                    ARG(ca), ARG("--out"), ARG(archive), ARG("--passphrase-file"), ARG(pf),
+                    ARG("--kdf-cost"), ARG("10"), NULL};
+    gds_buf said = {0};
+    CHECK_EQ_INT(run_to(argv, err), 0); /* every certificate is in the journal */
+    CHECK(gds_file_read(err, 1 << 16, &said) == GDS_OK && said.len == 0);
+    gds_buf_free(&said);
+    CHECK(unlink(archive) == 0);
+    if(st)
+        commit(st, &app, 9);
+    CHECK_EQ_INT(run_to(argv, err), 0);
+    CHECK(says(err, "gdsctl: backup: warning: 1 certificate is in no issuance journal of this "
+                    "CA directory; ",
+               "gdsctl restore will refuse this archive unless you give the journals of the "
+               "signers that made them (--journal)\n"));
+    CHECK(exists(archive));
+    CHECK(unlink(archive) == 0);
+    CHECK(unlink(journal) == 0); /* a CA inside opengdsd keeps none */
+    CHECK_EQ_INT(run_to(argv, err), 0);
+    CHECK(says(err, "gdsctl: backup: warning: there is no issuance journal: the CA ran inside "
+                    "opengdsd without a signer, ",
+               "and this archive cannot be restored\n"));
+    CHECK(exists(archive));
+    gds_store_close(st);
+    (void)unlink(archive);
+    rm_tree(ca);
+    rm_files(dir);
+}
+
 /* gdsctl stops with exit code 2 and says which path is not there. */
 static void not_there(char *const argv[], const char *errTo, const char *missing) {
     CHECK_EQ_INT(run_to(argv, errTo), 2);
@@ -1511,6 +1556,7 @@ int main(int argc, char **argv) {
         test_gdsctl(&p);
         test_not_there(&p, archive);
         test_other_schema(&p);
+        test_backup_warns(&p);
     }
     gds_store_close(st);
     (void)unlink(archive);
