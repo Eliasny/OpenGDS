@@ -354,6 +354,13 @@ static void test_other_nodes(gds_server *s) {
     CHECK(args.namespaceIndex == ns);
     refused(s, "its InputArguments", args);
     UA_NodeId_clear(&args);
+    /* the Property the vendor gave that Role is still the embedder's */
+    UA_NodeId note = UA_NODEID_NUMERIC(ns, NODESET_ROLE + 3);
+    gds_role_permission rp = {operator, UA_PERMISSIONTYPE_READ};
+    CHECK(gds_server_set_role_permissions(s, &note, &rp, 1) == GDS_OK);
+    CHECK(gds_server_set_role_permissions(s, &note, NULL, 0) == GDS_OK);
+    CHECK(gds_server_remove_node(s, &note) == GDS_OK);
+    CHECK(!exists(s, note));
     /* the header's older promises */
     UA_NodeId gdsNode = UA_NODEID_NUMERIC(s->ns, FRESH), objects = UA_NS0ID(OBJECTSFOLDER);
     CHECK(gds_server_add_object(s, &gdsNode, &objects, "Gds", NULL) == GDS_EINVAL);
@@ -642,6 +649,11 @@ static void setup(gds_server *s, const char *dir) {
               UA_MethodAttributes_default, NULL, 1, &in,
               UA_NODEID_NUMERIC(ns, NODESET_ROLE + 2), NULL, 0, NULL, UA_NODEID_NULL, NULL, NULL,
               NULL) == UA_STATUSCODE_GOOD);
+    /* and a Property that is the vendor's, not one of RoleType's */
+    UA_UInt32 level = 3;
+    gds_property_def note = property_def(nodeset, &level);
+    note.propertyId = UA_NODEID_NUMERIC(ns, NODESET_ROLE + 3);
+    CHECK(gds_server_add_property(s, &note) == GDS_OK);
     CHECK(gds_server_add_role(s, "SoftwareUpdateAdmin", &nodeset) == GDS_OK);
     gds_method_def m = method_def(UA_NS0ID(FILETYPE_GETPOSITION), UA_NODEID_NULL);
     CHECK(gds_server_bind_method(s, &m) == GDS_OK);

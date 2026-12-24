@@ -76,6 +76,15 @@ typedef struct {
     bool owned;
 } owner_walk;
 
+/* Whether the marked node up owns this Variable of its. A Role outside the
+ * GDS namespace owns only what OpenGDS answers on it, which carries a mark
+ * of its own: a Variable that another NodeSet put below the Role is the
+ * embedder's. */
+static bool owns_variable(gds_server *s, const UA_NodeId *up, const UA_NodeId *variable) {
+    return variable->namespaceIndex <= 1 || up->namespaceIndex == s->ns ||
+           !gds_roles_is_role(s, up);
+}
+
 /* The nodes this Variable is a component or Property of: a marked one
  * settles the question, another Variable is looked at next. What cannot be
  * settled counts as owned. */
@@ -91,7 +100,8 @@ static void walk_up(gds_server *s, const UA_NodeId *variable, owner_walk *w) {
     w->owned = br.statusCode != UA_STATUSCODE_GOOD;
     for(size_t i = 0; i < br.referencesSize && !w->owned; i++) {
         const UA_ReferenceDescription *rd = &br.references[i];
-        w->owned = is_marked(s, &rd->nodeId.nodeId);
+        w->owned = is_marked(s, &rd->nodeId.nodeId) &&
+                   owns_variable(s, &rd->nodeId.nodeId, variable);
         if(w->owned || rd->nodeClass != UA_NODECLASS_VARIABLE)
             continue;
         if(w->n < MAX_OWNER_WALK &&
@@ -104,7 +114,8 @@ static void walk_up(gds_server *s, const UA_NodeId *variable, owner_walk *w) {
 }
 
 /* The Variables of a marked node belong to it: the fields of a dialog, a
- * method's arguments, also those of a Role in an embedder's namespace. */
+ * method's arguments, also those of a Role's method in an embedder's
+ * namespace. */
 bool gds_node_owned(gds_server *s, const UA_NodeId *nodeId) {
     if(is_marked(s, nodeId))
         return true;
