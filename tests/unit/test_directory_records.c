@@ -37,6 +37,7 @@
 #include "client_timeout.h"
 #include "common/buf.h"
 #include "common/ids.h"
+#include "csr.h"
 #include "gds_internal.h"
 #include "gds_server.h"
 #include "client/gdsc_gds.h"
@@ -284,17 +285,18 @@ static bool to_bytes(const unsigned char *d, int len, UA_ByteString *out) {
 }
 
 /* A new RSA key and a CSR for it, both DER. */
-static bool make_csr(UA_ByteString *keyDer, UA_ByteString *csr) {
+/* A request of the application uri for a new key. */
+static bool make_csr(const char *uri, UA_ByteString *keyDer, UA_ByteString *csr) {
     EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)2048);
-    X509_REQ *req = X509_REQ_new();
-    unsigned char *k = NULL, *c = NULL;
-    bool ok = key && req && X509_REQ_set_pubkey(req, key) == 1 &&
-              X509_REQ_sign(req, key, EVP_sha256()) > 0;
-    int kl = ok ? i2d_PrivateKey(key, &k) : -1, cl = ok ? i2d_X509_REQ(req, &c) : -1;
-    ok = to_bytes(k, kl, keyDer) && to_bytes(c, cl, csr);
+    char san[512];
+    int n = snprintf(san, sizeof(san), "URI:%s", uri);
+    gds_buf der = {0};
+    bool ok = key && n > 0 && (size_t)n < sizeof(san) && csr_make(key, san, &der) == GDS_OK;
+    unsigned char *k = NULL;
+    int kl = ok ? i2d_PrivateKey(key, &k) : -1;
+    ok = ok && to_bytes(k, kl, keyDer) && to_bytes(der.data, (int)der.len, csr);
     OPENSSL_free(k);
-    OPENSSL_free(c);
-    X509_REQ_free(req);
+    gds_buf_free(&der);
     EVP_PKEY_free(key);
     return ok;
 }
@@ -304,7 +306,7 @@ static bool make_csr(UA_ByteString *keyDer, UA_ByteString *csr) {
 static bool issue(fixture *f, const UA_NodeId *app, pair *out) {
     UA_ByteString csr = UA_BYTESTRING_NULL, *issuers = NULL;
     size_t n = 0;
-    bool ok = CHECK(make_csr(&out->key, &csr)) &&
+    bool ok = CHECK(make_csr("urn:opengds:test:any", &out->key, &csr)) &&
               CHECK_EQ_INT(gds_server_sign_request(f->s, "records-test", app, NULL, NULL, &csr,
                                                    20000, &out->cert, &issuers, &n),
                            GDS_OK);
@@ -682,7 +684,7 @@ static bool renew(fixture *f, application *a, bool *approved) {
     pair neu = {0};
     UA_ByteString csr = UA_BYTESTRING_NULL;
     UA_Client *c = connect_as(f, &a->p, a->uri, NULL);
-    bool ok = CHECK(c != NULL) && CHECK(make_csr(&neu.key, &csr));
+    bool ok = CHECK(c != NULL) && CHECK(make_csr(a->uri, &neu.key, &csr));
     UA_Variant request, cert;
     UA_Variant_init(&request);
     if(ok) {
@@ -833,7 +835,7 @@ static void test_open_request(fixture *f) {
     gds_worker_stop(f->s);
     UA_ByteString key = UA_BYTESTRING_NULL, csr = UA_BYTESTRING_NULL;
     UA_Client *c = connect_as(f, &a.p, a.uri, NULL);
-    if(CHECK(c != NULL) && CHECK(make_csr(&key, &csr))) {
+    if(CHECK(c != NULL) && CHECK(make_csr(a.uri, &key, &csr))) {
         UA_NodeId none = UA_NODEID_NULL;
         UA_Variant in[4];
         UA_Variant_setScalar(&in[0], &a.r.rec.applicationId, &UA_TYPES[UA_TYPES_NODEID]);

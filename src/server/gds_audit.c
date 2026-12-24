@@ -16,6 +16,9 @@
  *   [7] String[]        field names, "<namespace URI>#<BrowseName>"
  *   [8] Variant[]       field values
  * Namespace URIs, not indexes, so the log reads the same after a restart.
+ * A record has a limit (GDS_MAX_AUDIT_BODY), a call's arguments may not:
+ * the largest InputArguments of an event that would not fit are replaced,
+ * in the log and in the event, by a String that says so (shorten()).
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/nodeids.h>
 
@@ -29,6 +32,9 @@
 #define MAX_SUBTYPE_DEPTH 32
 #define MAX_AUDIT_SESSIONS 1024
 #define BODY_ITEMS 9
+#define NOTE_HEAD 128 /* "[shortened: ...]" */
+#define NOTE_TEXT 200 /* bytes of its text that a shortened argument keeps */
+#define NOTE_SIZE (NOTE_HEAD + NOTE_TEXT + 8) /* encoded; a smaller argument stays */
 
 /* Is t AuditEventType or one of its subtypes (inverse HasSubtype)? */
 static bool is_audit_type(UA_Server *ua, const UA_NodeId *t) {
@@ -154,6 +160,143 @@ static UA_StatusCode encode_body(gds_server *s, const gds_audit_event *ev, const
     return r;
 }
 
+/* ---- an event that would not fit the log ---- */
+
+/* An event with shortened InputArguments. Everything else is borrowed from
+ * the original. */
+typedef struct {
+    gds_audit_event ev;
+    gds_event_field fields[GDS_MAX_AUDIT_FIELDS];
+    UA_Variant *args;
+    UA_String *notes; /* notes[i]: what args[i] became */
+    size_t nArgs;
+} short_event;
+
+static void short_event_clear(short_event *o) {
+    free(o->args);
+    if(o->notes)
+        UA_Array_delete(o->notes, o->nArgs, &UA_TYPES[UA_TYPES_STRING]);
+    memset(o, 0, sizeof(*o));
+}
+
+/* What a reader knows the argument by: a String's text, the first one of a
+ * list, the ApplicationUri of a record. Empty for other types. */
+static UA_String note_text(const UA_Variant *v) {
+    if(!UA_Variant_isScalar(v) && v->arrayLength == 0)
+        return UA_STRING_NULL;
+    if(v->type == &UA_TYPES[UA_TYPES_STRING])
+        return *(const UA_String *)v->data;
+    if(v->type == &UA_TYPES_GDS[UA_TYPES_GDS_APPLICATIONRECORDDATATYPE])
+        return ((const UA_ApplicationRecordDataType *)v->data)->applicationUri;
+    return UA_STRING_NULL;
+}
+
+/* The length of a String or ByteString, else the encoded size */
+static size_t arg_size(const UA_Variant *v) {
+    if(UA_Variant_hasScalarType(v, &UA_TYPES[UA_TYPES_STRING]) ||
+       UA_Variant_hasScalarType(v, &UA_TYPES[UA_TYPES_BYTESTRING]))
+        return ((const UA_String *)v->data)->length;
+    return UA_calcSizeBinary(v, &UA_TYPES[UA_TYPES_VARIANT], NULL);
+}
+
+/* "[shortened: String[3], 12345 bytes] <the start of its text>..." */
+static bool write_note(const UA_Variant *v, UA_String *out) {
+    const char *type = "argument";
+#ifdef UA_ENABLE_TYPEDESCRIPTION
+    if(v->type && v->type->typeName)
+        type = v->type->typeName;
+#endif
+    char head[NOTE_HEAD], count[24] = "";
+    int n = UA_Variant_isScalar(v) ? 0 : snprintf(count, sizeof(count), "[%zu]", v->arrayLength);
+    if(n < 0 || (size_t)n >= sizeof(count))
+        return false;
+    UA_String t = note_text(v);
+    size_t keep = t.length < NOTE_TEXT ? t.length : NOTE_TEXT;
+    while(keep > 0 && keep < t.length && (t.data[keep] & 0xC0u) == 0x80u)
+        keep--; /* not in the middle of a UTF-8 character */
+    n = snprintf(head, sizeof(head), "[shortened: %.40s%s, %zu bytes]%s", type, count,
+                 arg_size(v), keep ? " " : "");
+    if(n < 0 || (size_t)n >= sizeof(head))
+        return false;
+    size_t dots = keep < t.length ? 3 : 0;
+    if(UA_ByteString_allocBuffer(out, (size_t)n + keep + dots) != UA_STATUSCODE_GOOD)
+        return false;
+    memcpy(out->data, head, (size_t)n);
+    if(keep)
+        memcpy(out->data + n, t.data, keep);
+    memcpy(out->data + (size_t)n + keep, "...", dots);
+    return true;
+}
+
+static bool is_input_arguments(const gds_event_field *f) {
+    return f->nsIndex == 0 && strcmp(f->name, "InputArguments") == 0 &&
+           UA_Variant_hasArrayType(&f->value, &UA_TYPES[UA_TYPES_VARIANT]) &&
+           f->value.arrayLength > 0;
+}
+
+/* The largest argument that a note would make smaller; nArgs if none. */
+static size_t largest_arg(const short_event *o, size_t *size) {
+    size_t at = o->nArgs;
+    *size = NOTE_SIZE;
+    for(size_t i = 0; i < o->nArgs; i++) {
+        size_t z = UA_calcSizeBinary(&o->args[i], &UA_TYPES[UA_TYPES_VARIANT], NULL);
+        if(z > *size) {
+            at = i;
+            *size = z;
+        }
+    }
+    return at;
+}
+
+/* o becomes ev with its largest InputArguments replaced by notes, as many
+ * as it takes for a body of `size` bytes to fit. A call must leave its
+ * record however long the arguments were. */
+static gds_status shorten(const gds_audit_event *ev, size_t size, short_event *o) {
+    size_t at = 0;
+    while(at < ev->fieldsSize && !is_input_arguments(&ev->fields[at]))
+        at++;
+    if(at == ev->fieldsSize)
+        return GDS_ETOOBIG;
+    memcpy(&o->ev, ev, ev->struct_size < sizeof(o->ev) ? ev->struct_size : sizeof(o->ev));
+    memcpy(o->fields, ev->fields, ev->fieldsSize * sizeof(o->fields[0]));
+    o->ev.fields = o->fields;
+    const UA_Variant *in = &ev->fields[at].value;
+    o->nArgs = in->arrayLength;
+    o->args = calloc(o->nArgs, sizeof(*o->args));
+    o->notes = UA_Array_new(o->nArgs, &UA_TYPES[UA_TYPES_STRING]);
+    if(!o->args || !o->notes)
+        return GDS_ENOMEM;
+    memcpy(o->args, in->data, o->nArgs * sizeof(*o->args));
+    UA_Variant_setArray(&o->fields[at].value, o->args, o->nArgs, &UA_TYPES[UA_TYPES_VARIANT]);
+    while(size > GDS_MAX_AUDIT_BODY) {
+        size_t was = 0, i = largest_arg(o, &was);
+        if(i == o->nArgs)
+            return GDS_ETOOBIG;
+        if(!write_note(&o->args[i], &o->notes[i]))
+            return GDS_ENOMEM;
+        UA_Variant_setScalar(&o->args[i], &o->notes[i], &UA_TYPES[UA_TYPES_STRING]);
+        size -= was - UA_calcSizeBinary(&o->args[i], &UA_TYPES[UA_TYPES_VARIANT], NULL);
+    }
+    return GDS_OK;
+}
+
+/* The log body of *ev. If it would be too large, *ev is from now on the
+ * shortened event in o. */
+static gds_status make_body(gds_server *s, const gds_audit_event **ev, const UA_NodeId *source,
+                            const UA_String *clientUser, short_event *o, UA_ByteString *body) {
+    if(encode_body(s, *ev, source, clientUser, body) != UA_STATUSCODE_GOOD)
+        return GDS_EINVAL;
+    if(body->length <= GDS_MAX_AUDIT_BODY)
+        return GDS_OK;
+    gds_status st = shorten(*ev, body->length, o);
+    UA_ByteString_clear(body);
+    if(st != GDS_OK)
+        return st;
+    *ev = &o->ev;
+    return encode_body(s, *ev, source, clientUser, body) == UA_STATUSCODE_GOOD ? GDS_OK
+                                                                               : GDS_EINVAL;
+}
+
 /* The OPC UA event's fields: AuditEventType's (OPC 10000-5 §6.4.3) and
  * the plugin's. Values are borrowed from ev and the locals of raise(). */
 static UA_StatusCode event_fields(const gds_audit_event *ev, UA_DateTime *now, UA_Boolean *status,
@@ -241,17 +384,22 @@ gds_status gds_audit_raise(gds_server *s, const char *user, const gds_audit_even
                                                          : ev->sourceNode;
     UA_String clientUser = user ? UA_STRING((char *)(uintptr_t)user) : UA_STRING_NULL;
     UA_ByteString body = UA_BYTESTRING_NULL;
-    if(encode_body(s, ev, &source, &clientUser, &body) != UA_STATUSCODE_GOOD)
-        return GDS_EINVAL;
+    short_event cut;
+    memset(&cut, 0, sizeof(cut));
+    st = make_body(s, &ev, &source, &clientUser, &cut, &body);
     UA_DateTime now = UA_DateTime_now();
-    gds_buf b = {body.data, body.length};
     int64_t got = 0;
-    gds_lock(s);
-    st = gds_store_audit_append(s->store, now, &b, &got);
-    gds_unlock(s);
+    if(st == GDS_OK) {
+        gds_buf b = {body.data, body.length};
+        gds_lock(s);
+        st = gds_store_audit_append(s->store, now, &b, &got);
+        gds_unlock(s);
+    }
     UA_ByteString_clear(&body);
-    if(st != GDS_OK)
+    if(st != GDS_OK) {
+        short_event_clear(&cut);
         return st; /* not in the log: not raised */
+    }
     if(seq)
         *seq = got;
 
@@ -263,6 +411,7 @@ gds_status gds_audit_raise(gds_server *s, const char *user, const gds_audit_even
     else
         st = GDS_EINVAL;
     UA_KeyValueMap_clear(&map);
+    short_event_clear(&cut);
     if(st != GDS_OK)
         fprintf(stderr, "opengds: audit event %lld logged but not raised: %s\n", (long long)got,
                 gds_status_name(st));

@@ -29,6 +29,7 @@
 #include "check.h"
 #include "common/buf.h"
 #include "common/ids.h"
+#include "csr.h"
 #include "gds_internal.h"
 #include "gds_server.h"
 #include "store.h"
@@ -68,8 +69,16 @@ static UA_StatusCode call_status(gds_server *s, gds_session *as, UA_UInt32 metho
     return r;
 }
 
-/* A CSR for certType: RSA 2048, or an EC key on the type's curve. */
-static gds_status make_csr_of(UA_UInt32 certType, gds_buf *out) {
+/* A CSR of the registered application for certType: RSA 2048, or an EC key
+ * on the type's curve. */
+static gds_status make_csr_of(gds_server *s, const UA_NodeId *appId, UA_UInt32 certType,
+                              gds_buf *out) {
+    UA_ApplicationRecordDataType rec;
+    char san[256] = "";
+    if(gds_load_app(s, &appId->identifier.guid, &rec) == UA_STATUSCODE_GOOD)
+        (void)snprintf(san, sizeof(san), "URI:%.*s", (int)rec.applicationUri.length,
+                       (const char *)rec.applicationUri.data);
+    UA_ApplicationRecordDataType_clear(&rec);
     EVP_PKEY *key = NULL;
     if(certType == UA_NS0ID_ECCNISTP256APPLICATIONCERTIFICATETYPE)
         key = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
@@ -77,17 +86,7 @@ static gds_status make_csr_of(UA_UInt32 certType, gds_buf *out) {
         key = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-384");
     else
         key = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)2048);
-    X509_REQ *req = X509_REQ_new();
-    gds_status r = GDS_ECRYPTO;
-    if(key && req && X509_REQ_set_pubkey(req, key) == 1 &&
-       X509_REQ_sign(req, key, EVP_sha256()) > 0) {
-        int len = i2d_X509_REQ(req, NULL);
-        out->data = len > 0 ? malloc((size_t)len) : NULL;
-        unsigned char *p = out->data;
-        out->len = len > 0 ? (size_t)len : 0;
-        r = (out->data && i2d_X509_REQ(req, &p) == len) ? GDS_OK : GDS_ECRYPTO;
-    }
-    X509_REQ_free(req);
+    gds_status r = csr_make(key, san, out);
     EVP_PKEY_free(key);
     return r;
 }
@@ -128,7 +127,7 @@ static void check_issuers(gds_server *s, UA_UInt32 certType, const UA_Variant *v
 static bool issue_type(gds_server *s, const UA_NodeId *appId, UA_UInt32 certType,
                        UA_ByteString *cert) {
     gds_buf csr = {0};
-    if(!CHECK(make_csr_of(certType, &csr) == GDS_OK))
+    if(!CHECK(make_csr_of(s, appId, certType, &csr) == GDS_OK))
         return false;
     UA_NodeId group = UA_NODEID_NUMERIC(s->ns, UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
     UA_NodeId type = UA_NODEID_NUMERIC(0, certType);
@@ -422,7 +421,7 @@ static void test_method_audit(gds_server *s, const UA_NodeId *app) {
     CHECK_EQ_INT(revoke_cert(s, &registrar, app, &junk), UA_STATUSCODE_BADUSERACCESSDENIED);
     CHECK_EQ_INT(audit_log(s, NULL).rows, n0 + 1); /* refused session: no record */
     CHECK_EQ_INT(revoke_cert(s, &admin, app, &junk), UA_STATUSCODE_BADINVALIDARGUMENT);
-    CHECK_EQ_INT(audit_log(s, NULL).rows, n0 + 2); /* CertificateRevoked, Status FALSE */
+    CHECK_EQ_INT(audit_log(s, NULL).rows, n0 + 2); /* the failed call (see test_cert_requests.c) */
 
     /* StartNewKeyPairRequest: CertificateRequested without the password */
     UA_NodeId group = UA_NODEID_NULL, type = UA_NODEID_NULL;

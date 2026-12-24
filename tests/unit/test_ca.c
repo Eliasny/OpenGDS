@@ -18,6 +18,7 @@
 #include "common/buf.h"
 #include "common/ids.h"
 #include "common/limits.h"
+#include "csr.h"
 #include "common/banned.h"
 
 #define APP_URI "urn:opengds:test:server"
@@ -223,14 +224,57 @@ static void test_refusals(gds_ca *ca, const gds_ca_subject *subj, const gds_buf 
     CHECK(out.der.data == NULL);
 }
 
-static void test_small_key(gds_ca *ca, const gds_ca_subject *subj) {
-    EVP_PKEY *k = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)1024);
+static gds_status sign_key(gds_ca *ca, const gds_ca_subject *subj, EVP_PKEY *k) {
     gds_buf csr = {0};
-    CHECK(k && make_csr(k, &csr) == GDS_OK);
+    if(!CHECK(k && csr_make(k, NULL, &csr) == GDS_OK))
+        return GDS_ECRYPTO;
     gds_ca_issued out;
-    CHECK(gds_ca_sign_csr(ca, subj, &csr, &out) == GDS_EINVAL);
+    memset(&out, 0, sizeof(out));
+    gds_status r = gds_ca_sign_csr(ca, subj, &csr, &out);
+    CHECK((r == GDS_OK) == (out.der.len > 0));
+    gds_ca_issued_clear(&out);
     gds_buf_free(&csr);
-    EVP_PKEY_free(k);
+    return r;
+}
+
+/* RsaSha256ApplicationCertificateType: 2048, 3072 or 4096 bits (OPC
+ * 10000-12 §7.8.4.9), and RSA; anything else is not supported. */
+static void test_rsa_keys(gds_ca *ca, const gds_ca_subject *subj) {
+    static const struct {
+        size_t bits;
+        gds_status want;
+    } sizes[] = {{1024, GDS_EUNSUPPORTED}, {2560, GDS_EUNSUPPORTED}, {3072, GDS_OK}, {4096, GDS_OK}};
+    for(size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        EVP_PKEY *k = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", sizes[i].bits);
+        CHECK_EQ_INT(sign_key(ca, subj, k), sizes[i].want);
+        EVP_PKEY_free(k);
+    }
+    EVP_PKEY *ed = EVP_PKEY_Q_keygen(NULL, NULL, "ED25519");
+    CHECK_EQ_INT(sign_key(ca, subj, ed), GDS_EUNSUPPORTED);
+    EVP_PKEY_free(ed);
+    EVP_PKEY *ec = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
+    CHECK_EQ_INT(sign_key(ca, subj, ec), GDS_EUNSUPPORTED);
+    EVP_PKEY_free(ec);
+}
+
+/* A signature algorithm nobody knows is not supported; that is not the
+ * same as a signature that does not verify. */
+static void test_unknown_signature_algorithm(gds_ca *ca, const gds_ca_subject *subj,
+                                             const gds_buf *csr) {
+    /* sha256WithRSAEncryption, 1.2.840.113549.1.1.11 */
+    static const uint8_t oid[] = {0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B};
+    gds_buf c = {0};
+    CHECK(gds_buf_dup(csr->data, csr->len, &c) == GDS_OK);
+    size_t hits = 0;
+    for(size_t i = 0; i + sizeof(oid) <= c.len; i++)
+        if(memcmp(c.data + i, oid, sizeof(oid)) == 0) {
+            c.data[i + sizeof(oid) - 1] = 0x7F;
+            hits++;
+        }
+    CHECK_EQ_INT(hits, 1);
+    gds_ca_issued out;
+    CHECK_EQ_INT(gds_ca_sign_csr(ca, subj, &c, &out), GDS_EUNSUPPORTED);
+    gds_buf_free(&c);
 }
 
 /* A backend whose pre_sign refuses: sign_csr is never reached (issue #13). */
@@ -529,8 +573,8 @@ static void check_ecc(gds_ca *ca, const UA_ApplicationRecordDataType *rec, UA_UI
     CHECK(k && wrong && rsa && make_csr(k, &csr) == GDS_OK && make_csr(wrong, &bad) == GDS_OK &&
           make_csr(rsa, &badRsa) == GDS_OK);
     gds_ca_issued out;
-    CHECK(gds_ca_sign_csr(ca, &subj, &bad, &out) == GDS_EINVAL);
-    CHECK(gds_ca_sign_csr(ca, &subj, &badRsa, &out) == GDS_EINVAL);
+    CHECK(gds_ca_sign_csr(ca, &subj, &bad, &out) == GDS_EUNSUPPORTED);
+    CHECK(gds_ca_sign_csr(ca, &subj, &badRsa, &out) == GDS_EUNSUPPORTED);
     CHECK(gds_ca_sign_csr(ca, &subj, &csr, &out) == GDS_OK);
     CHECK(gds_ca_get_issuer_cert(ca, issuer, &caDer) == GDS_OK);
     CHECK(gds_ca_get_issuer_crl(ca, issuer, &crlDer) == GDS_OK);
@@ -660,7 +704,8 @@ int main(int argc, char **argv) {
     test_issue(ca, &subj, &csr);
     test_server_usage(key, &rec);
     test_refusals(ca, &subj, &csr);
-    test_small_key(ca, &subj);
+    test_rsa_keys(ca, &subj);
+    test_unknown_signature_algorithm(ca, &subj, &csr);
     test_pre_sign(&subj, &csr);
     check_ecc(ca, &rec, UA_NS0ID_ECCNISTP256APPLICATIONCERTIFICATETYPE, GDS_CA_ISSUER_P256, "P-256",
               "P-384", NID_ecdsa_with_SHA256);

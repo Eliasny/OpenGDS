@@ -31,6 +31,7 @@
 #include "check.h"
 #include "common/buf.h"
 #include "common/ids.h"
+#include "csr.h"
 #include "gds_internal.h"
 #include "gds_plugin.h"
 #include "gds_server.h"
@@ -113,26 +114,26 @@ static bool register_app(fixture *f, const char *uri, UA_NodeId *id) {
     return ok;
 }
 
-static bool make_csr(UA_ByteString *out) {
-    EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)2048);
-    X509_REQ *req = X509_REQ_new();
-    unsigned char *der = NULL;
-    int len = key && req && X509_REQ_set_pubkey(req, key) == 1 &&
-                      X509_REQ_sign(req, key, EVP_sha256()) > 0
-                  ? i2d_X509_REQ(req, &der)
-                  : -1;
-    bool ok = len > 0 && UA_ByteString_allocBuffer(out, (size_t)len) == UA_STATUSCODE_GOOD;
+/* A request of the application uri; one key for all: only the certificates
+ * count here. */
+static bool make_csr(const char *uri, UA_ByteString *out) {
+    static EVP_PKEY *key;
+    if(!key)
+        key = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)2048);
+    char san[512];
+    int n = snprintf(san, sizeof(san), "URI:%s", uri);
+    gds_buf der = {0};
+    bool ok = n > 0 && (size_t)n < sizeof(san) && csr_make(key, san, &der) == GDS_OK &&
+              UA_ByteString_allocBuffer(out, der.len) == UA_STATUSCODE_GOOD;
     if(ok)
-        memcpy(out->data, der, (size_t)len);
-    OPENSSL_free(der);
-    X509_REQ_free(req);
-    EVP_PKEY_free(key);
+        memcpy(out->data, der.data, der.len);
+    gds_buf_free(&der);
     return ok;
 }
 
-static bool issue(fixture *f, const UA_NodeId *id, UA_ByteString *cert) {
-    static UA_ByteString csr; /* one key for all: only the certificates count here */
-    if(csr.length == 0 && !CHECK(make_csr(&csr)))
+static bool issue(fixture *f, const char *uri, const UA_NodeId *id, UA_ByteString *cert) {
+    UA_ByteString csr = UA_BYTESTRING_NULL;
+    if(!CHECK(make_csr(uri, &csr)))
         return false;
     UA_NodeId none = UA_NODEID_NULL;
     UA_Variant in[4], request, out;
@@ -141,6 +142,7 @@ static bool issue(fixture *f, const UA_NodeId *id, UA_ByteString *cert) {
     UA_Variant_setScalar(&in[2], &none, &UA_TYPES[UA_TYPES_NODEID]);
     UA_Variant_setScalar(&in[3], &csr, &UA_TYPES[UA_TYPES_BYTESTRING]);
     UA_StatusCode r = directory(f, UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST, 4, in, &request);
+    UA_ByteString_clear(&csr);
     if(!CHECK_EQ_INT(r, UA_STATUSCODE_GOOD))
         return false;
     in[1] = request;
@@ -162,7 +164,7 @@ static bool make_app(fixture *f, const char *uri, size_t n, app *a) {
     memset(a, 0, sizeof(*a));
     bool ok = register_app(f, uri, &a->id);
     for(size_t i = 0; ok && i < n; i++)
-        ok = issue(f, &a->id, &a->c[i]);
+        ok = issue(f, uri, &a->id, &a->c[i]);
     return ok;
 }
 
@@ -521,7 +523,7 @@ static void test_same_second(fixture *f, const char *uri) {
         CHECK(t0 < t1 && t1 < t2);
         for(size_t i = 0; !same && i < 2; i++) {
             UA_ByteString_clear(&a.c[i]);
-            if(!issue(f, &a.id, &a.c[i]))
+            if(!issue(f, uri, &a.id, &a.c[i]))
                 tries = 10;
         }
     }

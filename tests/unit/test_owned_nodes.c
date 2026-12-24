@@ -23,6 +23,7 @@
 #include "ca.h"
 #include "check.h"
 #include "common/buf.h"
+#include "csr.h"
 #include "gds_internal.h"
 #include "gds_plugin.h"
 #include "gds_server.h"
@@ -90,17 +91,11 @@ static bool register_app(gds_server *s, UA_NodeId *appId) {
 }
 
 static bool make_csr(UA_ByteString *out) {
-    EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)2048);
-    X509_REQ *req = X509_REQ_new();
-    unsigned char *der = NULL;
-    int len = -1;
-    if(key && req && X509_REQ_set_pubkey(req, key) == 1 && X509_REQ_sign(req, key, EVP_sha256()) > 0)
-        len = i2d_X509_REQ(req, &der);
-    UA_ByteString bs = {len > 0 ? (size_t)len : 0, der};
-    bool ok = len > 0 && UA_ByteString_copy(&bs, out) == UA_STATUSCODE_GOOD;
-    OPENSSL_free(der);
-    X509_REQ_free(req);
-    EVP_PKEY_free(key);
+    gds_buf der = {0};
+    bool ok = csr_rsa(TEST_URI ":app", &der) == GDS_OK;
+    UA_ByteString bs = {der.len, der.data};
+    ok = ok && UA_ByteString_copy(&bs, out) == UA_STATUSCODE_GOOD;
+    gds_buf_free(&der);
     return ok;
 }
 
