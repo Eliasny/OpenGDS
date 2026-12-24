@@ -26,6 +26,7 @@ static GtkWidget *form_new(form *f, GtkWindow *parent, const char *title, const 
     gtk_window_set_default_size(GTK_WINDOW(f->win), 560, -1);
     gtk_widget_add_css_class(f->win, "ogui");
     gtk_widget_add_css_class(f->win, "ogui-dialog");
+    ogui_dialog_escape(GTK_WINDOW(f->win));
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     GtkWidget *head = gtk_label_new(title);
     gtk_label_set_xalign(GTK_LABEL(head), 0);

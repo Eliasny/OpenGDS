@@ -87,6 +87,14 @@ static gboolean on_close_request(GtkWindow *w, gpointer data) {
     return FALSE;
 }
 
+void ogui_dialog_escape(GtkWindow *w) {
+    GtkEventController *c = gtk_shortcut_controller_new();
+    gtk_shortcut_controller_add_shortcut(
+        GTK_SHORTCUT_CONTROLLER(c), gtk_shortcut_new(gtk_keyval_trigger_new(GDK_KEY_Escape, 0),
+                                                     gtk_named_action_new("window.close")));
+    gtk_widget_add_controller(GTK_WIDGET(w), c);
+}
+
 static GtkWindow *dialog_window(GtkWindow *parent, const char *title) {
     ogui_style_init();
     GtkWindow *w = GTK_WINDOW(gtk_window_new());
@@ -99,6 +107,7 @@ static GtkWindow *dialog_window(GtkWindow *parent, const char *title) {
     gtk_widget_add_css_class(GTK_WIDGET(w), "ogui");
     gtk_widget_add_css_class(GTK_WIDGET(w), "ogui-dialog");
     gtk_window_set_default_size(w, 560, -1);
+    ogui_dialog_escape(w);
     return w;
 }
 
