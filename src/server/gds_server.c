@@ -417,7 +417,41 @@ static gds_status install(gds_server *s, const gds_authz_config *authz,
         fprintf(stderr, "opengds: installing the GDS methods failed: %s\n", UA_StatusCode_name(r));
         return GDS_ENOTFOUND;
     }
-    return gds_worker_start(s);
+    return GDS_OK;
+}
+
+gds_status gds_threads_start(gds_server *s) {
+    if(!s->workerStarted) {
+        gds_status st = gds_worker_start(s);
+        if(st != GDS_OK)
+            return st;
+        gds_worker_kick(s); /* what waits in the store is signed at once */
+    }
+    pthread_mutex_lock(&s->plugLock);
+    s->threadsUp = true;
+    bool wanted = s->plugWanted;
+    pthread_mutex_unlock(&s->plugLock);
+    return wanted ? gds_embed_pool_start(s) : GDS_OK;
+}
+
+static void say_no_threads(gds_status st) {
+    fprintf(stderr, "opengds: the server's threads could not be started: %s",
+            gds_status_name(st));
+}
+
+/* For a program that turns the loop itself: once with its first turn, and
+ * every second after that until it has worked. */
+static void threads_tick(UA_Server *ua, void *data) {
+    gds_server *s = data;
+    if(__atomic_load_n(&s->stopping, __ATOMIC_ACQUIRE))
+        return;
+    gds_status st = gds_threads_start(s);
+    if(st == GDS_OK) {
+        UA_Server_removeCallback(ua, s->threadsRetry);
+    } else {
+        say_no_threads(st);
+        fprintf(stderr, "; trying again\n");
+    }
 }
 
 gds_status gds_server_new(const gds_server_config *cfg, gds_server **out) {
@@ -498,6 +532,15 @@ gds_status gds_server_new(const gds_server_config *cfg, gds_server **out) {
         gds_server_delete(s);
         return st;
     }
+    /* no thread is made here: see gds_server.h */
+    r = UA_Server_addRepeatedCallback(s->ua, threads_tick, s, 1000.0, &s->threadsRetry);
+    if(r == UA_STATUSCODE_GOOD)
+        r = UA_Server_addTimedCallback(s->ua, threads_tick, s, UA_DateTime_nowMonotonic(), NULL);
+    if(r != UA_STATUSCODE_GOOD) {
+        fprintf(stderr, "opengds: server configuration failed: %s\n", UA_StatusCode_name(r));
+        gds_server_delete(s);
+        return GDS_ENOMEM;
+    }
     *out = s;
     return GDS_OK;
 }
@@ -560,6 +603,12 @@ gds_status gds_server_run(gds_server *s, volatile UA_Boolean *running) {
     gds_status st = gds_access_check_users();
     if(st != GDS_OK)
         return st;
+    st = gds_threads_start(s); /* before the first request */
+    if(st != GDS_OK) {
+        say_no_threads(st);
+        fprintf(stderr, "\n");
+        return st;
+    }
     UA_StatusCode r = UA_Server_run(s->ua, running);
     if(r != UA_STATUSCODE_GOOD) {
         fprintf(stderr, "opengds: server stopped: %s\n", UA_StatusCode_name(r));

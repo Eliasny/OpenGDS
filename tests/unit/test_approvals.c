@@ -397,6 +397,9 @@ static void test_failover(gds_server *s, gds_store *st, const UA_NodeId *appId) 
     CHECK(dialog_active(s, &b, &retain) && retain);
     CHECK_EQ_INT(respond2(s, &approver, &b, 1, "duplicate"), UA_STATUSCODE_GOOD);
     CHECK_EQ_INT(finish(s, appId, &b), UA_STATUSCODE_BADREQUESTNOTALLOWED);
+    /* signed here: left Received, it would be signed while the next part
+     * looks up the newest certificate */
+    CHECK_EQ_INT(finish_wait(s, appId, &a), UA_STATUSCODE_GOOD);
     CHECK_EQ_INT(UA_Server_run_shutdown(gds_server_ua(s)), UA_STATUSCODE_GOOD);
     UA_NodeId_clear(&a);
 }
@@ -514,6 +517,8 @@ int main(int argc, char **argv) {
     cfg.approval = GDS_APPROVE_MANUAL;
     if(CHECK(gds_server_new(&cfg, &s) == GDS_OK) && s) {
         UA_Server_setAdminSessionContext(gds_server_ua(s), &admin);
+        /* no loop here, and the signing worker comes with its first turn */
+        CHECK(gds_threads_start(s) == GDS_OK);
         if(register_app(s, TEST_URI ":app", &appId))
             test_manual(s, &appId, &pending);
         UA_Server_setAdminSessionContext(gds_server_ua(s), NULL);
@@ -524,6 +529,7 @@ int main(int argc, char **argv) {
     /* restart on the same store */
     if(CHECK(gds_server_new(&cfg, &s) == GDS_OK) && s) {
         UA_Server_setAdminSessionContext(gds_server_ua(s), &admin);
+        CHECK(gds_threads_start(s) == GDS_OK);
         test_rebuilt(s, &appId, &pending);
         test_failover(s, st, &appId);
         UA_Server_setAdminSessionContext(gds_server_ua(s), NULL);
@@ -534,6 +540,7 @@ int main(int argc, char **argv) {
     cfg.approval = GDS_APPROVE_RENEWALS;
     if(CHECK(gds_server_new(&cfg, &s) == GDS_OK) && s) {
         UA_Server_setAdminSessionContext(gds_server_ua(s), &admin);
+        CHECK(gds_threads_start(s) == GDS_OK);
         test_renewals(s, st, &appId);
         UA_Server_setAdminSessionContext(gds_server_ua(s), NULL);
     }

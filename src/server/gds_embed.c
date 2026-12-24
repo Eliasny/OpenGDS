@@ -608,7 +608,7 @@ static gds_status new_binding(gds_server *s, const gds_method_def *d, gds_bindin
     if(st == GDS_OK && !b->anonymous && !b->authenticated && !b->roleBits && !b->nPrivileges)
         st = GDS_EINVAL; /* nobody could call it */
     if(st == GDS_OK)
-        st = pool_start(s);
+        st = gds_embed_pool_start(s);
     if(st == GDS_OK)
         st = bind_insert(s, b);
     if(st != GDS_OK) {
@@ -896,6 +896,13 @@ UA_StatusCode gds_embed_defer_approval(gds_server *s, UA_MethodCallback fn,
 }
 
 gds_status gds_embed_pool_start(gds_server *s) {
+    pthread_mutex_lock(&s->plugLock);
+    bool up = s->threadsUp;
+    if(!up)
+        s->plugWanted = true; /* gds_threads_start starts them */
+    pthread_mutex_unlock(&s->plugLock);
+    if(!up)
+        return GDS_OK;
     pthread_mutex_lock(&s->bindLock); /* one starter at a time */
     gds_status st = pool_start(s);
     pthread_mutex_unlock(&s->bindLock);
@@ -930,7 +937,7 @@ gds_status gds_server_set_application_rights_hook(gds_server *s, gds_may_manage_
         return GDS_EINVAL;
     if(__atomic_load_n(&s->started, __ATOMIC_ACQUIRE))
         return GDS_ESTATE;
-    gds_status st = fn ? pool_start(s) : GDS_OK;
+    gds_status st = fn ? gds_embed_pool_start(s) : GDS_OK;
     if(st != GDS_OK)
         return st;
     s->mayManage = fn;
@@ -943,7 +950,7 @@ gds_status gds_server_set_approval_hook(gds_server *s, gds_approve_fn fn, void *
         return GDS_EINVAL;
     if(__atomic_load_n(&s->started, __ATOMIC_ACQUIRE))
         return GDS_ESTATE;
-    gds_status st = fn ? pool_start(s) : GDS_OK;
+    gds_status st = fn ? gds_embed_pool_start(s) : GDS_OK;
     if(st != GDS_OK)
         return st;
     s->approve = fn;

@@ -41,3 +41,6 @@ add_subdirectory(hostname)
 
 # opengdsd renews its own certificate while it runs
 add_subdirectory(renew)
+
+# every thread of opengdsd is inside its sandbox
+add_subdirectory(sandbox)

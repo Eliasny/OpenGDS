@@ -602,6 +602,8 @@ int main(int argc, char **argv) {
     gds_server *s = NULL;
     if(CHECK(gds_server_new(&cfg, &s) == GDS_OK) && s) {
         UA_Server_setAdminSessionContext(gds_server_ua(s), &admin);
+        /* no loop here, and the signing worker comes with its first turn */
+        CHECK(gds_threads_start(s) == GDS_OK);
         UA_NodeId a = UA_NODEID_NULL, b = UA_NODEID_NULL, c = UA_NODEID_NULL,
                   d = UA_NODEID_NULL, e = UA_NODEID_NULL;
         if(register_app(s, TEST_URI ":a", &a) && register_app(s, TEST_URI ":b", &b) &&
