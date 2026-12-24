@@ -243,6 +243,20 @@ static UA_NodeId child(gds_server *s, UA_NodeId parent, UA_UInt16 nameNs, const 
     return id;
 }
 
+static bool has_method(gds_server *s, UA_NodeId parent, UA_NodeId method) {
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = parent;
+    bd.referenceTypeId = UA_NS0ID(HASCOMPONENT);
+    bd.includeSubtypes = true;
+    UA_BrowseResult br = UA_Server_browse(gds_server_ua(s), 0, &bd);
+    bool found = false;
+    for(size_t i = 0; i < br.referencesSize; i++)
+        found = found || UA_NodeId_equal(&br.references[i].nodeId.nodeId, &method);
+    UA_BrowseResult_clear(&br);
+    return found;
+}
+
 /* ---- cases ---- */
 
 /* Every call on one of OpenGDS's nodes, and every way to add one below it. */
@@ -359,6 +373,19 @@ static void test_trust_list_methods(gds_server *s) {
     static const char *const methods[] = {"Open", "Read", "CloseAndUpdate", "AddCertificate"};
     for(size_t i = 0; i < sizeof(methods) / sizeof(methods[0]); i++)
         refused_child(s, group, "TrustList", methods[i]);
+    /* nor can a method of the embedder's take the place of one */
+    UA_NodeId list = child(s, group, 0, "TrustList", NULL);
+    for(size_t i = 0; i < sizeof(methods) / sizeof(methods[0]); i++) {
+        UA_NodeId of = child(s, list, 0, methods[i], NULL);
+        gds_method_def m = method_def(UA_NODEID_NUMERIC(ns, FRESH), list);
+        m.browseName = methods[i];
+        m.flags = GDS_METHOD_BROWSENAME_NS(0);
+        CHECK(gds_server_add_method(s, &m) == GDS_EDENIED);
+        CHECK(!exists(s, m.methodId));
+        CHECK(has_method(s, list, of));
+        UA_NodeId_clear(&of);
+    }
+    UA_NodeId_clear(&list);
 }
 
 /* An object with a method, a Property and RolePermissions, then removed. */
@@ -463,20 +490,6 @@ static void test_own_dialog(gds_server *s, const UA_NodeId *reqId) {
     CHECK(gds_server_remove_dialog(s, &id) == GDS_OK);
     CHECK(!exists(s, id));
     UA_NodeId_clear(&id);
-}
-
-static bool has_method(gds_server *s, UA_NodeId parent, UA_NodeId method) {
-    UA_BrowseDescription bd;
-    UA_BrowseDescription_init(&bd);
-    bd.nodeId = parent;
-    bd.referenceTypeId = UA_NS0ID(HASCOMPONENT);
-    bd.includeSubtypes = true;
-    UA_BrowseResult br = UA_Server_browse(gds_server_ua(s), 0, &bd);
-    bool found = false;
-    for(size_t i = 0; i < br.referencesSize; i++)
-        found = found || UA_NodeId_equal(&br.references[i].nodeId.nodeId, &method);
-    UA_BrowseResult_clear(&br);
-    return found;
 }
 
 static UA_StatusCode respond(gds_server *s, const UA_NodeId *reqId) {

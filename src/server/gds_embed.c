@@ -734,7 +734,10 @@ gds_status gds_server_add_method(gds_server *s, const gds_method_def *d) {
                                               : d->methodId.namespaceIndex;
     if((d->flags & NAME_NS_SET) && !gds_namespace_exists(s, nameNs))
         return GDS_EINVAL;
-    if(gds_node_owned(s, &d->parentId))
+    UA_QualifiedName bn = UA_QUALIFIEDNAME(nameNs, (char *)(uintptr_t)d->browseName);
+    /* in its place nothing could be called: a plugin trust list takes only
+     * its own methods (gds_access.c) */
+    if(gds_node_owned(s, &d->parentId) || gds_ptl_list_method(s, &d->parentId, &bn))
         return GDS_EDENIED;
     gds_binding *b = NULL;
     gds_status st = new_binding(s, d, &b);
@@ -745,7 +748,6 @@ gds_status gds_server_add_method(gds_server *s, const gds_method_def *d) {
                                                                              : d->browseName));
     ma.executable = true;
     ma.userExecutable = true;
-    UA_QualifiedName bn = UA_QUALIFIEDNAME(nameNs, (char *)(uintptr_t)d->browseName);
     UA_StatusCode r = UA_Server_addMethodNode(
         s->ua, d->methodId, d->parentId, UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT), bn, ma,
         call_cb, d->inputArgumentsSize, d->inputArguments, d->outputArgumentsSize,

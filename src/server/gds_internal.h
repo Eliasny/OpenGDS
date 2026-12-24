@@ -541,6 +541,9 @@ GDS_MUST_CHECK UA_StatusCode gds_own_config_install(gds_server *s);
 /* Plugin trust lists (gds_plugin_tl.c). Is this one of the FileType /
  * TrustListType methods they bind, once there is such a list? */
 bool gds_ptl_bound(gds_server *s, const UA_NodeId *methodId);
+/* Is name a FileType or TrustListType method of the plugin trust list with
+ * this TrustList object? */
+bool gds_ptl_list_method(gds_server *s, const UA_NodeId *objectId, const UA_QualifiedName *name);
 /* The group's file store, a deep copy; *found false when no plugin list
  * has this group. Thread safe. */
 GDS_MUST_CHECK gds_status gds_ptl_get(gds_server *s, const UA_NodeId *groupId,

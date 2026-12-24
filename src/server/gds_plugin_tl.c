@@ -803,6 +803,16 @@ static GDS_METHOD(ptl_call) {
     }
 }
 
+bool gds_ptl_list_method(gds_server *s, const UA_NodeId *objectId, const UA_QualifiedName *name) {
+    UA_String n = name->name;
+    bool named = false;
+    for(size_t i = 0; i < N_METHODS && name->namespaceIndex == 0 && !named; i++) {
+        UA_String m = UA_STRING((char *)(uintptr_t)METHOD_NAMES[i]);
+        named = UA_String_equal(&n, &m);
+    }
+    return named && gds_ptl_is_list(s, objectId, NULL);
+}
+
 bool gds_ptl_bound(gds_server *s, const UA_NodeId *methodId) {
     UA_MethodCallback cb = NULL;
     return UA_Server_getMethodNodeCallback(s->ua, *methodId, &cb) == UA_STATUSCODE_GOOD &&
