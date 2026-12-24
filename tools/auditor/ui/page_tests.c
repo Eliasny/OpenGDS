@@ -297,6 +297,7 @@ void page_tests_sync(Aud *a) {
     read_chosen(a);
     fill_table(a);
     page_tests_update_tree(a);
+    update_plan_props(a);
 }
 
 void page_tests_reload(Aud *a) {
@@ -305,6 +306,7 @@ void page_tests_reload(Aud *a) {
         return;
     read_chosen(a);
     fill_tree(a);
+    t->planProps = TRUE; /* a test shown is not one of the new list */
     page_tests_sync(a);
 }
 

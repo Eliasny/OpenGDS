@@ -473,6 +473,31 @@ static gboolean plan_tests(void) {
     return TRUE;
 }
 
+/* A plan opened while the Tests tab is shown. */
+static gboolean plan_replaced(void) {
+    CHECK(says(c.a->propsBox, "No") && !says(c.a->propsBox, "Yes"));
+    open_plan("full.toml");
+    CHECK(says(c.a->propsBox, "Full run") && says(c.a->propsBox, "Yes"));
+    return TRUE;
+}
+
+static gboolean row_shown(void) {
+    const char *id = NULL;
+    CHECK(test_box(0, &id) != NULL);
+    CHECK(id && ogui_table_select(find_data(c.a->page[AUD_TAB_TESTS], "ogui-table"), id));
+    return TRUE;
+}
+
+/* A test's properties do not outlast its list: another profile's plan. */
+static gboolean plan_of_client(void) {
+    CHECK(says(c.a->propsBox, "Test id"));
+    open_plan("client.toml");
+    CHECK(!says(c.a->propsBox, "Test id") && says(c.a->propsBox, "Quick read-only check"));
+    open_plan("line3.toml");
+    CHECK(says(c.a->propsBox, "No") && !says(c.a->propsBox, "Yes"));
+    return TRUE;
+}
+
 /* A plan file's name stays through the tabs and a save. */
 static gboolean plan_saved(void) {
     action("save-plan");
@@ -686,7 +711,7 @@ static const step_fn steps[] = {
     none_select, none_again, none_ran, none_after, none_all, none_all_saved,
     running_start, running_allow, running_pause, running_paused, running_card, running_resumed,
     running_stop, running_ended,
-    plan_open, plan_tests, plan_saved, panel_none, panel_preset, panel_one, panel_test, panel_stays,
+    plan_open, plan_tests, plan_replaced, row_shown, plan_of_client, plan_saved, panel_none, panel_preset, panel_one, panel_test, panel_stays,
     kind_card, kind_new_plan, name_loaded, name_again, port_loaded, port_again, save_as_new,
     saved_new, delete_it, deleted, find_endpoints, use_endpoint, endpoint_used,
     card_over_target, target_left, plan_over_target, no_prefill, head_target,

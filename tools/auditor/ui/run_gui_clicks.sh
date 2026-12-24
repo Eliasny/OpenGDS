@@ -49,6 +49,7 @@ plan "$XDG_CONFIG_HOME/gdsaudit/last-plan.toml" 'name = "Old box"' SRV-TL
 plan "$W/line3.toml" 'name = "Line 3"' SRV-SEC
 plan "$W/full.toml" 'preset = "full"' SRV
 echo 'allow_changes = true' >> "$W/full.toml"
+printf 'profile = "client"\n[identity]\nwork = "%s"\n' "$W/auditor" > "$W/client.toml"
 
 # saved targets, one for a device and one for a client; the device's as the
 # version before wrote it, with its name as the plan's
