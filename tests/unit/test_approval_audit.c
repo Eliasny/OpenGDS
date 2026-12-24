@@ -651,6 +651,20 @@ static bool add_response(log_rows *l, const UA_Variant *v) {
     return true;
 }
 
+/* The rejected certificate request (§7.9.12), with the administrator */
+static void check_rejection(log_rows *l, const UA_Variant *body) {
+    const UA_Variant *item = body->data;
+    if(body->arrayLength == 9 &&
+       UA_Variant_hasScalarType(&item[0], &UA_TYPES[UA_TYPES_EXPANDEDNODEID]) &&
+       ((const UA_ExpandedNodeId *)item[0].data)->nodeId.identifier.numeric ==
+           UA_GDSID_CERTIFICATEREQUESTEDAUDITEVENTTYPE &&
+       bool_is(&item[4], false)) {
+        l->rejected++;
+        CHECK(str_is(&item[6], "ra"));
+        CHECK(str_is(&item[3], "rejected: an administrator rejected the request"));
+    }
+}
+
 /* The record's body (gds_audit.c): type, source, severity, message, status,
  * ServerId, ClientUserId, field names, field values. */
 static bool count_row(void *ctx, const gds_audit_row *row) {
@@ -661,16 +675,7 @@ static bool count_row(void *ctx, const gds_audit_row *row) {
               UA_STATUSCODE_GOOD))
         return false;
     const UA_Variant *item = v.data;
-    /* the rejected certificate request (§7.9.12), with the administrator */
-    if(v.arrayLength == 9 &&
-       UA_Variant_hasScalarType(&item[0], &UA_TYPES[UA_TYPES_EXPANDEDNODEID]) &&
-       ((const UA_ExpandedNodeId *)item[0].data)->nodeId.identifier.numeric ==
-           UA_GDSID_CERTIFICATEREQUESTEDAUDITEVENTTYPE &&
-       bool_is(&item[4], false)) {
-        l->rejected++;
-        CHECK(str_is(&item[6], "ra"));
-        CHECK(str_is(&item[3], "rejected: an administrator rejected the request"));
-    }
+    check_rejection(l, &v);
     if(v.arrayLength == 9 &&
        UA_Variant_hasScalarType(&item[0], &UA_TYPES[UA_TYPES_EXPANDEDNODEID]) &&
        ((const UA_ExpandedNodeId *)item[0].data)->nodeId.identifier.numeric == RESPOND_TYPE) {
