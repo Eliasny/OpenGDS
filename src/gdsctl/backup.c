@@ -1073,7 +1073,19 @@ static gds_status check(const char *stStore, const char *stCa, bool journal,
     if(r != GDS_OK)
         return r;
     va_filter v = {report, ctx, 0};
-    r = gds_verify_audit(st, all, n, count, &v, &sum->va);
+    const gds_va_crl_files files = {.besideJournals = true};
+    gds_va_crl_result crl;
+    r = gds_verify_audit_crl(st, all, n, &files, count, &v, &sum->va, &crl);
+    sum->revoked = crl.revoked;
+    /* the CRLs only sort out findings that do not block: not a reason to
+     * refuse a restore */
+    if(r != GDS_OK && crl.badFile[0]) {
+        fprintf(stderr,
+                "gdsctl: restore: warning: %s: %s; no CRL is used, and revoked certificates "
+                "count as signed but not committed\n",
+                crl.badFile, crl.why);
+        r = gds_verify_audit(st, all, n, count, &v, &sum->va);
+    }
     gds_store_close(st);
     sum->blocking = v.blocking;
     return r;
