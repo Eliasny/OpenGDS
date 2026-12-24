@@ -86,6 +86,18 @@ target_include_directories(test_prompts PRIVATE "${CMAKE_SOURCE_DIR}/src"
 target_link_libraries(test_prompts PRIVATE gdsaudit_core gds_hardening)
 add_test(NAME auditor_prompts COMMAND test_prompts)
 set_tests_properties(auditor_prompts PROPERTIES TIMEOUT 30)
+# Expired identities stop the run (cli), an expired test PKI is made anew
+add_executable(test_identity core/test_identity.c)
+target_include_directories(test_identity PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_link_libraries(test_identity PRIVATE gdsaudit_core gds_hardening)
+add_test(NAME auditor_test_pki_expiry
+         COMMAND test_identity "${CMAKE_CURRENT_BINARY_DIR}/test-pki-run")
+set_tests_properties(auditor_test_pki_expiry PROPERTIES TIMEOUT 120)
+add_test(NAME auditor_identity_dates
+         COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/cli/test_identity.sh"
+                 "$<TARGET_FILE:gdsaudit>" "$<TARGET_FILE:test_identity>"
+                 "${CMAKE_CURRENT_BINARY_DIR}/identity-run")
+set_tests_properties(auditor_identity_dates PROPERTIES TIMEOUT 120)
 # Pause and resume between tests (SIGUSR1/SIGUSR2) against push_test_server.
 add_test(NAME auditor_pause_resume
          COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/cli/test_pause.sh"

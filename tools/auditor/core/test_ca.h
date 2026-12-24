@@ -16,7 +16,8 @@ typedef struct {
     X509 *cert;
 } testca_t;
 
-/* Load <dir>/ca.der + <dir>/ca.key.der, or create a new CA there (0700/0600). */
+/* Load <dir>/ca.der + <dir>/ca.key.der, or create a new CA there (0700/0600),
+ * also in place of one outside its validity period. */
 GDS_MUST_CHECK gds_status testca_load_or_create(testca_t *ca, const char *dir, const char *cn);
 void testca_free(testca_t *ca);
 /* An intermediate CA issued by `parent`, in memory only */
@@ -36,7 +37,8 @@ GDS_MUST_CHECK gds_status testca_issue(const testca_t *ca, const char *commonNam
                                        const char *applicationUri, const char *dnsName,
                                        int days, gds_buf *certOut, gds_buf *keyOut);
 
-/* Load <dir>/<name>.der + <name>.key.der, or issue and save them. */
+/* Load <dir>/<name>.der + <name>.key.der, or issue and save them, also when
+ * they are outside their validity period or another CA issued them. */
 GDS_MUST_CHECK gds_status testca_identity(const testca_t *ca, const char *dir, const char *name,
                                           const char *commonName, const char *applicationUri,
                                           gds_buf *certOut, gds_buf *keyOut);

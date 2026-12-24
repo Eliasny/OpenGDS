@@ -153,6 +153,41 @@ static gds_status load_identity(const char *dir, gds_buf *cert, gds_buf *key) {
     return GDS_OK;
 }
 
+/* A target refuses a certificate outside its validity period, and the report
+ * would blame the target: false stops the run before the first connection. */
+static bool cert_current(const gds_buf *cert, const char *what, const char *path,
+                         const char *remedy) {
+    x509_period p;
+    if(x509_validity(cert, &p) != GDS_OK) {
+        fprintf(stderr, "%s %s: its validity period cannot be read\n", what, path);
+        return false;
+    }
+    if(p.expired) {
+        fprintf(stderr, "%s %s expired on %s: %s\n", what, path, p.notAfter, remedy);
+        return false;
+    }
+    if(p.early) {
+        fprintf(stderr, "%s %s is not valid before %s: check this computer's clock, or %s\n",
+                what, path, p.notBefore, remedy);
+        return false;
+    }
+    if(p.daysLeft < 30)
+        printf("# %s %s expires on %s\n", what, path, p.notAfter);
+    return true;
+}
+
+/* cert_current for the identity load_identity keeps under dir */
+static bool identity_current(const char *dir, const gds_buf *cert) {
+    char path[GDS_MAX_PATH], remedy[GDS_MAX_PATH + 128];
+    if(gds_path(path, sizeof(path), "%s/own/cert.der", dir) != GDS_OK ||
+       gds_path(remedy, sizeof(remedy), "delete %s/own, run gdsaudit again and put the new "
+                "certificate on the target's trust list", dir) != GDS_OK) {
+        fprintf(stderr, "Auditor identity in %s: the path is too long\n", dir);
+        return false;
+    }
+    return cert_current(cert, "the Auditor's certificate", path, remedy);
+}
+
 static size_t collect(ga_test *all) {
     const struct {
         const ga_test *t;
@@ -273,6 +308,8 @@ static int gds_main(int argc, char **argv) {
         fprintf(stderr, "Auditor identity in %s: %s\n", work, gds_status_name(s));
         goto cleanup;
     }
+    if(!identity_current(work, &t.cert))
+        goto cleanup;
     uac_set_quiet(true);
     if(!target_answers(t.url))
         goto cleanup;
@@ -444,6 +481,9 @@ static int server_main(int argc, char **argv) {
         fprintf(stderr, "Auditor identity in %s: %s\n", work, gds_status_name(s));
         goto cleanup;
     }
+    if(!identity_current(work, &t.cert))
+        goto cleanup;
+    char adminDir[GDS_MAX_PATH] = "";
     if(adminCert) {
         s = gds_file_read(adminCert, GDS_MAX_CERT_SIZE, &t.adminCert);
         if(s == GDS_OK)
@@ -452,15 +492,21 @@ static int server_main(int argc, char **argv) {
             s = GDS_EINVAL;
     } else {
         /* <work>/admin/own: the identity the target maps to SecurityAdmin */
-        char dir[GDS_MAX_PATH];
-        s = gds_path(dir, sizeof(dir), "%s/admin", work);
+        s = gds_path(adminDir, sizeof(adminDir), "%s/admin", work);
         if(s == GDS_OK)
-            s = load_identity(dir, &t.adminCert, &t.adminKey);
+            s = load_identity(adminDir, &t.adminCert, &t.adminKey);
     }
     if(s != GDS_OK) {
         fprintf(stderr, "admin identity: %s\n", gds_status_name(s));
         goto cleanup;
     }
+    /* with --admin-user the admin certificate is not used */
+    if(!t.adminUser &&
+       !(adminCert ? cert_current(&t.adminCert, "the certificate given with --admin-cert",
+                                  adminCert, "give a valid one with --admin-cert and --admin-key "
+                                  "and put it on the target's trust list")
+                   : identity_current(adminDir, &t.adminCert)))
+        goto cleanup;
     if((s = load_test_pki(&t, work)) != GDS_OK) {
         fprintf(stderr, "test PKI in %s/ca: %s\n", work, gds_status_name(s));
         goto cleanup;
