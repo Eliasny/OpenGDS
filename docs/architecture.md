@@ -88,7 +88,7 @@ admin clients ┼──► opengdsd  (user opengds, no key)  ───┘    (pu
 - A job handed to the worker pool **owns** its input: the server thread deep-copies the method arguments into the job (`UA_copy`) and never touches them again. The worker frees them. No pointer into open62541's request buffers crosses a thread.
 - Shared state is one of: immutable after start, owned by one thread and reached by message, or protected by a named mutex (`gds_internal.h`). The nesting that occurs:
   - `tlLock` (the stored application TrustList) is taken before `storeLock`; `kpLock` may be taken under `storeLock`, and `crlLock` and the CA backend's own locks under `tlLock`.
-  - `sessLock` may be taken under the AuthorizationService's table lock, the role rules' lock under `sessLock`, and `roleLock` under `dialogLock`. Every other mutex is a leaf.
+  - `sessLock` may be taken under the AuthorizationService's table lock, the role rules' lock under `sessLock`, `storeLock` under the role rules' lock, and `roleLock` under `dialogLock`. Every other mutex is a leaf.
   - `storeLock` is held across store calls, never across a CA call. `tlLock` is held across both, `ptlLock` across writing a plugin trust list's file.
   - Method callbacks take these under open62541's server lock, so a thread that holds one does not call into the server. The one exception runs on the server thread: the AuthorizationService writes a renewed ServiceCertificate under its table lock.
 - Reference-counted buffers (encoded trust lists) use C11 atomics and are immutable once published.

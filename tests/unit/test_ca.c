@@ -459,7 +459,7 @@ static void test_one_day_crl(const gds_ca_config *cfg, const char *base) {
     static const struct {
         long ago; /* 0: as the CA left it */
         long number;
-    } starts[] = {{0, 1}, {11 * 3600, 1}, {13 * 3600, 2}, {0, 2}};
+    } starts[] = {{0, 1}, {11 * 3600L, 1}, {13 * 3600L, 2}, {0, 2}};
     static const char *const files[] = {"ca.key.pem", "ca.crl", "ca.der"};
     char dir[1024], path[1100];
     CHECK(gds_path(dir, sizeof(dir), "%s/ca-one-day", base) == GDS_OK);
