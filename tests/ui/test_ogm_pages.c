@@ -254,6 +254,11 @@ static gboolean two_requests(void) {
     return idle() && g_hash_table_size(T.m->pending) == 2;
 }
 
+/* the request's dialog has gone, which an event says */
+static gboolean one_request(void) {
+    return idle() && g_hash_table_size(T.m->pending) == 1;
+}
+
 /* ---- the sessions ---- */
 
 typedef struct {
@@ -794,21 +799,21 @@ static void lost_update(void) {
 
 /* (g) what is there already, and what cannot be done now */
 typedef struct {
+    UA_Byte mode; /* Open's: 0x01 Read, 0x06 Write and EraseExisting */
     UA_UInt32 handle;
     gboolean open;
 } hold_job;
 
-/* Open for writing, or Close: while it is open nobody else can write
- * (OPC 10000-12 §7.8.2.2). */
+/* Open, or Close what is open: while a handle is open nobody can write, and
+ * while one is open for writing nobody can read (OPC 10000-12 §7.8.2.2). */
 static UA_StatusCode hold(UA_Client *c, gpointer data) {
     hold_job *h = data;
     UA_Variant in, *out = NULL;
     size_t outN = 0;
-    UA_Byte mode = 0x06;
     if(h->open)
         UA_Variant_setScalar(&in, &h->handle, &UA_TYPES[UA_TYPES_UINT32]);
     else
-        UA_Variant_setScalar(&in, &mode, &UA_TYPES[UA_TYPES_BYTE]);
+        UA_Variant_setScalar(&in, &h->mode, &UA_TYPES[UA_TYPES_BYTE]);
     UA_NodeId method = UA_NODEID_NUMERIC(0, h->open ? UA_NS0ID_FILETYPE_CLOSE
                                                     : UA_NS0ID_FILETYPE_OPEN);
     UA_StatusCode r = UA_Client_call(c, ogm_trust_list_id(T.m->ns), method, 1, &in, &outN, &out);
@@ -846,7 +851,7 @@ static void already_and_refused(void) {
     check_message("The revocation list was not added",
                   "The trust list already holds this revocation list or a newer one",
                   "message-crl-already");
-    hold_job h = {0, FALSE};
+    hold_job h = {0x01, 0, FALSE}; /* another administrator reads it */
     CHECK_EQ_INT(other_run(hold, &h), UA_STATUSCODE_GOOD);
     h.open = TRUE;
     add_as(K.sub, TRUE, "Add as trusted");
@@ -1154,7 +1159,7 @@ static void test_comment(void) {
     T.response = -1;
     T.comment[0] = '\0';
     CHECK(press(w, "Reject"));
-    (void)settle();
+    CHECK(wait_for(one_request));
     CHECK_EQ_INT(T.response, 1);
     CHECK(strcmp(T.comment, "ab") == 0);
     CHECK_EQ_INT(g_hash_table_size(T.m->pending), 1);

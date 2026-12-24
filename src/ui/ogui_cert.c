@@ -295,16 +295,6 @@ bool ogui_crl_lists(const unsigned char *crl, size_t crlLen, const unsigned char
     return listed;
 }
 
-bool ogui_crl_issued_by(const unsigned char *crl, size_t crlLen, const unsigned char *cert,
-                        size_t certLen) {
-    X509_CRL *c = load_crl(crl, crlLen);
-    X509 *x = load_cert(cert, certLen);
-    bool same = c && x && X509_NAME_cmp(X509_CRL_get_issuer(c), X509_get_subject_name(x)) == 0;
-    X509_CRL_free(c);
-    X509_free(x);
-    return same;
-}
-
 bool ogui_crl_newer(const ogui_crl_info *a, const ogui_crl_info *b) {
     return a->hasCrlNumber && b->hasCrlNumber ? a->crlNumber > b->crlNumber
                                               : a->thisUpdate > b->thisUpdate;

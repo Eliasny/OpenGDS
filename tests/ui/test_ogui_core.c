@@ -92,7 +92,7 @@ static void test_crl(demo_certs *d) {
     CHECK(strcmp(c.issuerCommonName, "Plant 1 CA (RSA)") == 0);
     CHECK(c.nextUpdate > c.thisUpdate);
     const unsigned char *ca = data(d->plantCa, &clen);
-    CHECK(ogui_crl_issued_by(der, len, ca, clen));
+    CHECK(ogui_crl_signed_by(der, len, ca, clen));
     size_t plen;
     const unsigned char *plc = data(d->plc1, &plen);
     CHECK(!ogui_crl_lists(der, len, plc, plen)); /* PLC 1 is not revoked */

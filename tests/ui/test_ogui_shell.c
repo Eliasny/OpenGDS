@@ -20,6 +20,7 @@
  *   6. the Manager's trust list: the ways a certificate goes in, by whether
  *      it is a CA and by what the session may call, and the files it takes
  *   7. the PasswordLength values a form names
+ *   8. what is said after a change of the trust list
  *
  * With --keys the window waits for real key presses, which
  * run_ogui_keys.sh sends with xdotool. The program has a win.copy, a
@@ -545,6 +546,62 @@ static void test_range(void) {
     range(8, (double)INFINITY, FALSE);
 }
 
+/* ---- 8. the trust list's messages ---- */
+
+/* `text`: what it begins with; NULL: the status code's own text. */
+static void message(ogm_tl_op op, ogm_tl_result result, UA_StatusCode status, const char *heading,
+                    const char *text) {
+    const char *h = NULL, *t = NULL;
+    ogm_tl_message(op, result, status, &h, &t);
+    if(!CHECK(h && strcmp(h, heading) == 0 &&
+              (text ? t && g_str_has_prefix(t, text) : t == NULL)))
+        printf("op %d, result %d, status 0x%08x: \"%s\" / \"%s\"\n", (int)op, (int)result,
+               (unsigned)status, h ? h : "(null)", t ? t : "(null)");
+}
+
+static void test_messages(void) {
+    printf("=== 8. the trust list's messages\n");
+    const char *add = "Adding the certificate", *rm = "Removing the certificate",
+               *list = "Adding the revocation list";
+    const ogm_tl_result w = OGM_TL_WRITTEN;
+    message(OGM_TL_ADD_CERT, w, UA_STATUSCODE_GOOD, add, NULL);
+    message(OGM_TL_ADD_CA, w, UA_STATUSCODE_GOOD, add, NULL);
+    message(OGM_TL_REMOVE_CERT, w, UA_STATUSCODE_GOOD, rm, NULL);
+    message(OGM_TL_ADD_CRL, w, UA_STATUSCODE_GOOD, list, NULL);
+    message(OGM_TL_WRITE, w, UA_STATUSCODE_GOOD, list, NULL);
+    message((ogm_tl_op)99, w, UA_STATUSCODE_GOOD, "Changing the trust list", NULL);
+    message((ogm_tl_op)99, w, UA_STATUSCODE_BADTIMEOUT, "Changing the trust list", NULL);
+    message(OGM_TL_ADD_CA, OGM_TL_ALREADY, UA_STATUSCODE_GOOD,
+            "The certificate is in the list already", "Nothing was changed.");
+    message(OGM_TL_ADD_CRL, OGM_TL_ALREADY, UA_STATUSCODE_GOOD, "The revocation list was not added",
+            "The trust list already holds");
+    message(OGM_TL_ADD_CRL, OGM_TL_SERVER_KEEPS, UA_STATUSCODE_GOOD,
+            "The revocation list was not added", "The server manages");
+    const char *keeps = "The server keeps this certificate";
+    message(OGM_TL_REMOVE_CERT, w, UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE, rm, keeps);
+    message(OGM_TL_REMOVE_CERT, w, UA_STATUSCODE_BADCERTIFICATEINVALID, rm, keeps);
+    message(OGM_TL_ADD_CA, w, UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE, add, "The CA that issued");
+    message(OGM_TL_ADD_CA, w, UA_STATUSCODE_BADALREADYEXISTS, add, "The certificate is in the other");
+    message(OGM_TL_ADD_CA, w, UA_STATUSCODE_BADNOTWRITABLE, add, "Someone has the trust list open");
+    message(OGM_TL_ADD_CRL, w, UA_STATUSCODE_BADNOTWRITABLE, list, "Someone has the trust list open");
+    message(OGM_TL_ADD_CRL, w, UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE, list, "No authority in");
+    message(OGM_TL_ADD_CRL, w, UA_STATUSCODE_BADCERTIFICATEREVOKED, list, "The list revokes");
+    message(OGM_TL_ADD_CA, w, UA_STATUSCODE_BADCERTIFICATEREVOKED, add, "A revocation list in");
+    message(OGM_TL_ADD_CERT, w, UA_STATUSCODE_BADCERTIFICATEREVOKED, add, "A revocation list in");
+    const UA_StatusCode times[] = {UA_STATUSCODE_BADCERTIFICATETIMEINVALID,
+                                   UA_STATUSCODE_BADCERTIFICATEISSUERTIMEINVALID};
+    for(size_t i = 0; i < G_N_ELEMENTS(times); i++) {
+        message(OGM_TL_ADD_CA, w, times[i], add, "A certificate has expired");
+        message(OGM_TL_ADD_CERT, w, times[i], add, "A certificate has expired");
+        message(OGM_TL_ADD_CRL, w, times[i], list, "A certificate in this trust list has expired");
+        message(OGM_TL_REMOVE_CERT, w, times[i], rm, "A certificate in this trust list has expired");
+    }
+    /* codes with no sentence of their own for that step */
+    message(OGM_TL_ADD_CERT, w, UA_STATUSCODE_BADCERTIFICATEINVALID, add, NULL);
+    message(OGM_TL_REMOVE_CERT, w, UA_STATUSCODE_BADCERTIFICATEREVOKED, rm, NULL);
+    message(OGM_TL_ADD_CRL, w, UA_STATUSCODE_BADUSERACCESSDENIED, list, NULL);
+}
+
 static void on_activate(GtkApplication *app, gpointer data) {
     (void)data;
     OguiShell *first = NULL, *second = NULL;
@@ -556,6 +613,7 @@ static void on_activate(GtkApplication *app, gpointer data) {
     test_choices();
     test_files();
     test_range();
+    test_messages();
     gtk_window_destroy(ogui_shell_window(second));
     gtk_window_destroy(ogui_shell_window(first));
 }

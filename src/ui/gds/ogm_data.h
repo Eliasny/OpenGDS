@@ -201,7 +201,15 @@ typedef struct {
  * returns their number. */
 guint ogm_tl_add_choices(gboolean isCa, guint32 may, ogm_tl_choice out[2]);
 
-/* A certificate or revocation list from a file, DER or PEM, as DER. */
+/* What to say after a job of op: the message's heading and, when there is a
+ * sentence of its own for the outcome, the text (NULL: the status code's). */
+void ogm_tl_message(ogm_tl_op op, ogm_tl_result result, UA_StatusCode status,
+                    const char **heading, const char **text);
+
+/* A certificate or revocation list from a file, DER or PEM, as DER. A file
+ * longer than the cap is not read; more DER than a server takes is refused. */
+#define OGM_MAX_CERT_FILE ((size_t)256 * 1024)
+#define OGM_MAX_CRL_FILE ((size_t)8 * 1024 * 1024)
 GBytes *ogm_load_pki_file(GFile *f, gboolean crl, GError **err);
 
 /* ---- users and roles ---- */

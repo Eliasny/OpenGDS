@@ -72,10 +72,6 @@ bool ogui_crl_parse(const unsigned char *data, size_t len, ogui_crl_info *out);
 bool ogui_crl_lists(const unsigned char *crl, size_t crlLen, const unsigned char *cert,
                     size_t certLen);
 
-/* Does the CRL's issuer equal the certificate's subject? */
-bool ogui_crl_issued_by(const unsigned char *crl, size_t crlLen, const unsigned char *cert,
-                        size_t certLen);
-
 /* a is newer: by CRLNumber when both carry one, else by thisUpdate */
 bool ogui_crl_newer(const ogui_crl_info *a, const ogui_crl_info *b);
 
