@@ -81,6 +81,17 @@ Security of the channel and sessions: `gds.sec.endpoints` (pass; Part 4
 `gds.az.sign_only` (pass). FileType handles are per Session
 (Part 20 §4.2.2): `gds.tl.handle_other_session` (pass).
 
+What the profile does not ask for is covered by opengdsd's own tests
+`unit_cert_requests` and `integration_pull_vs_opengdsd` step 2b (pass; not
+Auditor tests): Bad_CertificateUriInvalid and Bad_NotSupported of
+StartSigningRequest (§7.9.3); FinishRequest from another client certificate,
+for a key pair a second time, for a request the signer refused and for an
+unknown ApplicationId (§7.9.5); who may call GetCertificateGroups (§7.9.7);
+GetCertificateStatus for a group the application is not in and after a
+revocation (§7.9.10); the events of a request refused later and of a failed
+RevokeCertificate (§7.9.12, §7.9.14); UnregisterApplication while a
+certificate is being signed (§6.5.8, unit test only).
+
 ## Roles and users (OPC 10000-18, phase W4)
 
 Part 18 v1.05 applies to the GDS through §6.2 and §7.2 of Part 12, which name
