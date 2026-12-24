@@ -105,7 +105,12 @@ typedef struct {
 
 void gdsc_pull_state_clear(gdsc_pull_state *st);
 
-/* Persist the whole state at once; GDS_OK when it is durable */
+/* Persist the whole state as one step: after a stop at any point the next
+ * start finds the former state or this one, never a certificate with another
+ * key (12 §7.6 Table 21: "They must be persisted at the same time to ensure a
+ * consistent setup"). GDS_OK only when the new state survives a stop.
+ * examples/pull_agent.c shows one way: new files beside the old ones, one
+ * commit file, then the moves. */
 typedef gds_status (*gdsc_pull_persist_fn)(void *ctx, const gdsc_pull_state *st);
 
 typedef struct {
@@ -157,6 +162,10 @@ typedef struct {
 } gdsc_pull_result;
 
 const char *gdsc_pull_step_name(gdsc_pull_step s);
+
+/* The certificate (DER) carries the public key of this private key (DER);
+ * false as well when one of them is empty or cannot be read. */
+GDS_MUST_CHECK bool gdsc_pull_pair_fits(const gds_buf *cert, const gds_buf *key);
 
 /* A new key pair for the certificate type (RSA 2048 for the RSA types, the
  * named curve for the NIST ECC types) and a CSR signed with it, naming

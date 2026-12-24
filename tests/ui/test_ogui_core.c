@@ -6,20 +6,29 @@
  * - CAs and CRLs made here: cA without keyCertSign, which of two CRLs is
  *   newer, who signed a CRL, delta and distribution point lists;
  * - ogui_text: every name in the table is open62541's name for its code,
- *   unknown codes, the one-line form, the Severity to priority bands.
+ *   unknown codes, the one-line form, the Severity to priority bands;
+ * - no pass phrase asked at the terminal: each entry point of the base sets
+ *   OpenSSL's UI method by itself.
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/types.h>
 #include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/ui.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "check.h"
 #include "demo_certs.h"
 #include "ogui_alarm.h"
 #include "ogui_cert.h"
+#include "ogui_session.h"
 #include "ogui_text.h"
 #include "ogui_trustdiff.h"
 
@@ -30,6 +39,92 @@ static const unsigned char *data(GBytes *b, size_t *len) {
     const unsigned char *d = g_bytes_get_data(b, &l);
     *len = l;
     return d;
+}
+
+/* ---- no pass phrase at the terminal ----
+ * Each entry point of the base sets OpenSSL's UI method by itself
+ * (common/no_prompt.h); what the method then does is the subject of
+ * tests/unit/test_no_prompt.c. Each case is a child process of its own,
+ * without a terminal, so that no earlier call has set the method. */
+#define STILL_RUNNING (-1)
+
+static demo_certs *forChild; /* what the children read */
+
+/* The cases: 0 is success, 2 a case that could not be made */
+static int read_cert(void) {
+    size_t len;
+    const unsigned char *der = data(forChild->plc1, &len);
+    ogui_cert_info c;
+    if(UI_get_default_method() != UI_OpenSSL() || !ogui_cert_parse(der, len, &c))
+        return 2;
+    return UI_get_default_method() != UI_OpenSSL() ? 0 : 1;
+}
+
+static int read_crl(void) {
+    size_t len;
+    const unsigned char *der = data(forChild->gds[1]->pdata[0], &len);
+    ogui_crl_info c;
+    if(UI_get_default_method() != UI_OpenSSL() || !ogui_crl_parse(der, len, &c))
+        return 2;
+    return UI_get_default_method() != UI_OpenSSL() ? 0 : 1;
+}
+
+static int new_session(void) {
+    GBytes *none = g_bytes_new(NULL, 0);
+    (void)ogui_session_new(none, none); /* goes with the process */
+    return UI_get_default_method() != UI_OpenSSL() ? 0 : 1;
+}
+
+static int fetch_cert(void) {
+    ogui_fetch_server_cert("", 1, NULL, NULL); /* no main loop: never reported */
+    return UI_get_default_method() != UI_OpenSSL() ? 0 : 1;
+}
+
+/* The case's result, or STILL_RUNNING after `ms`: the child is then killed */
+static int in_child(int (*run)(void), int ms) {
+    int fd[2];
+    if(!CHECK(pipe(fd) == 0))
+        return 2;
+    const pid_t pid = fork();
+    if(pid == 0) {
+        /* no terminal, a pipe as standard input: a case that waited would end by the limit */
+        if(setsid() < 0 || dup2(fd[0], STDIN_FILENO) < 0 || close(fd[1]) != 0)
+            _exit(2);
+        _exit(run());
+    }
+    int result = STILL_RUNNING, status = 0;
+    const struct timespec tick = {0, 10000000L}; /* 10 ms */
+    for(int i = 0; CHECK(pid > 0) && i < ms / 10; i++) {
+        if(waitpid(pid, &status, WNOHANG) == pid) {
+            result = WIFEXITED(status) ? WEXITSTATUS(status) : 2;
+            break;
+        }
+        (void)nanosleep(&tick, NULL);
+    }
+    if(result == STILL_RUNNING && pid > 0)
+        CHECK(kill(pid, SIGKILL) == 0 && waitpid(pid, &status, 0) == pid);
+    (void)close(fd[0]);
+    (void)close(fd[1]);
+    return result;
+}
+
+/* A program that embeds the base need not call gds_no_prompt(). This is the
+ * parent's first call into the base. */
+static void test_no_prompt(demo_certs *d) {
+    size_t len;
+    const unsigned char *der = data(d->plc1, &len);
+    X509 *x = d2i_X509(NULL, &der, (long)len);
+    BIO *b = BIO_new(BIO_s_mem());
+    char *pem = NULL;
+    long n = x && b && PEM_write_bio_X509(b, x) == 1 ? BIO_get_mem_data(b, &pem) : 0;
+    if(CHECK(n > 0 && pem)) {
+        ogui_cert_info c;
+        CHECK(UI_get_default_method() == UI_OpenSSL());
+        CHECK(ogui_cert_parse((const unsigned char *)pem, (size_t)n, &c));
+        CHECK(UI_get_default_method() != UI_OpenSSL());
+    }
+    BIO_free(b);
+    X509_free(x);
 }
 
 static void test_cert(demo_certs *d) {
@@ -383,6 +478,12 @@ static void test_audit_types(void) {
 
 int main(void) {
     demo_certs *d = demo_certs_new();
+    forChild = d;
+    CHECK_EQ_INT(in_child(read_cert, 5000), 0);
+    CHECK_EQ_INT(in_child(read_crl, 5000), 0);
+    CHECK_EQ_INT(in_child(new_session, 5000), 0);
+    CHECK_EQ_INT(in_child(fetch_cert, 5000), 0);
+    test_no_prompt(d);
     test_cert(d);
     test_validity(d);
     test_other_certs(d);
