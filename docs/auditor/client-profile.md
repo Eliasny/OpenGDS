@@ -14,7 +14,7 @@ Every client test maps to **Pull Model for Global Certificate and TrustList Mana
 
 | Fixture | What it is |
 | --- | --- |
-| `gds-trusted` | The fake GDS's certificate, issued by the Auditor test CA `ca`. Before the run the operator, or `--setup-cmd`, makes the client trust it (the out-of-band step of Annex G.1) |
+| `gds-trusted` | The fake GDS's certificate, issued by the Auditor test CA `ca`. Before the run the operator, or `--setup-cmd`, makes the client trust it (the out-of-band step of Annex G.1). The test CA lives 30 days; an expired one is made anew, and the client has to be told again |
 | `gds-rogue` | Issued by `ca-rogue` (which the client never got), with the same ApplicationUri and host name as `gds-trusted` |
 | `gds-revoked` | Issued by `ca` and listed in the CRL of `ca` that the Auditor hands the client (`GDSAUDIT_GDS_CRL`, rewritten before the cycle) |
 | `gds-expired` | Issued by `ca`, validity ended yesterday |

@@ -31,6 +31,9 @@ void win_main_select_test(GtkWindow *win, const char *id);
  * Open plan, Save plan, Save plan as, Quit and Find, and the plan changes
  * nothing until allowed. */
 gboolean win_main_check(GtkWindow *win);
+/* The labels under root (a page or a dialog) leave the menu bar its Alt
+ * letters and share none */
+gboolean win_main_check_letters(GtkWindow *win, GtkWidget *root);
 
 G_END_DECLS
 

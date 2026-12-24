@@ -1,7 +1,7 @@
 # OpenGDS - T1 pull tracer: gdsaudit and pull_test_client against opengdsd
 # SPDX-License-Identifier: MPL-2.0
 add_test(NAME integration_pull_vs_opengdsd
-         COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_pull_vs_opengdsd.sh" "${CMAKE_BINARY_DIR}"
+         COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_pull_vs_opengdsd.sh" "${PROJECT_BINARY_DIR}"
                  "${CMAKE_CURRENT_BINARY_DIR}/run" "${CMAKE_CURRENT_SOURCE_DIR}/expected/opengds.csv")
 set_tests_properties(integration_pull_vs_opengdsd PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE)
 
@@ -9,7 +9,7 @@ set_tests_properties(integration_pull_vs_opengdsd PROPERTIES TIMEOUT 300 RUN_SER
 # the Auditor's client profile
 if(TARGET pull_agent)
     add_test(NAME client_profile_vs_pull_agent
-             COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_client_profile_agent.sh" "${CMAKE_BINARY_DIR}"
+             COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_client_profile_agent.sh" "${PROJECT_BINARY_DIR}"
                      "${CMAKE_CURRENT_BINARY_DIR}/agent-run"
                      "${CMAKE_CURRENT_SOURCE_DIR}/expected/pull_agent.csv")
     set_tests_properties(client_profile_vs_pull_agent PROPERTIES TIMEOUT 300)
