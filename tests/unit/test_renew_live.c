@@ -4,7 +4,11 @@
  *               the exchange every endpoint, None included, shows the new
  *               certificate, the old SecureChannel is closed, a client
  *               connects with each SecurityPolicy, and an X509IdentityToken of
- *               StartRequestToken is signed over the new certificate (§9.6.6)
+ *               StartRequestToken is signed over the new certificate (§9.6.6).
+ *               The server is configured with its CA certificate after its
+ *               own: the OpenSecureChannel answer carries the CA of the
+ *               certificate in place (OPC 10000-6 §6.7.2.3), also of one of
+ *               another CA, handed with or without that CA's certificate
  *   connecting  a renewal while clients are connecting (a TCP connection only,
  *               Hello acknowledged, a SecureChannel without a Session, a
  *               Session created and not activated, an activated Session)
@@ -34,6 +38,7 @@
 
 #include "ca.h"
 #include "check.h"
+#include "client/gdsc_session.h"
 #include "client_timeout.h"
 #include "common/buf.h"
 #include "common/ids.h"
@@ -61,6 +66,8 @@ typedef struct {
     gds_ca *ca;
     UA_ByteString caCert, caCrl;
     pair old, new, svc, app, admin;
+    UA_ByteString ca2Cert;
+    pair foreign; /* a certificate for the GDS of another CA, ca2Cert */
     UA_UInt16 port;
     char url[64];
 } fixture;
@@ -97,7 +104,7 @@ static bool insert_app(gds_store *st, const char *uri, UA_ApplicationType type, 
 }
 
 /* A new key and its certificate from the GDS CA for the record of app */
-static bool issue(fixture *f, const UA_Guid *app, pair *out) {
+static bool issue(fixture *f, gds_ca *ca, const UA_Guid *app, pair *out) {
     EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)2048);
     X509_REQ *req = X509_REQ_new();
     unsigned char *k = NULL, *c = NULL;
@@ -122,7 +129,7 @@ static bool issue(fixture *f, const UA_Guid *app, pair *out) {
        gds_buf_dup(c, (size_t)cl, &q.csr) == GDS_OK &&
        gds_store_app_get(f->store, app, &rec) == GDS_OK) {
         gds_ca_subject subj = {&q.id, &rec, q.groupId, q.certType};
-        ok = gds_ca_sign_csr(f->ca, &subj, &q.csr, &is) == GDS_OK &&
+        ok = gds_ca_sign_csr(ca, &subj, &q.csr, &is) == GDS_OK &&
              UA_ByteString_allocBuffer(&out->cert, is.der.len) == UA_STATUSCODE_GOOD &&
              UA_ByteString_allocBuffer(&out->key, (size_t)kl) == UA_STATUSCODE_GOOD;
         if(ok) {
@@ -435,6 +442,70 @@ static UA_Client *watched(fixture *f) {
     return c;
 }
 
+/* cert and after it: ca (NULL: nothing) */
+static bool chain_of(const UA_ByteString *cert, const UA_ByteString *ca, UA_ByteString *out) {
+    const size_t cl = ca ? ca->length : 0;
+    if(!cert || UA_ByteString_allocBuffer(out, cert->length + cl) != UA_STATUSCODE_GOOD)
+        return false;
+    memcpy(out->data, cert->data, cert->length);
+    if(cl)
+        memcpy(out->data + cert->length, ca->data, cl);
+    return true;
+}
+
+/* Is the OpenSecureChannel answer cert followed by ca? */
+static bool sends(fixture *f, const UA_ByteString *cert, const UA_ByteString *ca) {
+    UA_Client *c = UA_Client_new();
+    if(!c)
+        return false;
+    UA_Client_getConfig(c)->timeout = CLIENT_TIMEOUT_MS;
+    size_t n = 0;
+    UA_EndpointDescription *eps = NULL;
+    const UA_String policy = UA_STRING(B256);
+    bool ok = false;
+    UA_ByteString want = UA_BYTESTRING_NULL;
+    if(UA_Client_getEndpoints(c, f->url, &n, &eps) == UA_STATUSCODE_GOOD && chain_of(cert, ca, &want)) {
+        for(size_t i = 0; i < n; i++) {
+            if(!UA_String_equal(&eps[i].securityPolicyUri, &policy))
+                continue;
+            const gds_buf own = view(&f->app.cert), key = view(&f->app.key);
+            gds_buf got = {0};
+            ok = gdsc_fetch_server_chain(f->url, &eps[i], &own, &key, CLIENT_TIMEOUT_MS, &got) ==
+                     UA_STATUSCODE_GOOD &&
+                 got.len == want.length && memcmp(got.data, want.data, got.len) == 0;
+            gds_buf_free(&got);
+        }
+    }
+    UA_ByteString_clear(&want);
+    UA_Array_delete(eps, n, &UA_TYPES[UA_TYPES_ENDPOINTDESCRIPTION]);
+    UA_Client_delete(c);
+    return ok;
+}
+
+/* The CA certificates after an exchange belong to the certificate in place */
+static void test_other_ca(fixture *f, gds_server *s) {
+    UA_ByteString with = UA_BYTESTRING_NULL, wrong = UA_BYTESTRING_NULL;
+    if(!CHECK(chain_of(&f->foreign.cert, &f->ca2Cert, &with) &&
+              chain_of(&f->new.cert, &f->ca2Cert, &wrong)))
+        goto done;
+    CHECK(sends(f, &f->old.cert, &f->caCert));
+    /* another CA's certificate is not above this one: nothing changes */
+    CHECK_EQ_INT(set_pair(s, &wrong, &f->new.key), GDS_EINVAL);
+    CHECK(sends(f, &f->old.cert, &f->caCert));
+    CHECK_EQ_INT(set_pair(s, &with, &f->foreign.key), GDS_OK);
+    CHECK(endpoints_show(f, &f->foreign.cert));
+    CHECK(sends(f, &f->foreign.cert, &f->ca2Cert));
+    /* the same certificate without its CA: the old CA does not follow it,
+     * and no channel is closed for that */
+    CHECK_EQ_INT(set_pair(s, &f->foreign.cert, &f->foreign.key), GDS_OK);
+    CHECK(sends(f, &f->foreign.cert, NULL));
+    CHECK_EQ_INT(set_pair(s, &f->old.cert, &f->old.key), GDS_OK);
+    CHECK(sends(f, &f->old.cert, &f->caCert));
+done:
+    UA_ByteString_clear(&with);
+    UA_ByteString_clear(&wrong);
+}
+
 static void test_exchange(fixture *f, gds_server *s) {
     CHECK(endpoints_show(f, &f->old.cert));
     UA_Client *held = watched(f);
@@ -455,6 +526,7 @@ static void test_exchange(fixture *f, gds_server *s) {
 
     CHECK_EQ_INT(set_pair(s, &f->new.cert, &f->new.key), GDS_OK);
     CHECK(endpoints_show(f, &f->new.cert));
+    CHECK(sends(f, &f->new.cert, &f->caCert)); /* renewed by the same CA */
     CHECK(cut_off(held));
     UA_Client_getConfig(held)->stateCallback = NULL;
     drop(held);
@@ -491,6 +563,7 @@ static void test_exchange(fixture *f, gds_server *s) {
     UA_Client_getConfig(same)->stateCallback = NULL;
     drop(same);
     CHECK(endpoints_show(f, &f->old.cert));
+    test_other_ca(f, s);
 }
 
 static void test_connecting(fixture *f, gds_server *s) {
@@ -586,7 +659,11 @@ static void test_served(fixture *f, const char *dir, bool connecting) {
     cfg.applicationUri = TEST_URI;
     cfg.productUri = "urn:opengds:test";
     cfg.applicationName = "OpenGDS certificate exchange test";
-    cfg.ownCert = view(&f->old.cert);
+    /* "exchange": with the CA certificate after the server's own */
+    UA_ByteString configured = UA_BYTESTRING_NULL;
+    if(!CHECK(chain_of(&f->old.cert, connecting ? NULL : &f->caCert, &configured)))
+        return;
+    cfg.ownCert = view(&configured);
     cfg.ownKey = view(&f->old.key);
     cfg.userPkiDir = pki;
     cfg.store = f->store;
@@ -599,6 +676,7 @@ static void test_served(fixture *f, const char *dir, bool connecting) {
         serve(f, s, connecting);
     gds_server_delete(s);
     gds_jwt_key_free(k);
+    UA_ByteString_clear(&configured);
 }
 
 static bool copy_der(const gds_buf *in, UA_ByteString *out) {
@@ -608,6 +686,16 @@ static bool copy_der(const gds_buf *in, UA_ByteString *out) {
     return true;
 }
 
+static gds_ca *ca2; /* opened by main */
+
+static bool make_foreign(fixture *f, const UA_Guid *gds) {
+    gds_buf ca = {0};
+    bool ok = gds_ca_get_ca_cert(ca2, &ca) == GDS_OK && copy_der(&ca, &f->ca2Cert) &&
+              issue(f, ca2, gds, &f->foreign);
+    gds_buf_free(&ca);
+    return ok;
+}
+
 static bool make_pki(fixture *f) {
     gds_buf ca = {0}, crl = {0};
     UA_Guid gds, client;
@@ -615,7 +703,8 @@ static bool make_pki(fixture *f) {
               copy_der(&ca, &f->caCert) && copy_der(&crl, &f->caCrl) &&
               insert_app(f->store, TEST_URI, UA_APPLICATIONTYPE_DISCOVERYSERVER, &gds) &&
               insert_app(f->store, CLIENT_URI, UA_APPLICATIONTYPE_CLIENT, &client) &&
-              issue(f, &gds, &f->old) && issue(f, &gds, &f->new) && issue(f, &client, &f->app) &&
+              issue(f, f->ca, &gds, &f->old) && issue(f, f->ca, &gds, &f->new) &&
+              issue(f, f->ca, &client, &f->app) && make_foreign(f, &gds) &&
               make_cert("CN=OpenGDS tokens", "URI:" TEST_URI "/AuthorizationService", &f->svc) &&
               make_cert("CN=Admin", "URI:urn:opengds:test:user:admin", &f->admin);
     gds_buf_free(&ca);
@@ -646,14 +735,21 @@ int main(int argc, char **argv) {
     memset(&f, 0, sizeof(f));
     f.port = (UA_UInt16)(20100 + getpid() % 900);
     (void)snprintf(f.url, sizeof(f.url), "opc.tcp://127.0.0.1:%u", (unsigned)f.port);
+    char ca2Dir[1024];
+    CHECK(gds_path(ca2Dir, sizeof(ca2Dir), "%s/ca2", argv[1]) == GDS_OK);
+    gds_ca_config cc2 = cc;
+    cc2.dir = ca2Dir;
     if(CHECK(gds_ca_openssl_open(&cc, &f.ca) == GDS_OK) &&
+       CHECK(gds_ca_openssl_open(&cc2, &ca2) == GDS_OK) &&
        CHECK(gds_store_open(db, &f.store) == GDS_OK) && CHECK(make_pki(&f)))
         test_served(&f, argv[1], strcmp(argv[2], "connecting") == 0);
-    pair *all[] = {&f.old, &f.new, &f.svc, &f.app, &f.admin};
+    pair *all[] = {&f.old, &f.new, &f.svc, &f.app, &f.admin, &f.foreign};
     for(size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++)
         pair_clear(all[i]);
     UA_ByteString_clear(&f.caCert);
     UA_ByteString_clear(&f.caCrl);
+    UA_ByteString_clear(&f.ca2Cert);
+    gds_ca_close(ca2);
     gds_store_close(f.store);
     gds_ca_close(f.ca);
     return CHECK_DONE();
