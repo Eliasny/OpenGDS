@@ -42,7 +42,7 @@ typedef struct {
     char dns[512];  /* comma-separated */
     char key[64];   /* "RSA 2048", "P-256" */
     int keyBits;
-    gboolean ec;
+    gboolean rsa, ec;
     char curve[32];
     gboolean signatureOk;
 } csr_info;
@@ -82,6 +82,7 @@ static gboolean csr_parse(GBytes *der, csr_info *out) {
     if(key) {
         out->keyBits = EVP_PKEY_get_bits(key);
         if(EVP_PKEY_is_a(key, "RSA")) {
+            out->rsa = TRUE;
             (void)g_snprintf(out->key, sizeof(out->key), "RSA %d", out->keyBits);
         } else if(EVP_PKEY_is_a(key, "EC")) {
             out->ec = TRUE;
@@ -102,24 +103,25 @@ static gboolean csr_parse(GBytes *der, csr_info *out) {
     return TRUE;
 }
 
-/* The key a CertificateType asks for (OPC 10000-12 §7.8.4). */
-static const char *type_key(const UA_NodeId *t, gboolean *rsa, int *minBits) {
-    *rsa = FALSE;
-    *minBits = 0;
+/* The key a CertificateType asks for (OPC 10000-12 §7.8.4.8, §7.8.4.9,
+ * §7.8.4.11, §7.8.4.12) and whether the request's key is one. */
+static const char *type_key(const UA_NodeId *t, const csr_info *c, gboolean *fits) {
+    int rsa = c->rsa ? c->keyBits : 0;
+    *fits = FALSE;
     if(t->namespaceIndex != 0 || t->identifierType != UA_NODEIDTYPE_NUMERIC)
         return NULL;
     switch(t->identifier.numeric) {
     case UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE:
-        *rsa = TRUE;
-        *minBits = 2048;
-        return "RSA 2048 or larger";
+        *fits = rsa == 2048 || rsa == 3072 || rsa == 4096;
+        return "RSA 2048, 3072 or 4096";
     case UA_NS0ID_RSAMINAPPLICATIONCERTIFICATETYPE:
-        *rsa = TRUE;
-        *minBits = 1024;
-        return "RSA 1024 or larger";
+        *fits = rsa == 1024 || rsa == 2048;
+        return "RSA 1024 or 2048";
     case UA_NS0ID_ECCNISTP256APPLICATIONCERTIFICATETYPE:
+        *fits = c->ec && strcmp(c->key, "P-256") == 0;
         return "P-256";
     case UA_NS0ID_ECCNISTP384APPLICATIONCERTIFICATETYPE:
+        *fits = c->ec && strcmp(c->key, "P-384") == 0;
         return "P-384";
     default:
         return NULL;
@@ -388,7 +390,10 @@ static void show_detail(OgmPage *p) {
         cmp_row(st, "Request", "", "(not a certificate request)", "✕ Cannot be read", FALSE);
     } else {
         /* the certificate always takes its names from the registration
-         * (docs/architecture.md G5): what the device sent only informs */
+         * (docs/architecture.md G5): what the device sent only informs. The
+         * GDS refuses a request without the registration's URI, or with a
+         * key that does not fit, when it arrives (OPC 10000-12 §7.9.3); one
+         * that has waited since before it did can still show either. */
         gboolean uriSame = c.uri[0] && strcmp(c.uri, regUri) == 0;
         cmp_row(st, "Application URI", regUri, c.uri[0] ? c.uri : "(not in request)",
                 !c.uri[0] ? "ⓘ Registration is used" : uriSame ? "✓ Match" : "✕ Different",
@@ -400,10 +405,8 @@ static void show_detail(OgmPage *p) {
                 !c.dns[0]);
         char *subj = g_strdup_printf("CN=%s", name ? name : "");
         cmp_row(st, "Subject", subj, c.subject[0] ? c.subject : "(empty)", "ⓘ Registration is used", FALSE);
-        gboolean rsa = FALSE;
-        int minBits = 0;
-        const char *want = type_key(&d->certType, &rsa, &minBits);
-        gboolean keyOk = want && (rsa ? (!c.ec && c.keyBits >= minBits) : (c.ec && strcmp(c.key, want) == 0));
+        gboolean keyOk = FALSE;
+        const char *want = type_key(&d->certType, &c, &keyOk);
         cmp_row(st, "Key", want ? want : "", c.key, keyOk ? "✓ Match" : "✕ Does not fit the type", FALSE);
         cmp_row(st, "Signature of request", "Valid proof of key", c.signatureOk ? "Valid" : "Invalid",
                 c.signatureOk ? "✓ Match" : "✕ Does not verify", FALSE);

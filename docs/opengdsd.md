@@ -147,9 +147,36 @@ QueryServers has no NextRecordId; a client continues with the recordId of the la
 
 Both queries give the application name that fits the session's locales best: the same locale, else the same language, else the record's first name.
 
+## Certificate requests
+
+`opengdsd` judges a StartSigningRequest when it arrives (OPC 10000-12 §7.9.3), with the same rules as the signer (`docs/ca.md`, Accepted CSRs):
+
+| Checked | Otherwise |
+|---|---|
+| the request is PKCS #10 in DER, at most 16 KiB, and its signature proves the key | Bad_InvalidArgument |
+| its key is one the CertificateType allows, for RSA 2048, 3072 or 4096 bits, and OpenSSL knows its signature algorithm | Bad_NotSupported |
+| its subjectAltName holds exactly one URI, byte for byte the ApplicationUri of the registration | Bad_CertificateUriInvalid |
+
+A refused request is not stored, so nobody has to approve it. The other names in the request are ignored: the certificate is always made from the registration (decision G5).
+
+FinishRequest (§7.9.5) answers:
+
+| Answer | Meaning |
+|---|---|
+| Good | the certificate, for StartNewKeyPairRequest with the private key. A client that lost the answer to a signing request may ask again; a key pair is handed over once |
+| Bad_NothingToDo | not approved or not signed yet: ask again later |
+| Bad_RequestNotAllowed | the request was refused (by an administrator, the signer or an issuance hold), or the password or private key of a key pair request is gone |
+| Bad_InvalidArgument | no such request of this application, or a key pair that was handed over before: start a new one |
+| Bad_UserAccessDenied | the caller has no right to the application, or uses another client certificate than the one that started the request |
+| Bad_NotFound | the application is not registered |
+
+The client certificate has to be the same for both calls, also for a CertificateAuthorityAdmin who asks for an application (§7.9.5). The store keeps its SHA-256 with the request (schema 7). The update changes the store to schema 7, and an older `opengdsd` does not open it: take a backup before updating (see Backup and restore). Requests that waited before the update to schema 7, requests that a program that embeds OpenGDS makes in process, and requests in a store backend that cannot keep it (before store ABI minor 10) have none and are not checked.
+
+GetCertificateGroups (§7.9.7) is for a CertificateAuthorityAdmin and for the application itself; a DiscoveryAdmin gets Bad_UserAccessDenied.
+
 ## When an application renews
 
-GetCertificateStatus (OPC 10000-12 §7.9.10) answers UpdateRequired TRUE when the application has to request a new certificate from the GDS. `opengdsd` answers TRUE when it holds no certificate of that group and type for the application, and when the newest one is due: `renew_before_days` days before it expires (default 30, 1 to 3650), but not before two thirds of its lifetime, so that a certificate that lives 30 days or less is not due as soon as it is issued. An application that asks often enough then renews while its certificate is still valid. With `approval = renewals` such a request over a secure channel that uses that certificate needs no administrator, unless its certificate would name something new (see Application records).
+GetCertificateStatus (OPC 10000-12 §7.9.10) answers UpdateRequired TRUE when the application has to request a new certificate from the GDS. `opengdsd` answers TRUE for a CertificateGroup the application is not in, when it holds no certificate of that group and type for the application, when the newest one was revoked, even if an older one is still valid, and when the newest one is due: `renew_before_days` days before it expires (default 30, 1 to 3650), but not before two thirds of its lifetime, so that a certificate that lives 30 days or less is not due as soon as it is issued. An application that asks often enough then renews while its certificate is still valid. With `approval = renewals` such a request over a secure channel that uses that certificate needs no administrator, unless its certificate would name something new (see Application records).
 
 ## Approving certificate requests
 
@@ -161,7 +188,7 @@ GetCertificateStatus (OPC 10000-12 §7.9.10) answers UpdateRequired TRUE when th
 | `manual` | none | every request |
 | `auto` | every request (test benches) | none |
 
-A waiting request has state Pending. FinishRequest answers Bad_NothingToDo until the request is approved and signed, and Bad_RequestNotAllowed once it is rejected (OPC 10000-12 §7.9.6).
+A waiting request has state Pending. FinishRequest answers Bad_NothingToDo until the request is approved and signed, and Bad_RequestNotAllowed once it is rejected (OPC 10000-12 §7.9.5).
 
 Each waiting request is a standard Part 9 DialogCondition under the `Approvals` object (`ns=1;s=Approvals`), with NodeId `ns=1;g=<RequestId>`. Its ResponseOptionSet is Approve (0) and Reject (1). Only sessions with RegistrationAuthorityAdmin or SecurityAdmin receive these dialogs: their events, live and in ConditionRefresh. Other sessions, anonymous ones too, receive none of them. The same goes for the dialogs' nodes and all their children: other sessions do not find them by Browse or TranslateBrowsePathsToNodeIds, and a Browse or Read of one by its NodeId answers Bad_UserAccessDenied (the Roles the session has at that moment count; Browse needs patch 0014, `docs/upstream/16-browse-targets.md`). The NodeIds of a dialog's children are random GUIDs, so a session without these Roles learns nothing by trying NodeIds; a NodeId it was given earlier still answers Bad_UserAccessDenied while the request waits. The `Approvals` object and `GetCertificateRequest` on it are listed to every session. A session with the RegistrationAuthorityAdmin role answers with Respond2 (or Respond); SecurityAdmin alone cannot answer. Subscribe to events on the Server object and call ConditionRefresh to see every waiting request. A Comment has at most 1,024 bytes of text and 64 of LocaleId; a longer one answers Bad_InvalidArgument, also to the Acknowledge of an alarm, and the record of such a call holds the text or the LocaleId cut to the limit, followed by ` [cut: N bytes]` for the N bytes left out. An alarm's Acknowledge with an EventId over 64 bytes (a real one has 16) is refused as unknown, and its record holds the first 64 bytes followed by the same text.
 
@@ -183,7 +210,7 @@ gdsadm approvals reject ...same options... REQUEST_ID
 
 ## Key pairs generated by the GDS
 
-StartNewKeyPairRequest (OPC 10000-12 §7.9.4) is for applications that cannot make their own key. The signer generates the key for the requested CertificateType (RSA 2048 for RsaSha256ApplicationCertificateType, the default; a P-256 or P-384 key for EccNistP256 and EccNistP384) and the CA on that curve signs its certificate (docs/ca.md, "ECC: one issuing CA per curve"). A type outside the group's CertificateTypes is Bad_InvalidArgument. PrivateKeyFormat is `PFX` or `PEM` (PKCS #8); any other value is Bad_InvalidArgument. With a PrivateKeyPassword (at most 256 bytes) the key is encrypted with AES-256 (the PFX also uses PBKDF2 with 600,000 iterations and a SHA-256 MAC); without one it is delivered unencrypted, over the encrypted session only. SubjectName and DomainNames are ignored: the application record decides both, as for StartSigningRequest.
+StartNewKeyPairRequest (OPC 10000-12 §7.9.4) is for applications that cannot make their own key. The signer generates the key for the requested CertificateType (RSA 2048 for RsaSha256ApplicationCertificateType, the default; a P-256 or P-384 key for EccNistP256 and EccNistP384) and the CA on that curve signs its certificate (docs/ca.md, "ECC: one issuing CA per curve"). A type outside the group's CertificateTypes is Bad_InvalidArgument. PrivateKeyFormat is `PFX` or `PEM` (PKCS #8); any other value is Bad_InvalidArgument. With a PrivateKeyPassword (at most 256 bytes) the key is encrypted with AES-256 (the PFX also uses PBKDF2 with 600,000 iterations and a SHA-256 MAC); without one it is delivered unencrypted, over the encrypted session only. SubjectName and DomainNames are ignored: the application record decides both, as for StartSigningRequest. An entry of DomainNames longer than a DNS name can be (253 characters) is Bad_InvalidArgument.
 
 These requests go through the same approval policy as signing requests. The password and the key are never written to disk. `opengdsd` keeps them in memory, the password until the key is generated and the key until FinishRequest returns it once. If `opengdsd` restarts, the node switches to standby, or nobody calls FinishRequest within a day, the request fails with Bad_RequestNotAllowed and the application starts again. At most 64 key pair requests are open at once; beyond that the method answers Bad_ServerTooBusy.
 
@@ -228,9 +255,9 @@ authorization_service = true
 
 ## Revoking certificates
 
-A session with the CertificateAuthorityAdmin role calls RevokeCertificate (OPC 10000-12 §7.9.6) on the Directory object with the ApplicationId and the certificate. Bad_NotFound means the application is not registered; Bad_InvalidArgument means this GDS did not issue that certificate to that application. UnregisterApplication revokes every certificate of the application before it deletes the record (§6.5.8).
+A session with the CertificateAuthorityAdmin role calls RevokeCertificate (OPC 10000-12 §7.9.6) on the Directory object with the ApplicationId and the certificate. Bad_NotFound means the application is not registered; Bad_InvalidArgument means this GDS did not issue that certificate to that application. UnregisterApplication revokes every certificate of the application before it deletes the record (§6.5.8), also one that the signer finishes in the meantime.
 
-The store marks the certificate revoked first. Then `opengds-signer` puts its serial on a new CRL (CRL number + 1), and only if the store marks that serial revoked, so `opengdsd` cannot revoke a certificate on its own. Revoking again succeeds and changes nothing, so a call that failed at the signer can simply be repeated. A revoked certificate stays on the CRL; GetCertificateStatus then answers that an update is required.
+The store marks the certificate revoked first. Then `opengds-signer` puts its serial on a new CRL (CRL number + 1), and only if the store marks that serial revoked, so `opengdsd` cannot revoke a certificate on its own. Revoking again succeeds and changes nothing, so a call that failed at the signer can simply be repeated. A revoked certificate stays on the CRL. When the application's newest certificate is revoked, GetCertificateStatus answers that an update is required, even if an older one is still valid.
 
 **At the GDS** a revoked certificate gives its application no rights from then on, also in a session that is already open: no ApplicationSelfAdmin (§6.2, §7.2), no AccessTokenRequestor (§9.2) and no Role from an Application rule. The session stays open, and is treated like that of an application that connects with a self-signed certificate. An expired application certificate loses the same, also in a session that is already open. A certificate counts as revoked when the store marks it so or when its serial is on the CA's current CRL, even if that CRL is past its nextUpdate. If the store or the signer cannot answer, the application gets no rights either, and opengdsd logs that. A revocation made on another node of the same store and CA is noticed within about a second.
 
@@ -266,9 +293,9 @@ Every change is validated first (structure, signatures, validity period, revocat
 | Event | Raised by |
 |---|---|
 | ApplicationRegistrationChangedAuditEventType (§6.5.12) | RegisterApplication, UpdateApplication, UnregisterApplication |
-| CertificateRequestedAuditEventType (§7.9.12) | StartSigningRequest, StartNewKeyPairRequest, accepted or refused; never with the PrivateKeyPassword |
+| CertificateRequestedAuditEventType (§7.9.12) | StartSigningRequest, StartNewKeyPairRequest, accepted or refused; never with the PrivateKeyPassword. A second one, with Status FALSE, when a request that was accepted is rejected later: by the signer, an issuance hold or an administrator, because the GDS's own certificate was not signed in time, or because the password or the private key of a key pair request is gone. It names the administrator who rejected it, or the actor of a program that embeds OpenGDS and waits for the request, and otherwise no user |
 | CertificateDeliveredAuditEventType (§7.9.13) | FinishRequest that returns a certificate |
-| CertificateRevokedAuditEventType (§7.9.14) | RevokeCertificate |
+| CertificateRevokedAuditEventType (§7.9.14) | RevokeCertificate that succeeded; a failed call is recorded as a plain AuditUpdateMethodEventType |
 | TrustListUpdatedAuditEventType (§7.8.2.1) | CloseAndUpdate, AddCertificate, RemoveCertificate |
 | KeyCredentialRequestedAuditEventType (§8.5.9) | StartRequest of a KeyCredentialService, accepted or refused |
 | KeyCredentialDeliveredAuditEventType (§8.5.10) | FinishRequest that returns a credential (never the secret) |
@@ -276,6 +303,8 @@ Every change is validated first (structure, signatures, validity period, revocat
 | AuditConditionRespondEventType (OPC 10000-9 §5.10.5) | Respond, Respond2 on a dialog |
 
 Each event is written to the store's hash-chained audit log before it is raised, so every event a client sees is in the log. Only calls the session was allowed to make are audited: a call refused for its roles or security mode, or on a standby, leaves no record, so an unauthorised client cannot fill the log. Events are visible to SecurityAdmin and to the GDS role of the method (DiscoveryAdmin for the directory, CertificateAuthorityAdmin for certificates, KeyCredentialAdmin for KeyCredentials, RegistrationAuthorityAdmin for approvals). The answer to a plugin's dialog goes to the sessions that receive the dialog: its `visibleTo` Roles, or every session when it names none; once the dialog's callback was called, the answer is recorded whatever it returns. KeyCredential events carry the service's ResourceUri. A store backend without the audit log (before store ABI minor 1) raises none and `Server.Auditing` reads FALSE.
+
+A record holds at most 64 KiB. When the arguments of a call are larger, the largest ones are replaced, in the log and in the event, by a text that says so, for example `[shortened: ByteString, 70000 bytes]`; for a text, a list of texts or an application record its beginning or the ApplicationUri follows.
 
 Past events are read with the standard HistoryRead service (OPC 10000-11 §6.5.3, ReadEventDetails) on the Server Object, served straight from the store's audit log; no second copy is kept. The Server Object's EventNotifier has HistoryRead set, and `HistoryServerCapabilities` says AccessHistoryEventsCapability TRUE and MaxReturnEventValues 1000. Only a SecurityAdmin over SignAndEncrypt may read the history (others get Bad_UserAccessDenied). StartTime before EndTime reads forward, after it backward (newest first); with only one of them, NumValuesPerNode records from that time. A call returns at most 1,000 records and a continuation point for the rest. Select clauses name fields by BrowseName: the AuditEventType fields, Time, Message, Severity, SourceName and the event type's own fields; a field the record does not have is null. The where clause may be empty or one OfType element; anything else answers Bad_ContentFilterInvalid. The EventId of a record from the history is its place in the log, not the EventId the live event carried. This needs open62541 built with `UA_ENABLE_HISTORIZING` (as `scripts/build_open62541.sh` does); without it the GDS offers no HistoryRead.
 

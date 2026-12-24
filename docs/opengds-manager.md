@@ -100,9 +100,12 @@ subject, URI, host names and key) with the application's registration.
 The certificate is always issued with the names of the registration
 (decision G5), so a difference is shown as information, not as a failure.
 The key must suit the certificate type of the group, and the CSR's
-signature must prove the key. **Approve** is the default button; **Reject**
-asks to confirm. The comment belongs to the selected request: each request
-keeps its own, and Reject sends it too and shows it in the question.
+signature must prove the key. opengdsd refuses a request with another
+ApplicationUri or an unsuitable key when it arrives (OPC 10000-12 §7.9.3),
+so only one that has waited since before an update can show these.
+**Approve** is the default button; **Reject** asks to confirm. The comment
+belongs to the selected request: each request keeps its own, and Reject
+sends it too and shows it in the question.
 
 ### Trust list
 
