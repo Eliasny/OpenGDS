@@ -273,9 +273,12 @@ void ogui_show_message(GtkWindow *parent, const char *title, const char *text) {
 }
 
 gboolean ogui_save_bytes(GFile *f, GBytes *bytes, GtkWindow *parent) {
-    (void)parent;
     gsize len = 0;
     const char *d = g_bytes_get_data(bytes, &len);
-    (void)g_file_replace_contents(f, d, len, NULL, FALSE, G_FILE_CREATE_NONE, NULL, NULL, NULL);
-    return TRUE;
+    GError *e = NULL;
+    if(g_file_replace_contents(f, d, len, NULL, FALSE, G_FILE_CREATE_NONE, NULL, NULL, &e))
+        return TRUE;
+    ogui_show_message(parent, "The file was not written", e ? e->message : "");
+    g_clear_error(&e);
+    return FALSE;
 }

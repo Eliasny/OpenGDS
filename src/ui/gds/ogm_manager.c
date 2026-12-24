@@ -25,6 +25,35 @@ void ogm_error(OgmManager *m, const char *action, UA_StatusCode status) {
     ogui_show_error(ogm_window(m), action, status);
 }
 
+/* The file dialog answers later, perhaps after the window went. */
+typedef struct {
+    GBytes *bytes;
+    GtkWindow *win; /* weak */
+} save_ctx;
+
+static void on_save_chosen(GObject *src, GAsyncResult *res, gpointer data) {
+    save_ctx *c = data;
+    GFile *f = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(src), res, NULL);
+    if(f) {
+        (void)ogui_save_bytes(f, c->bytes, c->win); /* it has told the user */
+        g_object_unref(f);
+    }
+    g_clear_weak_pointer(&c->win);
+    g_bytes_unref(c->bytes);
+    g_free(c);
+}
+
+void ogm_save_as(OgmManager *m, const char *title, const char *name, GBytes *bytes) {
+    save_ctx *c = g_new0(save_ctx, 1);
+    c->bytes = bytes;
+    g_set_weak_pointer(&c->win, ogm_window(m));
+    GtkFileDialog *d = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(d, title);
+    gtk_file_dialog_set_initial_name(d, name);
+    gtk_file_dialog_save(d, c->win, NULL, on_save_chosen, c);
+    g_object_unref(d);
+}
+
 char *ogm_time_text(gint64 unixUsec, gboolean withDate) {
     if(unixUsec <= 0)
         return g_strdup("");
