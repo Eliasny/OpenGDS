@@ -1,0 +1,33 @@
+From 0c932fbc2650a49966da79fb8486b9fb787e206b Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Elias=20Nyk=C3=A4nen?=
+ <61413159+Eliasny@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 08:00:00 +0000
+Subject: [PATCH] fix(server): skip channels without a SecurityPolicy after a
+ certificate exchange
+
+UA_Server_updateCertificate closes the SecureChannels of the exchanged
+certificate type in a delayed callback. A channel that has not been opened
+has no SecurityPolicy yet.
+
+Skip such a channel.
+---
+ src/server/ua_server.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/server/ua_server.c b/src/server/ua_server.c
+index ceef3e7..dbd413f 100644
+--- a/src/server/ua_server.c
++++ b/src/server/ua_server.c
+@@ -935,7 +935,8 @@ secureChannel_delayedClose(void *application, void *context) {
+     UA_SecureChannel *channel;
+     TAILQ_FOREACH(channel, &info->server->channels, serverEntry) {
+         const UA_SecurityPolicy *policy = channel->securityPolicy;
+-        if(UA_NodeId_equal(&policy->certificateTypeId, &(info->certificateTypeId)))
++        /* A channel that has not been opened has no SecurityPolicy yet */
++        if(policy && UA_NodeId_equal(&policy->certificateTypeId, &(info->certificateTypeId)))
+             UA_SecureChannel_shutdown(channel, UA_SHUTDOWNREASON_CLOSE);
+     }
+     UA_NodeId_clear(&(info->certificateTypeId));
+-- 
+2.43.0
+

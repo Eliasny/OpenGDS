@@ -87,9 +87,21 @@ modules:
         dest: opengds-patches
       - type: file
         path: ../../docs/upstream/patches/v1.5.11/0007-load-short-der-crl.patch
-          dest: opengds-patches
-        - type: file
+        dest: opengds-patches
+      - type: file
         path: ../../docs/upstream/patches/v1.5.11/0008-condition-refresh-before-first-condition.patch
+        dest: opengds-patches
+      - type: file
+        path: ../../docs/upstream/patches/v1.5.11/0009-update-certificate-channel-without-policy.patch
+        dest: opengds-patches
+      - type: file
+        path: ../../docs/upstream/patches/v1.5.11/0010-update-certificate-configured-types.patch
+        dest: opengds-patches
+      - type: file
+        path: ../../docs/upstream/patches/v1.5.11/0011-securitypolicy-certificate-issuers.patch
+        dest: opengds-patches
+      - type: file
+        path: ../../docs/upstream/patches/v1.5.11/0012-null-method-arguments.patch
         dest: opengds-patches
 
   - name: gdsaudit

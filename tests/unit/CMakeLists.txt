@@ -8,6 +8,7 @@
 # from there up, and a server cannot listen on a port that a client holds.
 # (unit_approvals serves no client and lets the system choose its port.)
 # A new test takes 1000 ports that are not in this list:
+#    8000 unit_library_patches
 #   11000 ui_trust_list (tests/ui)     12000 unit_pull_agent
 #   13000 unit_user_executable
 #   14000 unit_embed             22000 unit_dca_rights
@@ -273,3 +274,11 @@ target_link_libraries(test_gdsadm_watch PRIVATE gds_client)
 add_test(NAME unit_gdsadm_watch COMMAND test_gdsadm_watch)
 add_test(NAME gdsadm_watch_refuses_bad_args COMMAND gdsadm watch --url opc.tcp://localhost:1 --count 0)
 set_tests_properties(gdsadm_watch_refuses_bad_args PROPERTIES PASS_REGULAR_EXPRESSION "usage: gdsadm watch")
+
+# the carried open62541 patches that nothing of ours uses yet (docs/upstream/)
+add_executable(test_library_patches test_library_patches.c)
+target_link_libraries(test_library_patches PRIVATE open62541::open62541 gds_hardening)
+target_compile_definitions(test_library_patches PRIVATE _DEFAULT_SOURCE)
+target_include_directories(test_library_patches PRIVATE "${PROJECT_SOURCE_DIR}/src")
+add_test(NAME unit_library_patches COMMAND test_library_patches)
+set_tests_properties(unit_library_patches PROPERTIES TIMEOUT 120)

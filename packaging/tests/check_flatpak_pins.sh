@@ -25,5 +25,19 @@ if [ "$want" != "$have" ]; then
     echo "want:"; echo "$want"; echo "have:"; echo "$have"
     fail=1
 fi
+# Each patch is a source of three lines at the same depth. A line that is
+# indented wrongly still has the right text, but the file is no YAML any more.
+form=$(awk '
+    path && path == NR - 1 && $0 != "        dest: opengds-patches" { print NR ": " $0 }
+    /^[^#]*docs\/upstream\/patches\// {
+        if(before != "      - type: file" || substr($0, 1, 14) != "        path: ")
+            print NR ": " $0
+        path = NR
+    }
+    { before = $0 }' "$M")
+if [ -n "$form" ]; then
+    echo "manifest lines out of form:"; echo "$form"
+    fail=1
+fi
 [ "$fail" = 0 ] && echo "Flatpak pins match the build scripts"
 exit "$fail"

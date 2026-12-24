@@ -1,0 +1,106 @@
+From deb4afa128b0e8077bb36b544ad541987f3d4436 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Elias=20Nyk=C3=A4nen?=
+ <61413159+Eliasny@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 08:00:00 +0000
+Subject: [PATCH] fix(server): take an empty Variant for a null Method argument
+
+A client may send a null argument as an empty Variant or as a null value of
+the type, and applications shall not rely on the difference (OPC 10000-6
+5.1.9). The empty Variant is rejected with Bad_TypeMismatch.
+
+Where the argument has a null value, replace the empty Variant before the
+type check: a zeroed value for a scalar of a nullable built-in type (OPC
+10000-6 5.1.2, Table 1; not for structures, Variant, DataValue or
+DiagnosticInfo), and an empty array where the ValueRank asks for one.
+Other arguments are checked as before.
+---
+ src/server/ua_services_method.c | 66 +++++++++++++++++++++++++++++++++
+ 1 file changed, 66 insertions(+)
+
+diff --git a/src/server/ua_services_method.c b/src/server/ua_services_method.c
+index 2dbdf87..79ac6df 100644
+--- a/src/server/ua_services_method.c
++++ b/src/server/ua_services_method.c
+@@ -102,6 +102,67 @@ isOptionalInput(UA_Server *server, const UA_NodeHead *method,
+     return false;
+ }
+ 
++/* A zeroed value is the null value of each of these types (OPC 10000-6
++ * §5.1.2, Table 1). The first member is the largest. */
++static const union {
++    UA_ExpandedNodeId expandedNodeId;
++    UA_QualifiedName qualifiedName;
++    UA_LocalizedText localizedText;
++    UA_NodeId nodeId;
++    UA_Guid guid;
++    UA_String string;
++    UA_ByteString byteString;
++    UA_XmlElement xmlElement;
++    UA_DateTime dateTime;
++} nullValue;
++
++/* The built-in type, up to LocalizedText, that a DataType is or derives from */
++static const UA_DataType *
++builtInType(UA_Server *server, const UA_NodeId *dataType) {
++    for(size_t i = UA_TYPES_BOOLEAN; i <= UA_TYPES_LOCALIZEDTEXT; i++) {
++        if(isNodeInTree_singleRef(server, dataType, &UA_TYPES[i].typeId,
++                                  UA_REFERENCETYPEINDEX_HASSUBTYPE))
++            return &UA_TYPES[i];
++    }
++    return NULL;
++}
++
++/* A null argument can come as an empty Variant or as a null value of the type,
++ * and applications shall not rely on the difference (OPC 10000-6 §5.1.9).
++ * Replace an empty Variant where the argument has a null value: a nullable
++ * scalar (§5.1.2) or an array. The value is static, so nothing is freed. */
++static UA_Boolean
++setNullArgument(UA_Server *server, const UA_Argument *req, UA_Variant *arg) {
++    /* BaseDataType takes the empty Variant itself */
++    if(UA_NodeId_isNull(&req->dataType) ||
++       UA_NodeId_equal(&req->dataType, &UA_TYPES[UA_TYPES_VARIANT].typeId))
++        return false;
++
++    const UA_DataType *builtIn = builtInType(server, &req->dataType);
++    const UA_DataType *type = UA_Server_findDataType(server, &req->dataType);
++    if(!type)
++        type = builtIn;
++    if(!type)
++        return false;
++
++    void *data = UA_EMPTY_ARRAY_SENTINEL;
++    if(req->valueRank == UA_VALUERANK_SCALAR) {
++        /* StatusCode is the one type in this range without a null value */
++        if(!builtIn || builtIn->typeKind < UA_DATATYPEKIND_STRING ||
++           builtIn->typeKind == UA_DATATYPEKIND_STATUSCODE)
++            return false;
++        data = (void*)(uintptr_t)&nullValue;
++    } else if(req->valueRank < UA_VALUERANK_ONE_OR_MORE_DIMENSIONS) {
++        return false;
++    }
++
++    UA_Variant_init(arg);
++    arg->type = type;
++    arg->storageType = UA_VARIANT_DATA_NODELETE;
++    arg->data = data;
++    return true;
++}
++
+ /* inputArgumentResults has the length request->inputArgumentsSize */
+ static UA_StatusCode
+ checkAdjustArguments(UA_Server *server, UA_Session *session,
+@@ -145,6 +206,11 @@ checkAdjustArguments(UA_Server *server, UA_Session *session,
+     UA_StatusCode retval = UA_STATUSCODE_GOOD;
+     const char *reason;
+     for(size_t i = 0; i < argsSize; ++i) {
++        /* A null value fits the definition by construction */
++        if(UA_Variant_isEmpty(&args[i]) &&
++           setNullArgument(server, &argReqs[i], &args[i]))
++            continue;
++
+         /* Incompatible value. Try to correct the type if possible. */
+         adjustValueType(server, &args[i], &argReqs[i].dataType);
+ 
+-- 
+2.43.0
+

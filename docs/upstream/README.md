@@ -3,7 +3,9 @@
 The three open62541 v1.5.10 gaps listed in `00-project-context.md`, plus a
 fourth found by the week 1 approvals spike, a fifth (already fixed on
 master, missing on 1.5) found by the Auditor client profile, and a sixth
-(also fixed on master only) found by the UASM spec tests, each with a minimal patch, tests, and draft issue and pull request text. **Elias posts them
+(also fixed on master only) found by the UASM spec tests, each with a minimal patch, tests, and draft issue and pull request text.
+Later gaps are in the table below; patches 0009 to 0012 (24 Dec 2026) are
+carried on v1.5.11 and have no master version yet. **Elias posts them
 to open62541 himself** (decided 2026-11-06); nothing has been posted by Claude.
 The first PR needs him to sign the open62541 Contributor License Agreement (the
 CLA bot links it on the PR).
@@ -35,6 +37,10 @@ v1.5.10 (`93c3bdfc9`), on Ubuntu 24.04, GCC 13, OpenSSL 3.0.13.
 | [8. Every session receives every event](08-receive-events.md) | Not yet searched upstream. No way to apply the ReceiveEvents permission (OPC 10000-3 §8.55), also in ConditionRefresh (OPC 10000-9 §5.5.7). | [v1.5.11 0006](patches/v1.5.11/0006-access-control-receive-event.patch) | Carried (UASM ask A19): `UA_AccessControl.allowReceiveEvent`, asked per MonitoredItem. |
 | [9. DER CRLs shorter than 256 bytes do not load](09-short-der-crl.md) | Not yet searched upstream. ECC CA CRLs with no entries (about 200 bytes) are taken for PEM and never loaded. | [v1.5.11 0007](patches/v1.5.11/0007-load-short-der-crl.patch) | Carried: without it the file store writes the CRL under an empty name (UBSan abort in the push tracer) and revocation by the ECC CAs is not enforced. |
 | [10. ConditionRefresh fails before the first Condition](10-condition-refresh-before-first-condition.md) | open62541 master no longer has this A&C code; not searched on `1.5`. Violates OPC 10000-9 §5.5.7. | [v1.5.11 0008](patches/v1.5.11/0008-condition-refresh-before-first-condition.patch), [1.5 0003](patches/1.5/0003-condition-refresh-before-first-condition.patch) | Carried (Elias, 2026-11-09): the ConditionType Method callbacks are set at server start. Found by `gdsadm watch`. |
+| UA_Server_updateCertificate with a channel that is not open yet | Not yet searched upstream. | [v1.5.11 0009](patches/v1.5.11/0009-update-certificate-channel-without-policy.patch) | Carried: a channel that has no SecurityPolicy yet is skipped when the channels of an exchanged certificate are closed. Can go when a release does that. |
+| [12. A certificate is sent without its issuers](12-certificate-issuers.md) | Not yet searched upstream. OPC 10000-6 §6.7.2.3 allows the chain in OpenSecureChannel. | [v1.5.11 0011](patches/v1.5.11/0011-securitypolicy-certificate-issuers.patch) | Carried: `UA_SecurityPolicy.localCertificateIssuers`, for a server or client whose certificate comes from a chain of CAs. Can go when a release can send the issuers. |
+| [13. An empty Variant is refused as a null Method argument](13-null-method-arguments.md) | Not yet searched upstream. OPC 10000-6 §5.1.9: applications shall not rely on the difference. | [v1.5.11 0012](patches/v1.5.11/0012-null-method-arguments.patch) | Carried: a client that sends null arguments as empty Variants gets its Methods called. Can go when a release takes them. |
+| [14. updateCertificate takes RsaSha256 only](14-update-certificate-types.md) | Not yet searched upstream. | [v1.5.11 0010](patches/v1.5.11/0010-update-certificate-configured-types.patch) | Carried: the certificates of ECC policies can be exchanged at runtime. Can go when a release takes every configured type. |
 
 ## Results
 
@@ -68,7 +74,8 @@ Each new test was run without the library change (it must fail) and with it
   applies them to our pinned v1.5.11 (O3), so `push_test_server` pairs its
   certificate and key by file name, `mock_gds` no longer adds #None itself,
   the GDS headers are installed by open62541, and ConditionRefresh keeps
-  EventIds and works before the first Condition. **Editing these files changes our
+  EventIds and works before the first Condition. 0009 to 0012 are used by
+  `tests/unit/test_library_patches.c` only so far. **Editing these files changes our
   build** (the CI cache key includes them). Drop each one once open62541
   releases the fix and we move the pin. The Auditor's Flatpak manifest
   (`packaging/flatpak/org.opengds.Auditor.yml`) lists them too: add or drop

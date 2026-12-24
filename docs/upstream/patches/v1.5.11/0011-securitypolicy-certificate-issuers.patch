@@ -1,0 +1,157 @@
+From 68bd321b11763545f37cc3788dde2e46efae7ba6 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Elias=20Nyk=C3=A4nen?=
+ <61413159+Eliasny@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 08:00:00 +0000
+Subject: [PATCH] feat(securitypolicy): send the issuer certificates in
+ OpenSecureChannel
+
+OPC 10000-6 6.7.2.3 (Table 58) lets the sender append its CA certificates
+to the SenderCertificate of OpenSecureChannel; a receiver that does not
+handle chains ignores the extra bytes.
+
+Add the optional member UA_SecurityPolicy.localCertificateIssuers. It is
+sent after localCertificate there and nowhere else: endpoints and the
+CreateSession response keep the single certificate.
+---
+ include/open62541/plugin/securitypolicy.h | 11 +++++++++++
+ plugins/ua_config_default.c               |  1 +
+ src/client/ua_client.c                    | 12 +++++++++---
+ src/server/ua_server_config.c             |  1 +
+ src/ua_securechannel_crypto.c             | 19 +++++++++++++++++++
+ 5 files changed, 41 insertions(+), 3 deletions(-)
+
+diff --git a/include/open62541/plugin/securitypolicy.h b/include/open62541/plugin/securitypolicy.h
+index d6df36a..6b277c2 100644
+--- a/include/open62541/plugin/securitypolicy.h
++++ b/include/open62541/plugin/securitypolicy.h
+@@ -389,6 +389,17 @@ struct UA_SecurityPolicy {
+ 
+     /* Deletes the dynamic content of the policy */
+     void (*clear)(UA_SecurityPolicy *policy);
++
++    /* Optional: the DER certificates of the CAs above localCertificate, one
++     * after the other, its issuer first. They are sent after localCertificate
++     * in the SenderCertificate of OpenSecureChannel (OPC 10000-6 6.7.2.3) and
++     * nowhere else: signatures, thumbprints, endpoints and the CreateSession
++     * answer use localCertificate alone. The application sets the member with
++     * memory from UA_malloc, before the start or in the thread that runs the
++     * EventLoop, keeps both together within the MaxSenderCertificateSize of
++     * 6.7.2.3, and replaces it itself when it exchanges the certificate
++     * (updateCertificate does not touch it). */
++    UA_ByteString localCertificateIssuers;
+ };
+ 
+ /* True if the SecurityPolicy requires the OPC UA Part 6 v1.05.07
+diff --git a/plugins/ua_config_default.c b/plugins/ua_config_default.c
+index e095271..0e41064 100644
+--- a/plugins/ua_config_default.c
++++ b/plugins/ua_config_default.c
+@@ -1319,6 +1319,7 @@ addAllServerSecurityPolicies(UA_ServerConfig *config,
+ 
+     /* Clear up the old SecurityPolicies */
+     for(size_t i = 0; i < config->securityPoliciesSize; i++) {
++        UA_ByteString_clear(&config->securityPolicies[i].localCertificateIssuers);
+         config->securityPolicies[i].clear(&config->securityPolicies[i]);
+     }
+ 
+diff --git a/src/client/ua_client.c b/src/client/ua_client.c
+index 36c829a..0994af4 100644
+--- a/src/client/ua_client.c
++++ b/src/client/ua_client.c
+@@ -192,8 +192,10 @@ UA_ClientConfig_clear(UA_ClientConfig *config) {
+ 
+     /* Delete the SecurityPolicies for Authentication */
+     if(config->authSecurityPolicies != 0) {
+-        for(size_t i = 0; i < config->authSecurityPoliciesSize; i++)
++        for(size_t i = 0; i < config->authSecurityPoliciesSize; i++) {
++            UA_ByteString_clear(&config->authSecurityPolicies[i].localCertificateIssuers);
+             config->authSecurityPolicies[i].clear(&config->authSecurityPolicies[i]);
++        }
+         UA_free(config->authSecurityPolicies);
+         config->authSecurityPolicies = 0;
+     }
+@@ -210,8 +212,10 @@ UA_ClientConfig_clear(UA_ClientConfig *config) {
+ 
+     /* Delete the SecurityPolicies */
+     if(config->securityPolicies != 0) {
+-        for(size_t i = 0; i < config->securityPoliciesSize; i++)
++        for(size_t i = 0; i < config->securityPoliciesSize; i++) {
++            UA_ByteString_clear(&config->securityPolicies[i].localCertificateIssuers);
+             config->securityPolicies[i].clear(&config->securityPolicies[i]);
++        }
+         UA_free(config->securityPolicies);
+         config->securityPolicies = 0;
+     }
+@@ -219,8 +223,10 @@ UA_ClientConfig_clear(UA_ClientConfig *config) {
+     while(config->securityPolicyHistory) {
+         UA_ClientConfig_PolicyHistory *previous = config->securityPolicyHistory;
+         config->securityPolicyHistory = previous->next;
+-        for(size_t i = 0; i < previous->policiesSize; i++)
++        for(size_t i = 0; i < previous->policiesSize; i++) {
++            UA_ByteString_clear(&previous->policies[i].localCertificateIssuers);
+             previous->policies[i].clear(&previous->policies[i]);
++        }
+         UA_free(previous->policies);
+         UA_free(previous);
+     }
+diff --git a/src/server/ua_server_config.c b/src/server/ua_server_config.c
+index 615aac7..77df391 100644
+--- a/src/server/ua_server_config.c
++++ b/src/server/ua_server_config.c
+@@ -53,6 +53,7 @@ UA_ServerConfig_clear(UA_ServerConfig *config) {
+     /* Security Policies */
+     for(size_t i = 0; i < config->securityPoliciesSize; ++i) {
+         UA_SecurityPolicy *policy = &config->securityPolicies[i];
++        UA_ByteString_clear(&policy->localCertificateIssuers);
+         policy->clear(policy);
+     }
+     UA_free(config->securityPolicies);
+diff --git a/src/ua_securechannel_crypto.c b/src/ua_securechannel_crypto.c
+index 429877f..4baa2ee 100644
+--- a/src/ua_securechannel_crypto.c
++++ b/src/ua_securechannel_crypto.c
+@@ -431,6 +431,9 @@ calculateAsymAlgSecurityHeaderLength(const UA_SecureChannel *channel) {
+     if(sp->localCertificate.length > SIZE_MAX - asymHeaderLength)
+         return SIZE_MAX;
+     asymHeaderLength += sp->localCertificate.length;
++    if(sp->localCertificateIssuers.length > SIZE_MAX - asymHeaderLength)
++        return SIZE_MAX;
++    asymHeaderLength += sp->localCertificateIssuers.length;
+     return asymHeaderLength;
+ }
+ 
+@@ -474,15 +477,31 @@ prependHeadersAsym(UA_SecureChannel *const channel, UA_Byte *header_pos,
+     UA_AsymmetricAlgorithmSecurityHeader asymHeader;
+     UA_AsymmetricAlgorithmSecurityHeader_init(&asymHeader);
+     asymHeader.securityPolicyUri = sp->policyUri;
++    /* The certificate with its issuers (Part 6, 6.7.2.3), if there are any */
++    UA_ByteString chain = UA_BYTESTRING_NULL;
+     if(channel->securityMode == UA_MESSAGESECURITYMODE_SIGN ||
+        channel->securityMode == UA_MESSAGESECURITYMODE_SIGNANDENCRYPT) {
+         asymHeader.senderCertificate = sp->localCertificate;
+         asymHeader.receiverCertificateThumbprint.length = 20;
+         asymHeader.receiverCertificateThumbprint.data = channel->remoteCertificateThumbprint;
++        if(sp->localCertificateIssuers.length > 0) {
++            const size_t certLength = sp->localCertificate.length;
++            const size_t issuersLength = sp->localCertificateIssuers.length;
++            if(issuersLength > SIZE_MAX - certLength)
++                return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
++            res = UA_ByteString_allocBuffer(&chain, certLength + issuersLength);
++            UA_CHECK_STATUS(res, return res);
++            if(certLength > 0)
++                memcpy(chain.data, sp->localCertificate.data, certLength);
++            memcpy(chain.data + certLength, sp->localCertificateIssuers.data,
++                   issuersLength);
++            asymHeader.senderCertificate = chain;
++        }
+     }
+     res = UA_encodeBinaryInternal(&asymHeader,
+                                   &UA_TRANSPORT[UA_TRANSPORT_ASYMMETRICALGORITHMSECURITYHEADER],
+                                   &header_pos, &buf_end, NULL, NULL, NULL);
++    UA_ByteString_clear(&chain);
+     UA_CHECK_STATUS(res, return res);
+ 
+     UA_SequenceHeader seqHeader;
+-- 
+2.43.0
+
