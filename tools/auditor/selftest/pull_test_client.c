@@ -102,7 +102,10 @@ static const char *const mutants[] = {
     /* not wrong: behaviour the spec allows, which must not get a Fail */
     "tool-registers",     "register-as-server",  "reverse-client",     "reverse-client-no-dns",
     "also-reverse",       "csr-null-group",      "find-over-sign", "keep-connection-calls",
-    "client-url-no-dns"};
+    "client-url-no-dns",
+    /* probe connections that fail, whatever is installed */
+    "probe-never",        "probe-first-fails",   "probe-stops",
+    "probe-first-fails-no-crls"};
 
 static bool is_mutant(const char *name) {
     return mutant && strcmp(mutant, name) == 0;
@@ -370,7 +373,9 @@ static int probe_connect(const char *pki, const char *url, const gds_buf *cert, 
     } else {
         tn = load_dir(pki, "trusted/certs", trust, MAX_DIR_FILES, GDS_MAX_CERT_SIZE);
     }
-    cn = is_mutant("ignore-crls") ? 0 : load_dir(pki, "trusted/crl", crls, MAX_DIR_FILES, GDS_MAX_CRL_SIZE);
+    cn = is_mutant("ignore-crls") || is_mutant("probe-first-fails-no-crls")
+             ? 0
+             : load_dir(pki, "trusted/crl", crls, MAX_DIR_FILES, GDS_MAX_CRL_SIZE);
     if(is_mutant("issuers-trusted")) {
         tn += load_dir(pki, "issuer/certs", trust + tn, MAX_DIR_FILES, GDS_MAX_CERT_SIZE);
         cn += load_dir(pki, "issuer/crl", crls + cn, MAX_DIR_FILES, GDS_MAX_CRL_SIZE);
@@ -444,6 +449,31 @@ static bool acceptable(const ptc *x, const gds_buf *nc, const gds_buf *reqKey,
 
 static gds_status pki_file(const char *pki, const char *name, char *out, size_t outLen) {
     return gds_path(out, outLen, "%s/%s", pki, name);
+}
+
+/* The number of this probe connection, 1 for the first, counted in the
+ * client's directory; 0 if it cannot be counted */
+static size_t probe_number(const char *pki) {
+    static const char ticks[64];
+    char path[GDS_MAX_PATH];
+    gds_buf b = {0};
+    if(pki_file(pki, "probes", path, sizeof(path)) != GDS_OK)
+        return 0;
+    size_t n = gds_file_read(path, sizeof(ticks), &b) == GDS_OK ? b.len + 1 : 1;
+    gds_buf_free(&b);
+    if(n > sizeof(ticks) || gds_file_write_atomic(path, ticks, n, 0600) != GDS_OK)
+        return 0;
+    return n;
+}
+
+/* The probe mutants: a hook that never connects, a first try that fails each
+ * time, a client that stops connecting after two probes */
+static bool probe_fails(const char *pki) {
+    if(is_mutant("probe-never"))
+        return true;
+    if(is_mutant("probe-first-fails") || is_mutant("probe-first-fails-no-crls"))
+        return probe_number(pki) % 2 == 1;
+    return is_mutant("probe-stops") && probe_number(pki) > 2;
 }
 
 /* A pending request: its RequestId and the key of its CSR. */
@@ -1266,7 +1296,7 @@ int main(int argc, char **argv) {
         const char *url = getenv("GDSAUDIT_PROBE_URL");
         if(!url || (mutant && !is_loopback(url)))
             return 2;
-        int rc = probe_connect(pki, url, &sent, &key, trust, trustN);
+        int rc = probe_fails(pki) ? 1 : probe_connect(pki, url, &sent, &key, trust, trustN);
         free_list(trust, trustN);
         free_list(crls, crlN);
         gds_buf_free(&cert);
