@@ -277,19 +277,8 @@ void ogui_nav_clear(GtkWidget *nav) {
     g_list_store_remove_all(info(nav)->roots);
 }
 
-/* Position of an item in the flat list of shown rows, expanding its
- * parents on the way. G_MAXUINT if not there. */
-static guint position_of(nav_info *n, OguiNavItem *target) {
-    if(target->up) {
-        guint pp = position_of(n, target->up);
-        if(pp == G_MAXUINT)
-            return pp;
-        GtkTreeListRow *pr = gtk_tree_list_model_get_row(n->tree, pp);
-        if(pr) {
-            gtk_tree_list_row_set_expanded(pr, TRUE);
-            g_object_unref(pr);
-        }
-    }
+/* Position of an item in the flat list of shown rows, G_MAXUINT if not there. */
+static guint row_of(nav_info *n, const OguiNavItem *target) {
     guint count = g_list_model_get_n_items(G_LIST_MODEL(n->tree));
     for(guint i = 0; i < count; i++) {
         GtkTreeListRow *r = gtk_tree_list_model_get_row(n->tree, i);
@@ -303,6 +292,21 @@ static guint position_of(nav_info *n, OguiNavItem *target) {
             return i;
     }
     return G_MAXUINT;
+}
+
+/* The same, expanding its parents on the way. */
+static guint position_of(nav_info *n, OguiNavItem *target) {
+    if(target->up) {
+        guint pp = position_of(n, target->up);
+        if(pp == G_MAXUINT)
+            return pp;
+        GtkTreeListRow *pr = gtk_tree_list_model_get_row(n->tree, pp);
+        if(pr) {
+            gtk_tree_list_row_set_expanded(pr, TRUE);
+            g_object_unref(pr);
+        }
+    }
+    return row_of(n, target);
 }
 
 void ogui_nav_item_set_expanded(OguiNavItem *it, gboolean expanded) {
@@ -319,6 +323,11 @@ gboolean ogui_nav_select(GtkWidget *nav, const char *id) {
         return FALSE;
     gtk_single_selection_set_selected(n->sel, pos);
     return TRUE;
+}
+
+gboolean ogui_nav_is_shown(GtkWidget *nav, const char *id) {
+    OguiNavItem *it = ogui_nav_find(nav, id);
+    return it && row_of(info(nav), it) != G_MAXUINT;
 }
 
 const char *ogui_nav_selected(GtkWidget *nav) {

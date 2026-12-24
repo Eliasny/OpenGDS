@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: MPL-2.0 */
 #include "ogui_certview.h"
 
+#include "ogui_dialog.h"
+
 #include <stdint.h>
 #include <string.h>
 
@@ -136,43 +138,58 @@ static void on_close(GtkButton *b, gpointer w) {
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
+/* What the file dialog's answer needs: it may come after the window went. */
+typedef struct {
+    GBytes *der;
+    GtkWindow *win; /* weak */
+} export_ctx;
+
+static GBytes *pem_of(GBytes *der) {
+    gsize len = 0;
+    const guint8 *d = g_bytes_get_data(der, &len);
+    char *b64 = g_base64_encode(d, len);
+    GString *pem = g_string_new("-----BEGIN CERTIFICATE-----\n");
+    for(size_t i = 0, n = strlen(b64); i < n; i += 64)
+        g_string_append_printf(pem, "%.64s\n", b64 + i);
+    g_string_append(pem, "-----END CERTIFICATE-----\n");
+    g_free(b64);
+    return g_string_free_to_bytes(pem);
+}
+
+static void export_free(export_ctx *c) {
+    g_clear_weak_pointer(&c->win);
+    g_bytes_unref(c->der);
+    g_free(c);
+}
+
+/* What goes into the file: PEM for a name that asks for it, else DER. */
+static GBytes *export_bytes(GFile *f, GBytes *der) {
+    char *name = g_file_get_basename(f);
+    GBytes *out = name && g_str_has_suffix(name, ".pem") ? pem_of(der) : g_bytes_ref(der);
+    g_free(name);
+    return out;
+}
+
 static void on_saved(GObject *src, GAsyncResult *res, gpointer data) {
-    GBytes *der = data;
+    export_ctx *c = data;
     GFile *f = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(src), res, NULL);
     if(f) {
-        char *path = g_file_get_path(f);
-        gsize len = 0;
-        const guint8 *d = g_bytes_get_data(der, &len);
-        GError *err = NULL;
-        gboolean ok;
-        if(path && g_str_has_suffix(path, ".pem")) {
-            char *b64 = g_base64_encode(d, len);
-            GString *pem = g_string_new("-----BEGIN CERTIFICATE-----\n");
-            for(size_t i = 0, n = strlen(b64); i < n; i += 64)
-                g_string_append_printf(pem, "%.64s\n", b64 + i);
-            g_string_append(pem, "-----END CERTIFICATE-----\n");
-            ok = g_file_set_contents(path, pem->str, (gssize)pem->len, &err);
-            g_string_free(pem, TRUE);
-            g_free(b64);
-        } else {
-            ok = path && g_file_set_contents(path, (const char *)d, (gssize)len, &err);
-        }
-        if(!ok && err)
-            g_warning("export: %s", err->message);
-        g_clear_error(&err);
-        g_free(path);
+        GBytes *out = export_bytes(f, c->der);
+        (void)ogui_save_bytes(f, out, c->win); /* it has told the user */
+        g_bytes_unref(out);
         g_object_unref(f);
     }
-    g_bytes_unref(der);
+    export_free(c);
 }
 
 static void on_export(GtkButton *b, gpointer data) {
-    GBytes *der = data;
+    export_ctx *c = g_new0(export_ctx, 1);
+    c->der = g_bytes_ref(data);
+    g_set_weak_pointer(&c->win, GTK_WINDOW(gtk_widget_get_root(GTK_WIDGET(b))));
     GtkFileDialog *fd = gtk_file_dialog_new();
     gtk_file_dialog_set_title(fd, "Export certificate");
     gtk_file_dialog_set_initial_name(fd, "certificate.der");
-    gtk_file_dialog_save(fd, GTK_WINDOW(gtk_widget_get_root(GTK_WIDGET(b))), NULL, on_saved,
-                         g_bytes_ref(der));
+    gtk_file_dialog_save(fd, c->win, NULL, on_saved, c);
     g_object_unref(fd);
 }
 
