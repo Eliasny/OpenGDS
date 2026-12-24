@@ -716,6 +716,49 @@ static void audit_held_request(gds_server *s, refusing *rf, const UA_NodeId *app
     CHECK(gds_server_set_issuance_allowed(s, appId, true) == GDS_OK);
 }
 
+typedef struct {
+    const char *what;
+    const gds_buf *csr;
+    bool *refuse;
+    gds_status want;
+    int rows;
+    UA_UInt32 type; /* of the last row */
+    bool status;
+    uint32_t timeoutMs;
+} sign_case;
+
+static void run_sign_case(gds_server *s, refusing *rf, const UA_NodeId *appId,
+                          const sign_case *c) {
+    UA_ByteString cert = UA_BYTESTRING_NULL, *issuers = NULL;
+    size_t n = 0;
+    int before = check_failures;
+    int rows = audit_log(rf).rows;
+    UA_ByteString req = {c->csr->len, c->csr->data};
+    if(c->refuse)
+        set_flag(c->refuse, true);
+    CHECK_EQ_INT(gds_server_sign_request(s, ACTOR, appId, NULL, NULL, &req, c->timeoutMs, &cert,
+                                         &issuers, &n),
+                 c->want);
+    if(c->refuse)
+        set_flag(c->refuse, false);
+    if(c->refuse == &rf->stopAtIssue) {
+        CHECK(flag(&rf->refuse)); /* it did stop */
+        set_flag(&rf->refuse, false);
+    }
+    CHECK((cert.length > 0) == (c->want == GDS_OK));
+    audit_tail t = audit_log(rf);
+    CHECK_EQ_INT(t.rows, rows + c->rows);
+    if(c->rows)
+        CHECK(t.type == c->type && t.status == c->status);
+    /* what came before a second record: the request as accepted */
+    if(c->rows == 2)
+        CHECK(t.prevType == UA_GDSID_CERTIFICATEREQUESTEDAUDITEVENTTYPE && t.prevStatus);
+    if(check_failures != before)
+        fprintf(stderr, "  ... on %s\n", c->what);
+    UA_ByteString_clear(&cert);
+    UA_Array_delete(issuers, n, &UA_TYPES[UA_TYPES_BYTESTRING]);
+}
+
 /* gds_server_sign_request: CertificateRequested when the request is
  * accepted, a second one when it is refused afterwards, and
  * CertificateDelivered only for a certificate that went out. */
@@ -724,18 +767,7 @@ static void audit_sign_request(gds_server *s, refusing *rf, const UA_NodeId *app
     if(!CHECK(make_csr(&csr) == GDS_OK) || !CHECK(make_csr_bits(&weak, 1024) == GDS_OK))
         return;
     audit_held_request(s, rf, appId, &csr);
-    UA_ByteString cert = UA_BYTESTRING_NULL, *issuers = NULL;
-    size_t n = 0;
-    const struct {
-        const char *what;
-        const gds_buf *csr;
-        bool *refuse;
-        gds_status want;
-        int rows;
-        UA_UInt32 type; /* of the last row */
-        bool status;
-        uint32_t timeoutMs;
-    } c[] = {
+    const sign_case c[] = {
         {"the request's commit refused", &csr, &rf->refuse, GDS_ENOTLEADER, 0, 0, false, 30000},
         {"the signer refuses", &weak, NULL, GDS_EDENIED, 2,
          UA_GDSID_CERTIFICATEREQUESTEDAUDITEVENTTYPE, false, 30000},
@@ -748,36 +780,8 @@ static void audit_sign_request(gds_server *s, refusing *rf, const UA_NodeId *app
         {"the store stops during the wait", &csr, &rf->stopAtIssue, GDS_EREMOTE, 1,
          UA_GDSID_CERTIFICATEREQUESTEDAUDITEVENTTYPE, true, 2000},
     };
-    for(size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
-        int before = check_failures;
-        int rows = audit_log(rf).rows;
-        UA_ByteString req = {c[i].csr->len, c[i].csr->data};
-        if(c[i].refuse)
-            set_flag(c[i].refuse, true);
-        CHECK_EQ_INT(gds_server_sign_request(s, ACTOR, appId, NULL, NULL, &req, c[i].timeoutMs,
-                                             &cert, &issuers, &n),
-                     c[i].want);
-        if(c[i].refuse)
-            set_flag(c[i].refuse, false);
-        if(c[i].refuse == &rf->stopAtIssue) {
-            CHECK(flag(&rf->refuse)); /* it did stop */
-            set_flag(&rf->refuse, false);
-        }
-        CHECK((cert.length > 0) == (c[i].want == GDS_OK));
-        audit_tail t = audit_log(rf);
-        CHECK_EQ_INT(t.rows, rows + c[i].rows);
-        if(c[i].rows)
-            CHECK(t.type == c[i].type && t.status == c[i].status);
-        /* what came before a second record: the request as accepted */
-        if(c[i].rows == 2)
-            CHECK(t.prevType == UA_GDSID_CERTIFICATEREQUESTEDAUDITEVENTTYPE && t.prevStatus);
-        if(check_failures != before)
-            fprintf(stderr, "  ... on %s\n", c[i].what);
-        UA_ByteString_clear(&cert);
-        UA_Array_delete(issuers, n, &UA_TYPES[UA_TYPES_BYTESTRING]);
-        issuers = NULL;
-        n = 0;
-    }
+    for(size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++)
+        run_sign_case(s, rf, appId, &c[i]);
     gds_buf_free(&csr);
     gds_buf_free(&weak);
 }
