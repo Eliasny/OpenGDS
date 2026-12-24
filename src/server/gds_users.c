@@ -240,7 +240,8 @@ static void audit(gds_server *s, const void *sessionContext, const UA_NodeId *me
 /* ---- the methods ---- */
 
 /* AddUser (UserName, Password, UserConfiguration, Description), §5.2.5 */
-static UA_StatusCode add_user(gds_server *s, const void *ctx, size_t n, const UA_Variant *in) {
+static UA_StatusCode add_user(gds_server *s, const void *ctx, size_t n, const UA_Variant *in,
+                              bool *refused) {
     UA_StatusCode r = gds_roles_check_admin(s, ctx);
     const UA_String *name = NULL, *pw = NULL, *desc = NULL;
     UA_UInt32 config = 0;
@@ -275,6 +276,7 @@ static UA_StatusCode add_user(gds_server *s, const void *ctx, size_t n, const UA
         gds_lock(s);
         gds_status st = gds_store_user_put(s->store, u, true);
         gds_unlock(s);
+        *refused = st == GDS_ENOTLEADER;
         r = gds_roles_store_status(st);
     }
     if(r == UA_STATUSCODE_GOOD) {
@@ -308,10 +310,11 @@ static UA_StatusCode target(const UA_String *name, gds_store_user *out) {
     return u ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADNOTFOUND;
 }
 
-static UA_StatusCode replace(gds_server *s, const gds_store_user *u) {
+static UA_StatusCode replace(gds_server *s, const gds_store_user *u, bool *refused) {
     gds_lock(s);
     gds_status st = gds_store_user_put(s->store, u, false);
     gds_unlock(s);
+    *refused = st == GDS_ENOTLEADER;
     UA_StatusCode r = gds_roles_store_status(st);
     if(r == UA_STATUSCODE_GOOD) {
         pthread_mutex_lock(&ulock);
@@ -326,7 +329,7 @@ static UA_StatusCode replace(gds_server *s, const gds_store_user *u) {
 /* ModifyUser (UserName, ModifyPassword, Password, ModifyUserConfiguration,
  * UserConfiguration, ModifyDescription, Description), §5.2.6 */
 static UA_StatusCode modify_user(gds_server *s, const UA_NodeId *sessionId, const void *ctx,
-                                 size_t n, const UA_Variant *in) {
+                                 size_t n, const UA_Variant *in, bool *refused) {
     UA_StatusCode r = gds_roles_check_admin(s, ctx);
     const UA_String *name = NULL, *pw = NULL, *desc = NULL;
     UA_Boolean modPw = false, modCfg = false, modDesc = false;
@@ -358,7 +361,7 @@ static UA_StatusCode modify_user(gds_server *s, const UA_NodeId *sessionId, cons
     if(r == UA_STATUSCODE_GOOD && modCfg)
         u->config = config;
     if(r == UA_STATUSCODE_GOOD && (modPw || modCfg || modDesc))
-        r = replace(s, u);
+        r = replace(s, u, refused);
     if(r == UA_STATUSCODE_GOOD && !wasDisabled && (u->config & GDS_USER_DISABLED))
         gds_access_close_user_sessions(s->ua, u->name, sessionId);
     OPENSSL_cleanse(u, sizeof(*u));
@@ -368,7 +371,7 @@ static UA_StatusCode modify_user(gds_server *s, const UA_NodeId *sessionId, cons
 
 /* RemoveUser (UserName), §5.2.7 */
 static UA_StatusCode remove_user(gds_server *s, const UA_NodeId *sessionId, const void *ctx,
-                                 size_t n, const UA_Variant *in) {
+                                 size_t n, const UA_Variant *in, bool *refused) {
     UA_StatusCode r = gds_roles_check_admin(s, ctx);
     const UA_String *name = NULL;
     gds_store_user *u = calloc(1, sizeof(*u));
@@ -388,6 +391,7 @@ static UA_StatusCode remove_user(gds_server *s, const UA_NodeId *sessionId, cons
         gds_lock(s);
         gds_status st = gds_store_user_delete(s->store, u->name);
         gds_unlock(s);
+        *refused = st == GDS_ENOTLEADER;
         r = gds_roles_store_status(st);
     }
     if(r == UA_STATUSCODE_GOOD) {
@@ -410,7 +414,7 @@ static UA_StatusCode remove_user(gds_server *s, const UA_NodeId *sessionId, cons
 /* ChangePassword (OldPassword, NewPassword), §5.2.8: the session's own
  * user, any Role, USERNAME token over an encrypted channel */
 static UA_StatusCode change_password(gds_server *s, const void *ctx, size_t n,
-                                     const UA_Variant *in) {
+                                     const UA_Variant *in, bool *refused) {
     const gds_session *ss = ctx;
     UA_StatusCode r = UA_STATUSCODE_GOOD;
     if(!ss || ss->securityMode != UA_MESSAGESECURITYMODE_SIGNANDENCRYPT)
@@ -442,7 +446,7 @@ static UA_StatusCode change_password(gds_server *s, const void *ctx, size_t n,
     if(r == UA_STATUSCODE_GOOD)
         r = hash(newPw, u->credential);
     if(r == UA_STATUSCODE_GOOD)
-        r = replace(s, u);
+        r = replace(s, u, refused);
     OPENSSL_cleanse(u, sizeof(*u));
     free(u);
     return r;
@@ -451,9 +455,10 @@ static UA_StatusCode change_password(gds_server *s, const void *ctx, size_t n,
 static GDS_METHOD(m_add_user) {
     (void)server, (void)objectId, (void)objectContext, (void)outputSize, (void)output;
     gds_server *s = gds_ctx(methodContext);
-    UA_StatusCode r = add_user(s, sessionContext, inputSize, input);
+    bool refused = false;
+    UA_StatusCode r = add_user(s, sessionContext, inputSize, input, &refused);
     static const size_t pw[] = {1};
-    if(gds_server_role(s) != GDS_NODE_STANDBY)
+    if(!refused && gds_server_role(s) != GDS_NODE_STANDBY)
         audit(s, sessionContext, methodId, input, inputSize, pw, 1, r);
     (void)sessionId;
     return r;
@@ -462,9 +467,10 @@ static GDS_METHOD(m_add_user) {
 static GDS_METHOD(m_modify_user) {
     (void)server, (void)objectId, (void)objectContext, (void)outputSize, (void)output;
     gds_server *s = gds_ctx(methodContext);
-    UA_StatusCode r = modify_user(s, sessionId, sessionContext, inputSize, input);
+    bool refused = false;
+    UA_StatusCode r = modify_user(s, sessionId, sessionContext, inputSize, input, &refused);
     static const size_t pw[] = {2};
-    if(gds_server_role(s) != GDS_NODE_STANDBY)
+    if(!refused && gds_server_role(s) != GDS_NODE_STANDBY)
         audit(s, sessionContext, methodId, input, inputSize, pw, 1, r);
     return r;
 }
@@ -472,8 +478,9 @@ static GDS_METHOD(m_modify_user) {
 static GDS_METHOD(m_remove_user) {
     (void)server, (void)objectId, (void)objectContext, (void)outputSize, (void)output;
     gds_server *s = gds_ctx(methodContext);
-    UA_StatusCode r = remove_user(s, sessionId, sessionContext, inputSize, input);
-    if(gds_server_role(s) != GDS_NODE_STANDBY)
+    bool refused = false;
+    UA_StatusCode r = remove_user(s, sessionId, sessionContext, inputSize, input, &refused);
+    if(!refused && gds_server_role(s) != GDS_NODE_STANDBY)
         audit(s, sessionContext, methodId, input, inputSize, NULL, 0, r);
     return r;
 }
@@ -482,9 +489,10 @@ static GDS_METHOD(m_change_password) {
     (void)server, (void)objectId, (void)objectContext, (void)outputSize, (void)output;
     (void)sessionId;
     gds_server *s = gds_ctx(methodContext);
-    UA_StatusCode r = change_password(s, sessionContext, inputSize, input);
+    bool refused = false;
+    UA_StatusCode r = change_password(s, sessionContext, inputSize, input, &refused);
     static const size_t pw[] = {0, 1};
-    if(gds_server_role(s) != GDS_NODE_STANDBY)
+    if(!refused && gds_server_role(s) != GDS_NODE_STANDBY)
         audit(s, sessionContext, methodId, input, inputSize, pw, 2, r);
     return r;
 }

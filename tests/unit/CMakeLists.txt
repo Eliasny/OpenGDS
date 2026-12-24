@@ -6,8 +6,8 @@
 # OPC UA clients has 1000 ports of its own and listens on the first one plus
 # its process id modulo 1000. All are below 32768: Linux gives clients the ports
 # from there up, and a server cannot listen on a port that a client holds.
-# (unit_approvals and unit_owned_nodes serve no client and let the system
-# choose their port.)
+# (unit_approvals, unit_owned_nodes and unit_store_slot serve no client and
+# let the system choose their port.)
 # A new test takes 1000 ports that are not in this list:
 #    8000 unit_library_patches
 #    9000 unit_typed_objects

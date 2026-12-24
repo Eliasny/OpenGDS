@@ -619,7 +619,9 @@ static UA_StatusCode decode_rule(gds_rule_kind kind, size_t n, const UA_Variant 
     }
 }
 
-static UA_StatusCode add_rule(const role_ref *role, gds_role_rule *r) {
+/* *refused is set when the store refused the commit, which leaves no audit
+ * record. */
+static UA_StatusCode add_rule(const role_ref *role, gds_role_rule *r, bool *refused) {
     gds_server *s = role->s;
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     if(r->kind == GDS_RULE_IDENTITY) {
@@ -651,6 +653,7 @@ static UA_StatusCode add_rule(const role_ref *role, gds_role_rule *r) {
     gds_lock(s);
     gds_status st = gds_store_rule_add(s->store, r);
     gds_unlock(s);
+    *refused = st == GDS_ENOTLEADER;
     if(st != GDS_OK)
         return gds_roles_store_status(st);
     pthread_mutex_lock(&rlock);
@@ -661,7 +664,7 @@ static UA_StatusCode add_rule(const role_ref *role, gds_role_rule *r) {
     return UA_STATUSCODE_GOOD;
 }
 
-static UA_StatusCode remove_rule(const role_ref *role, const gds_role_rule *r) {
+static UA_StatusCode remove_rule(const role_ref *role, const gds_role_rule *r, bool *refused) {
     gds_server *s = role->s;
     pthread_mutex_lock(&rlock);
     size_t at = nRules;
@@ -677,6 +680,7 @@ static UA_StatusCode remove_rule(const role_ref *role, const gds_role_rule *r) {
     gds_lock(s);
     gds_status st = gds_store_rule_remove(s->store, r);
     gds_unlock(s);
+    *refused = st == GDS_ENOTLEADER;
     if(st != GDS_OK)
         return gds_roles_store_status(st);
     pthread_mutex_lock(&rlock);
@@ -707,12 +711,14 @@ static UA_StatusCode rule_method(UA_Server *server, const UA_NodeId *sessionId,
         res = decode_rule(kind, inputSize, input, &role, &r);
     if(res == UA_STATUSCODE_GOOD && role.locked)
         res = UA_STATUSCODE_BADREQUESTNOTALLOWED; /* §4.3 */
+    bool refused = false;
     if(res == UA_STATUSCODE_GOOD)
-        res = add ? add_rule(&role, &r) : remove_rule(&role, &r);
+        res = add ? add_rule(&role, &r, &refused) : remove_rule(&role, &r, &refused);
     if(res == UA_STATUSCODE_GOOD)
         gds_access_reevaluate();
-    /* every call that reached a Role, refused or not, is in the log */
-    if(gds_server_role(s) != GDS_NODE_STANDBY)
+    /* every call that reached a Role, refused or not, is in the log; not one
+     * whose commit the store refused */
+    if(!refused && gds_server_role(s) != GDS_NODE_STANDBY)
         gds_roles_audit(s, sessionContext, UA_NS0ID_ROLEMAPPINGRULECHANGEDAUDITEVENTTYPE, objectId,
                         methodId, input, inputSize, res);
     return res;

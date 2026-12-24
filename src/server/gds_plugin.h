@@ -619,9 +619,13 @@ GDS_MUST_CHECK gds_status gds_server_set_issuance_allowed(struct gds_server *s,
  * policy is not asked), signed by the signing worker through the signer
  * with its checks and issuance journal, and delivered. groupId and typeId
  * may be NULL or null NodeIds: the DefaultApplicationGroup and its
- * RsaSha256ApplicationCertificateType. It writes
- * CertificateRequestedAuditEventType and CertificateDeliveredAuditEventType
- * events (§7.9.12, §7.9.13). Returns the certificate and the issuer chain
+ * RsaSha256ApplicationCertificateType. When it ends it writes one
+ * CertificateRequestedAuditEventType event for the request, with Status
+ * FALSE when the signer or a hold refused it (§7.9.12), and then a
+ * CertificateDeliveredAuditEventType event if the certificate was delivered
+ * (§7.9.13). A commit the store refused (GDS_ENOTLEADER) is not recorded:
+ * no event when the request could not be stored, and only the first one when
+ * it could not be marked delivered. Returns the certificate and the issuer chain
  * (*issuers: an array of *nIssuers, free with UA_Array_delete).
  * GDS_EINVAL: a malformed CSR or an unknown group or type; GDS_ENOTFOUND:
  * no such application; GDS_EDENIED: issuance is held, or the signer
