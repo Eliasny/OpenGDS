@@ -633,13 +633,15 @@ static UA_StatusCode token_outputs(const az_tokens *t, UA_Variant *output) {
 /* ---- audit (§9.6.10, §9.6.11) ---- */
 
 static void audit(gds_server *s, const void *sessionContext, UA_UInt32 type, UA_UInt32 method,
-                  const UA_Variant *args, size_t nArgs, bool ok, const char *msg) {
+                  const UA_Variant *args, size_t nArgs, const az_identity *who, bool ok,
+                  const char *msg) {
     /* ClientUserId is the Session's user. Without one the message names
-     * the application, if it does not already. */
+     * the application, unless it is already there as the token's subject. */
     const char *actor = gds_session_actor(sessionContext);
     const gds_session *ss = session_of(sessionContext);
     char app[GDS_MAX_APPLICATION_URI + 1], text[GDS_MAX_STRING];
-    if(!actor && ss && copy_str(app, sizeof(app), &ss->clientAppUri) && !strstr(msg, app)) {
+    if(!actor && ss && copy_str(app, sizeof(app), &ss->clientAppUri) &&
+       (who->user || strcmp(who->subject, app) != 0)) {
         (void)snprintf(text, sizeof(text), "%s (application %s)", msg, app);
         msg = text;
     }
@@ -677,8 +679,8 @@ static void audit_issued(gds_server *s, const void *sessionContext, UA_UInt32 me
                          const char *resource) {
     char msg[GDS_MAX_STRING];
     (void)snprintf(msg, sizeof(msg), "AccessToken issued to %s for %s", who->subject, resource);
-    audit(s, sessionContext, UA_GDSID_ACCESSTOKENISSUEDAUDITEVENTTYPE, method, args, nArgs, true,
-          msg);
+    audit(s, sessionContext, UA_GDSID_ACCESSTOKENISSUEDAUDITEVENTTYPE, method, args, nArgs, who,
+          true, msg);
 }
 
 /* ---- GetServiceDescription (§9.6.9) ---- */
@@ -1097,7 +1099,7 @@ static GDS_METHOD(finish_request_token) {
     (void)snprintf(msg, sizeof(msg), "AccessToken requested for %s%s%s", resource,
                    who.subject[0] ? " by " : "", who.subject);
     if(r != UA_STATUSCODE_BADINVALIDSTATE)
-        audit(s, sessionContext, ID_AT_REQUESTED_EVENT, ID_FINISHREQUESTTOKEN, args, 4,
+        audit(s, sessionContext, ID_AT_REQUESTED_EVENT, ID_FINISHREQUESTTOKEN, args, 4, &who,
               r == UA_STATUSCODE_GOOD, msg);
     if(r == UA_STATUSCODE_GOOD)
         audit_issued(s, sessionContext, ID_FINISHREQUESTTOKEN, args, 4, &who, resource);
