@@ -652,7 +652,8 @@ static void case_long_name(void) {
 
 /* A certificate without a chain. FinishRequest without IssuerCertificates: the
  * chain comes from the TrustList. A recovered one for which the TrustList has
- * no issuer is not taken (its chain is incomplete), and the next run asks for a new one. */
+ * no issuer is not taken (its chain is incomplete), and the next run asks for
+ * a new one. */
 static void case_no_chain(void) {
     printf("certificates without their issuer\n");
     app a;
@@ -1032,7 +1033,7 @@ typedef enum {
     FORGE_IN_2_MINUTES, /* a clock that is a little behind */
     FORGE_UNNEEDED_ONLY, /* only an unrelated CA is sent with it */
     FORGE_REISSUED_CA,   /* sent: the GDS's CA issued again, self-signed */
-    FORGE_NINE_ISSUERS,  /* the GDS's CA and eight that nothing needs */
+    FORGE_NINE_ISSUERS,  /* the GDS's CA, and eight times one not needed */
     FORGE_SELF_SIGNED,   /* signed with the request's own key */
     /* from here on another CA than the GDS's issues */
     FORGE_OTHER_CA,     /* a CA that no list holds, sent as the issuer */
@@ -1203,6 +1204,16 @@ static bool revalidate(X509 *x, long from, long to, EVP_PKEY *by) {
 
 #define BELOW "Test CA below or beside"
 
+/* The CA over `key`, under a CA under the GDS's that is not sent */
+static X509 *under_missing(X509 *ca, EVP_PKEY *caKey, EVP_PKEY *key) {
+    EVP_PKEY *k = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)2048);
+    X509 *above = k ? make_ca("Test missing CA", k, ca, caKey, true) : NULL;
+    X509 *x = above ? make_ca(BELOW, key, above, k, true) : NULL;
+    X509_free(above);
+    EVP_PKEY_free(k);
+    return x;
+}
+
 /* The CA that issues the certificate instead of the GDS's, and its key in
  * *key (one the caller owns); NULL on failure */
 static X509 *forge_ca(X509 *ca, EVP_PKEY *caKey, EVP_PKEY **key) {
@@ -1213,20 +1224,10 @@ static X509 *forge_ca(X509 *ca, EVP_PKEY *caKey, EVP_PKEY **key) {
         return *key && X509_up_ref(keptCa) == 1 ? keptCa : NULL;
     }
     const bool beside = forging == FORGE_OTHER_CA;
-    X509 *above = NULL;
-    EVP_PKEY *aboveKey = NULL;
-    if(forging == FORGE_ISSUER_MISSING) {
-        aboveKey = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)2048);
-        above = aboveKey ? make_ca("Test missing CA", aboveKey, ca, caKey, true) : NULL;
-        if(!above) {
-            EVP_PKEY_free(aboveKey);
-            return NULL;
-        }
-    }
-    X509 *x = make_ca(BELOW, *key, beside ? NULL : above ? above : ca,
-                      beside ? *key : above ? aboveKey : caKey, forging != FORGE_NOT_A_CA);
-    X509_free(above);
-    EVP_PKEY_free(aboveKey);
+    X509 *x = forging == FORGE_ISSUER_MISSING
+                  ? under_missing(ca, caKey, *key)
+                  : make_ca(BELOW, *key, beside ? NULL : ca, beside ? *key : caKey,
+                            forging != FORGE_NOT_A_CA);
     bool ok = x != NULL;
     if(ok && forging == FORGE_ISSUER_IN_2_MINUTES)
         ok = revalidate(x, 120, 86400, caKey);
@@ -1267,6 +1268,34 @@ static X509 *reissued(X509 *ca, EVP_PKEY *caKey) {
     return x;
 }
 
+/* A copy of the GDS's CA, more than the limit, bytes that are no certificate,
+ * or the same one three times */
+static UA_StatusCode odd_issuers(UA_Variant *output, X509 *other, X509 *ca, EVP_PKEY *caKey) {
+    UA_StatusCode r = UA_STATUSCODE_BADINTERNALERROR;
+    if(forging == FORGE_THREE_TIMES)
+        return set_issuers(output, other, other, other);
+    if(forging == FORGE_GARBAGE) {
+        r = set_issuers(output, ca, other, ca);
+        if(r == UA_STATUSCODE_GOOD) { /* the first one is no certificate */
+            UA_ByteString *l = output[2].data;
+            UA_ByteString_clear(&l[0]);
+            l[0] = UA_BYTESTRING_ALLOC("not a certificate");
+        }
+        return r;
+    }
+    X509 *a = reissued(ca, caKey); /* also the one that is sent eight times */
+    if(a && forging == FORGE_REISSUED_CA)
+        r = set_issuers(output, a, NULL, NULL);
+    else if(a)
+        r = set_issuers(output, ca, a, NULL);
+    for(size_t i = 2; forging == FORGE_NINE_ISSUERS && r == UA_STATUSCODE_GOOD &&
+                      i < GDS_MAX_CHAIN_LEN + 1;
+        i++)
+        r = add_issuer(output, a);
+    X509_free(a);
+    return r;
+}
+
 /* What goes with a certificate of that CA, `other` with its key */
 static UA_StatusCode forge_issuers(UA_Variant *output, X509 *other, EVP_PKEY *key, X509 *ca,
                                    EVP_PKEY *caKey) {
@@ -1282,27 +1311,10 @@ static UA_StatusCode forge_issuers(UA_Variant *output, X509 *other, EVP_PKEY *ke
         r = set_issuers(output, other, ca, NULL);
         break;
     case FORGE_REISSUED_CA:
-        a = reissued(ca, caKey);
-        if(a)
-            r = set_issuers(output, a, NULL, NULL);
-        break;
     case FORGE_NINE_ISSUERS:
-        a = make_ca("Test unrelated CA", k, NULL, k, true);
-        if(a)
-            r = set_issuers(output, ca, a, NULL);
-        for(size_t i = 2; r == UA_STATUSCODE_GOOD && i < GDS_MAX_CHAIN_LEN + 1; i++)
-            r = add_issuer(output, a);
-        break;
     case FORGE_GARBAGE:
-        r = set_issuers(output, ca, other, ca);
-        if(r == UA_STATUSCODE_GOOD) { /* the first one is no certificate */
-            UA_ByteString *l = output[2].data;
-            UA_ByteString_clear(&l[0]);
-            l[0] = UA_BYTESTRING_ALLOC("not a certificate");
-        }
-        break;
     case FORGE_THREE_TIMES:
-        r = set_issuers(output, other, other, other);
+        r = odd_issuers(output, other, ca, caKey);
         break;
     case FORGE_WRONG_ORDER:
         r = set_issuers(output, ca, other, NULL);
