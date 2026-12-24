@@ -604,7 +604,7 @@ static void test_texts(void) {
         press(d.connect);
         check_said("Connecting failed: the user name or password is wrong, or this user may not "
                    "sign in here. After too many failed sign-ins OpenGDS refuses the right "
-                   "password too, for five minutes. (BadUserAccessDenied)");
+                   "password too, for five minutes or longer. (BadUserAccessDenied)");
         press(d.cancel);
     }
     g_clear_weak_pointer(&d.win);
