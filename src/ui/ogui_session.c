@@ -145,6 +145,7 @@ struct _OguiSession {
     UA_Client *client;
     guint workerGeneration;
     gboolean inRefresh;
+    UA_UInt32 subId; /* the events' Subscription; 0: none (worker) */
     GQueue raw; /* raw_event *, filled by the subscription callback */
     UA_NodeId typeId[TYPE_CACHE];
     char *typeName[TYPE_CACHE];
@@ -302,6 +303,19 @@ static void select_clause(UA_SimpleAttributeOperand *s, UA_QualifiedName *path, 
         s->browsePath = NULL;
 }
 
+/* ConditionRefresh (OPC 10000-9 §5.5.7). */
+static UA_StatusCode condition_refresh(UA_Client *c, UA_UInt32 subId) {
+    UA_Variant in;
+    UA_Variant_setScalar(&in, &subId, &UA_TYPES[UA_TYPES_UINT32]);
+    size_t outN = 0;
+    UA_Variant *out = NULL;
+    UA_StatusCode r = UA_Client_call(c, UA_NODEID_NUMERIC(0, UA_NS0ID_CONDITIONTYPE),
+                                     UA_NODEID_NUMERIC(0, UA_NS0ID_CONDITIONTYPE_CONDITIONREFRESH),
+                                     1, &in, &outN, &out);
+    UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
+    return r;
+}
+
 static UA_StatusCode subscribe(OguiSession *s, UA_UInt32 *subIdOut) {
     UA_CreateSubscriptionRequest sreq = UA_CreateSubscriptionRequest_default();
     sreq.requestedPublishingInterval = PUBLISH_MS;
@@ -354,15 +368,9 @@ static UA_StatusCode subscribe(OguiSession *s, UA_UInt32 *subIdOut) {
     if(r == UA_STATUSCODE_GOOD) {
         /* Conditions active before we came (OPC 10000-9 §5.5.7). A server
          * without any Condition may refuse; the live events still come. */
-        UA_Variant in;
-        UA_Variant_setScalar(&in, &subId, &UA_TYPES[UA_TYPES_UINT32]);
-        size_t outN = 0;
-        UA_Variant *out = NULL;
-        (void)UA_Client_call(s->client, UA_NODEID_NUMERIC(0, UA_NS0ID_CONDITIONTYPE),
-                             UA_NODEID_NUMERIC(0, UA_NS0ID_CONDITIONTYPE_CONDITIONREFRESH), 1, &in,
-                             &outN, &out);
-        UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
+        (void)condition_refresh(s->client, subId);
     }
+    s->subId = r == UA_STATUSCODE_GOOD ? subId : 0;
     *subIdOut = subId;
     return r;
 }
@@ -373,6 +381,7 @@ static void close_client(OguiSession *s) {
     s->gs = NULL;
     s->client = NULL;
     s->inRefresh = FALSE;
+    s->subId = 0;
     raw_event *e;
     while((e = g_queue_pop_head(&s->raw))) {
         for(size_t i = 0; i < F_N; i++)
@@ -804,6 +813,19 @@ void ogui_session_run(OguiSession *s, OguiJobFunc job, gpointer job_data, GDestr
         return;
     }
     push(s, c);
+}
+
+static UA_StatusCode refresh_job(UA_Client *c, gpointer data) {
+    const OguiSession *s = data;
+    return s->subId ? condition_refresh(c, s->subId) : UA_STATUSCODE_GOOD;
+}
+
+static void refresh_done(OguiSession *s, guint32 status, gpointer data) {
+    (void)s, (void)status, (void)data; /* the live events still come */
+}
+
+void ogui_session_condition_refresh(OguiSession *s) {
+    ogui_session_run(s, refresh_job, s, NULL, refresh_done, NULL);
 }
 
 /* ---- server certificate before trust ---- */

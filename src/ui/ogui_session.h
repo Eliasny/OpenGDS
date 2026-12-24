@@ -103,6 +103,10 @@ typedef UA_StatusCode (*OguiJobFunc)(UA_Client *c, gpointer job_data);
 void ogui_session_run(OguiSession *s, OguiJobFunc job, gpointer job_data,
                       GDestroyNotify free_data, OguiDoneFunc done, gpointer data);
 
+/* Calls ConditionRefresh (OPC 10000-9 §5.5.7) again: every Condition the
+ * user may now receive is delivered as after connecting. */
+void ogui_session_condition_refresh(OguiSession *s);
+
 /* Signals (main thread):
  *   "event"            (OguiEvent *e)  every event of the Server object
  *   "connection-lost"  (guint status)  the session ended without

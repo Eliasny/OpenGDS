@@ -260,13 +260,28 @@ static void on_search(GtkSearchEntry *e, gpointer data) {
 static void set_user_text(OgmManager *m);
 static void fetch_details(OgmManager *m);
 
+/* The Roles whose sessions receive the requests' dialogs, as far as the
+ * answers prove them. */
+static gboolean told_requests(guint32 may) {
+    return (may & (OGM_MAY_RESPOND | OGM_MAY_ADD_USER)) != 0;
+}
+
 /* What the session may call came back: only now the pages read again,
  * because each sets its buttons when it fills. */
 static void on_rights(OgmManager *m, UA_StatusCode status, gpointer job, gpointer data) {
     (void)data;
     const ogm_rights_job *j = job;
+    gboolean told = told_requests(m->may);
     /* no answer proves nothing: no button until the next one */
     m->may = status == UA_STATUSCODE_GOOD ? j->may : 0;
+    /* A Role taken away or given (OPC 10000-18 §4.4.1): the list is no
+     * longer current, or the dialogs that wait were never sent */
+    if(status == UA_STATUSCODE_GOOD && !told_requests(m->may)) {
+        g_hash_table_remove_all(m->pending);
+        ogm_changed(m);
+    } else if(!told && told_requests(m->may)) {
+        ogui_session_condition_refresh(m->session);
+    }
     set_user_text(m);
     fetch_details(m);
     ogm_reload_apps(m);
@@ -439,6 +454,10 @@ void ogm_app_status(OgmManager *m, const ogm_app *a, ogui_cert_info *ci, gboolea
         (void)g_strlcpy(status, "No certificate", statusLen);
 }
 
+gboolean ogm_knows_requests(const OgmManager *m) {
+    return m->connected && (g_hash_table_size(m->pending) > 0 || told_requests(m->may));
+}
+
 static void update_counts(OgmManager *m) {
     guint n = m->apps ? m->apps->len : 0, servers = 0, clients = 0, both = 0;
     for(guint i = 0; i < n; i++) {
@@ -456,7 +475,7 @@ static void update_counts(OgmManager *m) {
         set_count(m, "apps.servers", servers, known);
         set_count(m, "apps.clients", clients, known);
         set_count(m, "apps.both", both, known);
-        set_count(m, "requests", g_hash_table_size(m->pending), m->connected);
+        set_count(m, "requests", g_hash_table_size(m->pending), ogm_knows_requests(m));
         return;
     }
     set_count(m, "apps", n, known);
@@ -464,13 +483,13 @@ static void update_counts(OgmManager *m) {
     set_count(m, "apps.clients", clients, known);
     set_count(m, "apps.both", both, known);
     guint req = g_hash_table_size(m->pending);
-    set_count(m, "requests", req, m->connected);
+    set_count(m, "requests", req, ogm_knows_requests(m));
     char buf[64] = "";
     if(known)
         (void)g_snprintf(buf, sizeof(buf), "%u application%s", n, n == 1 ? "" : "s");
     gtk_label_set_text(m->stApps, buf);
     (void)g_snprintf(buf, sizeof(buf), "%u request%s waiting", req, req == 1 ? "" : "s");
-    gtk_label_set_text(m->stRequests, m->connected ? buf : "");
+    gtk_label_set_text(m->stRequests, ogm_knows_requests(m) ? buf : "");
     OgmPage *rp = ogm_find_page(m, "requests");
     if(rp) {
         char *t = req ? g_strdup_printf("Certificate requests (%u)", req)

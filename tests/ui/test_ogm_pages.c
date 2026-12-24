@@ -282,7 +282,9 @@ static gboolean answered(void) {
 
 static UA_StatusCode wait_answer(answer *a) {
     waiting = a;
-    return CHECK(wait_for(answered)) ? a->status : UA_STATUSCODE_BADTIMEOUT;
+    UA_StatusCode r = CHECK(wait_for(answered)) ? a->status : UA_STATUSCODE_BADTIMEOUT;
+    waiting = NULL; /* a is the caller's, on its stack */
+    return r;
 }
 
 /* A job of the other administrator. */
@@ -1311,6 +1313,47 @@ static void test_waiting(void) {
     close_extras();
 }
 
+/* ---- a Role given to an open session ---- */
+
+static gboolean no_requests(void) {
+    return idle() && g_hash_table_size(T.m->pending) == 0;
+}
+
+static void set_approver(const UA_NodeId *role, ogm_user_op op) {
+    ogm_user_job *j = ogm_user_job_new(op, "operator");
+    CHECK_EQ_INT(UA_NodeId_copy(role, &j->role), UA_STATUSCODE_GOOD);
+    CHECK_EQ_INT(other_run(ogm_job_user, j), UA_STATUSCODE_GOOD);
+    ogm_user_job_free(j);
+}
+
+/* The waiting requests are told to two Roles only: a session that gets one
+ * sees them after Refresh, and one that loses it shows no stale list. */
+static void test_role_given(void) {
+    printf("=== requests and a Role given to an open session\n");
+    ogm_access_job *a = g_new0(ogm_access_job, 1);
+    UA_NodeId role = UA_NODEID_NULL;
+    CHECK_EQ_INT(other_run(ogm_job_load_access, a), UA_STATUSCODE_GOOD);
+    for(guint i = 0; a->roles && i < a->roles->len; i++) {
+        const ogm_role *r = g_ptr_array_index(a->roles, i);
+        if(g_strcmp0(r->name, "RegistrationAuthorityAdmin") == 0)
+            CHECK_EQ_INT(UA_NodeId_copy(&r->id, &role), UA_STATUSCODE_GOOD);
+    }
+    ogm_access_job_free(a);
+    sign_out();
+    sign_in("operator");
+    CHECK(no_requests() && !ogm_knows_requests(T.m));
+    set_approver(&role, OGM_ROLE_ADD_IDENTITY);
+    ogm_manager_refresh(T.m);
+    CHECK(wait_for(two_requests));
+    set_approver(&role, OGM_ROLE_REMOVE_IDENTITY);
+    ogm_manager_refresh(T.m);
+    CHECK(wait_for(no_requests));
+    CHECK(!ogm_knows_requests(T.m));
+    UA_NodeId_clear(&role);
+    sign_out();
+    sign_in("admin");
+}
+
 /* ---- the program ---- */
 
 static void nothing(GSimpleAction *a, GVariant *v, gpointer data) {
@@ -1346,6 +1389,8 @@ static void on_activate(GtkApplication *app, gpointer data) {
     sign_in_late("admin");
     const gboolean ready = CHECK(wait_for(two_requests));
     if(ready) {
+        test_role_given();
+        CHECK(wait_for(two_requests));
         test_forms();
         close_extras();
         test_trust();

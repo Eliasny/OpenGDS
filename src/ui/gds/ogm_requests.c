@@ -317,6 +317,17 @@ static void on_comment(GtkEditable *e, gpointer data) {
     q->comment = g_strdup(gtk_editable_get_text(e));
 }
 
+/* What the page says while no request is selected. */
+static const char *empty_text(OgmManager *m) {
+    if(!m->connected)
+        return "Not connected.";
+    if(g_hash_table_size(m->pending))
+        return "Select a request.";
+    return ogm_knows_requests(m) ? "No certificate request is waiting for approval."
+                                 : "Waiting requests are shown to a RegistrationAuthorityAdmin "
+                                   "or a SecurityAdmin.";
+}
+
 static void show_detail(OgmPage *p) {
     req_page *rp = P(p);
     OgmManager *m = p->m;
@@ -326,11 +337,7 @@ static void show_detail(OgmPage *p) {
     GListStore *st = ogui_table_store(rp->cmp);
     g_list_store_remove_all(st);
     if(!q) {
-        gtk_label_set_text(GTK_LABEL(rp->empty),
-                           !m->connected ? "Not connected."
-                           : g_hash_table_size(m->pending)
-                               ? "Select a request."
-                               : "No certificate request is waiting for approval.");
+        gtk_label_set_text(GTK_LABEL(rp->empty), empty_text(m));
         gtk_stack_set_visible_child_name(GTK_STACK(rp->stack), "empty");
         return;
     }
@@ -344,7 +351,7 @@ static void show_detail(OgmPage *p) {
         char line[512] = "Reading the request…";
         /* the server does not let this session read it (GetCertificateRequest) */
         if(!(m->may & OGM_MAY_READ_REQUEST))
-            (void)g_strlcpy(line, "Only a RegistrationAuthorityAdmin can see and decide requests.", sizeof(line));
+            (void)g_strlcpy(line, "Only a RegistrationAuthorityAdmin can read and decide a request.", sizeof(line));
         else if(q->detailStatus != UA_STATUSCODE_GOOD)
             ogui_status_line(q->detailStatus, "Reading the request", line, sizeof(line));
         cmp_row(st, "Request", "", "", line, FALSE);
@@ -636,6 +643,7 @@ OgmPage *ogm_requests_page_new(OgmManager *m) {
 
     rp->empty = gtk_label_new("");
     gtk_widget_add_css_class(rp->empty, "ogui-dim");
+    gtk_label_set_wrap(GTK_LABEL(rp->empty), TRUE);
     rp->stack = gtk_stack_new();
     gtk_stack_add_named(GTK_STACK(rp->stack), detail, "detail");
     gtk_stack_add_named(GTK_STACK(rp->stack), rp->empty, "empty");
