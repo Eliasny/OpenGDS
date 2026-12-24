@@ -59,6 +59,10 @@ add_test(NAME auditor_mock_gds_records
                  "$<TARGET_FILE_DIR:mock_gds>" "$<TARGET_FILE:test_mock_records>"
                  "${CMAKE_CURRENT_BINARY_DIR}/mock-records" 6252)
 set_tests_properties(auditor_mock_gds_records PROPERTIES TIMEOUT 60)
+# The verdict on a sign-in between two control sign-ins (gds.p18.*)
+add_executable(test_p18_signin test_p18_signin.c)
+target_link_libraries(test_p18_signin PRIVATE gdsaudit_profile_gds)
+add_test(NAME auditor_p18_signin COMMAND test_p18_signin)
 
 # The spec tests against the mock GDS. The expected verdicts are pinned in
 # expected/mock_gds.csv: a verdict that changes (also to Pass) fails CI.

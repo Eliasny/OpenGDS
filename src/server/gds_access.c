@@ -711,6 +711,25 @@ static UA_String cert_app_uri(const UA_ByteString *der, gds_app_cert *which) {
     return out;
 }
 
+/* The one place that says which client certificates are unknown to the
+ * sign-in limit (gds_lockout.c): not an application's (cert_app_uri,
+ * gds_app_cert_ok) and not in the GDS's own trust list. */
+bool gds_access_cert_known(gds_server *s, const UA_ByteString *cert, char *appUri, size_t cap) {
+    gds_app_cert which;
+    memset(&which, 0, sizeof(which));
+    which.gds = s;
+    UA_String uri = cert_app_uri(cert, &which);
+    bool app = uri.length > 0 && gds_app_cert_ok(&which);
+    if(appUri && cap > 0) {
+        size_t n = app && uri.length < cap ? uri.length : 0;
+        if(n)
+            memcpy(appUri, uri.data, n);
+        appUri[n] = '\0';
+    }
+    UA_String_clear(&uri);
+    return app || gds_trustlist_holds(s, cert);
+}
+
 const UA_String *gds_session_app_uri(const gds_session *s) {
     return s && s->clientAppUri.length > 0 && gds_app_cert_ok(&s->appCert) ? &s->clientAppUri
                                                                             : NULL;
@@ -815,7 +834,7 @@ static void copy_cstr(char *dst, size_t cap, const UA_String *v) {
     dst[n] = '\0';
 }
 
-static UA_StatusCode activate(UA_Server *server, UA_AccessControl *ac,
+static UA_StatusCode activate_token(UA_Server *server, UA_AccessControl *ac,
                               const UA_EndpointDescription *ep, const UA_ByteString *cert,
                               const UA_NodeId *sessionId, const UA_ExtensionObject *token,
                               void **sessionContext) {
@@ -870,6 +889,45 @@ static UA_StatusCode activate(UA_Server *server, UA_AccessControl *ac,
     if(sessionId)
         live_set(sessionId, s);
     return UA_STATUSCODE_GOOD;
+}
+
+/* The sign-in limit (gds_lockout.c) around activate_token, for UserName and
+ * X.509 tokens. A login_cb that is out of memory arrives here as
+ * Bad_UserAccessDenied and counts, though nothing was judged: accepted, it
+ * takes a process without memory, and the count ends after five minutes.
+ * Anonymous is how a locked-out application still renews its
+ * certificate. open62541 refuses some requests before it asks the plugin,
+ * so they are neither counted nor limited here: a wrong client signature,
+ * an unknown PolicyId, a password that does not decrypt, a wrong user token
+ * signature, a user certificate its trust list refuses and a change of the
+ * identity of an activated session. */
+static UA_StatusCode activate(UA_Server *server, UA_AccessControl *ac,
+                              const UA_EndpointDescription *ep, const UA_ByteString *cert,
+                              const UA_NodeId *sessionId, const UA_ExtensionObject *token,
+                              void **sessionContext) {
+    const UA_DataType *type =
+        token->encoding >= UA_EXTENSIONOBJECT_DECODED ? token->content.decoded.type : NULL;
+    gds_id_kind kind;
+    const UA_ByteString *id;
+    if(type == &UA_TYPES[UA_TYPES_USERNAMEIDENTITYTOKEN]) {
+        kind = GDS_ID_USERNAME;
+        id = &((const UA_UserNameIdentityToken *)token->content.decoded.data)->userName;
+    } else if(type == &UA_TYPES[UA_TYPES_X509IDENTITYTOKEN]) {
+        kind = GDS_ID_X509;
+        id = &((const UA_X509IdentityToken *)token->content.decoded.data)->certificateData;
+    } else {
+        return activate_token(server, ac, ep, cert, sessionId, token, sessionContext);
+    }
+    gds_server *s = UA_Server_getConfig(server)->context;
+    if(gds_signin_refused(s, cert))
+        return UA_STATUSCODE_BADUSERACCESSDENIED; /* as a wrong password */
+    UA_StatusCode r = activate_token(server, ac, ep, cert, sessionId, token, sessionContext);
+    if(r == UA_STATUSCODE_GOOD)
+        gds_signin_succeeded(s, cert, kind, id);
+    else if(r == UA_STATUSCODE_BADUSERACCESSDENIED || r == UA_STATUSCODE_BADIDENTITYTOKENREJECTED ||
+            r == UA_STATUSCODE_BADIDENTITYTOKENINVALID)
+        gds_signin_failed(s, cert, kind, id);
+    return r;
 }
 
 static void close_session(UA_Server *server, UA_AccessControl *ac, const UA_NodeId *sessionId,

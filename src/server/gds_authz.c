@@ -45,9 +45,9 @@
  * RefreshToken (NewRefreshToken) and reads the user's Roles again from the
  * users file, so a removed user or Role ends with the next refresh.
  *
- * Five failed identity checks from one client certificate lock it out for
- * LOCKOUT_TIME (OPC 10000-4 §7.40.2.1: "lock out Client applications after
- * five failures").
+ * Failed UserName and X.509 identity checks count with those of
+ * ActivateSession and lock the client out (gds_lockout.c). The
+ * opengds-session policy has no credentials: it neither counts nor clears.
  *
  * Audit (§9.6.10, §9.6.11): AccessTokenRequestedAuditEventType for every
  * FinishRequestToken that names a live request, AccessTokenIssuedAuditEventType
@@ -94,10 +94,7 @@
 
 #define MAX_REQUESTS   256
 #define MAX_REFRESH    1024
-#define MAX_LOCKOUTS   64
-#define LOCKOUT_FAILS  5
 #define REQ_TTL        ((UA_DateTime)300 * UA_DATETIME_SEC)
-#define LOCKOUT_TIME   ((UA_DateTime)300 * UA_DATETIME_SEC)
 #define NONCE_LEN      32
 #define NONCE_MIN      32  /* OPC 10000-4 §7.40.2.3: 32 to 128 bytes */
 #define NONCE_MAX      128
@@ -127,12 +124,6 @@ typedef struct {
     UA_DateTime expires;
 } az_refresh;
 
-typedef struct {
-    uint8_t client[32];
-    unsigned fails;
-    UA_DateTime until; /* monotonic */
-} az_lockout;
-
 struct gds_authz {
     pthread_mutex_t lock; /* leaf lock over the tables */
     char *serviceUri;
@@ -150,7 +141,6 @@ struct gds_authz {
     UA_NodeId object;
     az_request req[MAX_REQUESTS];
     az_refresh refresh[MAX_REFRESH];
-    az_lockout lockout[MAX_LOCKOUTS];
 };
 
 /* The identity a token is issued to. */
@@ -223,60 +213,6 @@ static bool resource_known(gds_server *s, const UA_String *uri) {
         ok = found[i].applicationType != UA_APPLICATIONTYPE_CLIENT;
     UA_Array_delete(found, n, &UA_TYPES_GDS[UA_TYPES_GDS_APPLICATIONRECORDDATATYPE]);
     return ok;
-}
-
-/* ---- lockout (OPC 10000-4 §7.40.2.1); lock held ---- */
-
-static az_lockout *lockout_find(struct gds_authz *a, const uint8_t c[32], bool add) {
-    az_lockout *oldest = &a->lockout[0];
-    for(size_t i = 0; i < MAX_LOCKOUTS; i++) {
-        if(CRYPTO_memcmp(a->lockout[i].client, c, 32) == 0 &&
-           (a->lockout[i].fails || a->lockout[i].until))
-            return &a->lockout[i];
-        if(a->lockout[i].until < oldest->until)
-            oldest = &a->lockout[i];
-    }
-    if(!add)
-        return NULL;
-    memset(oldest, 0, sizeof(*oldest));
-    memcpy(oldest->client, c, 32);
-    return oldest;
-}
-
-static bool locked_out(gds_server *s, const uint8_t c[32]) {
-    struct gds_authz *a = s->authz;
-    pthread_mutex_lock(&a->lock);
-    az_lockout *l = lockout_find(a, c, false);
-    bool locked = l && l->until > UA_DateTime_nowMonotonic();
-    pthread_mutex_unlock(&a->lock);
-    return locked;
-}
-
-static void note_failure(gds_server *s, const uint8_t c[32]) {
-    struct gds_authz *a = s->authz;
-    pthread_mutex_lock(&a->lock);
-    az_lockout *l = lockout_find(a, c, true);
-    UA_DateTime now = UA_DateTime_nowMonotonic();
-    if(l->until && l->until <= now) { /* an expired lockout starts over */
-        l->until = 0;
-        l->fails = 0;
-    }
-    if(++l->fails >= LOCKOUT_FAILS) {
-        l->until = now + LOCKOUT_TIME;
-        l->fails = 0;
-        fprintf(stderr, "opengds: AuthorizationService: a client is locked out after %d failed "
-                        "identity checks\n", LOCKOUT_FAILS);
-    }
-    pthread_mutex_unlock(&a->lock);
-}
-
-static void note_success(gds_server *s, const uint8_t c[32]) {
-    struct gds_authz *a = s->authz;
-    pthread_mutex_lock(&a->lock);
-    az_lockout *l = lockout_find(a, c, false);
-    if(l && l->until <= UA_DateTime_nowMonotonic())
-        memset(l, 0, sizeof(*l));
-    pthread_mutex_unlock(&a->lock);
 }
 
 /* ---- requests; lock held ---- */
@@ -817,6 +753,57 @@ static UA_StatusCode identity_of(gds_server *s, const void *sessionContext, cons
     }
 }
 
+/* The identity of the request, as gds_lockout.c counts it: the user name or
+ * user certificate of the token, empty when the token is not the policy's. */
+static const UA_ByteString *identity_id(const az_request *q, const UA_Variant *tokenArg,
+                                        gds_id_kind *kind) {
+    static const UA_ByteString none = {0, NULL};
+    const UA_DataType *type = NULL;
+    const void *tok = token_of(tokenArg, &type);
+    *kind = q->policy == POL_X509 ? GDS_ID_X509 : GDS_ID_USERNAME;
+    if(tok && q->policy == POL_USERNAME && type == &UA_TYPES[UA_TYPES_USERNAMEIDENTITYTOKEN])
+        return &((const UA_UserNameIdentityToken *)tok)->userName;
+    if(tok && q->policy == POL_X509 && type == &UA_TYPES[UA_TYPES_X509IDENTITYTOKEN])
+        return &((const UA_X509IdentityToken *)tok)->certificateData;
+    return &none;
+}
+
+/* The library logs what it refuses at ActivateSession; this is the line for
+ * FinishRequestToken (OPC 10000-4 §7.40.2.1). No user name in it. */
+static void log_refused(const void *sessionContext, gds_id_kind kind, UA_StatusCode r) {
+    const UA_String *app = gds_session_app_uri(session_of(sessionContext));
+    if(app)
+        fprintf(stderr, "opengds: token service: %.*s: %s refused: %s\n", (int)app->length,
+                (const char *)app->data,
+                kind == GDS_ID_X509 ? "user certificate" : "user name and password",
+                UA_StatusCode_name(r));
+}
+
+/* identity_of under the sign-in limit (gds_lockout.c). requestor() has
+ * passed: there is a Session with a certificate. */
+static UA_StatusCode checked_identity(gds_server *s, const void *sessionContext,
+                                      const az_request *q, const UA_Variant *tokenArg,
+                                      const UA_Variant *sigArg, az_identity *who) {
+    const UA_ByteString *cc = &session_of(sessionContext)->clientCert;
+    bool credentials = q->policy != POL_SESSION;
+    gds_id_kind kind;
+    const UA_ByteString *id = identity_id(q, tokenArg, &kind);
+    if(gds_signin_refused(s, cc)) {
+        if(credentials)
+            log_refused(sessionContext, kind, UA_STATUSCODE_BADUSERACCESSDENIED);
+        return UA_STATUSCODE_BADUSERACCESSDENIED;
+    }
+    UA_StatusCode r = identity_of(s, sessionContext, q, tokenArg, sigArg, who);
+    if(credentials && (r == UA_STATUSCODE_BADIDENTITYTOKENREJECTED ||
+                       r == UA_STATUSCODE_BADIDENTITYTOKENINVALID)) {
+        gds_signin_failed(s, cc, kind, id);
+        log_refused(sessionContext, kind, r);
+    } else if(credentials && r == UA_STATUSCODE_GOOD) {
+        gds_signin_succeeded(s, cc, kind, id);
+    }
+    return r;
+}
+
 /* The InputArguments of the audit event: the token without its secret,
  * no UserTokenSignature. */
 static UA_StatusCode finish_audit_args(const UA_Variant *input, UA_Variant out[4],
@@ -869,17 +856,10 @@ static GDS_METHOD(finish_request_token) {
     if(r == UA_STATUSCODE_GOOD && (!requestor(sessionContext) ||
                                    client_thumb(sessionContext, client) != GDS_OK))
         r = UA_STATUSCODE_BADUSERACCESSDENIED;
-    if(r == UA_STATUSCODE_GOOD && locked_out(s, client))
-        r = UA_STATUSCODE_BADUSERACCESSDENIED;
     az_identity who;
     memset(&who, 0, sizeof(who));
-    if(r == UA_STATUSCODE_GOOD) {
-        r = identity_of(s, sessionContext, &q, &input[2], &input[3], &who);
-        if(r == UA_STATUSCODE_BADIDENTITYTOKENREJECTED || r == UA_STATUSCODE_BADIDENTITYTOKENINVALID)
-            note_failure(s, client);
-        else if(r == UA_STATUSCODE_GOOD)
-            note_success(s, client);
-    }
+    if(r == UA_STATUSCODE_GOOD)
+        r = checked_identity(s, sessionContext, &q, &input[2], &input[3], &who);
     unsigned granted = 0;
     if(r == UA_STATUSCODE_GOOD)
         r = requested_roles(s, roles, nRoles, who.roles, &granted);
