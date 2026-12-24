@@ -5,7 +5,8 @@
  *
  * Usage: test_push_engine <push_test_server> <work-dir> <port>
  * (port: the device; port + 1: the GDS; port + 2: nobody; port + 3: a device
- * in the application setup state; port + 4: the device the target moves to)
+ * in the application setup state; port + 4: the device the target moves to;
+ * port + 5: a device with room for one Session)
  *
  * Besides its own CA the GDS trust list holds the Auditor's test CA
  * (trusted), an intermediate CA of it and an unrelated CA (both only in
@@ -45,6 +46,9 @@
  *                  pushed to it
  *   moved-reset    the dead target gets another endpoint, disabled: no
  *                  failures and no last result of the old one are left
+ *   host-name      an endpoint whose host the device's certificate lacks:
+ *                  reported and pushed, or enforced and nothing pushed; let
+ *                  pass it is audited also when no session comes up
  *   setup-state    a device whose self-signed certificate the GDS trusts,
  *                  but which is in the application setup state (Annex G.2):
  *                  the job fails and nothing is pushed
@@ -112,7 +116,7 @@ static struct {
     const char *work;
     char devUrl[64], gdsUrl[64], setupUrl[64], movedUrl[64];
     UA_UInt16 gdsPort;
-    pid_t device, setupDevice, movedDevice;
+    pid_t device, setupDevice, movedDevice, fullDevice;
     testca_t testca, subca, outca; /* trusted; its intermediate; unrelated */
     gds_store *store;
     gds_ca *ca;
@@ -124,7 +128,7 @@ static struct {
     push_engine *engine;
     push_engine_cfg pc; /* what the engine was started with */
     gds_buf gdsCert, gdsKey, caDer, crlDer, testcaDer, testcaCrl, devSelf, setupSelf;
-    gds_buf subDer, subCrl, outDer, outCrl, movedSelf;
+    gds_buf subDer, subCrl, outDer, outCrl, movedSelf, fullSelf;
     /* the scheduler slot */
     unsigned long nextCalls, doneCalls;
 } F;
@@ -187,9 +191,9 @@ static bool self_signed(const char *cn, const char *uri, UA_ByteString *cert,
 
 /* ---- the device ---- */
 
-/* <work>/pki-<name>, <work>/<name>.log; setup: --setup, Annex G.2 */
-static gds_status start_device(const char *bin, long portNo, const char *name, bool setup,
-                               pid_t *pid) {
+/* <work>/pki-<name>, <work>/<name>.log; opt, val: more arguments, or NULL */
+static gds_status start_device(const char *bin, long portNo, const char *name, const char *opt,
+                               const char *val, pid_t *pid) {
     char pki[GDS_MAX_PATH], caf[GDS_MAX_PATH], crlf[GDS_MAX_PATH], gdsf[GDS_MAX_PATH],
         log[GDS_MAX_PATH], port[16];
     gds_status s;
@@ -207,7 +211,8 @@ static gds_status start_device(const char *bin, long portNo, const char *name, b
     if(rc == 0)
         rc = posix_spawn_file_actions_adddup2(&fa, 1, 2);
     char *argv[] = {(char *)(uintptr_t)bin, "--port", port, "--pki", pki, "--trust", caf, "--crl",
-                    crlf, "--admin-cert", gdsf, setup ? "--setup" : NULL, NULL};
+                    crlf, "--admin-cert", gdsf, (char *)(uintptr_t)opt, (char *)(uintptr_t)val,
+                    NULL};
     if(rc == 0)
         rc = posix_spawn(pid, bin, &fa, NULL, argv, environ);
     posix_spawn_file_actions_destroy(&fa);
@@ -703,7 +708,7 @@ static bool moved_pushed(void) {
 /* The first device holds the current list; the second one, which the target
  * moves to, does not */
 static void case_moved(const char *bin, long port) {
-    bool ok = start_device(bin, port, "moved", false, &F.movedDevice) == GDS_OK &&
+    bool ok = start_device(bin, port, "moved", NULL, NULL, &F.movedDevice) == GDS_OK &&
               wait_device("moved", F.movedUrl, &F.movedSelf);
     const UA_ByteString self = {F.movedSelf.len, F.movedSelf.data};
     tlPushesWanted = status_of(SERVER_URI).trustListPushes + 1;
@@ -769,6 +774,36 @@ static bool restart_engine(bool enforce) {
     return push_engine_start(&F.pc, &F.engine) == GDS_OK;
 }
 
+/* A mismatch that was let pass is audited also when no session comes up
+ * (OPC 10000-4 §6.1.3). This device has room for one Session and the test
+ * holds it, so the engine's is refused after the certificate check */
+static void case_host_name_no_session(const char *bin, long port) {
+    char url[64], other[64];
+    (void)snprintf(url, sizeof(url), "opc.tcp://localhost:%ld", port);
+    (void)snprintf(other, sizeof(other), "opc.tcp://127.0.1:%ld", port);
+    static const char words[] = "does not name the host 127.0.1";
+    bool ok = start_device(bin, port, "full", "--max-sessions", "1", &F.fullDevice) == GDS_OK &&
+              wait_device("full", url, &F.fullSelf);
+    const UA_ByteString self = {F.fullSelf.len, F.fullSelf.data};
+    ok = ok && gds_server_trust_certificate(F.server, "test", &self, 10000) == GDS_OK;
+    gdsc_session *held = ok ? open_at(url, &F.fullSelf, 1) : NULL;
+    resultWanted = UA_STATUSCODE_BADTOOMANYSESSIONS;
+    ok = held && !audited(words) && target(SERVER_URI, other) && wait_for(has_result, WAIT_S);
+    result("host-name-no-session", ok && audited(words) && audited("no session came up"),
+           UA_StatusCode_name(status_of(SERVER_URI).lastResult));
+    /* and nothing was pushed: the GDS trusts the test CA, the device not */
+    UA_TrustListDataType tl;
+    UA_TrustListDataType_init(&tl);
+    UA_NodeId node = GDSC_DEFAULT_APP_TRUSTLIST;
+    ok = held && gdsc_trustlist_read(gdsc_session_client(held), &node, &tl) == UA_STATUSCODE_GOOD;
+    const UA_ByteString testca = {F.testcaDer.len, F.testcaDer.data};
+    for(size_t i = 0; ok && i < tl.trustedCertificatesSize; i++)
+        ok = !UA_ByteString_equal(&tl.trustedCertificates[i], &testca);
+    result("host-name-no-session-nothing-pushed", ok, NULL);
+    UA_TrustListDataType_clear(&tl);
+    gdsc_session_close(held);
+}
+
 /* "127.1" is the device's address and in no name of its certificate. By
  * default the push goes on and says so in the audit log; with
  * push_hostname_check = enforce nothing is pushed */
@@ -800,7 +835,7 @@ static void case_host_name(long port) {
 /* The target moves to a device in setup. Its self-signed certificate
  * is refused until the GDS trusts it: a trusted certificate need not be a CA */
 static void case_setup_state(const char *bin, long port) {
-    bool ok = start_device(bin, port, "setup", true, &F.setupDevice) == GDS_OK &&
+    bool ok = start_device(bin, port, "setup", "--setup", NULL, &F.setupDevice) == GDS_OK &&
               wait_device("setup", F.setupUrl, &F.setupSelf) && target(SERVER_URI, F.setupUrl);
     resultWanted = UA_STATUSCODE_BADCERTIFICATEUNTRUSTED;
     ok = ok && wait_for(has_result, WAIT_S);
@@ -978,7 +1013,7 @@ static bool setup(const char *bin, long devPort) {
                NULL))
         return false;
     if(!result("setup-device",
-               start_device(bin, devPort, "dev", false, &F.device) == GDS_OK &&
+               start_device(bin, devPort, "dev", NULL, NULL, &F.device) == GDS_OK &&
                    wait_device("dev", F.devUrl, &F.devSelf) && push_cert_of(&F.outca, &F.devSelf),
                NULL))
         return false;
@@ -1011,8 +1046,8 @@ static void teardown(void) {
         (void)pthread_join(F.serverThread, NULL);
     }
     gds_server_delete(F.server);
-    const pid_t devices[3] = {F.device, F.setupDevice, F.movedDevice};
-    for(size_t i = 0; i < 3; i++) {
+    const pid_t devices[4] = {F.device, F.setupDevice, F.movedDevice, F.fullDevice};
+    for(size_t i = 0; i < 4; i++) {
         if(devices[i] > 0) {
             kill(devices[i], SIGTERM);
             waitpid(devices[i], NULL, 0);
@@ -1036,6 +1071,7 @@ static void teardown(void) {
     gds_buf_free(&F.devSelf);
     gds_buf_free(&F.setupSelf);
     gds_buf_free(&F.movedSelf);
+    gds_buf_free(&F.fullSelf);
 }
 
 int main(int argc, char **argv) {
@@ -1048,7 +1084,7 @@ int main(int argc, char **argv) {
     tzset();
     F.work = argv[2];
     long port = 0;
-    if(!gds_parse_long(argv[3], 1, 65531, &port))
+    if(!gds_parse_long(argv[3], 1, 65530, &port))
         return 2;
     F.gdsPort = (UA_UInt16)(port + 1);
     (void)snprintf(F.devUrl, sizeof(F.devUrl), "opc.tcp://localhost:%ld", port);
@@ -1066,6 +1102,7 @@ int main(int argc, char **argv) {
         case_standby();
         case_moved(argv[1], port + 4);
         case_moved_reset();
+        case_host_name_no_session(argv[1], port + 5);
         case_host_name(port);
         case_setup_state(argv[1], port + 3);
         result("slot", __atomic_load_n(&F.nextCalls, __ATOMIC_RELAXED) > 0 &&

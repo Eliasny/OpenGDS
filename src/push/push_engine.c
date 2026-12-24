@@ -275,10 +275,11 @@ static void run_push(push_engine *e, UA_Client *c, const job_in *in, UA_TrustLis
     push_report_clear(&rep);
 }
 
-/* The push connected although the Server's certificate does not name the host
- * of its endpoint: an AuditCertificateDataMismatchEventType (OPC 10000-5) */
+/* The Server's certificate does not name the host of its endpoint and that was
+ * let pass: an AuditCertificateDataMismatchEventType (OPC 10000-5), whether or
+ * not the session then came up (OPC 10000-4 §6.1.3) */
 static void audit_host(const push_engine *e, const job_in *in, const char *host,
-                       const gds_buf *cert) {
+                       const gds_buf *cert, bool connected) {
     UA_StatusCode code = UA_STATUSCODE_BADCERTIFICATEHOSTNAMEINVALID;
     UA_ByteString der = {cert->len, cert->data};
     UA_String name = UA_STRING((char *)(uintptr_t)host);
@@ -291,8 +292,8 @@ static void audit_host(const push_engine *e, const job_in *in, const char *host,
     const UA_NodeId visible =
         UA_NODEID_NUMERIC(0, UA_NS0ID_WELLKNOWNROLE_SECURITYADMIN);
     char msg[GDS_MAX_APPLICATION_URI + GDS_MAX_HOST + 128];
-    (void)snprintf(msg, sizeof(msg), "push to %s: its certificate does not name the host %s; "
-                                     "connected", in->uri, host);
+    (void)snprintf(msg, sizeof(msg), "push to %s: its certificate does not name the host %s; %s",
+                   in->uri, host, connected ? "connected" : "let pass, but no session came up");
     gds_audit_event ev;
     memset(&ev, 0, sizeof(ev));
     ev.abi_major = GDS_PLUGIN_ABI_MAJOR;
@@ -318,8 +319,8 @@ static void audit_host(const push_engine *e, const job_in *in, const char *host,
                 gds_status_name(st));
 }
 
-/* cert does not name the endpoint's host: log it, and audit it when the push
- * went on all the same */
+/* cert does not name the endpoint's host: log it, and audit it unless
+ * push_hostname_check = enforce refused it */
 static void report_host(const push_engine *e, const job_in *in, const gds_buf *cert,
                         bool connected) {
     char host[GDS_MAX_HOST + 1] = "", names[512];
@@ -330,9 +331,12 @@ static void report_host(const push_engine *e, const job_in *in, const gds_buf *c
     gds_cert_host_list(cert->data, cert->len, names, sizeof(names));
     fprintf(stderr, "opengds: push: %s: the certificate does not name the host %s (it names: %s)"
                     "%s\n", in->uri, host, names[0] ? names : "no host",
-            connected ? "; connected, as push_hostname_check = report says" : "");
-    if(connected)
-        audit_host(e, in, host, cert);
+            e->cfg.enforceHostName ? ""
+            : connected            ? "; connected, as push_hostname_check = report says"
+                                   : "; let pass, as push_hostname_check = report says, but no "
+                                     "session came up");
+    if(!e->cfg.enforceHostName)
+        audit_host(e, in, host, cert, connected);
 }
 
 /* A session on the Server, which the GDS's trust list must vouch for

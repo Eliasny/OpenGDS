@@ -98,7 +98,7 @@ A certificate that was trusted here before its application became a push target 
 
 With `push = true` the sandbox allows `opengdsd` outgoing TCP connections.
 
-The engine compares the certificate with the ApplicationUri in every case. A host name the certificate lacks (see "Host names" above) does not stop it by default: the engine trusts only certificates its trust list vouches for, it pins the ApplicationUri, it sends no password, and a device that was given another address must still get its renewal. It logs the names the certificate has and raises an AuditCertificateDataMismatchEventType (OPC 10000-5; OPC 10000-4 §6.1.3: a suppressed validation error is always reported by auditing), which SecurityAdmin sees. With `push_hostname_check = enforce` the job fails with Bad_CertificateHostNameInvalid and nothing is pushed.
+The engine compares the certificate with the ApplicationUri in every case. A host name the certificate lacks (see "Host names" above) does not stop it by default: the engine trusts only certificates its trust list vouches for, it pins the ApplicationUri, it sends no password, and a device that was given another address must still get its renewal. It logs the names the certificate has and raises an AuditCertificateDataMismatchEventType (OPC 10000-5; OPC 10000-4 §6.1.3: a suppressed validation error is always reported by auditing), which SecurityAdmin sees, whether or not the session then comes up. With `push_hostname_check = enforce` the job fails with Bad_CertificateHostNameInvalid and nothing is pushed.
 
 ### Replacing the schedule
 
