@@ -93,11 +93,7 @@ static bool find_svc(ga_ctx *ctx, gds_target *t, kc_svc *k, bool starts) {
 
 /* BadUserAccessDenied on the administrator's Session: recorded as Not tested */
 static bool denied(ga_ctx *ctx, UA_StatusCode r, const char *method) {
-    if(r != UA_STATUSCODE_BADUSERACCESSDENIED)
-        return false;
-    ga_not_tested(ctx, "%s -> BadUserAccessDenied: the --user needs the KeyCredentialAdmin Role "
-                       "(12 §8.2)", method);
-    return true;
+    return gt_denied(ctx, r, method, GT_KC_ADMIN);
 }
 
 static UA_StatusCode kc_call(gds_target *t, const kc_svc *k, const char *name, size_t inN,
@@ -211,7 +207,7 @@ static UA_StatusCode revoke_cred(gds_target *t, const kc_svc *k, const char *id)
 static bool register_app(ga_ctx *ctx, gds_target *t, char *uri, size_t len, UA_NodeId *id) {
     UA_StatusCode r = gt_register(t, UA_APPLICATIONTYPE_CLIENT, uri, len, id);
     if(r != UA_STATUSCODE_GOOD) {
-        ga_not_tested(ctx, "setup: RegisterApplication -> %s", UA_StatusCode_name(r));
+        gt_setup_failed(ctx, t, r, "RegisterApplication");
         return false;
     }
     return true;
@@ -459,7 +455,7 @@ static void t_cancel(ga_ctx *ctx, void *p) {
             ga_fail(ctx, "FinishRequest(cancel=TRUE) returned a CredentialSecret");
         else if(r2 == UA_STATUSCODE_GOOD)
             ga_fail(ctx, "the cancelled request still delivers a credential");
-        else
+        else if(!denied(ctx, r1, "FinishRequest") && !denied(ctx, r2, "FinishRequest"))
             ga_pass(ctx, "cancel -> %s, later FinishRequest -> %s", UA_StatusCode_name(r1),
                     UA_StatusCode_name(r2));
         if(r2 == UA_STATUSCODE_GOOD && c2.id[0])
@@ -485,13 +481,16 @@ static void t_revoke(ga_ctx *ctx, void *p) {
     kc_cred c;
     UA_StatusCode r = full_flow(ctx, t, &k, &c);
     if(r != UA_STATUSCODE_GOOD || !c.id[0]) {
-        ga_not_tested(ctx, "setup: request flow -> %s", UA_StatusCode_name(r));
+        if(!denied(ctx, r, "setup: request flow"))
+            ga_not_tested(ctx, "setup: request flow -> %s", UA_StatusCode_name(r));
         UA_NodeId_clear(&k.svc);
         return;
     }
     UA_StatusCode r1 = revoke_cred(t, &k, c.id);
     UA_StatusCode r2 = revoke_cred(t, &k, c.id);
-    if(r1 != UA_STATUSCODE_GOOD)
+    if(denied(ctx, r1, "Revoke"))
+        ; /* verdict given */
+    else if(r1 != UA_STATUSCODE_GOOD)
         ga_fail(ctx, "Revoke -> %s", UA_StatusCode_name(r1));
     else if(r2 == UA_STATUSCODE_GOOD)
         ga_fail(ctx, "a second Revoke succeeded: the credential was not deleted");

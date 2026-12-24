@@ -14,6 +14,8 @@ typedef struct {
     size_t sessFirst, sessEnd; /* sessions activated during the cycle */
     size_t chanFirst, chanEnd; /* SecureChannels opened during the cycle */
     double tStart, tEnd; /* monotonic ms around the trigger */
+    size_t heldCalls;    /* calls after the cycle, on a connection it left open */
+    double heldMs;       /* monotonic ms of the last of them */
     fault_id fault;
     trig_result run;
     bool ran;

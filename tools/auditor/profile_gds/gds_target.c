@@ -55,6 +55,7 @@ UA_StatusCode gt_session(gds_target *t) {
             return UA_STATUSCODE_GOOD;
         gt_close(t);
     }
+    t->lastMethod = 0; /* a failure from here on is the Session's */
     t->client = gt_new_client(t);
     if(!t->client)
         return UA_STATUSCODE_BADOUTOFMEMORY;
@@ -405,10 +406,37 @@ void gt_chain_free(gt_chain *c) {
 }
 
 const gds_buf *gt_signer(const gt_chain *c, const gds_buf *cert) {
-    for(size_t i = 0; i < c->n; i++)
-        if(x509_signed_by(cert, &c->cert[i]))
+    const gds_buf *other = NULL;
+    for(size_t i = 0; i < c->n; i++) {
+        if(!x509_signed_by(cert, &c->cert[i]))
+            continue;
+        if(x509_signed_by(&c->cert[i], &c->cert[i]))
             return &c->cert[i];
-    return NULL;
+        if(!other)
+            other = &c->cert[i];
+    }
+    return other;
+}
+
+bool gt_denied(ga_ctx *ctx, UA_StatusCode r, const char *method, const char *role) {
+    if(r != UA_STATUSCODE_BADUSERACCESSDENIED)
+        return false;
+    ga_not_tested(ctx, "%s -> BadUserAccessDenied: the --user needs the %s", method, role);
+    return true;
+}
+
+void gt_setup_failed(ga_ctx *ctx, const gds_target *t, UA_StatusCode r, const char *what) {
+    const char *m = NULL, *role = GT_CA_ADMIN;
+    if(t->lastMethod == UA_GDSID_DIRECTORY_REGISTERAPPLICATION) {
+        m = "setup: RegisterApplication";
+        role = GT_DISCOVERY_ADMIN;
+    } else if(t->lastMethod == UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST) {
+        m = "setup: StartSigningRequest";
+    } else if(t->lastMethod == UA_GDSID_DIRECTORY_FINISHREQUEST) {
+        m = "setup: FinishRequest";
+    }
+    if(!m || !gt_denied(ctx, r, m, role))
+        ga_not_tested(ctx, "setup: %s -> %s", what, UA_StatusCode_name(r));
 }
 
 bool gt_request_refused(ga_ctx *ctx, const gds_target *t, UA_StatusCode r) {
@@ -418,10 +446,11 @@ bool gt_request_refused(ga_ctx *ctx, const gds_target *t, UA_StatusCode r) {
         m = "FinishRequest";
     else if(t->lastMethod == UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST)
         m = "StartSigningRequest";
-    if(r == UA_STATUSCODE_BADUSERACCESSDENIED)
-        ga_not_tested(ctx, "%s -> BadUserAccessDenied: the --user needs the "
-                           "CertificateAuthorityAdmin Role (12 §7.2)%s%s", m, sep, t->errorText);
-    else if(r == UA_STATUSCODE_BADREQUESTNOTALLOWED && finish)
+    if(r == UA_STATUSCODE_BADUSERACCESSDENIED && t->errorText[0])
+        ga_note(ctx, "%s: %s", m, t->errorText);
+    if(gt_denied(ctx, r, m, GT_CA_ADMIN))
+        return true;
+    if(r == UA_STATUSCODE_BADREQUESTNOTALLOWED && finish)
         ga_not_tested(ctx, "FinishRequest -> BadRequestNotAllowed: the CertificateManager "
                            "rejected the request (12 §7.9.5)%s%s", sep, t->errorText);
     else if(r == UA_STATUSCODE_BADREQUESTNOTALLOWED)

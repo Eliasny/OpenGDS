@@ -196,8 +196,9 @@ static void t_identities_read(ga_ctx *ctx, void *p) {
                  !UA_Variant_isScalar(&v);
     UA_Variant_clear(&v);
     if(r != UA_STATUSCODE_GOOD) {
-        ga_fail(ctx, "SecurityAdmin.Identities cannot be read by the admin: %s",
-                UA_StatusCode_name(r));
+        if(!gt_denied(ctx, r, "reading SecurityAdmin.Identities", GT_SECURITY_ADMIN))
+            ga_fail(ctx, "SecurityAdmin.Identities cannot be read by the admin: %s",
+                    UA_StatusCode_name(r));
         return;
     }
     UA_Client *out = gt_anon_session(t, &r);
@@ -230,7 +231,8 @@ static void t_add_remove_identity(ga_ctx *ctx, void *p) {
         return;
     }
     if(r != UA_STATUSCODE_GOOD) {
-        ga_fail(ctx, "AddIdentity UserName -> %s", UA_StatusCode_name(r));
+        if(!gt_denied(ctx, r, "AddIdentity", GT_SECURITY_ADMIN))
+            ga_fail(ctx, "AddIdentity UserName -> %s", UA_StatusCode_name(r));
         return;
     }
     UA_Variant v;
@@ -327,7 +329,8 @@ static void pair(ga_ctx *ctx, gds_target *t, const char *add, const char *remove
         return;
     }
     if(r != UA_STATUSCODE_GOOD) {
-        ga_fail(ctx, "%s -> %s", add, UA_StatusCode_name(r));
+        if(!gt_denied(ctx, r, add, GT_SECURITY_ADMIN))
+            ga_fail(ctx, "%s -> %s", add, UA_StatusCode_name(r));
         return;
     }
     UA_StatusCode again = call_named(t->client, obs, add, 1, in);
@@ -419,7 +422,8 @@ static void t_add_remove_user(ga_ctx *ctx, void *p) {
         return;
     }
     if(r != UA_STATUSCODE_GOOD) {
-        ga_fail(ctx, "AddUser -> %s", UA_StatusCode_name(r));
+        if(!gt_denied(ctx, r, "AddUser", GT_SECURITY_ADMIN))
+            ga_fail(ctx, "AddUser -> %s", UA_StatusCode_name(r));
         return;
     }
     UA_Variant v;

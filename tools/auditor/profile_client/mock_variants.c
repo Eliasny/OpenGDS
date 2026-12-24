@@ -18,6 +18,17 @@ static const char *const names[MV_COUNT] = {
     [MV_VISITOR_MAY] = "visitor-may",
     [MV_VISITOR_HIDDEN] = "visitor-hidden",
     [MV_VISITOR_QUEUED] = "visitor-queued",
+    [MV_REGISTER_DENIED] = "register-denied",
+    [MV_DIR_DENIED] = "dir-denied",
+    [MV_GET_DENIED] = "get-denied",
+    [MV_CA_DENIED] = "ca-denied",
+    [MV_CA_LATE_DENIED] = "ca-late-denied",
+    [MV_TL_DENIED] = "tl-denied",
+    [MV_ROLES_DENIED] = "roles-denied",
+    [MV_QUERY_PAGED] = "query-paged",
+    [MV_QUERY_DENIED] = "query-denied",
+    [MV_KC_FINISH_DENIED] = "kc-finish-denied",
+    [MV_KC_REVOKE_DENIED] = "kc-revoke-denied",
     [MV_PLAIN_DIRECTORY] = "plain-directory",
     [MV_NO_STATUS_METHOD] = "no-status-method",
     [MV_SERVER_NEEDS_URLS] = "server-needs-urls",
@@ -149,10 +160,15 @@ static UA_StatusCode query_page(UA_UInt32 start, UA_UInt32 max, const UA_String 
                                 UA_ApplicationDescription *list, size_t *n, size_t *looked) {
     size_t counted = 0, i = start;
     UA_StatusCode r = UA_STATUSCODE_GOOD;
+    bool scan = mock_is(MV_QUERY_SCAN);
+    if(mock_is(MV_QUERY_PAGED)) {
+        max = 1;
+        scan = true;
+    }
     for(; i < mock.appsN && r == UA_STATUSCODE_GOOD && (max == 0 || counted < max); i++) {
         const mock_app *a = &mock.apps[i];
         bool match = !a->gone && !a->hidden && uri_like(&a->rec.applicationUri, pattern);
-        counted += match || mock_is(MV_QUERY_SCAN);
+        counted += match || scan;
         if(match)
             r = describe(a, &list[(*n)++]);
     }
@@ -166,6 +182,8 @@ METHOD(queryApplications) {
     ARG(0, UA_UInt32, start);
     ARG(1, UA_UInt32, max);
     ARG(3, UA_String, pattern);
+    if(mock_is(MV_QUERY_DENIED))
+        return UA_STATUSCODE_BADUSERACCESSDENIED;
     const UA_DataType *type = &UA_TYPES[UA_TYPES_APPLICATIONDESCRIPTION];
     UA_ApplicationDescription *list = UA_Array_new(MOCK_MAX_APPS, type);
     if(!list)
@@ -324,6 +342,32 @@ UA_StatusCode mock_add_methods(UA_Server *server, UA_NodeId parent, const mock_m
     return r;
 }
 
+/* MV_ROLES_DENIED: the library gives these Methods of Part 18 no callback,
+ * and it has no UserManagement; without both nothing could be refused */
+static UA_StatusCode make_role_methods(UA_Server *server) {
+    static const UA_UInt32 observer[] = {UA_NS0ID_WELLKNOWNROLE_OBSERVER_ADDIDENTITY,
+                                         UA_NS0ID_WELLKNOWNROLE_OBSERVER_ADDAPPLICATION,
+                                         UA_NS0ID_WELLKNOWNROLE_OBSERVER_ADDENDPOINT};
+    const UA_NodeId users = UA_NODEID_NUMERIC(0, UA_NS0ID_USERMANAGEMENT),
+                    component = UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT);
+    UA_StatusCode r = UA_STATUSCODE_GOOD;
+    for(size_t i = 0; i < GDS_ARRAY_SIZE(observer) && r == UA_STATUSCODE_GOOD; i++)
+        r = UA_Server_setMethodNodeCallback(server, UA_NODEID_NUMERIC(0, observer[i]), answerGood);
+    UA_ObjectAttributes object = UA_ObjectAttributes_default;
+    if(r == UA_STATUSCODE_GOOD)
+        r = UA_Server_addObjectNode(server, users, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER),
+                                    component, UA_QUALIFIEDNAME(0, "UserManagement"),
+                                    UA_NODEID_NUMERIC(0, UA_NS0ID_BASEOBJECTTYPE), object, NULL,
+                                    NULL);
+    UA_MethodAttributes method = UA_MethodAttributes_default;
+    method.executable = method.userExecutable = true;
+    if(r == UA_STATUSCODE_GOOD)
+        r = UA_Server_addMethodNode(server, UA_NODEID_NULL, users, component,
+                                    UA_QUALIFIEDNAME(0, "AddUser"), method, answerGood, 0, NULL, 0,
+                                    NULL, NULL, NULL);
+    return r;
+}
+
 UA_StatusCode mock_install_variants(UA_Server *server) {
     static const struct {
         UA_UInt32 id;
@@ -350,6 +394,8 @@ UA_StatusCode mock_install_variants(UA_Server *server) {
     if(r == UA_STATUSCODE_GOOD)
         r = mock_add_methods(server, mock_node(UA_GDSID_DIRECTORY), optional,
                              GDS_ARRAY_SIZE(optional));
+    if(r == UA_STATUSCODE_GOOD && mock_is(MV_ROLES_DENIED))
+        r = make_role_methods(server);
     if(r == UA_STATUSCODE_GOOD && mock_is(MV_PLAIN_DIRECTORY))
         r = make_plain(server);
     if(r == UA_STATUSCODE_GOOD && mock_is(MV_NO_STATUS_METHOD))

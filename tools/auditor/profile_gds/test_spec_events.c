@@ -107,7 +107,7 @@ static void t_certificate_requested_delivered(ga_ctx *ctx, void *p) {
     gds_buf_free(&cert);
     gds_buf_free(&issuer);
     if(r != UA_STATUSCODE_GOOD) {
-        ga_not_tested(ctx, "setup: signing flow -> %s", UA_StatusCode_name(r));
+        gt_setup_failed(ctx, t, r, "signing flow");
     } else {
         gev_wait(t, &req, 2);
         gev_wait(t, &del, 1);
@@ -146,7 +146,7 @@ static void t_certificate_revoked(ga_ctx *ctx, void *p) {
     gds_buf cert = {0}, issuer = {0};
     r = gt_issue(t, ctx, uri, sizeof(uri), &id, &cert, &issuer);
     if(r != UA_STATUSCODE_GOOD) {
-        ga_not_tested(ctx, "setup: signing flow -> %s", UA_StatusCode_name(r));
+        gt_setup_failed(ctx, t, r, "signing flow");
         gev_end(t, &w);
         return;
     }
@@ -160,7 +160,8 @@ static void t_certificate_revoked(ga_ctx *ctx, void *p) {
     gt_free_out(out, outN);
     if(!gt_absent(ctx, r, true, "RevokeCertificate")) {
         if(r != UA_STATUSCODE_GOOD) {
-            ga_not_tested(ctx, "setup: RevokeCertificate -> %s", UA_StatusCode_name(r));
+            if(!gt_denied(ctx, r, "setup: RevokeCertificate", GT_CA_ADMIN))
+                ga_not_tested(ctx, "setup: RevokeCertificate -> %s", UA_StatusCode_name(r));
         } else {
             gev_wait(t, &w, 1);
             if(gev_silent(ctx, t, on, w.sink.hits))

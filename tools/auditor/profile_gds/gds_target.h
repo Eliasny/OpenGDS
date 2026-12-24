@@ -143,7 +143,9 @@ typedef struct {
     size_t n;
 } gt_chain;
 void gt_chain_free(gt_chain *c);
-/* The entry that signed cert, NULL if none did. 12 §7.9.5 names no order. */
+/* The entry that signed cert, a self-signed one first (a cross-signed CA
+ * certificate does not decide by its place); NULL if none did. 12 §7.9.5
+ * names no order. */
 const gds_buf *gt_signer(const gt_chain *c, const gds_buf *cert);
 
 /* StartSigningRequest + FinishRequest polling. On Good, certOut/issuers are
@@ -151,6 +153,18 @@ const gds_buf *gt_signer(const gt_chain *c, const gds_buf *cert);
 GDS_MUST_CHECK UA_StatusCode gt_sign(gds_target *t, const UA_NodeId *appId, const gds_buf *csr,
                                      ga_ctx *ctx, gds_buf *certOut, gt_chain *issuers,
                                      size_t *privKeyLen);
+
+/* The Roles the Methods ask of the --user */
+#define GT_DISCOVERY_ADMIN "DiscoveryAdmin Role (12 §6.2)"
+#define GT_CA_ADMIN "CertificateAuthorityAdmin Role (12 §7.2)"
+#define GT_KC_ADMIN "KeyCredentialAdmin Role (12 §8.2)"
+#define GT_SECURITY_ADMIN "SecurityAdmin Role (12 §6.2)"
+/* r is BadUserAccessDenied on the administrator's Session: the --user lacks
+ * the Role. Then it records Not tested and returns true. */
+bool gt_denied(ga_ctx *ctx, UA_StatusCode r, const char *method, const char *role);
+/* Not tested for a setup step that failed with r; a refusal of the last
+ * gt_call for want of a Role names the Role. */
+void gt_setup_failed(ga_ctx *ctx, const gds_target *t, UA_StatusCode r, const char *what);
 
 /* The last gt_call was a certificate request or its FinishRequest and r is
  * an answer that shows no fault: the configuration does not allow the

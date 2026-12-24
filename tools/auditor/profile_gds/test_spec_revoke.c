@@ -28,7 +28,7 @@ static bool issue(ga_ctx *ctx, gds_target *t, issued *a) {
     if(r == UA_STATUSCODE_GOOD)
         r = gt_issue(t, ctx, a->uri, sizeof(a->uri), &a->id, &a->cert, &a->issuer);
     if(r != UA_STATUSCODE_GOOD) {
-        ga_not_tested(ctx, "setup: register and sign -> %s", UA_StatusCode_name(r));
+        gt_setup_failed(ctx, t, r, "register and sign");
         return false;
     }
     return true;
@@ -116,7 +116,10 @@ static void t_get_certificates(ga_ctx *ctx, void *p) {
     UA_NodeId group = gt_default_group(t);
     UA_StatusCode r2 = get_certs(t, &a.id, &group, &nT2, &nC2, &a.cert, &found2);
     (void)gt_absent(ctx, r, true, "GetCertificates");
-    if(r != UA_STATUSCODE_GOOD || r2 != UA_STATUSCODE_GOOD)
+    if(gt_denied(ctx, r, "GetCertificates", GT_CA_ADMIN) ||
+       gt_denied(ctx, r2, "GetCertificates", GT_CA_ADMIN))
+        ; /* verdict given */
+    else if(r != UA_STATUSCODE_GOOD || r2 != UA_STATUSCODE_GOOD)
         ga_fail(ctx, "GetCertificates -> %s (all groups) / %s (default group)",
                 UA_StatusCode_name(r), UA_StatusCode_name(r2));
     else if(nT != nC || nT2 != nC2)
@@ -158,7 +161,7 @@ static void t_get_certificates_bad_group(ga_ctx *ctx, void *p) {
     if(r == UA_STATUSCODE_GOOD)
         r = gt_register(t, UA_APPLICATIONTYPE_CLIENT, uri, sizeof(uri), &id);
     if(r != UA_STATUSCODE_GOOD) {
-        ga_not_tested(ctx, "setup: RegisterApplication -> %s", UA_StatusCode_name(r));
+        gt_setup_failed(ctx, t, r, "RegisterApplication");
         return;
     }
     UA_NodeId group = UA_NODEID_GUID(t->ns, UA_Guid_random());
@@ -183,7 +186,8 @@ static void t_revoke(ga_ctx *ctx, void *p) {
     UA_StatusCode r = revoke(t, &a.id, &a.cert);
     (void)gt_absent(ctx, r, true, "RevokeCertificate");
     if(r != UA_STATUSCODE_GOOD) {
-        ga_fail(ctx, "RevokeCertificate -> %s", UA_StatusCode_name(r));
+        if(!gt_denied(ctx, r, "RevokeCertificate", GT_CA_ADMIN))
+            ga_fail(ctx, "RevokeCertificate -> %s", UA_StatusCode_name(r));
         issued_clear(&a);
         return;
     }
@@ -192,7 +196,9 @@ static void t_revoke(ga_ctx *ctx, void *p) {
     size_t nT = 0, nC = 0;
     bool still = false;
     UA_StatusCode rg = get_certs(t, &a.id, NULL, &nT, &nC, &a.cert, &still);
-    if(r != UA_STATUSCODE_GOOD)
+    if(gt_denied(ctx, r, "reading the group trust list", GT_CA_ADMIN))
+        ; /* verdict given */
+    else if(r != UA_STATUSCODE_GOOD)
         ga_fail(ctx, "reading the group trust list after revocation -> %s", UA_StatusCode_name(r));
     else if(!gtl_crl_lists(&tl, &a.cert))
         ga_fail(ctx, "the revoked certificate is in no CRL of the group trust list");
@@ -268,7 +274,8 @@ static void t_check_revoked(ga_ctx *ctx, void *p) {
     UA_StatusCode r = revoke(t, &a.id, &a.cert);
     (void)gt_absent(ctx, r, true, "RevokeCertificate");
     if(r != UA_STATUSCODE_GOOD) {
-        ga_not_tested(ctx, "setup: RevokeCertificate -> %s", UA_StatusCode_name(r));
+        if(!gt_denied(ctx, r, "setup: RevokeCertificate", GT_CA_ADMIN))
+            ga_not_tested(ctx, "setup: RevokeCertificate -> %s", UA_StatusCode_name(r));
         issued_clear(&a);
         return;
     }

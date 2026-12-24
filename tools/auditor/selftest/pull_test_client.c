@@ -101,7 +101,8 @@ static const char *const mutants[] = {
     "reverse-no-cap",     "reverse-plain-url",   "register-invalid-again", "register-new-uri",
     /* not wrong: behaviour the spec allows, which must not get a Fail */
     "tool-registers",     "register-as-server",  "reverse-client",     "reverse-client-no-dns",
-    "also-reverse",       "csr-null-group",      "find-over-sign"};
+    "also-reverse",       "csr-null-group",      "find-over-sign", "keep-connection-calls",
+    "client-url-no-dns"};
 
 static bool is_mutant(const char *name) {
     return mutant && strcmp(mutant, name) == 0;
@@ -161,7 +162,10 @@ static gds_status make_request(const gds_buf *key, const char *dnsName, gds_buf 
         return r;
     const gds_buf *k = newKey->len ? newKey : key;
     r = x509_make_csr(k, appName, is_mutant("csr-wrong-uri") ? "urn:opengds:test:not-this-client" : appUri,
-                      is_mutant("csr-no-dns") || is_mutant("reverse-client-no-dns") ? NULL : dnsName,
+                      is_mutant("csr-no-dns") || is_mutant("reverse-client-no-dns") ||
+                              is_mutant("client-url-no-dns")
+                          ? NULL
+                          : dnsName,
                       csr);
     if(r != GDS_OK)
         return r;
@@ -996,12 +1000,12 @@ static const char *channel_uri(const gds_buf *cert) {
 /* find-over-sign: FindApplications "can be called by any Client" (12
  * §6.5.3), so this client asks over a Sign channel and does the rest over
  * SignAndEncrypt. */
-static void find_over_sign(const char *gds, const gds_buf *cert, const gds_buf *key,
+static UA_StatusCode find_over_sign(const char *gds, const gds_buf *cert, const gds_buf *key,
                            const gds_buf *trust, size_t trustN, const gds_buf *crls, size_t crlN) {
     UA_Client *c = uac_new_secure_mode(cert, key, trust, trustN, crls, crlN, appUri, POLICY_RSAPSS,
                                        UA_MESSAGESECURITYMODE_SIGN);
     if(!c)
-        return;
+        return UA_STATUSCODE_BADOUTOFMEMORY;
     UA_UInt16 ns = 0;
     UA_StatusCode r = UA_Client_connect(c, gds);
     if(r == UA_STATUSCODE_GOOD)
@@ -1019,12 +1023,30 @@ static void find_over_sign(const char *gds, const gds_buf *cert, const gds_buf *
     uac_info("FindApplications over Sign -> %s", UA_StatusCode_name(r));
     UA_Client_disconnect(c);
     UA_Client_delete(c);
+    return r;
+}
+
+/* keep-connection-calls: one call on the held connection */
+static void call_again(UA_Client *c) {
+    UA_UInt16 ns = 0;
+    if(UA_Client_getNamespaceIndex(c, UA_STRING(GDS_NS_URI), &ns) != UA_STATUSCODE_GOOD)
+        return;
+    UA_Variant in, *out = NULL;
+    UA_String uri = UA_STRING((char *)(uintptr_t)appUri);
+    size_t outN = 0;
+    UA_Variant_setScalar(&in, &uri, &UA_TYPES[UA_TYPES_STRING]);
+    UA_StatusCode r = UA_Client_call(c, UA_NODEID_NUMERIC(ns, UA_GDSID_DIRECTORY),
+                                     UA_NODEID_NUMERIC(ns, UA_GDSID_DIRECTORY_FINDAPPLICATIONS),
+                                     1, &in, &outN, &out);
+    uac_info("FindApplications on the held connection -> %s", UA_StatusCode_name(r));
+    freeOut(&out, &outN);
 }
 
 /* keep-connection-open: a child keeps the socket, and so the SecureChannel,
  * after this cycle has ended, as long as gdsaudit runs (12 §6.3 "shall not
- * keep connections open between the execution of sequences"). */
-static void hold_connection(void) {
+ * keep connections open between the execution of sequences"). With calls
+ * not NULL (keep-connection-calls) it also goes on using it. */
+static void hold_connection(UA_Client *calls) {
     pid_t watch = getppid();
     fflush(NULL);
     if(fork() != 0)
@@ -1033,8 +1055,11 @@ static void hold_connection(void) {
     int nul = open("/dev/null", O_RDWR);
     for(int fd = STDIN_FILENO; nul >= 0 && fd <= STDERR_FILENO; fd++)
         (void)dup2(nul, fd);
-    for(int s = 0; s < SERVE_MAX_SECONDS && kill(watch, 0) == 0; s++)
+    for(int s = 0; s < SERVE_MAX_SECONDS && kill(watch, 0) == 0; s++) {
         sleep(1);
+        if(calls && s % 15 == 5)
+            call_again(calls);
+    }
     _exit(0);
 }
 
@@ -1253,8 +1278,11 @@ int main(int argc, char **argv) {
      * ApplicationSelfAdmin (Anonymous); credentials only for the first one,
      * or when the GDS offers no Anonymous token. */
     bool selfAdmin = !x509_is_self_signed(&cert) && !is_mutant("renew-with-password");
-    if(is_mutant("find-over-sign"))
-        find_over_sign(gds, &sent, &key, trust, trustN, crls, crlN);
+    if(is_mutant("find-over-sign")) {
+        UA_StatusCode fr = find_over_sign(gds, &sent, &key, trust, trustN, crls, crlN);
+        if(fr != UA_STATUSCODE_GOOD)
+            return fail("FindApplications over Sign", fr);
+    }
     static UA_Client *client;
     held.client = &client;
     UA_StatusCode r = UA_STATUSCODE_BADINTERNALERROR;
@@ -1365,7 +1393,9 @@ int main(int argc, char **argv) {
             rec.applicationUri = is_mutant("register-new-uri")
                                      ? UA_STRING("urn:opengds:test:pullclient-again")
                                      : UA_STRING_NULL;
-        rec.applicationType = discoveryUrl ? UA_APPLICATIONTYPE_CLIENTANDSERVER : UA_APPLICATIONTYPE_CLIENT;
+        rec.applicationType = discoveryUrl && !is_mutant("client-url-no-dns")
+                                  ? UA_APPLICATIONTYPE_CLIENTANDSERVER
+                                  : UA_APPLICATIONTYPE_CLIENT;
         if(is_mutant("register-wrong-type") || is_mutant("register-as-server"))
             rec.applicationType = UA_APPLICATIONTYPE_SERVER;
         UA_String urls[2], rcp = UA_STRING("RCP");
@@ -1608,10 +1638,11 @@ int main(int argc, char **argv) {
         UA_TrustListDataType_clear(&tl);
     }
 
-    if(is_mutant("keep-session-open") || is_mutant("keep-connection-open")) {
+    if(is_mutant("keep-session-open") || is_mutant("keep-connection-open") ||
+       is_mutant("keep-connection-calls")) {
         printf("\nleaving without CloseSession\n");
-        if(is_mutant("keep-connection-open"))
-            hold_connection();
+        if(!is_mutant("keep-session-open"))
+            hold_connection(is_mutant("keep-connection-calls") ? client : NULL);
         fflush(stdout);
         _exit(0);
     }

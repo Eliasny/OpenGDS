@@ -92,18 +92,19 @@ size_t cli_open_channels(const cli_cycle *c) {
 }
 
 /* Serve the fake GDS until the client has closed the cycle's connections,
- * at most CLI_DISCONNECT_MS after its last call. */
-static void await_disconnect(const cli_cycle *c) {
+ * at most CLI_DISCONNECT_MS after the cycle's last call. Calls it makes on
+ * them meanwhile move nothing. */
+static void await_disconnect(cli_cycle *c) {
     if(cli_open_channels(c) == 0)
         return;
     printf("#   waiting until the client closes its connection\n");
     fflush(stdout);
-    while(cli_open_channels(c)) {
-        const fg_event *last = fg_event_count() ? fg_event_at(fg_event_count() - 1) : NULL;
-        if(cli_now_ms() - (last ? last->tMs : c->tEnd) > CLI_DISCONNECT_MS)
-            return;
+    double last = c->end > c->first ? fg_event_at(c->end - 1)->tMs : c->tEnd;
+    while(cli_open_channels(c) && cli_now_ms() - last <= CLI_DISCONNECT_MS)
         fg_iterate(true);
-    }
+    c->heldCalls = fg_event_count() - c->end;
+    if(c->heldCalls)
+        c->heldMs = fg_event_at(fg_event_count() - 1)->tMs;
 }
 
 static const cli_cycle *shared_once(cli_profile *p, cli_shared which, ga_ctx *ctx) {
@@ -310,9 +311,9 @@ typedef struct {
     char **trigger;
 } cli_args;
 
-// NOLINTNEXTLINE(readability-function-cognitive-complexity): flat option parsing
 static bool listTsv; /* --list-tsv */
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): flat option parsing
 static bool parse_args(int argc, char **argv, cli_args *a) {
     for(int i = 1; i < argc; i++) {
         const char *k = argv[i];

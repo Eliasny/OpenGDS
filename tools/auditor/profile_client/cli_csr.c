@@ -114,11 +114,13 @@ static void t_csr_listed(ga_ctx *ctx, void *profile) {
  * of the record; an IP address there is an iPAddress in the CSR. */
 static void csr_hosts(ga_ctx *ctx, const fg_event *ev, const csr_info *ci) {
     const UA_ApplicationRecordDataType *r = ev->record;
-    size_t named = 0, text = 0, missing = 0;
+    size_t named = 0, text = 0, missing = 0, reverse = 0;
     char gone[DISC_URL_MAX] = "", asText[DISC_URL_MAX] = ""; /* the first of each */
     for(size_t i = 0; i < r->discoveryUrlsSize; i++) {
         disc_url u;
-        if(!disc_url_parse(r->discoveryUrls[i].data, r->discoveryUrls[i].length, &u)) {
+        bool parsed = disc_url_parse(r->discoveryUrls[i].data, r->discoveryUrls[i].length, &u);
+        reverse += u.reverse;
+        if(!parsed) {
             ga_note(ctx, "DiscoveryUrl \"%s\" names no host: not compared", u.url);
             continue;
         }
@@ -136,8 +138,10 @@ static void csr_hosts(ga_ctx *ctx, const fg_event *ev, const csr_info *ci) {
         }
     }
     if(missing && r->applicationType == UA_APPLICATIONTYPE_CLIENT)
-        ga_warn(ctx, "%s from a DiscoveryUrl is not in the CSR; 12 §7.9.3 asks it of Servers, and "
-                     "this Client only waits for reverse connections", gone);
+        ga_warn(ctx, "%s from a DiscoveryUrl is not in the CSR; 12 §7.9.3 asks this of Servers%s",
+                gone, reverse == r->discoveryUrlsSize
+                          ? ", and this Client only waits for reverse connections"
+                          : "");
     else if(missing)
         ga_fail(ctx, "%zu of %zu DiscoveryUrl(s) with a host that is not among the CSR's %zu DNS "
                      "names and %zu IP addresses, for example %s", missing, r->discoveryUrlsSize,

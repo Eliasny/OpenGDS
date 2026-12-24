@@ -208,6 +208,10 @@ static void none_methods(none_run *n) {
     else if(!n->t->allowChanges && tl == UA_STATUSCODE_BADNOTFOUND)
         ga_not_tested(n->ctx, "None Sessions are accepted; the Methods that need a secure channel "
                               "change the GDS: run with --allow-changes");
+    else if(manager && setup != UA_STATUSCODE_GOOD && tl == UA_STATUSCODE_BADNOTFOUND)
+        ga_not_tested(n->ctx, "None Sessions are accepted; the administrator's "
+                              "RegisterApplication -> %s, so GetTrustList was asked for an "
+                              "application that does not exist", UA_StatusCode_name(setup));
     else
         ga_pass(n->ctx, "refused on a Session without security: %s", n->refused);
 }
@@ -236,13 +240,13 @@ static void t_none_session(ga_ctx *ctx, void *p) {
     gt_drop(c);
 }
 
-/* Does the administrator see the application through QueryApplications? */
-static UA_StatusCode query_sees(gds_target *t, const char *uri, bool *seen) {
-    *seen = false;
+/* One page of QueryApplications for uri, from *start on; *start becomes the
+ * NextRecordId. */
+static UA_StatusCode query_page(gds_target *t, const char *uri, UA_UInt32 *start, bool *seen) {
     UA_UInt32 zero = 0;
     UA_String none = UA_STRING_NULL, u = UA_STRING((char *)(uintptr_t)uri);
     UA_Variant in[7];
-    UA_Variant_setScalar(&in[0], &zero, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_Variant_setScalar(&in[0], start, &UA_TYPES[UA_TYPES_UINT32]);
     UA_Variant_setScalar(&in[1], &zero, &UA_TYPES[UA_TYPES_UINT32]);
     UA_Variant_setScalar(&in[2], &none, &UA_TYPES[UA_TYPES_STRING]);
     UA_Variant_setScalar(&in[3], &u, &UA_TYPES[UA_TYPES_STRING]);
@@ -255,11 +259,34 @@ static UA_StatusCode query_sees(gds_target *t, const char *uri, bool *seen) {
     if(r != UA_STATUSCODE_GOOD)
         return r;
     const void *apps = NULL;
+    const UA_UInt32 *next = uac_out_scalar(out, outN, 1, &UA_TYPES[UA_TYPES_UINT32]);
     r = gds_arg_array(&out[2], &UA_TYPES[UA_TYPES_APPLICATIONDESCRIPTION], GDS_MAX_QUERY_RECORDS,
                       &apps, &n);
+    if(r == UA_STATUSCODE_GOOD && !next)
+        r = UA_STATUSCODE_BADTYPEMISMATCH;
     for(size_t i = 0; r == UA_STATUSCODE_GOOD && i < n; i++)
         *seen |= UA_String_equal(&((const UA_ApplicationDescription *)apps)[i].applicationUri, &u);
+    if(r == UA_STATUSCODE_GOOD)
+        *start = *next;
     gt_free_out(out, outN);
+    return r;
+}
+
+/* Does the administrator see the application through QueryApplications? Its
+ * pages are followed to NextRecordId 0; *ended is false when that never
+ * came. */
+static UA_StatusCode query_sees(gds_target *t, const char *uri, bool *seen, bool *ended) {
+    *seen = *ended = false;
+    size_t limit = spec_query_page_limit(t);
+    UA_UInt32 start = 0;
+    UA_StatusCode r = UA_STATUSCODE_GOOD;
+    for(size_t calls = 0; !*seen && !*ended && r == UA_STATUSCODE_GOOD && calls < limit; calls++) {
+        UA_UInt32 from = start;
+        r = query_page(t, uri, &start, seen);
+        *ended = r == UA_STATUSCODE_GOOD && start == 0;
+        if(r == UA_STATUSCODE_GOOD && !*ended && start <= from)
+            break; /* it would not end */
+    }
     return r;
 }
 
@@ -290,15 +317,20 @@ static void t_anonymous_register(ga_ctx *ctx, void *p) {
     r = UA_Client_call(c, gt_node(t, UA_GDSID_DIRECTORY),
                        gt_node(t, UA_GDSID_DIRECTORY_REGISTERAPPLICATION), 1, &in, &outN, &out);
     if(r == UA_STATUSCODE_GOOD) {
-        bool seen = false;
-        UA_StatusCode q = query_sees(t, uri, &seen);
+        bool seen = false, ended = false;
+        UA_StatusCode q = query_sees(t, uri, &seen, &ended);
         if(seen)
             ga_fail(ctx, "a Session without the Role or Privilege registered an application, and "
                          "QueryApplications returns it" GT_CERT_RIGHTS);
+        else if(q != UA_STATUSCODE_GOOD || !ended)
+            ga_warn(ctx, "a Session without the Role or Privilege registered an application, and "
+                         "whether others see it is not known: QueryApplications -> %s%s; 12 §6.5.6 "
+                         "asks for the Role", UA_StatusCode_name(q),
+                    q == UA_STATUSCODE_GOOD ? " without a NextRecordId of 0" : "");
         else
             ga_warn(ctx, "a Session without the Role or Privilege registered an application that "
-                         "QueryApplications (%s) does not return: 12 §6.4 lets a GDS hold it back "
-                         "until it is accepted, §6.5.6 asks for the Role", UA_StatusCode_name(q));
+                         "QueryApplications does not return: 12 §6.4 lets a GDS hold it back "
+                         "until it is accepted, §6.5.6 asks for the Role");
         const UA_NodeId *id = uac_out_scalar(out, outN, 0, &UA_TYPES[UA_TYPES_NODEID]);
         if(id)
             gt_unregister(t, ctx, id);

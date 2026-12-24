@@ -17,7 +17,7 @@ static bool setup_app(ga_ctx *ctx, gds_target *t, char *uri, size_t uriLen, UA_N
     if(r == UA_STATUSCODE_GOOD)
         r = gt_register(t, UA_APPLICATIONTYPE_CLIENT, uri, uriLen, id);
     if(r != UA_STATUSCODE_GOOD) {
-        ga_not_tested(ctx, "setup: session or RegisterApplication -> %s", UA_StatusCode_name(r));
+        gt_setup_failed(ctx, t, r, "session or RegisterApplication");
         return false;
     }
     return true;
@@ -35,7 +35,8 @@ static void t_groups(ga_ctx *ctx, void *p) {
     UA_Variant *out = NULL;
     UA_StatusCode r = gt_call(t, UA_GDSID_DIRECTORY_GETCERTIFICATEGROUPS, 1, &in, 1, &outN, &out);
     if(r != UA_STATUSCODE_GOOD) {
-        ga_fail(ctx, "GetCertificateGroups -> %s", UA_StatusCode_name(r));
+        if(!gt_denied(ctx, r, "GetCertificateGroups", GT_CA_ADMIN))
+            ga_fail(ctx, "GetCertificateGroups -> %s", UA_StatusCode_name(r));
         UA_NodeId_clear(&id);
         return;
     }
@@ -96,7 +97,9 @@ static void t_status_new(ga_ctx *ctx, void *p) {
     UA_Variant *out = NULL;
     UA_StatusCode r = gt_call(t, UA_GDSID_DIRECTORY_GETCERTIFICATESTATUS, 3, in, 1, &outN, &out);
     const UA_Boolean *upd = uac_out_scalar(out, outN, 0, &UA_TYPES[UA_TYPES_BOOLEAN]);
-    if(r != UA_STATUSCODE_GOOD)
+    if(gt_denied(ctx, r, "GetCertificateStatus", GT_CA_ADMIN))
+        ; /* verdict given */
+    else if(r != UA_STATUSCODE_GOOD)
         ga_fail(ctx, "GetCertificateStatus -> %s", UA_StatusCode_name(r));
     else if(!upd)
         ga_fail(ctx, "result is not a Boolean");
@@ -219,6 +222,8 @@ static void t_csr_wrong_uri(ga_ctx *ctx, void *p) {
     char san[URI_LEN] = "";
     if(r == UA_STATUSCODE_BADNOTHINGTODO)
         ga_not_tested(ctx, "request still pending after %u s", t->pollSeconds);
+    else if(r == UA_STATUSCODE_BADUSERACCESSDENIED)
+        (void)gt_request_refused(ctx, t, r); /* nothing was asked of the CSR */
     else if(r != UA_STATUSCODE_GOOD)
         ga_pass(ctx, "request with a foreign SAN URI refused: %s", UA_StatusCode_name(r));
     else if(x509_san_uri(&cert, san, sizeof(san)) == GDS_OK && strcmp(san, uri) == 0)
@@ -272,7 +277,7 @@ static void t_status_after_issue(ga_ctx *ctx, void *p) {
        x509_make_csr(&key, "OpenGDS Auditor test", uri, NULL, &csr) == GDS_OK)
         r = gt_sign(t, &id, &csr, ctx, &cert, &issuers, &privLen);
     if(r != UA_STATUSCODE_GOOD) {
-        ga_not_tested(ctx, "setup: signing flow -> %s", UA_StatusCode_name(r));
+        gt_setup_failed(ctx, t, r, "signing flow");
     } else {
         UA_NodeId group = gt_default_group(t), type = gt_rsa_type();
         UA_Variant in[3];
@@ -283,7 +288,9 @@ static void t_status_after_issue(ga_ctx *ctx, void *p) {
         UA_Variant *out = NULL;
         r = gt_call(t, UA_GDSID_DIRECTORY_GETCERTIFICATESTATUS, 3, in, 1, &outN, &out);
         const UA_Boolean *upd = uac_out_scalar(out, outN, 0, &UA_TYPES[UA_TYPES_BOOLEAN]);
-        if(r != UA_STATUSCODE_GOOD || !upd)
+        if(gt_denied(ctx, r, "GetCertificateStatus", GT_CA_ADMIN))
+            ; /* verdict given */
+        else if(r != UA_STATUSCODE_GOOD || !upd)
             ga_fail(ctx, "GetCertificateStatus -> %s", UA_StatusCode_name(r));
         else if(*upd)
             ga_fail(ctx, "updateRequired=true right after a certificate was issued");

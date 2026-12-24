@@ -68,7 +68,8 @@ static void t_register_valid(ga_ctx *ctx, void *p) {
     UA_NodeId id;
     UA_StatusCode r = gt_register(t, UA_APPLICATIONTYPE_SERVER, uri, sizeof(uri), &id);
     if(r != UA_STATUSCODE_GOOD) {
-        ga_fail(ctx, "RegisterApplication(valid server record) -> %s", UA_StatusCode_name(r));
+        if(!gt_denied(ctx, r, "RegisterApplication", GT_DISCOVERY_ADMIN))
+            ga_fail(ctx, "RegisterApplication(valid server record) -> %s", UA_StatusCode_name(r));
         return;
     }
     UA_ApplicationRecordDataType rec;
@@ -151,8 +152,7 @@ static void t_register_server_no_urls(ga_ctx *ctx, void *p) {
     UA_Variant *out = NULL;
     UA_StatusCode r = gt_call(t, UA_GDSID_DIRECTORY_REGISTERAPPLICATION, 1, &in, 0, &outN, &out);
     if(r != UA_STATUSCODE_GOOD) {
-        if(r == UA_STATUSCODE_BADUSERACCESSDENIED)
-            ga_not_tested(ctx, "the --user may not register applications");
+        (void)gt_denied(ctx, r, "RegisterApplication", GT_DISCOVERY_ADMIN);
         ga_pass(ctx, "refused with %s", UA_StatusCode_name(r));
         return;
     }
@@ -209,7 +209,9 @@ static void t_get_application(ga_ctx *ctx, void *p) {
     UA_ApplicationRecordDataType_init(&rec);
     r = get_application(t, &id, &rec);
     UA_String want = UA_STRING(uri);
-    if(r != UA_STATUSCODE_GOOD)
+    if(gt_denied(ctx, r, "GetApplication", GT_DISCOVERY_ADMIN))
+        ; /* verdict given */
+    else if(r != UA_STATUSCODE_GOOD)
         ga_fail(ctx, "GetApplication -> %s", UA_StatusCode_name(r));
     else if(!UA_String_equal(&rec.applicationUri, &want) || !UA_NodeId_equal(&rec.applicationId, &id))
         ga_fail(ctx, "GetApplication returned another record");
@@ -228,7 +230,9 @@ static void t_get_unknown(ga_ctx *ctx, void *p) {
     UA_ApplicationRecordDataType_init(&rec);
     UA_StatusCode r = get_application(t, &id, &rec);
     UA_clear(&rec, gt_record_type());
-    if(r == UA_STATUSCODE_BADNOTFOUND)
+    if(gt_denied(ctx, r, "GetApplication", GT_DISCOVERY_ADMIN))
+        ; /* verdict given */
+    else if(r == UA_STATUSCODE_BADNOTFOUND)
         ga_pass(ctx, "BadNotFound");
     else if(r == UA_STATUSCODE_GOOD)
         ga_fail(ctx, "GetApplication(random id) returned a record");
@@ -261,14 +265,17 @@ static void t_update_application(ga_ctx *ctx, void *p) {
     r = gt_call(t, UA_GDSID_DIRECTORY_UPDATEAPPLICATION, 1, &in, 0, &outN, &out);
     gt_free_out(out, outN);
     if(r != UA_STATUSCODE_GOOD) {
-        ga_fail(ctx, "UpdateApplication -> %s", UA_StatusCode_name(r));
+        if(!gt_denied(ctx, r, "UpdateApplication", GT_DISCOVERY_ADMIN))
+            ga_fail(ctx, "UpdateApplication -> %s", UA_StatusCode_name(r));
         UA_NodeId_clear(&id);
         return;
     }
     UA_ApplicationRecordDataType got;
     UA_ApplicationRecordDataType_init(&got);
     r = get_application(t, &id, &got);
-    if(r != UA_STATUSCODE_GOOD)
+    if(gt_denied(ctx, r, "GetApplication", GT_DISCOVERY_ADMIN))
+        ; /* verdict given */
+    else if(r != UA_STATUSCODE_GOOD)
         ga_fail(ctx, "GetApplication after update -> %s", UA_StatusCode_name(r));
     else if(got.applicationNamesSize < 1 || !UA_String_equal(&got.applicationNames[0].text, &name.text))
         ga_fail(ctx, "the new ApplicationName was not stored");
@@ -296,7 +303,8 @@ static void t_unregister(ga_ctx *ctx, void *p) {
     r = gt_call(t, UA_GDSID_DIRECTORY_UNREGISTERAPPLICATION, 1, &in, 0, &outN, &out);
     gt_free_out(out, outN);
     if(r != UA_STATUSCODE_GOOD) {
-        ga_fail(ctx, "UnregisterApplication -> %s", UA_StatusCode_name(r));
+        if(!gt_denied(ctx, r, "UnregisterApplication", GT_DISCOVERY_ADMIN))
+            ga_fail(ctx, "UnregisterApplication -> %s", UA_StatusCode_name(r));
         UA_NodeId_clear(&id);
         return;
     }
@@ -344,7 +352,7 @@ static void t_unregister_revokes(ga_ctx *ctx, void *p) {
     gds_buf cert = {0}, issuer = {0};
     UA_StatusCode r = gt_issue(t, ctx, uri, sizeof(uri), &id, &cert, &issuer);
     if(r != UA_STATUSCODE_GOOD) {
-        ga_not_tested(ctx, "setup: register and sign -> %s", UA_StatusCode_name(r));
+        gt_setup_failed(ctx, t, r, "register and sign");
         return;
     }
     UA_Variant in;
@@ -353,7 +361,8 @@ static void t_unregister_revokes(ga_ctx *ctx, void *p) {
     UA_Variant *out = NULL;
     r = gt_call(t, UA_GDSID_DIRECTORY_UNREGISTERAPPLICATION, 1, &in, 0, &outN, &out);
     gt_free_out(out, outN);
-    if(gt_absent(ctx, r, false, "UnregisterApplication")) {
+    if(gt_absent(ctx, r, false, "UnregisterApplication") ||
+       gt_denied(ctx, r, "UnregisterApplication", GT_DISCOVERY_ADMIN)) {
         /* verdict recorded */
     } else if(r != UA_STATUSCODE_GOOD) {
         ga_fail(ctx, "UnregisterApplication -> %s", UA_StatusCode_name(r));
@@ -361,6 +370,8 @@ static void t_unregister_revokes(ga_ctx *ctx, void *p) {
         UA_StatusCode tlr = UA_STATUSCODE_GOOD;
         if(is_revoked(t, &cert, &tlr))
             ga_pass(ctx, "the certificate of the unregistered application is revoked");
+        else if(gt_denied(ctx, tlr, "reading the group trust list", GT_CA_ADMIN))
+            ; /* verdict given */
         else if(tlr != UA_STATUSCODE_GOOD)
             ga_fail(ctx, "reading the group trust list after unregister -> %s",
                     UA_StatusCode_name(tlr));

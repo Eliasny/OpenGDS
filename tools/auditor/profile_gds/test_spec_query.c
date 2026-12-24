@@ -278,7 +278,7 @@ typedef struct {
  * record it looks at, not only the matches, needs one per application of the
  * Directory. Records this run removed again and some that other Clients add
  * meanwhile come on top. */
-static size_t page_limit(gds_target *t) {
+size_t spec_query_page_limit(gds_target *t) {
     size_t held = 0;
     UA_UInt32 start = 0;
     bool more = true;
@@ -380,7 +380,7 @@ static void t_paging(ga_ctx *ctx, void *p) {
     }
     UA_UInt32 start = 0;
     UA_DateTime reset0 = 0;
-    page_walk w = {.limit = page_limit(t), .order = true, .resetStable = true};
+    page_walk w = {.limit = spec_query_page_limit(t), .order = true, .resetStable = true};
     int step = 1;
     while(step == 1 && w.calls < w.limit)
         step = page_step(ctx, t, &s, &start, &reset0, &w);

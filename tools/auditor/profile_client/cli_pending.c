@@ -180,7 +180,14 @@ static void t_pen_connections(ga_ctx *ctx, void *profile) {
         left += !fg_session_at(i)->closed;
     if(left)
         ga_note(ctx, "%zu Session(s) left without CloseSession", left);
-    if(open)
+    if(c->heldCalls)
+        ga_note(ctx, "the client went on using the connection: %zu more call(s), the last %.0f s "
+                     "after the cycle's", c->heldCalls, (c->heldMs - lastCall) / 1000.0);
+    if(open && c->heldCalls)
+        ga_fail(ctx, "%zu of %zu SecureChannel(s) still open %.0f s after the cycle's last call; "
+                     "the client went on using the connection, last %.0f s after it", open, n,
+                CLI_DISCONNECT_MS / 1000.0, (c->heldMs - lastCall) / 1000.0);
+    else if(open)
         ga_fail(ctx, "%zu of %zu SecureChannel(s) still open %.0f s after the client's last call, "
                      "when the next cycle begins", open, n, CLI_DISCONNECT_MS / 1000.0);
     else if(late > CLI_DISCONNECT_MS)

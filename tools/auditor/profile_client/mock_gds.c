@@ -355,8 +355,9 @@ METHOD(tlOpen) {
     UNUSED_ARGS;
     NEED_INPUTS(1);
     ARG(0, UA_Byte, mode);
-    if(*mode != 0x01)
-        return UA_STATUSCODE_BADNOTWRITABLE; /* read only here */
+    if(*mode != 0x01) /* read only here */
+        return mock_is(MV_CA_LATE_DENIED) ? UA_STATUSCODE_BADUSERACCESSDENIED
+                                          : UA_STATUSCODE_BADNOTWRITABLE;
     if(tlHandle)
         return UA_STATUSCODE_BADINVALIDSTATE;
     UA_StatusCode res = tl_content();
@@ -432,14 +433,59 @@ static UA_StatusCode activate(UA_Server *server, UA_AccessControl *ac,
     return gds_status_to_ua(gds_buf_dup(cert->data, cert->length, &mock.clientCert));
 }
 
+/* Is id one of the n Methods of the GDS namespace? */
+static bool one_of(const UA_NodeId *id, const UA_UInt32 *ids, size_t n) {
+    for(size_t i = 0; i < n; i++) {
+        const UA_NodeId m = mock_node(ids[i]);
+        if(UA_NodeId_equal(id, &m))
+            return true;
+    }
+    return false;
+}
+
+/* The Methods a variant refuses the --user for want of a Role */
+static bool role_missing(const UA_NodeId *methodId, const UA_NodeId *objectId) {
+    static const UA_UInt32 reg[] = {UA_GDSID_DIRECTORY_REGISTERAPPLICATION},
+        get[] = {UA_GDSID_DIRECTORY_GETAPPLICATION},
+        dir[] = {UA_GDSID_DIRECTORY_GETAPPLICATION, UA_GDSID_DIRECTORY_UPDATEAPPLICATION,
+                 UA_GDSID_DIRECTORY_UNREGISTERAPPLICATION},
+        sign[] = {UA_GDSID_DIRECTORY_GETCERTIFICATEGROUPS, UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST,
+                  UA_GDSID_DIRECTORY_STARTNEWKEYPAIRREQUEST, UA_GDSID_DIRECTORY_FINISHREQUEST,
+                  UA_GDSID_DIRECTORY_GETTRUSTLIST},
+        late[] = {UA_GDSID_DIRECTORY_GETCERTIFICATESTATUS, UA_GDSID_DIRECTORY_GETCERTIFICATES,
+                  UA_GDSID_DIRECTORY_REVOKECERTIFICATE,
+                  UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_ADDCERTIFICATE,
+                  UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_REMOVECERTIFICATE};
+    const UA_NodeId tl =
+        mock_node(UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST);
+    bool onList = UA_NodeId_equal(objectId, &tl);
+    if(mock_is(MV_REGISTER_DENIED) && one_of(methodId, reg, GDS_ARRAY_SIZE(reg)))
+        return true;
+    if(mock_is(MV_DIR_DENIED) && one_of(methodId, dir, GDS_ARRAY_SIZE(dir)))
+        return true;
+    if(mock_is(MV_GET_DENIED) && one_of(methodId, get, GDS_ARRAY_SIZE(get)))
+        return true;
+    if(mock_is(MV_TL_DENIED) && onList)
+        return true;
+    if(mock_is(MV_CA_DENIED) && (onList || one_of(methodId, sign, GDS_ARRAY_SIZE(sign))))
+        return true;
+    if((mock_is(MV_CA_DENIED) || mock_is(MV_CA_LATE_DENIED)) &&
+       one_of(methodId, late, GDS_ARRAY_SIZE(late)))
+        return true;
+    /* Part 18: the Methods of RoleTypes and of UserManagement, in namespace 0 */
+    return mock_is(MV_ROLES_DENIED) && methodId->namespaceIndex == 0;
+}
+
 /* The visitor has no Role: only FindApplications, "called by any Client"
  * (§6.5.3), and what a variant opens. */
 static UA_Boolean may_call(UA_Server *server, UA_AccessControl *ac, const UA_NodeId *sessionId,
                            void *sessionContext, const UA_NodeId *methodId, void *methodContext,
                            const UA_NodeId *objectId, void *objectContext) {
-    (void)server, (void)ac, (void)sessionId, (void)methodContext, (void)objectId;
+    (void)server, (void)ac, (void)sessionId, (void)methodContext;
     (void)objectContext;
     const mock_session *s = sessionContext;
+    if(s && !s->visitor && role_missing(methodId, objectId))
+        return false;
     if(!s || !s->visitor || mock_is(MV_VISITOR_MAY))
         return true;
     const UA_NodeId find = mock_node(UA_GDSID_DIRECTORY_FINDAPPLICATIONS),
@@ -451,6 +497,16 @@ static UA_Boolean may_call(UA_Server *server, UA_AccessControl *ac, const UA_Nod
         return true;
     return UA_NodeId_equal(methodId, &find) ||
            (mock_is(MV_VISITOR_HIDDEN) && UA_NodeId_equal(methodId, &reg));
+}
+
+/* MV_ROLES_DENIED: SecurityAdmin.Identities is for administrators (18 §4.4.1) */
+static UA_Byte access_level(UA_Server *server, UA_AccessControl *ac, const UA_NodeId *sessionId,
+                            void *sessionContext, const UA_NodeId *nodeId, void *nodeContext) {
+    const UA_NodeId identities =
+        UA_NODEID_NUMERIC(0, UA_NS0ID_WELLKNOWNROLE_SECURITYADMIN_IDENTITIES);
+    if(mock_is(MV_ROLES_DENIED) && UA_NodeId_equal(nodeId, &identities))
+        return 0;
+    return library.getUserAccessLevel(server, ac, sessionId, sessionContext, nodeId, nodeContext);
 }
 
 /* ---- start ---- */
@@ -521,6 +577,7 @@ static UA_StatusCode configure_users(UA_ServerConfig *config, bool anonymous,
     library = config->accessControl;
     config->accessControl.activateSession = activate;
     config->accessControl.getUserExecutableOnObject = may_call;
+    config->accessControl.getUserAccessLevel = access_level;
     return r;
 }
 
@@ -555,6 +612,9 @@ static UA_StatusCode install_methods(UA_Server *server) {
         {UA_GDSID_DIRECTORY_UNREGISTERAPPLICATION, notOffered},
         {UA_GDSID_DIRECTORY_UPDATEAPPLICATION, notOffered},
         {UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_ADDCERTIFICATE,
+         notOffered},
+        {UA_GDSID_DIRECTORY_GETAPPLICATION, notOffered},
+        {UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_OPENWITHMASKS,
          notOffered},
     };
     for(size_t i = 0; i < GDS_ARRAY_SIZE(m); i++) {

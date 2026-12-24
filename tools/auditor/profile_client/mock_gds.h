@@ -36,6 +36,16 @@ typedef enum {
     MV_VISITOR_MAY,    /* may call everything */
     MV_VISITOR_HIDDEN, /* may register; the record is held back (§6.4 Table 3) */
     MV_VISITOR_QUEUED, /* may ask for a certificate; no administrator approves it */
+    /* the --user lacks a Role: BadUserAccessDenied */
+    MV_REGISTER_DENIED, /* RegisterApplication */
+    MV_DIR_DENIED,      /* GetApplication, UpdateApplication, UnregisterApplication */
+    MV_GET_DENIED,      /* GetApplication only */
+    MV_CA_DENIED,       /* the certificate Methods and the TrustList */
+    MV_CA_LATE_DENIED,  /* what comes after signing: status, certificates, revocation,
+                         * writing the TrustList */
+    MV_TL_DENIED,       /* the TrustList Object */
+    MV_ROLES_DENIED,    /* what Part 18 is for: the Methods of namespace 0 and reading
+                         * SecurityAdmin.Identities */
     /* the Directory */
     MV_PLAIN_DIRECTORY,   /* a DirectoryType: no CertificateManager (§3.1.8) */
     MV_NO_STATUS_METHOD,  /* a CertificateDirectoryType without GetCertificateStatus */
@@ -43,6 +53,8 @@ typedef enum {
     MV_QUERY_SCAN,        /* MaxRecordsToReturn counts the records looked at */
     MV_QUERY_ENDLESS,     /* NextRecordId never becomes 0 */
     MV_QUERY_LOST,        /* a record is lost at every page end */
+    MV_QUERY_PAGED,       /* at most 1 record is looked at per call, whatever was asked */
+    MV_QUERY_DENIED,      /* QueryApplications -> BadUserAccessDenied */
     /* the CertificateManager */
     MV_ECC_ONLY,            /* the group has an ECC CertificateType only (§7.8.3.3) */
     MV_NO_GROUPS,           /* a new application is in no group */
@@ -66,6 +78,8 @@ typedef enum {
     MV_KC_NO_CERT,      /* every PublicKey -> BadCertificateInvalid */
     MV_KC_POLICY_ALONE, /* a SecurityPolicyUri without a PublicKey is accepted */
     MV_KC_BROKEN,       /* StartRequest -> BadInternalError */
+    MV_KC_FINISH_DENIED, /* FinishRequest -> BadUserAccessDenied */
+    MV_KC_REVOKE_DENIED, /* Revoke -> BadUserAccessDenied */
     /* the AuthorizationService */
     MV_AZ_LEAF,           /* the Property holds the certificate, the Method the chain */
     MV_AZ_OTHER_CERT,     /* the Method returns another certificate than the Property */

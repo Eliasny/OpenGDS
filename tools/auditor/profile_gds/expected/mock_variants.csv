@@ -179,6 +179,101 @@ gds.acc.revoke_needs_ca_admin,pass
 @ visitor-queued
 gds.acc.sign_other,warn
 
+# ---- the --user lacks a Role: Not tested, never a Fail ----
+
+# The certificate Methods and the TrustList (§7.2)
+@ ca-denied
+gds.cm.groups,not_tested
+gds.cm.status_new,not_tested
+gds.cm.sign_null_group,not_tested
+gds.cm.signing_flow,not_tested
+gds.cm.csr_wrong_uri,not_tested
+gds.cm.status_after_issue,not_tested
+gds.cm.revoke,not_tested
+gds.tl.handle_other_session,not_tested
+gds.tl.close_discards,not_tested
+gds.tl.write_update,not_tested
+gds.tl.get_trustlist,not_tested
+gds.tl.open_with_masks,not_tested
+gds.tl.read_chunked,not_tested
+~ GetCertificateGroups -> BadUserAccessDenied: the --user needs the CertificateAuthorityAdmin Role
+~ setup: StartSigningRequest -> BadUserAccessDenied: the --user needs the CertificateAuthorityAdmin
+~ setup: Open(Read) -> BadUserAccessDenied: the --user needs the CertificateAuthorityAdmin
+~ setup: read the trust list -> BadUserAccessDenied: the --user needs the CertificateAuthorityAdmin
+# Status, certificates, revocation and writing the TrustList only
+@ ca-late-denied
+gds.cm.status_after_issue,not_tested
+gds.cm.get_certificates,not_tested
+gds.cm.revoke,not_tested
+gds.cm.check_revoked,not_tested
+gds.tl.close_discards,not_tested
+gds.tl.write_update,not_tested
+gds.tl.add_remove,not_tested
+~ setup: RevokeCertificate -> BadUserAccessDenied: the --user needs the CertificateAuthorityAdmin
+# The TrustList Object only
+@ tl-denied
+gds.tl.get_trustlist,not_tested
+gds.tl.read_chunked,not_tested
+gds.tl.open_with_masks,not_tested
+gds.cm.revoke,not_tested
+gds.dir.unregister_revokes,not_tested
+# The Directory (§6.2): DiscoveryAdmin
+@ register-denied
+gds.dir.register_valid,not_tested
+gds.dir.register_server_no_urls,not_tested
+gds.cm.groups,not_tested
+gds.cm.keypair_pfx,not_tested
+gds.cm.get_certificates_bad_group,not_tested
+gds.tl.get_trustlist,not_tested
+gds.kc.request_flow,not_tested
+~ setup: RegisterApplication -> BadUserAccessDenied: the --user needs the DiscoveryAdmin Role
+@ dir-denied
+gds.dir.get_application,not_tested
+gds.dir.get_unknown,not_tested
+gds.dir.update_application,not_tested
+gds.dir.unregister,not_tested
+gds.dir.unregister_revokes,not_tested
+# GetApplication only: the check after UpdateApplication
+@ get-denied
+gds.dir.update_application,not_tested
+# KeyCredentials (§8.2): FinishRequest only; Revoke only
+@ kc-finish-denied
+gds.kc.request_flow,not_tested
+gds.kc.cancel,not_tested
+gds.kc.revoke,not_tested
+~ setup: request flow -> BadUserAccessDenied: the --user needs the KeyCredentialAdmin Role
+@ kc-revoke-denied
+gds.kc.revoke,not_tested
+# Role and user management (18; SecurityAdmin, 12 §6.2)
+@ roles-denied
+gds.p18.identities_read,not_tested
+gds.p18.add_remove_identity,not_tested
+gds.p18.add_remove_application,not_tested
+gds.p18.add_remove_endpoint,not_tested
+gds.p18.add_remove_user,not_tested
+~ reading SecurityAdmin.Identities -> BadUserAccessDenied: the --user needs the SecurityAdmin Role
+# The GDS answers GetTrustList without security, but the --user can register no
+# application: BadNotFound for a made-up one says nothing about the channel.
+# The same in a run that changes nothing
+@ none-trustlist register-denied
+gds.sec.none_session,not_tested
+~ so GetTrustList was asked for an application that does not exist
+@ none-trustlist read-only
+gds.sec.none_session,not_tested
+~ change the GDS: run with --allow-changes
+
+# ---- QueryApplications after an outsider's registration ----
+
+# The administrator finds the record on a later page only: the one before it
+# holds the record that the test ahead of it removed again
+@ none-session visitor-may query-paged
+gds.sec.none_session,pass
+gds.sec.anonymous_register,fail
+# QueryApplications is refused: whether others see it is not known
+@ visitor-may query-denied
+gds.sec.anonymous_register,warn
+~ whether others see it is not known: QueryApplications -> BadUserAccessDenied
+
 # ---- faults: each must be caught ----
 
 @ none-register query-endless issuer-wrong trustlist-garbage check-any kc-broken az-other-cert visitor-may

@@ -23,7 +23,7 @@ static bool setup_app(ga_ctx *ctx, gds_target *t, char *uri, size_t uriLen, UA_N
     if(r == UA_STATUSCODE_GOOD)
         r = gt_register(t, UA_APPLICATIONTYPE_CLIENT, uri, uriLen, id);
     if(r != UA_STATUSCODE_GOOD) {
-        ga_not_tested(ctx, "setup: session or RegisterApplication -> %s", UA_StatusCode_name(r));
+        gt_setup_failed(ctx, t, r, "session or RegisterApplication");
         return false;
     }
     return true;
@@ -315,7 +315,7 @@ static void t_sign_null_group(ga_ctx *ctx, void *p) {
     UA_StatusCode r = start_signing(t, &id, UA_NODEID_NULL, UA_NODEID_NULL, uri);
     if(r == UA_STATUSCODE_GOOD)
         ga_pass(ctx, "null CertificateGroupId and CertificateTypeId accepted");
-    else
+    else if(!gt_denied(ctx, r, "StartSigningRequest", GT_CA_ADMIN))
         ga_fail(ctx, "StartSigningRequest with null group and type -> %s (the group defaults to "
                      "DefaultApplicationGroup)", UA_StatusCode_name(r));
     UA_NodeId_clear(&id);

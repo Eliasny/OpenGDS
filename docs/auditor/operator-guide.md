@@ -193,8 +193,9 @@ Prepare three things in the GDS:
   certificate too. The rights belong to `--user`.
 - **`--user`: the administrator.** It needs these Roles for the whole
   profile. BadUserAccessDenied in the evidence of a test means that one of
-  them is missing; the certificate and KeyCredential tests are then Not
-  tested and name the Role.
+  them is missing; the certificate and KeyCredential tests that need the call
+  are then Not tested. A test that expects a wrong request to be refused
+  gets this code instead of the one the spec names, and gives Warn.
 
   | Role | For |
   | --- | --- |

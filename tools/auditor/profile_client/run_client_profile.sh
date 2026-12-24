@@ -3,6 +3,7 @@
 # once as the good client against the pinned verdicts, then once per
 # --break mutant, each of which must trip its test with its verdict, and per
 # variant of allowed behaviour, which must get the verdict in mutants.csv.
+# Text after "~" at the end of a line must appear in the run's output.
 # "slow" runs the slow tests (the client's own schedule, a 20 s cycle
 # period) for the good client and their mutants, from slow.csv. They measure
 # times, which load disturbs both ways, so a line of "slow" without its verdict
@@ -62,6 +63,10 @@ run_line() { # workdir: the current line of the CSV; the report stays in workdir
         echo "not ok: mutant $mutant: a library message on standard output"
         echo fail >> "$W/failed"
     fi
+    if [ -n "$says" ] && ! grep -qF -- "$says" "$1.tap"; then
+        echo "not ok: the run does not say \"$says\""
+        rc=1
+    fi
     # kept only when complete: a CA with half its files is refused
     if [ ! -d "$W/cas" ] && copy_cas "$1" "$W/cas.new"; then
         mv "$W/cas.new" "$W/cas"
@@ -98,6 +103,10 @@ grep -v '^#' "$CSV" | while IFS=, read -r mutant test verdict extra; do
     EXP=$D.csv
     printf '%s,%s\n' "$test" "$verdict" > "$EXP"
     if [ "$mutant" = - ]; then brk=""; else brk="--break $mutant"; fi
+    says=""
+    case $extra in
+    *~*) says=${extra#*~} extra=${extra%%~*} ;;
+    esac
     extra=$(printf '%s' "$extra" | sed "s/@CLIENT_PORT@/$((PORT + 2))/")
     echo "# mutant $mutant: $test must be $verdict"
     run_line "$D"

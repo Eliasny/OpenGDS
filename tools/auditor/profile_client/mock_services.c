@@ -132,7 +132,7 @@ METHOD(kcFinish) {
     NEED_INPUTS(2);
     ARG(0, UA_NodeId, id);
     ARG(1, UA_Boolean, cancel);
-    if(mock_is(MV_KC_DENIED))
+    if(mock_is(MV_KC_DENIED) || mock_is(MV_KC_FINISH_DENIED))
         return UA_STATUSCODE_BADUSERACCESSDENIED;
     for(size_t i = 0; i < kcN; i++) {
         if(kc[i].state != KC_OPEN || !UA_NodeId_equal(&kc[i].id, id))
@@ -148,6 +148,8 @@ METHOD(kcRevoke) {
     UNUSED_ARGS;
     NEED_INPUTS(1);
     ARG(0, UA_String, id);
+    if(mock_is(MV_KC_REVOKE_DENIED))
+        return UA_STATUSCODE_BADUSERACCESSDENIED;
     for(size_t i = 0; i < kcN; i++) {
         char name[64];
         if(kc[i].state != KC_DELIVERED || !credential_name(i, name, sizeof(name)))

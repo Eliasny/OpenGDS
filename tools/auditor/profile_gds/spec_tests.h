@@ -35,6 +35,10 @@ extern const size_t spec_part18_count;
 extern const ga_test spec_model_tests[];
 extern const size_t spec_model_count;
 
+/* The most calls a walk through QueryApplications can need, whatever its
+ * page size (test_spec_query.c) */
+size_t spec_query_page_limit(gds_target *t);
+
 /* For the KeyCredential audit tests (test_spec_events.c): on the first
  * KeyCredentialService (test_spec_keycred.c) one StartRequest refused
  * (unknown ApplicationUri) and one full request flow for a new

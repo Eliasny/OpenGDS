@@ -142,6 +142,9 @@ ga_verdict gjwt_check(const UA_String *token, const gjwt_want *want, char *why, 
     else if(!bad && strcmp(alg, "none") == 0)
         bad = "the AccessToken is not signed (alg none); OPC 10000-6 §6.5.2.3: \"All Access "
               "Tokens shall have a signature\"";
+    else if(!bad && j.sig.len == 0)
+        bad = "the AccessToken has an empty signature; OPC 10000-6 §6.5.2.3: \"All Access "
+              "Tokens shall have a signature\"";
     bool known = alg_digest(alg) != NULL;
     bool verified = !bad && known && jws_verifies(alg, want->cert, token->data, j.signedLen, &j.sig);
     if(!bad && (verified || !known))

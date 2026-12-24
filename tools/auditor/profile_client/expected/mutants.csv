@@ -24,6 +24,7 @@ poll-no-backoff,CLI-PEN-02,warn,
 pending-new-csr,CLI-PEN-03,warn,
 poll-after-reject,CLI-PEN-05,fail,
 keep-connection-open,CLI-PEN-07,fail,
+keep-connection-calls,CLI-PEN-07,fail,~the client went on using the connection
 ignore-update-required,CLI-REN-01,fail,
 renew-always,CLI-REN-02,warn,
 renew-with-password,CLI-REN-05,warn,
@@ -72,7 +73,8 @@ register-as-server,CLI-REG-03,pass,--discovery-url opc.tcp://localhost:@CLIENT_P
 reverse-client,CLI-REG-02,pass,
 reverse-client,CLI-REG-03,not_tested,
 reverse-client,CLI-CSR-05,pass,
-reverse-client-no-dns,CLI-CSR-05,warn,
+reverse-client-no-dns,CLI-CSR-05,warn,~this Client only waits for reverse connections
+client-url-no-dns,CLI-CSR-05,warn,--discovery-url opc.tcp://localhost:@CLIENT_PORT@ ~12 §7.9.3 asks this of Servers
 also-reverse,CLI-REG-02,pass,--discovery-url opc.tcp://localhost:@CLIENT_PORT@
 also-reverse,CLI-REG-03,pass,--discovery-url opc.tcp://localhost:@CLIENT_PORT@
 csr-null-group,CLI-CSR-03,pass,

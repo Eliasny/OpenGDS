@@ -130,6 +130,45 @@ static void refused_requests(void) {
     }
 }
 
+/* A setup step refused for want of a Role names it */
+static void t_setup(ga_ctx *ctx, void *p) {
+    refusal *f = p;
+    gt_setup_failed(ctx, &f->t, f->result, "signing flow");
+}
+
+static void setup_refused(void) {
+    static const struct {
+        UA_UInt32 method;
+        UA_StatusCode result;
+        const char *evidence;
+    } c[] = {
+        {UA_GDSID_DIRECTORY_REGISTERAPPLICATION, UA_STATUSCODE_BADUSERACCESSDENIED,
+         "setup: RegisterApplication -> BadUserAccessDenied: the --user needs the DiscoveryAdmin"},
+        {UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST, UA_STATUSCODE_BADUSERACCESSDENIED,
+         "setup: StartSigningRequest -> BadUserAccessDenied: the --user needs the "
+         "CertificateAuthorityAdmin"},
+        {UA_GDSID_DIRECTORY_FINISHREQUEST, UA_STATUSCODE_BADUSERACCESSDENIED,
+         "setup: FinishRequest -> BadUserAccessDenied: the --user needs the "
+         "CertificateAuthorityAdmin"},
+        {UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST, UA_STATUSCODE_BADINTERNALERROR,
+         "setup: signing flow -> BadInternalError"}};
+    static const ga_test test = {"unit.setup", "12 §7.2", "a refused setup step", false, false,
+                                 t_setup};
+    for(size_t i = 0; i < GDS_ARRAY_SIZE(c); i++) {
+        static refusal f;
+        memset(&f, 0, sizeof(f));
+        f.t.lastMethod = c[i].method;
+        f.result = c[i].result;
+        if(!ga_add_event_sink(on_event, &f))
+            check(false, "setup step", "setup");
+        const ga_run_options opt = {0};
+        int rc = ga_run(&test, 1, &f, &opt);
+        ga_clear_event_sinks();
+        check(f.verdict == GA_NOT_TESTED && rc != 2 && strstr(f.evidence, c[i].evidence),
+              "setup step", f.evidence);
+    }
+}
+
 /* ---- IssuerCertificates (12 §7.9.5 names no order) ---- */
 
 typedef struct {
@@ -166,6 +205,26 @@ static void issuer_order(void) {
     check(!gt_signer(&wrong, &leaf.der) && !gt_signer(&none, &leaf.der), "signer", "not there");
     identity_clear(&root);
     identity_clear(&sub);
+    identity_clear(&leaf);
+}
+
+/* A CA certificate that an old root, not in the list, signed too: the
+ * self-signed one of the same key counts, wherever it stands */
+static void cross_signed(void) {
+    identity old = make_identity("old root", false, true, NULL),
+             ca = make_identity("ca", false, true, NULL),
+             leaf = make_identity("leaf", false, false, &ca);
+    gds_buf cross = {0};
+    X509 *by = x509_parse_cert(&old.der);
+    check(by && gtl_make_cert(by, old.key, ca.key, "ca", "urn:unit", true, 7, &cross) == GDS_OK,
+          "setup: cross-signed certificate", "");
+    const gt_chain first = {{cross, ca.der}, 2}, last = {{ca.der, cross}, 2};
+    const gds_buf *a = gt_signer(&first, &leaf.der), *b = gt_signer(&last, &leaf.der);
+    check(a == &first.cert[1] && b == &last.cert[0], "signer", "a cross-signed CA certificate");
+    X509_free(by);
+    gds_buf_free(&cross);
+    identity_clear(&old);
+    identity_clear(&ca);
     identity_clear(&leaf);
 }
 
@@ -303,6 +362,15 @@ static void token_forms(const identity *rsa, const identity *other) {
     memcpy(changed, tok, size);
     *strrchr(changed, '.') = '\0';
     check(judge(changed, &rsa->der, why, sizeof(why)) == GA_FAIL, "two parts", why);
+    /* a signature algorithm the Auditor cannot check, and no signature */
+    if(make_token("{\"alg\":\"HS256\"}",
+                  "{\"iss\":\"" ISS "\",\"aud\":\"" RES "\",\"exp\":" FUTURE "}", rsa->key,
+                  changed, sizeof(changed))) {
+        strrchr(changed, '.')[1] = '\0';
+        check(judge(changed, &rsa->der, why, sizeof(why)) == GA_FAIL, "an empty signature", why);
+    } else {
+        check(false, "setup: token", "HS256");
+    }
     static const char *const bad[] = {"", ".", "..", "...", "a.b.c", "opaque-token", "{}.{}.{}"};
     for(size_t i = 0; i < GDS_ARRAY_SIZE(bad); i++)
         check(judge(bad[i], &rsa->der, why, sizeof(why)) == GA_FAIL, "no JWS", bad[i]);
@@ -312,6 +380,8 @@ int main(void) {
     error_text();
     refused_requests();
     issuer_order();
+    cross_signed();
+    setup_refused();
     identity rsa = make_identity("service", false, false, NULL),
              ec = make_identity("service", true, false, NULL);
     if(failures == 0) {
