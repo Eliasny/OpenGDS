@@ -6,9 +6,13 @@
 # OPC UA clients has 1000 ports of its own and listens on the first one plus
 # its process id modulo 1000. All are below 32768: Linux gives clients the ports
 # from there up, and a server cannot listen on a port that a client holds.
-# (unit_approvals serves no client and lets the system choose its port.)
+# (unit_approvals, unit_owned_nodes and unit_store_slot serve no client and
+# let the system choose their port.)
 # A new test takes 1000 ports that are not in this list:
+#    3000 unit_approval_audit
+#    7000 unit_host_check
 #    8000 unit_library_patches
+#    9000 unit_typed_objects
 #   10000 unit_directory_records
 #   11000 ui_trust_list (tests/ui)     12000 unit_pull_agent
 #   13000 unit_user_executable
@@ -98,6 +102,15 @@ add_test(NAME gdsadm_approve_refuses_bad_id
                  --password-file /x --trust /x not-a-guid)
 set_tests_properties(gdsadm_approve_refuses_bad_args PROPERTIES PASS_REGULAR_EXPRESSION "usage: gdsadm")
 set_tests_properties(gdsadm_approve_refuses_bad_id PROPERTIES PASS_REGULAR_EXPRESSION "not a request id")
+# the device's host check where there is no device, or no URL to compare
+add_test(NAME gdsadm_refuses_device_option
+         COMMAND gdsadm apps unregister urn:x --suppress-device-hostname-invalid)
+set_tests_properties(gdsadm_refuses_device_option PROPERTIES
+                     PASS_REGULAR_EXPRESSION "this command connects to no device")
+add_test(NAME gdsadm_refuses_device_option_reverse
+         COMMAND gdsadm push now urn:x --reverse-port 4843 --suppress-device-hostname-invalid)
+set_tests_properties(gdsadm_refuses_device_option_reverse PROPERTIES
+                     PASS_REGULAR_EXPRESSION "does nothing with --reverse-port")
 add_test(NAME opengdsd_refuses_bad_args COMMAND opengdsd)
 set_tests_properties(opengdsd_refuses_bad_args PROPERTIES WILL_FAIL TRUE)
 # --help, --version and a wrong option of each command-line program
@@ -121,6 +134,11 @@ add_executable(test_approvals test_approvals.c)
 target_link_libraries(test_approvals PRIVATE gds_server)
 add_test(NAME unit_approvals COMMAND test_approvals "${CMAKE_CURRENT_BINARY_DIR}/approvals-run")
 set_tests_properties(unit_approvals PROPERTIES TIMEOUT 120)
+add_executable(test_approval_audit test_approval_audit.c)
+target_link_libraries(test_approval_audit PRIVATE gds_server)
+add_test(NAME unit_approval_audit
+         COMMAND test_approval_audit "${CMAKE_CURRENT_BINARY_DIR}/approval-audit-run")
+set_tests_properties(unit_approval_audit PROPERTIES TIMEOUT 120)
 
 add_executable(test_audit test_audit.c)
 target_link_libraries(test_audit PRIVATE gds_server)
@@ -134,6 +152,16 @@ set_tests_properties(unit_history PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
 add_executable(test_runtime_nodes test_runtime_nodes.c)
 target_link_libraries(test_runtime_nodes PRIVATE gds_server)
 add_test(NAME unit_runtime_nodes COMMAND test_runtime_nodes "${CMAKE_CURRENT_BINARY_DIR}/runtime-run")
+# issue #49: the nodes OpenGDS owns stay out of an embedder's reach
+add_executable(test_owned_nodes test_owned_nodes.c)
+target_link_libraries(test_owned_nodes PRIVATE gds_server)
+add_test(NAME unit_owned_nodes COMMAND test_owned_nodes "${CMAKE_CURRENT_BINARY_DIR}/owned-run")
+set_tests_properties(unit_owned_nodes PROPERTIES TIMEOUT 120)
+# issue #49: Properties and methods of an embedder's typed objects
+add_executable(test_typed_objects test_typed_objects.c)
+target_link_libraries(test_typed_objects PRIVATE gds_server)
+add_test(NAME unit_typed_objects COMMAND test_typed_objects "${CMAKE_CURRENT_BINARY_DIR}/typed-run")
+set_tests_properties(unit_typed_objects PROPERTIES TIMEOUT 120)
 
 add_executable(test_verify_audit test_verify_audit.c)
 target_link_libraries(test_verify_audit PRIVATE gds_verify_audit)
@@ -177,6 +205,12 @@ add_executable(test_no_prompt test_no_prompt.c)
 target_link_libraries(test_no_prompt PRIVATE gds_common)
 add_test(NAME unit_no_prompt COMMAND test_no_prompt)
 set_tests_properties(unit_no_prompt PROPERTIES TIMEOUT 60)
+
+# the certificate must name the Server, before anything is sent to it
+add_executable(test_host_check test_host_check.c)
+target_link_libraries(test_host_check PRIVATE gds_client)
+add_test(NAME unit_host_check COMMAND test_host_check)
+set_tests_properties(unit_host_check PROPERTIES TIMEOUT 180)
 
 # libgdsclient without a GDS: hosts in URLs, names in a CSR, no trust list
 add_executable(test_client test_client.c)

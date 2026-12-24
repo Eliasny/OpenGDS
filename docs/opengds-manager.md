@@ -16,6 +16,12 @@ opengds-manager --connect opc.tcp://gds:58810 --user admin \
                 --password-file admin.pw [--trust ca.der] [--crl ca.crl]
 ```
 
+The server's certificate has to name the host of the URL (OPC 10000-4
+§6.1.3 Table 100). The dialog says which names it has if it does not, and
+does not let it be trusted for that address. For screenshots and test
+set-ups, `--suppress-hostname-invalid` on the command line lets
+`--connect` go on, with a warning.
+
 ## Window
 
 The tree on the left lists the server, **Certificate requests** (with the
@@ -68,6 +74,14 @@ Approve and Reject.
 | Users | UserManagement.Users, the Identities of every Role | AddUser, ModifyUser (password, disable), RemoveUser, AddIdentity/RemoveIdentity |
 | Roles | RoleSet and Identities | through Users |
 | Audit log | HistoryRead of the Server Object's events (OPC 10000-11 §6.5.3), then live audit events | nothing |
+
+The GDS sends the dialogs of waiting requests only to
+RegistrationAuthorityAdmin and SecurityAdmin. For another user the tree and
+the status bar show no number of waiting requests, and the page says who is
+shown them. A user who gets one of the two Roles while the window is open
+sees the waiting requests after a Refresh; a Condition that the Events panel
+has listed already is not listed again. When reading what the user may do
+failed, the page says so and to choose Refresh.
 
 ### Certificate request
 

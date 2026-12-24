@@ -33,6 +33,7 @@ typedef struct {
     UA_UInt16 ns;        /* the GDS namespace (http://opcfoundation.org/UA/GDS/) */
     char *serverName;    /* the GDS's ApplicationName, for the tree */
     guint32 roles;       /* OGM_MAY_*: what the session may call (the field keeps its first name) */
+    gboolean rightsRead; /* FALSE: reading them failed, roles is 0 */
 } ogm_server_job;
 
 /* What the session may call: one bit per method, TRUE when the server

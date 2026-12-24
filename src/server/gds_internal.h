@@ -169,6 +169,10 @@ struct gds_server {
     size_t nPerms, capPerms;
     gds_role_bool *roleBools; /* A17, also under bindLock */
     size_t nRoleBools, capRoleBools;
+    /* the namespace 0 objects gds_server_add_object added (gds_nodes.c),
+     * also under bindLock */
+    UA_UInt32 ns0Objects[GDS_MAX_NS0_OBJECTS];
+    size_t nNs0Objects;
     /* plugin trust lists (gds_plugin_tl.c, A18): ptlLock, a leaf lock,
      * guards the list and each file store; handles are server thread only */
     pthread_mutex_t ptlLock;
@@ -356,6 +360,16 @@ gds_status gds_ua_status(UA_StatusCode r);
 /* RolePermissions of embedder nodes (gds_nodes.c, issue #49). */
 void gds_nodes_prune(gds_server *s);
 void gds_nodes_free(gds_server *s);
+/* Is this a node that OpenGDS created or bound for itself (gds_nodes.c)?
+ * The embedder's calls refuse it. False for a node that does not exist,
+ * except in the GDS namespace. Any thread, with no lock held. */
+bool gds_node_owned(gds_server *s, const UA_NodeId *nodeId);
+/* The namespace 0 objects the embedder added: remember one, and is this
+ * one of them? Any thread. */
+GDS_MUST_CHECK gds_status gds_ns0_object_add(gds_server *s, const UA_NodeId *nodeId);
+bool gds_ns0_object_added(gds_server *s, const UA_NodeId *nodeId);
+/* Does the server have this namespace? */
+bool gds_namespace_exists(gds_server *s, UA_UInt16 nsIndex);
 
 /* Role NodeIds to gds_role bits, plus the implicit Anonymous and
  * AuthenticatedUser; GDS_EINVAL for a Role no session can hold. */
@@ -553,6 +567,42 @@ UA_StatusCode gds_dialog_respond(gds_server *s, const UA_NodeId *sessionId, void
                                  const UA_NodeId *objectId, UA_Int32 response,
                                  const UA_LocalizedText *comment, bool respond2,
                                  UA_Variant *output);
+/* A Respond2 Comment that a dialog and the audit log can hold: NULL (none),
+ * or at most 1,024 bytes of text and 64 of LocaleId. Anything else is
+ * Bad_InvalidArgument (OPC 10000-9 §5.6.4). */
+bool gds_comment_ok(const UA_LocalizedText *comment);
+#define GDS_MAX_COMMENT 1024       /* bytes; Part 9 §5.6.4: Bad_InvalidArgument beyond */
+#define GDS_MAX_COMMENT_LOCALE 64  /* bytes of its LocaleId, as for names (gds_validate.c) */
+/* A Comment as an audit record holds it: `c` itself when gds_comment_ok.
+ * Else (a refused call) a copy in `buf`, its text and its LocaleId each cut
+ * to the limit and followed by " [cut: N bytes]", N the bytes left out, so
+ * that no comment makes the record too large for the store. */
+#define GDS_CUT_MARK 40 /* room for that mark */
+typedef struct {
+    UA_LocalizedText value;
+    char text[GDS_MAX_COMMENT + GDS_CUT_MARK];
+    char locale[GDS_MAX_COMMENT_LOCALE + GDS_CUT_MARK];
+} gds_cut_comment;
+const UA_LocalizedText *gds_audit_comment(const UA_LocalizedText *c, gds_cut_comment *buf);
+/* One Respond or Respond2 call on a dialog, for its audit record. */
+typedef struct {
+    const UA_NodeId *dialog;         /* the ConditionId */
+    bool respond2;
+    UA_Int32 response;               /* SelectedResponse as sent */
+    const UA_LocalizedText *comment; /* Respond2's Comment as sent; NULL for Respond */
+    const char *user;                /* ClientUserId; NULL if anonymous */
+    UA_StatusCode result;            /* of the call */
+    const char *message;             /* for Good; a Bad result is named instead */
+    const UA_NodeId *visibleTo;      /* the Roles that receive the event */
+    size_t visibleToSize;
+} gds_respond_record;
+/* AuditConditionRespondEventType (OPC 10000-9 §5.10.5) through the audit
+ * log (gds_audit_raise): SourceNode the dialog and SourceName
+ * "Method/Respond" or "Method/Respond2" (§5.10.2), MethodId and
+ * InputArguments (OPC 10000-5 §6.4.27; the Comment is the second
+ * argument) and SelectedResponse. The caller decides which calls have a
+ * record. Call it while the dialog exists. */
+void gds_respond_audit(gds_server *s, const gds_respond_record *rec);
 /* After UA_Server_delete. */
 void gds_dialogs_free(gds_server *s);
 /* A TwoStateVariable field: its text and its Id. */
@@ -567,7 +617,11 @@ void gds_own_accept_all(UA_CertificateGroup *g);
 GDS_MUST_CHECK UA_StatusCode gds_own_config_install(gds_server *s);
 
 /* Plugin trust lists (gds_plugin_tl.c). Is this one of the FileType /
- * TrustListType methods they bind? */
+ * TrustListType methods they bind, once there is such a list? */
+bool gds_ptl_bound(gds_server *s, const UA_NodeId *methodId);
+/* Is name a FileType or TrustListType method of the plugin trust list with
+ * this TrustList object? */
+bool gds_ptl_list_method(gds_server *s, const UA_NodeId *objectId, const UA_QualifiedName *name);
 /* The group's file store, a deep copy; *found false when no plugin list
  * has this group. Thread safe. */
 GDS_MUST_CHECK gds_status gds_ptl_get(gds_server *s, const UA_NodeId *groupId,
@@ -599,6 +653,8 @@ void gds_users_set_file(const gds_users *u);
  * Role, standby), store errors as result codes, and the audit event. */
 void gds_roles_mark_method(const UA_NodeId *id);
 void gds_roles_mark_secret(const UA_NodeId *id);
+/* The NodeId of a Role OpenGDS serves, built-in or an embedder's? */
+bool gds_roles_is_role(gds_server *s, const UA_NodeId *nodeId);
 GDS_MUST_CHECK UA_StatusCode gds_roles_check_admin(gds_server *s, const void *sessionContext);
 UA_StatusCode gds_roles_store_status(gds_status st);
 void gds_roles_audit(gds_server *s, const void *sessionContext, UA_UInt32 type,

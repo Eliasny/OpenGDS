@@ -13,9 +13,13 @@
  *      failed, and no longer once a new reading starts (the failure is set
  *      by hand)
  * In 1 the page must never have said so.
- *   10. what the dialog says: each missing thing in a sentence of its own, a
+ *   10. an address the certificate does not name: the dialog refuses it and
+ *       says which names the certificate has, the question about an unknown
+ *       certificate offers no trust for it, and --connect connects only
+ *       with --suppress-hostname-invalid
+ *   11. what the dialog says: each missing thing in a sentence of its own, a
  *       wrong password, and a server that is trusted but did not send its
- *       CA's certificate
+ *       CA's certificate (last: its trust stays in this run's settings)
  * With "close" as the last argument, instead:
  *   5. a form open over the manager's pages goes with their window
  *   6. the window of embedded pages is destroyed while their calls are not
@@ -92,6 +96,10 @@ static gboolean is_password(GtkWidget *w, const char *unused) {
 
 static gboolean has_label(GtkWidget *w, const char *text) {
     return GTK_IS_LABEL(w) && strcmp(gtk_label_get_text(GTK_LABEL(w)), text) == 0;
+}
+
+static gboolean has_text(GtkWidget *w, const char *part) {
+    return GTK_IS_LABEL(w) && strstr(gtk_label_get_text(GTK_LABEL(w)), part) != NULL;
 }
 
 static gboolean has_class(GtkWidget *w, const char *name) {
@@ -545,7 +553,146 @@ static void test_cancelled_question(void) {
     g_clear_weak_pointer(&pending.win);
 }
 
-/* ---- 10. what the dialog says ---- */
+/* ---- 10. an address the certificate does not name ---- */
+
+static guint32 refusal;
+
+static void on_refusal(OguiSession *s, guint32 status, gpointer data) {
+    (void)s, (void)data;
+    refusal = status;
+    ++directAnswers;
+}
+
+/* opengds-manager --connect, with or without --suppress-hostname-invalid */
+static guint32 connect_by(const char *url, gboolean suppress) {
+    OguiConnectParams *p = ogui_connect_params_new();
+    p->url = g_strdup(url);
+    p->kind = OGUI_SIGNIN_USERNAME;
+    p->user = g_strdup("admin");
+    p->password = g_bytes_new(T.password, strlen(T.password));
+    p->suppressHostNameInvalid = suppress;
+    GError *e = NULL;
+    GBytes *ca = ogui_pki_load_der(T.ca, &e), *crl = e ? NULL : ogui_pki_load_der(T.crl, &e);
+    refusal = 1;
+    directAnswers = 0;
+    if(CHECK(ca && crl)) {
+        g_ptr_array_add(p->trust, ca);
+        g_ptr_array_add(p->crls, crl);
+        ogui_session_connect(T.session, p, on_refusal, NULL);
+        CHECK(wait_for(direct_answered));
+    }
+    g_clear_error(&e);
+    ogui_connect_params_free(p);
+    return refusal;
+}
+
+/* The sign-in dialog, with the server's CA to check it against */
+static void refused_in_dialog(void) {
+    dialog d = {0};
+    if(sign_in(&d, T.password) && CHECK(wait_for(dialog_answered))) {
+        GtkWidget *error = first_widget(GTK_WIDGET(d.win), has_class, "ogui-error");
+        const char *shown = GTK_IS_LABEL(error) ? gtk_label_get_text(GTK_LABEL(error)) : "";
+        CHECK(strstr(shown, "does not name the host") != NULL);
+        CHECK(strstr(shown, "It names: 127.0.0.1.") != NULL);
+        CHECK(strstr(shown, "BadCertificateHostNameInvalid") != NULL);
+        CHECK(!connected());
+        press(d.cancel);
+    }
+    g_clear_weak_pointer(&d.win);
+}
+
+/* Nothing to check it with: the question about it offers no trust */
+static void refused_in_question(void) {
+    if(!open_dialog(&pending, T.password))
+        return;
+    GtkWidget *root = GTK_WIDGET(pending.win);
+    CHECK(fill(root, "CA certificate of the server (optional)", ""));
+    CHECK(fill(root, "Its revocation list (optional)", ""));
+    press(pending.connect);
+    if(CHECK(wait_for(asked))) {
+        GtkWindow *w = dialog_titled("Trust this server?");
+        GtkWidget *label = first_widget(GTK_WIDGET(w), has_label, "Trust this server");
+        GtkWidget *trust = label ? gtk_widget_get_ancestor(label, GTK_TYPE_BUTTON) : NULL;
+        CHECK(trust && !gtk_widget_get_sensitive(trust));
+        gtk_window_close(w);
+        CHECK(!connected());
+        press(pending.cancel);
+    }
+    g_clear_weak_pointer(&pending.win);
+}
+
+/* Spaces around an address are not part of it: the question about the
+ * certificate offers to trust it and speaks of no wrong host. Without a port
+ * the address is that of the second server, on 4840 */
+static void asked_with_spaces(const char *address) {
+    const char *url = T.url;
+    T.url = address;
+    const gboolean opened = open_dialog(&pending, T.password);
+    T.url = url;
+    if(!opened)
+        return;
+    GtkWidget *root = GTK_WIDGET(pending.win);
+    CHECK(fill(root, "CA certificate of the server (optional)", ""));
+    CHECK(fill(root, "Its revocation list (optional)", ""));
+    press(pending.connect);
+    if(CHECK(wait_for(asked))) {
+        GtkWindow *w = dialog_titled("Trust this server?");
+        GtkWidget *label = first_widget(GTK_WIDGET(w), has_label, "Trust this server");
+        GtkWidget *trust = label ? gtk_widget_get_ancestor(label, GTK_TYPE_BUTTON) : NULL;
+        CHECK(trust && gtk_widget_get_sensitive(trust));
+        CHECK(!first_widget(GTK_WIDGET(w), has_text, "does not name the host"));
+        gtk_window_close(w);
+        press(pending.cancel);
+    }
+    g_clear_weak_pointer(&pending.win);
+}
+
+/* A refusal that a disconnect has overtaken: the names the session holds are
+ * those of an earlier connect, and the dialog shows none */
+static void refused_and_overtaken(void) {
+    dialog d = {0};
+    if(sign_in(&d, T.password)) {
+        ogui_session_disconnect(T.session); /* before the answer is delivered */
+        CHECK(wait_for(dialog_answered));
+        GtkWidget *root = GTK_WIDGET(d.win);
+        CHECK(first_widget(root, has_text, "does not name the host") != NULL);
+        CHECK(first_widget(root, has_text, "It names") == NULL);
+        press(d.cancel);
+    }
+    g_clear_weak_pointer(&d.win);
+}
+
+static void test_wrong_host(void) {
+    printf("=== 10. an address the certificate does not name\n");
+    sign_out();
+    /* "127.1" is the server's address and in no name of its certificate */
+    char **part = g_strsplit(T.url, "127.0.0.1", 2);
+    char *byAddress = g_strconcat(part[0], "127.1", part[1], NULL);
+    const char *right = T.url;
+    T.url = byAddress;
+    refused_in_dialog();
+    refused_in_question();
+    CHECK_EQ_INT(connect_by(byAddress, FALSE), UA_STATUSCODE_BADCERTIFICATEHOSTNAMEINVALID);
+    CHECK(g_strcmp0(ogui_session_host_names(T.session), "127.0.0.1") == 0);
+    CHECK(!connected());
+    refused_and_overtaken();
+    CHECK_EQ_INT(connect_by(byAddress, TRUE), UA_STATUSCODE_GOOD);
+    CHECK(connected());
+    CHECK(g_strcmp0(ogui_session_host_names(T.session), "127.0.0.1") == 0); /* to be said */
+    sign_out();
+    T.url = right;
+    CHECK_EQ_INT(connect_by(right, FALSE), UA_STATUSCODE_GOOD);
+    CHECK(ogui_session_host_names(T.session) == NULL);
+    sign_out();
+    char *spaced = g_strconcat(" ", right, NULL);
+    asked_with_spaces(spaced);
+    asked_with_spaces("opc.tcp://127.0.0.1 ");
+    g_free(spaced);
+    g_free(byAddress);
+    g_strfreev(part);
+}
+
+/* ---- 11. what the dialog says ---- */
 
 /* The dialog's error, "" while it shows none. */
 static const char *said(void) {
@@ -587,7 +734,7 @@ static void trust_without_ca(void) {
 }
 
 static void test_texts(void) {
-    printf("=== 10. what the dialog says\n");
+    printf("=== 11. what the dialog says\n");
     sign_out();
     dialog d = {0};
     if(open_dialog(&d, "")) {
@@ -655,7 +802,8 @@ static void on_activate(GtkApplication *app, gpointer data) {
         test_failed_over_session();
         test_overtaken();
         test_failed_reading();
-        test_texts();
+        test_wrong_host();
+        test_texts(); /* last: its "Trust this server" stays in the settings */
     }
 
     gtk_window_destroy(ogui_shell_window(T.shell));

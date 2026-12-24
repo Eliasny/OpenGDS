@@ -267,6 +267,7 @@ static UA_StatusCode pull(const char *url, gdsc_pull_state *st, const gds_buf *p
     c.password = password;
     c.persist = count_persist;
     c.persistCtx = &persisted;
+    c.hostCheck = GDSC_HOST_ENFORCE;
     UA_StatusCode r = gdsc_pull_agent_run(&c, st, res);
     CHECK_EQ_INT(persisted, 0);
     return r;
@@ -303,6 +304,7 @@ static void test_no_trust(void) {
     c.identity = GDSC_IDENTITY_USERNAME;
     c.userName = "registrar";
     c.password = &password;
+    c.hostCheck = GDSC_HOST_ENFORCE;
     gdsc_session *s = NULL;
     CHECK_EQ_INT(gdsc_session_open(&c, &s), UA_STATUSCODE_BADCERTIFICATEUNTRUSTED);
     CHECK(!s);
@@ -395,6 +397,7 @@ static void call_admin(const char *url, const gdsc_session_cfg *c) {
     ac.password = c->password;
     ac.trust = c->trust;
     ac.trustN = c->trustN;
+    ac.hostCheck = c->hostCheck;
     UA_Client *client = NULL;
     CHECK(gdsc_admin_connect(&ac, &client) != UA_STATUSCODE_GOOD);
     CHECK(!client);
@@ -426,6 +429,7 @@ static void test_messages_on_stderr(void) {
     c.userName = "registrar";
     c.password = &password;
     c.timeoutMs = 5000;
+    c.hostCheck = GDSC_HOST_ENFORCE; /* without a mode no connection is tried */
     const pid_t pid = bad_server(fd);
     if(!CHECK(pid > 0))
         return;

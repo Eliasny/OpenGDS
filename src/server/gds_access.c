@@ -19,6 +19,7 @@
 #include <time.h>
 #include <limits.h>
 
+#include "common/ids.h"
 #include "common/safeint.h"
 #include "gds_internal.h"
 #include "common/banned.h"
@@ -967,9 +968,29 @@ static UA_UInt32 no_rights(UA_Server *server, UA_AccessControl *ac, const UA_Nod
     (void)server, (void)ac, (void)sid, (void)sctx, (void)nodeId, (void)nctx;
     return 0; /* no attribute writes */
 }
+char gds_approval_node;
+
+/* The dialogs of waiting requests are for the Roles that receive their
+ * events (the Roles the session has now); every other node is for all. */
+static bool may_see(const void *sctx, const void *nctx) {
+    return nctx != &gds_approval_node ||
+           gds_session_has(sctx, GDS_ROLE_SECURITY_ADMIN | GDS_ROLE_REGISTRATION_AUTHORITY_ADMIN);
+}
+
+/* Browse (with patch 0014 also of the references that lead to the node),
+ * TranslateBrowsePathsToNodeIds and Read of every Attribute but Value and
+ * RolePermissions. */
+static UA_Boolean may_browse(UA_Server *server, UA_AccessControl *ac, const UA_NodeId *sid,
+                             void *sctx, const UA_NodeId *nodeId, void *nctx) {
+    (void)server, (void)ac, (void)sid, (void)nodeId;
+    return may_see(sctx, nctx);
+}
+
 static UA_Byte read_only(UA_Server *server, UA_AccessControl *ac, const UA_NodeId *sid,
                          void *sctx, const UA_NodeId *nodeId, void *nctx) {
-    (void)server, (void)ac, (void)sid, (void)nctx;
+    (void)server, (void)ac, (void)sid;
+    if(!may_see(sctx, nctx))
+        return 0;
     /* OPC 10000-18 §4.4.1, §5.2.1: the Role configuration and the Users
      * Property are readable by administrators over an encrypted channel
      * only */
@@ -1090,6 +1111,26 @@ static UA_Boolean receive_event(UA_Server *server, UA_AccessControl *ac, const U
     return gds_cond_may_receive(UA_Server_getConfig(server)->context, sctx, source, instance);
 }
 
+/* The library numbers the nodes it creates below a new one from 50000 up:
+ * a session could try them all, and Bad_UserAccessDenied would tell that
+ * requests wait. Below a node with a GUID NodeId in namespace 1 (a waiting
+ * request's dialog, and an embedder's own with such a NodeId just so) the
+ * NodeIds are random GUIDs too. */
+static UA_StatusCode child_node_id(UA_Server *server, const UA_NodeId *sid, void *sctx,
+                                   const UA_NodeId *source, const UA_NodeId *parent,
+                                   const UA_NodeId *refType, UA_NodeId *target) {
+    (void)server, (void)sid, (void)sctx, (void)source, (void)refType;
+    if(parent->namespaceIndex != 1 || parent->identifierType != UA_NODEIDTYPE_GUID)
+        return UA_STATUSCODE_GOOD;
+    UA_Guid g;
+    if(gds_guid_random(&g) != GDS_OK)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    *target = UA_NODEID_GUID(1, g);
+    return UA_STATUSCODE_GOOD;
+}
+/* config points to it; the library neither changes nor frees it */
+static UA_GlobalNodeLifecycle nodeLifecycle = {.generateChildNodeId = child_node_id};
+
 void gds_access_uninstall(void) {
     live_clear();
     gds_roles_reset();
@@ -1131,9 +1172,11 @@ gds_status gds_access_install(UA_ServerConfig *config, const gds_users *users,
     config->accessControl.allowDeleteReference = deny_del_ref;
     config->accessControl.getUserRightsMask = no_rights;
     config->accessControl.getUserAccessLevel = read_only;
+    config->accessControl.allowBrowseNode = may_browse;
     config->accessControl.getUserExecutable = executable;
     config->accessControl.getUserExecutableOnObject = executable_on;
     config->accessControl.allowReceiveEvent = receive_event; /* patch 0006 */
+    config->nodeLifecycle = &nodeLifecycle;
     /* X.509 user tokens only with a user certificate trust list */
     x509Enabled = x509Users;
     UA_AccessControl *ac = &config->accessControl;

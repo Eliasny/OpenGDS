@@ -25,6 +25,9 @@
  *          and FinishRequest on the GDS as CertificateAuthorityAdmin (§7.9.3,
  *          §7.9.5), which ends the session with the GDS (§6.3)
  *          -> UpdateCertificate, then ApplyChanges (§7.7.2)
+ *          Where the host check is enforced on a URL, the certificate is
+ *          obtained before the TrustList is written, and one that does not
+ *          name the URL's host stops the push with the device unchanged
  *       5. check the device now presents the issued certificate
  *
  *   gdsadm push now ... --reverse-port PORT
@@ -79,9 +82,20 @@
  *
  *   CONNECTION: --gds URL --cert DER --key DER --trust DER [--trust DER]...
  *               [--crl DER]... --user NAME --password-file FILE
+ *               [--gds-uri URI] [--suppress-hostname-invalid]
  *
  * The GDS is trusted only through --trust (no trust on first use). The
  * password is read from a file, never from argv.
+ *
+ * The certificate of the GDS and of a device has to name the host of the URL
+ * used to connect (OPC 10000-4 §6.1.3 Table 100, "Host Name").
+ * --suppress-hostname-invalid for the GDS and
+ * --suppress-device-hostname-invalid for a device connect all the same, with
+ * a warning; the device option is refused by a command that connects to no
+ * device and together with --reverse-port. --gds-uri pins the GDS's ApplicationUri; without it any
+ * application that --trust vouches for and that the host names is taken for
+ * the GDS. Over --reverse-port no URL is used, so there is no name to
+ * compare.
  * SPDX-License-Identifier: MPL-2.0 */
 #include "gdsadm_push.h"
 
@@ -99,6 +113,7 @@
 #include "client/gdsc_session.h"
 #include "common/limits.h"
 #include "common/safeint.h"
+#include "common/url_host.h"
 #include "push/push_keycred.h"
 #include "push/push_setup.h"
 #include "push/push_trust.h"
@@ -130,6 +145,8 @@ typedef struct {
     const char *service;
     const char *kcUrls[MAX_URLS];
     size_t kcUrlN;
+    const char *gdsUri;
+    bool suppressHost, suppressDeviceHost;
 } adm_args;
 
 typedef struct {
@@ -137,6 +154,7 @@ typedef struct {
     gds_buf trust[MAX_FILES + 1], crls[MAX_FILES];
     size_t trustN, crlN;
     const UA_Byte *serverCertPinned; /* trust[] entry that is the pinned device cert */
+    gds_buf gdsOther, deviceOther;   /* certificates that did not name the host */
 } adm_files;
 
 static void files_clear(adm_files *f) {
@@ -145,6 +163,8 @@ static void files_clear(adm_files *f) {
     gds_buf_free_secret(&f->password);
     gds_buf_free(&f->serverCert);
     gds_buf_free_secret(&f->devicePassword);
+    gds_buf_free(&f->gdsOther);
+    gds_buf_free(&f->deviceOther);
     for(size_t i = 0; i < f->trustN; i++)
         gds_buf_free(&f->trust[i]);
     for(size_t i = 0; i < f->crlN; i++)
@@ -182,6 +202,7 @@ static bool parse_opt(adm_args *a, const char *opt, const char *v) {
         {"--setup-user", &a->setupUser},
         {"--setup-password-file", &a->setupPasswordFile},
         {"--service", &a->service},
+        {"--gds-uri", &a->gdsUri},
     };
     for(size_t i = 0; i < GDS_ARRAY_SIZE(single); i++) {
         if(strcmp(opt, single[i].name) == 0) {
@@ -210,14 +231,36 @@ static bool parse_opt(adm_args *a, const char *opt, const char *v) {
     return false;
 }
 
-static bool parse_args(int argc, char **argv, int first, adm_args *a) {
+/* device: the command connects to a device */
+static bool parse_args(int argc, char **argv, int first, adm_args *a, bool device) {
     memset(a, 0, sizeof(*a));
     a->pollSeconds = DEFAULT_POLL_SECONDS;
     for(int i = first; i < argc; i += 2) {
-        if(i + 1 >= argc || !parse_opt(a, argv[i], argv[i + 1])) {
+        /* the two options without a value */
+        bool *flag = strcmp(argv[i], "--suppress-hostname-invalid") == 0 ? &a->suppressHost
+                     : strcmp(argv[i], "--suppress-device-hostname-invalid") == 0
+                         ? &a->suppressDeviceHost
+                         : NULL;
+        if(flag && !*flag) {
+            *flag = true;
+            i--;
+            continue;
+        }
+        if(flag || i + 1 >= argc || !parse_opt(a, argv[i], argv[i + 1])) {
             fprintf(stderr, "gdsadm: bad or repeated option %s\n", argv[i]);
             return false;
         }
+    }
+    if(a->suppressDeviceHost && !device) {
+        fprintf(stderr, "gdsadm: --suppress-device-hostname-invalid: this command connects to "
+                        "no device\n");
+        return false;
+    }
+    if(a->suppressDeviceHost && a->reversePort) {
+        fprintf(stderr, "gdsadm: --suppress-device-hostname-invalid does nothing with "
+                        "--reverse-port: no URL is used to connect, so there is no host name to "
+                        "compare\n");
+        return false;
     }
     if(!a->gdsUrl || !a->certFile || !a->keyFile || !a->user || !a->passwordFile ||
        a->trustN == 0) {
@@ -274,6 +317,8 @@ static gdsc_session_cfg gds_cfg(const adm_args *a, const adm_files *f) {
     c.identity = GDSC_IDENTITY_USERNAME;
     c.userName = a->user;
     c.password = &f->password;
+    c.serverUri = a->gdsUri;
+    c.hostCheck = a->suppressHost ? GDSC_HOST_SUPPRESS : GDSC_HOST_ENFORCE;
     return c;
 }
 
@@ -293,9 +338,13 @@ static int open_gds(const adm_args *a, adm_files *f, gdsc_session **gds, UA_UInt
     if(s != GDS_OK)
         return reportg("reading the certificate, key, password or trust files", s);
     gdsc_session_cfg c = gds_cfg(a, f);
+    c.hostMismatch = &f->gdsOther;
     UA_StatusCode r = gdsc_session_open(&c, gds);
-    if(r != UA_STATUSCODE_GOOD)
-        return report("connect to the GDS", r);
+    int rc = r == UA_STATUSCODE_GOOD ? 0 : report("connect to the GDS", r);
+    if(f->gdsOther.len)
+        gdsadm_report_host("GDS", a->gdsUrl, &f->gdsOther, r, "--suppress-hostname-invalid");
+    if(rc != 0)
+        return rc;
     r = gdsc_gds_bind(gdsc_session_client(*gds), ns);
     if(r != UA_STATUSCODE_GOOD)
         return report("GDS namespace", r);
@@ -339,7 +388,7 @@ const char *gdsadm_app_type_name(UA_ApplicationType t) {
 int gdsadm_apps_register(int argc, char **argv) {
     adm_args a;
     UA_ApplicationType type = UA_APPLICATIONTYPE_SERVER;
-    if(!parse_args(argc, argv, 3, &a) || !a.uri || !a.name || !parse_type(a.type, &type)) {
+    if(!parse_args(argc, argv, 3, &a, false) || !a.uri || !a.name || !parse_type(a.type, &type)) {
         fprintf(stderr, "usage: gdsadm apps register --uri URI --name NAME --type "
                         "Server|Client|ClientAndServer [--product-uri URI] "
                         "[--discovery-url URL]... CONNECTION\n");
@@ -441,7 +490,7 @@ int gdsadm_apps_import(int argc, char **argv) {
         return import_usage();
     bool dry = argc == 5 && strcmp(argv[4], "--dry-run") == 0;
     adm_args a;
-    if(!dry && !parse_args(argc, argv, 4, &a))
+    if(!dry && !parse_args(argc, argv, 4, &a, false))
         return import_usage();
     gds_buf file = {NULL, 0};
     gds_status s = gds_file_read(argv[3], GDSADM_IMPORT_MAX_FILE, &file);
@@ -565,6 +614,24 @@ static void print_report(const push_report *rep, const char *url) {
         printf("pushed to %s\n", url);
 }
 
+/* If the push stopped before writing because the new certificate would not
+ * name the host of url (push_job.mustNameHostOf), says so */
+static void print_host_advice(const push_report *rep, const char *url) {
+    if(rep->failedStep != PUSH_STEP_SIGN ||
+       rep->failedCode != UA_STATUSCODE_BADCERTIFICATEHOSTNAMEINVALID)
+        return;
+    char host[GDS_MAX_HOST + 1] = "", names[512];
+    bool isIp = false;
+    const UA_String u = UA_STRING((char *)(uintptr_t)url);
+    if(gds_url_host(&u, host, sizeof(host), &isIp) != GDS_OK)
+        host[0] = '\0'; /* the session refuses such a URL */
+    gds_cert_host_list(rep->issued.data, rep->issued.len, names, sizeof(names));
+    fprintf(stderr, "gdsadm: the device was not changed: its record names %s, and the URL used "
+                    "for the device has the host %s\n", names[0] ? names : "no host", host);
+    fprintf(stderr, "gdsadm: use a URL whose host the record names, have the record name this "
+                    "address, or pass --suppress-device-hostname-invalid\n");
+}
+
 /* Over Reverse Connect the device cannot be reached for GetEndpoints: wait
  * for its next connection, trusting only the GDS CA, and compare the
  * certificate it presents on the channel */
@@ -586,6 +653,19 @@ static UA_StatusCode reverse_presents(const gdsc_session_cfg *dev, const adm_fil
     return r;
 }
 
+/* Over Reverse Connect no URL is used to connect */
+static gdsc_host_check device_host_check(const adm_args *a) {
+    if(a->reversePort)
+        return GDSC_HOST_NONE;
+    return a->suppressDeviceHost ? GDSC_HOST_SUPPRESS : GDSC_HOST_ENFORCE;
+}
+
+static void report_device_host(const adm_files *f, const char *url, UA_StatusCode r) {
+    if(f->deviceOther.len)
+        gdsadm_report_host("device", url, &f->deviceOther, r,
+                           "--suppress-device-hostname-invalid");
+}
+
 /* The device's session: trusted through the GDS CA or its pinned
  * certificate, with SecurityAdmin from gdsadm's certificate (Annex G.3) or
  * from --device-user (12 §7.4) */
@@ -597,6 +677,8 @@ static gdsc_session_cfg device_cfg(const adm_args *a, adm_files *f, const char *
         memset(&f->serverCert, 0, sizeof(f->serverCert));
     }
     gdsc_session_cfg c = gds_cfg(a, f);
+    c.hostCheck = device_host_check(a);
+    c.hostMismatch = &f->deviceOther;
     c.endpointUrl = a->reversePort ? NULL : url;
     c.serverUri = a->uri;
     c.reversePort = (UA_UInt16)a->reversePort;
@@ -671,8 +753,10 @@ static int push_to_device(const adm_args *a, adm_files *f, sign_ctx *sc, const c
     gdsc_session_cfg c = device_cfg(a, f, url);
     gdsc_session *dev = NULL;
     UA_StatusCode r = gdsc_session_open(&c, &dev);
-    if(r != UA_STATUSCODE_GOOD)
-        return report("connect to the device", r);
+    int failed = r == UA_STATUSCODE_GOOD ? 0 : report("connect to the device", r);
+    report_device_host(f, url, r);
+    if(failed != 0)
+        return failed;
     if(refuse_in_setup(dev, a->uri) != 0) {
         gdsc_session_close(dev);
         return 1;
@@ -685,10 +769,17 @@ static int push_to_device(const adm_args *a, adm_files *f, sign_ctx *sc, const c
     job.trustList = tl;
     job.sign = sign_via_gds;
     job.signCtx = sc;
+    /* url is dialled again after the push: as in push setup, a certificate
+     * the next command would refuse for its host names is not pushed */
+    if(c.hostCheck == GDSC_HOST_ENFORCE || c.hostCheck == GDSC_HOST_ENFORCE_LOCAL) {
+        job.mustNameHostOf = url;
+        job.localDomain = c.hostCheck == GDSC_HOST_ENFORCE_LOCAL;
+    }
     push_report rep;
     gds_status s = push_run(gdsc_session_client(dev), &job, &rep);
     gdsc_session_close(dev);
     print_report(&rep, url);
+    print_host_advice(&rep, url);
     int rc = s == GDS_OK ? 0 : 1;
     if(rc == 0 && rep.certificateUpdated && a->reversePort) {
         r = reverse_presents(&c, f, &rep.issued);
@@ -709,7 +800,7 @@ static int push_to_device(const adm_args *a, adm_files *f, sign_ctx *sc, const c
 
 int gdsadm_push_now(int argc, char **argv) {
     adm_args a;
-    if(argc < 4 || argv[3][0] == '-' || !parse_args(argc, argv, 4, &a) ||
+    if(argc < 4 || argv[3][0] == '-' || !parse_args(argc, argv, 4, &a, true) ||
        !a.deviceUser != !a.devicePasswordFile || a.setupUser || a.setupPasswordFile ||
        a.serverUri || (a.reversePort && a.serverUrl)) {
         fprintf(stderr, "usage: gdsadm push now URI [--server-url URL | --reverse-port PORT] "
@@ -798,8 +889,10 @@ static int kc_to_device(const adm_args *a, adm_files *f, kc_ctx *k, const char *
     gdsc_session_cfg c = device_cfg(a, f, url);
     gdsc_session *dev = NULL;
     UA_StatusCode r = gdsc_session_open(&c, &dev);
-    if(r != UA_STATUSCODE_GOOD)
-        return report("connect to the device", r);
+    int failed = r == UA_STATUSCODE_GOOD ? 0 : report("connect to the device", r);
+    report_device_host(f, url, r);
+    if(failed != 0)
+        return failed;
     gds_buf seen = {0};
     if(gdsc_session_server_cert(dev, &seen) != GDS_OK)
         gds_buf_free(&seen); /* GetEncryptingKey must then return the certificate */
@@ -830,7 +923,7 @@ static int kc_to_device(const adm_args *a, adm_files *f, kc_ctx *k, const char *
 
 static int keycred_cmd(int argc, char **argv, bool del) {
     adm_args a;
-    if(argc < 4 || argv[3][0] == '-' || !parse_args(argc, argv, 4, &a) || !a.service ||
+    if(argc < 4 || argv[3][0] == '-' || !parse_args(argc, argv, 4, &a, true) || !a.service ||
        !a.deviceUser != !a.devicePasswordFile || a.setupUser || a.setupPasswordFile ||
        a.serverUri || (a.reversePort && a.serverUrl) || (del && a.kcUrlN)) {
         fprintf(stderr, "usage: gdsadm push %s URI --service NAME%s "
@@ -1067,9 +1160,12 @@ static gds_status enroll_via_gds(void *ctx, const UA_ApplicationDescription *ad,
     return check_own_cert(ec->f, tl) == 0 ? GDS_OK : GDS_ESTATE;
 }
 
-static void print_setup_failure(const push_setup_report *rep, gds_status s, const char *uri) {
-    if(rep->failedStep == PUSH_SETUP_STEP_PUSH)
+static void print_setup_failure(const push_setup_report *rep, gds_status s, const char *uri,
+                                const char *url) {
+    if(rep->failedStep == PUSH_SETUP_STEP_PUSH) {
         print_report(&rep->push, uri);
+        print_host_advice(&rep->push, url);
+    }
     if(rep->failedStep == PUSH_SETUP_STEP_ENROLL && s == GDS_ESTATE) { /* enroll_via_gds */
         fprintf(stderr, "gdsadm: push setup stopped because of --cert; %s stays registered with "
                         "the GDS, and the next push setup uses that record\n", uri);
@@ -1095,7 +1191,7 @@ static int setup_usage(void) {
 
 int gdsadm_push_setup(int argc, char **argv) {
     adm_args a;
-    if(!parse_args(argc, argv, 3, &a) || !a.serverUri || !a.serverCertFile ||
+    if(!parse_args(argc, argv, 3, &a, true) || !a.serverUri || !a.serverCertFile ||
        !a.serverUrl == !a.reversePort || !a.setupUser != !a.setupPasswordFile ||
        a.deviceUser || a.devicePasswordFile || strlen(a.serverUri) >= GDS_MAX_APPLICATION_URI)
         return setup_usage();
@@ -1118,6 +1214,8 @@ int gdsadm_push_setup(int argc, char **argv) {
     j.conn.reverseWaitMs = REVERSE_WAIT_MS;
     j.conn.cert = &f.cert;
     j.conn.key = &f.key;
+    j.conn.hostCheck = device_host_check(&a);
+    j.conn.hostMismatch = &f.deviceOther;
     j.serverUri = a.serverUri;
     j.deviceCert = &f.serverCert;
     j.trust = f.trust;
@@ -1136,10 +1234,12 @@ int gdsadm_push_setup(int argc, char **argv) {
     j.certificateType = GDSC_RSA_SHA256_APP_CERT;
     push_setup_report rep;
     gds_status s = push_setup_run(&j, &rep);
+    if(a.serverUrl)
+        report_device_host(&f, a.serverUrl, rep.failedCode);
     printf("before: State %s, InApplicationSetup %s\n", state_name(rep.before.state),
            in_setup_name(&rep.before));
     if(rep.failedStep != PUSH_SETUP_STEP_NONE || s != GDS_OK) {
-        print_setup_failure(&rep, s, a.serverUri);
+        print_setup_failure(&rep, s, a.serverUri, a.serverUrl);
         rc = 1;
     } else {
         print_report(&rep.push, a.serverUri);
@@ -1159,7 +1259,7 @@ int gdsadm_push_setup(int argc, char **argv) {
 
 /* argv[3] is the ApplicationUri, options from argv[4] */
 static bool uri_args(int argc, char **argv, adm_args *a) {
-    if(argc < 4 || argv[3][0] == '-' || !parse_args(argc, argv, 4, a))
+    if(argc < 4 || argv[3][0] == '-' || !parse_args(argc, argv, 4, a, false))
         return false;
     a->uri = argv[3];
     return true;
@@ -1444,7 +1544,7 @@ int gdsadm_roles(int argc, char **argv) {
         rule.criteria = UA_STRING(argv[5]);
     }
     adm_args a;
-    if(!parse_args(argc, argv, first, &a))
+    if(!parse_args(argc, argv, first, &a, false))
         return roles_usage();
     adm_files f;
     memset(&f, 0, sizeof(f));

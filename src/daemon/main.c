@@ -241,7 +241,9 @@ static gds_status start(daemon_state *d) {
     char hostBuf[HOST_MAX];
     gdsd_own_params op = {d->cfg.dataDir, d->cfg.applicationUri, d->cfg.applicationName,
                           d->cfg.productUri, endpoint_host(&d->cfg, hostBuf, sizeof(hostBuf)),
-                          d->cfg.port, d->cfg.renewBeforeDays};
+                          d->cfg.port, d->cfg.renewBeforeDays,
+                          (const char (*)[GDS_MAX_HOST + 1])d->cfg.moreHosts, d->cfg.nMoreHosts,
+                          d->cfg.loopbackOnly};
     r = gdsd_start_own_cert(&op, d->store, d->ca, SIGNER_TIMEOUT_MS, &d->cert, &d->key);
     if(r != GDS_OK)
         return r;
@@ -309,6 +311,7 @@ static gds_status start_push(daemon_state *d) {
     pc.backoffMinS = d->cfg.pushBackoffMinS;
     pc.backoffMaxS = d->cfg.pushBackoffMaxS;
     pc.rejectedS = d->cfg.pushRejectedS;
+    pc.enforceHostName = d->cfg.pushEnforceHostname;
     gds_status r = push_engine_start(&pc, &d->push);
     if(r != GDS_OK)
         fprintf(stderr, "opengdsd: push engine: %s\n", gds_status_name(r));
@@ -385,7 +388,12 @@ int main(int argc, char **argv) {
     unsigned line = 0;
     gds_status r = gdsd_config_load(argv[2], &d.cfg, &line);
     if(r != GDS_OK) {
-        if(line)
+        if(line && d.cfg.hostRefused)
+            fprintf(stderr, "opengdsd: %s:%u: hostname entry '%s' refused: an entry is a host "
+                            "name or an IP address, without scheme or port; no label of a name "
+                            "is empty or begins or ends with '-'\n",
+                    argv[2], line, d.cfg.refusedHost);
+        else if(line)
             fprintf(stderr, "opengdsd: %s:%u: invalid line\n", argv[2], line);
         else
             fprintf(stderr, "opengdsd: %s: %s (application_uri, data_dir, users_file and "

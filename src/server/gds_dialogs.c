@@ -13,8 +13,10 @@
  *   are made on the server thread; the plugin's callback runs on a plugin
  *   worker (gds_embed_defer) and its answer completes the call. On Good
  *   the dialog is closed: LastResponse, Comment, ClientUserId, DialogState
- *   Inactive, Retain false, an event. Every call is audited as
- *   AuditConditionRespondEventType (§5.10.6).
+ *   Inactive, Retain false, an event. Every call the session was allowed
+ *   to make is audited as AuditConditionRespondEventType (§5.10.5) through
+ *   the audit log (gds_respond_audit), visible to the dialog's visibleTo
+ *   Roles, or to every session when it has none.
  * - gds_server_remove_dialog closes an active dialog first, then deletes
  *   it.
  * dialogLock (a leaf lock) guards the list and each dialog's active and
@@ -30,8 +32,6 @@
 #include "gds_internal.h"
 #include "common/banned.h"
 
-#define MAX_COMMENT 1024 /* characters, Part 9 §5.6.4 Bad_InvalidArgument beyond */
-
 struct gds_dialog {
     UA_NodeId id, source;
     UA_NodeId respondId; /* the instance's copy of Respond */
@@ -41,6 +41,11 @@ struct gds_dialog {
     gds_dialog_fn fn;
     void *ctx;
     bool active, busy; /* dialogLock */
+    /* for the audit record of a Respond: the visibleTo Roles (none: every
+     * session) and its Message, "Dialog <name> answered" */
+    UA_NodeId *visible;
+    size_t nVisible;
+    char *answered;
 };
 
 static void dialog_free(gds_dialog *d) {
@@ -49,6 +54,8 @@ static void dialog_free(gds_dialog *d) {
     UA_NodeId_clear(&d->id);
     UA_NodeId_clear(&d->source);
     UA_NodeId_clear(&d->respondId);
+    UA_Array_delete(d->visible, d->nVisible, &UA_TYPES[UA_TYPES_NODEID]);
+    free(d->answered);
     free(d);
 }
 
@@ -98,35 +105,6 @@ bool gds_dialog_may_call(gds_server *s, const void *sessionContext, const UA_Nod
 
 /* ---- events ---- */
 
-/* AuditConditionRespondEventType (Part 9 §5.10.6), SourceNode the dialog,
- * so it reaches only the sessions its events reach. */
-static void respond_audit(gds_server *s, const UA_NodeId *dialog, UA_Int32 resp, bool status,
-                          const char *user, bool respond2) {
-    UA_NodeId method = respond2 ? UA_NS0ID(DIALOGCONDITIONTYPE_RESPOND2)
-                                : UA_NS0ID(DIALOGCONDITIONTYPE_RESPOND);
-    UA_String u = UA_STRING((char *)(uintptr_t)user);
-    UA_DateTime now = UA_DateTime_now();
-    UA_Boolean st = status;
-    UA_KeyValuePair kv[5];
-    kv[0].key = UA_QUALIFIEDNAME(0, "/Status");
-    UA_Variant_setScalar(&kv[0].value, &st, &UA_TYPES[UA_TYPES_BOOLEAN]);
-    kv[1].key = UA_QUALIFIEDNAME(0, "/SelectedResponse");
-    UA_Variant_setScalar(&kv[1].value, &resp, &UA_TYPES[UA_TYPES_INT32]);
-    kv[2].key = UA_QUALIFIEDNAME(0, "/MethodId");
-    UA_Variant_setScalar(&kv[2].value, &method, &UA_TYPES[UA_TYPES_NODEID]);
-    kv[3].key = UA_QUALIFIEDNAME(0, "/ClientUserId");
-    UA_Variant_setScalar(&kv[3].value, &u, &UA_TYPES[UA_TYPES_STRING]);
-    kv[4].key = UA_QUALIFIEDNAME(0, "/ActionTimeStamp");
-    UA_Variant_setScalar(&kv[4].value, &now, &UA_TYPES[UA_TYPES_DATETIME]);
-    UA_KeyValueMap map = {5, kv};
-    UA_LocalizedText msg =
-        UA_LOCALIZEDTEXT("en", respond2 ? "Respond2 on a dialog" : "Respond on a dialog");
-    UA_StatusCode r = UA_Server_createEvent(s->ua, *dialog, UA_NS0ID(AUDITCONDITIONRESPONDEVENTTYPE),
-                                            100, msg, &map, NULL, NULL);
-    if(r != UA_STATUSCODE_GOOD)
-        fprintf(stderr, "opengds: audit event for a dialog: %s\n", UA_StatusCode_name(r));
-}
-
 /* Inactive, Retain false and the event; resp -1 for a closed dialog that
  * nobody answered. */
 static UA_StatusCode close_fields(gds_server *s, const UA_NodeId *id, const UA_NodeId *source,
@@ -162,9 +140,15 @@ typedef struct {
     UA_Int32 resp;
     UA_LocalizedText comment;
     bool hasComment, respond2;
+    bool named; /* user is a signed-in user: the record's ClientUserId */
+    bool ran;   /* fn was called: its answer is audited, whatever it is */
     char user[sizeof(((gds_session *)0)->user)];
     gds_dialog_fn fn;
     void *fnCtx;
+    /* copies of the dialog's, which the plugin may remove meanwhile */
+    UA_NodeId *visible;
+    size_t nVisible;
+    char *answered;
 } respond_job;
 
 static void job_free(void *p) {
@@ -173,13 +157,34 @@ static void job_free(void *p) {
         return;
     UA_NodeId_clear(&j->id);
     UA_LocalizedText_clear(&j->comment);
+    UA_Array_delete(j->visible, j->nVisible, &UA_TYPES[UA_TYPES_NODEID]);
+    free(j->answered);
     free(j);
+}
+
+/* The audit record of the call (gds_respond_audit). It goes to the Roles
+ * that receive the dialog's events: its visibleTo, or every session. */
+static void job_audit(gds_server *s, const respond_job *j, UA_StatusCode result) {
+    UA_NodeId everyone = UA_NODEID_NUMERIC(0, UA_NS0ID_WELLKNOWNROLE_ANONYMOUS);
+    gds_respond_record rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.dialog = &j->id;
+    rec.respond2 = j->respond2;
+    rec.response = j->resp;
+    rec.comment = j->hasComment ? &j->comment : NULL;
+    rec.user = j->named ? j->user : NULL;
+    rec.result = result;
+    rec.message = j->answered;
+    rec.visibleTo = j->nVisible ? j->visible : &everyone;
+    rec.visibleToSize = j->nVisible ? j->nVisible : 1;
+    gds_respond_audit(s, &rec);
 }
 
 /* plugin worker */
 static UA_StatusCode job_run(void *p, const gds_caller *caller, size_t nIn, const UA_Variant *in) {
     (void)nIn, (void)in;
     respond_job *j = p;
+    j->ran = true;
     UA_StatusCode r =
         j->fn(j->fnCtx, caller, &j->id, j->resp, j->hasComment ? &j->comment : NULL);
     return UA_StatusCode_isBad(r) ? r : UA_STATUSCODE_GOOD;
@@ -202,6 +207,11 @@ static UA_StatusCode job_done(gds_server *s, void *p, UA_StatusCode status, UA_V
         }
     }
     pthread_mutex_unlock(&s->dialogLock);
+    /* the record first, as for the approval dialogs; from the job's
+     * copies, so also when the plugin has removed the dialog already.
+     * gds_audit_result() is for the core's own refusals, not for fn's */
+    if(j->ran || gds_audit_result(status))
+        job_audit(s, j, status);
     if(close) {
         UA_StatusCode r = close_fields(s, &j->id, &source, j->resp,
                                        j->hasComment ? &j->comment : NULL, j->user);
@@ -209,7 +219,6 @@ static UA_StatusCode job_done(gds_server *s, void *p, UA_StatusCode status, UA_V
             fprintf(stderr, "opengds: closing a dialog: %s\n", UA_StatusCode_name(r));
     }
     UA_NodeId_clear(&source);
-    respond_audit(s, &j->id, j->resp, status == UA_STATUSCODE_GOOD, j->user, j->respond2);
     job_free(j);
     return status;
 }
@@ -224,10 +233,26 @@ static UA_StatusCode check(gds_server *s, gds_dialog *d, const gds_session *ss, 
         return UA_STATUSCODE_BADINVALIDSTATE;
     if(resp < 0 || (size_t)resp >= d->nOptions)
         return UA_STATUSCODE_BADDIALOGRESPONSEINVALID;
-    if(comment && comment->text.length > MAX_COMMENT)
+    if(!gds_comment_ok(comment))
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     if(!d->active || d->busy)
         return UA_STATUSCODE_BADDIALOGNOTACTIVE;
+    return UA_STATUSCODE_GOOD;
+}
+
+/* What the audit record takes from the dialog. dialogLock held. */
+static UA_StatusCode job_audit_copies(respond_job *j, const gds_dialog *d) {
+    void *roles = NULL;
+    UA_StatusCode r = UA_Array_copy(d->visible, d->nVisible, &roles, &UA_TYPES[UA_TYPES_NODEID]);
+    if(r != UA_STATUSCODE_GOOD)
+        return r;
+    j->visible = roles;
+    j->nVisible = d->nVisible;
+    size_t len = strlen(d->answered) + 1;
+    j->answered = malloc(len);
+    if(!j->answered)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    memcpy(j->answered, d->answered, len);
     return UA_STATUSCODE_GOOD;
 }
 
@@ -243,11 +268,14 @@ static respond_job *job_new(gds_server *s, const gds_dialog *d, const gds_sessio
     j->fnCtx = d->ctx;
     if(ss)
         memcpy(j->user, ss->user, sizeof(j->user) - 1);
+    j->named = !gds_session_anonymous(ss);
     UA_StatusCode r = UA_NodeId_copy(&d->id, &j->id);
     if(r == UA_STATUSCODE_GOOD && comment) {
         j->hasComment = true;
         r = UA_LocalizedText_copy(comment, &j->comment);
     }
+    if(r == UA_STATUSCODE_GOOD)
+        r = job_audit_copies(j, d);
     if(r != UA_STATUSCODE_GOOD) {
         job_free(j);
         return NULL;
@@ -260,20 +288,22 @@ UA_StatusCode gds_dialog_respond(gds_server *s, const UA_NodeId *sessionId, void
                                  const UA_LocalizedText *comment, bool respond2,
                                  UA_Variant *output) {
     if(!objectId)
-        return UA_STATUSCODE_BADMETHODINVALID; /* and no audit event without a source */
+        return UA_STATUSCODE_BADMETHODINVALID;
     const gds_session *ss = gds_session_get(sessionContext);
-    const char *user = ss && ss->user[0] ? ss->user : "";
     unsigned roles = gds_session_roles(ss); /* before dialogLock */
     respond_job *j = NULL;
     pthread_mutex_lock(&s->dialogLock);
     gds_dialog *d = find_locked(s, objectId);
+    /* removed meanwhile: no dialog to check the session against, no record */
     UA_StatusCode r = d ? check(s, d, ss, roles, response, comment)
                         : UA_STATUSCODE_BADMETHODINVALID;
-    if(r == UA_STATUSCODE_GOOD) {
+    /* the job has what the audit record needs, for a refused call too */
+    bool audited = d && gds_audit_result(r);
+    if(audited) {
         j = job_new(s, d, ss, response, comment, respond2);
-        if(j)
+        if(j && r == UA_STATUSCODE_GOOD)
             d->busy = true;
-        else
+        else if(!j && r == UA_STATUSCODE_GOOD)
             r = UA_STATUSCODE_BADOUTOFMEMORY;
     }
     pthread_mutex_unlock(&s->dialogLock);
@@ -282,14 +312,17 @@ UA_StatusCode gds_dialog_respond(gds_server *s, const UA_NodeId *sessionId, void
                             job_done, job_free, j);
         if(r == UA_STATUSCODE_GOODCOMPLETESASYNCHRONOUSLY)
             return r; /* job_done audits */
-        job_free(j);
         pthread_mutex_lock(&s->dialogLock);
         d = find_locked(s, objectId);
         if(d)
             d->busy = false;
         pthread_mutex_unlock(&s->dialogLock);
     }
-    respond_audit(s, objectId, response, false, user, respond2);
+    if(j)
+        job_audit(s, j, r);
+    else if(audited)
+        fprintf(stderr, "opengds: audit of a dialog response: no memory\n");
+    job_free(j);
     return r;
 }
 
@@ -413,6 +446,24 @@ static gds_status create(gds_server *s, const gds_dialog_def *def, gds_dialog *d
     return st;
 }
 
+/* What the audit records of its Respond calls need: the visibleTo Roles
+ * and the Message. A name too long for an audit Message is left out. */
+static gds_status audit_setup(gds_dialog *d, const gds_dialog_def *def) {
+    void *roles = NULL;
+    if(UA_Array_copy(def->visibleTo, def->visibleToSize, &roles, &UA_TYPES[UA_TYPES_NODEID]) !=
+       UA_STATUSCODE_GOOD)
+        return GDS_ENOMEM;
+    d->visible = roles;
+    d->nVisible = def->visibleToSize;
+    size_t len = sizeof("Dialog  answered") + strlen(def->name);
+    d->answered = malloc(len);
+    if(!d->answered)
+        return GDS_ENOMEM;
+    if(len - 1 > GDS_MAX_STRING)
+        return gds_path(d->answered, len, "Dialog answered");
+    return gds_path(d->answered, len, "Dialog %s answered", def->name);
+}
+
 static gds_status insert(gds_server *s, gds_dialog *d) {
     gds_status st = GDS_OK;
     pthread_mutex_lock(&s->dialogLock);
@@ -473,6 +524,8 @@ gds_status gds_server_add_dialog(gds_server *s, const gds_dialog_def *def, UA_No
         st = gds_role_bits(s, def->respondRoles, def->respondRolesSize, &d->respondBits,
                            &d->respondAnon, &d->respondAuth);
     }
+    if(st == GDS_OK)
+        st = audit_setup(d, def);
     bool created = false;
     if(st == GDS_OK) {
         st = create(s, def, d);

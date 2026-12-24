@@ -232,8 +232,10 @@ UA_DateTime gds_trustlist_time(gds_server *s) {
 }
 
 /* LastUpdateTime moves past what it is now, and past `after`, whatever the
- * clock says. */
-static UA_StatusCode save_entries(gds_server *s, UA_TrustListDataType *t, UA_DateTime after) {
+ * clock says. *refused is set when the store refused the commit, which
+ * leaves no audit record. */
+static UA_StatusCode save_entries(gds_server *s, UA_TrustListDataType *t, UA_DateTime after,
+                                  bool *refused) {
     t->specifiedLists = UA_TRUSTLISTMASKS_ALL;
     UA_ByteString enc = UA_BYTESTRING_NULL;
     UA_StatusCode r = UA_encodeBinary(t, &UA_TYPES[UA_TYPES_TRUSTLISTDATATYPE], &enc, NULL);
@@ -253,6 +255,7 @@ static UA_StatusCode save_entries(gds_server *s, UA_TrustListDataType *t, UA_Dat
         gds_lock(s);
         st = gds_store_tl_put(s->store, GROUP_ID, &b, now > old ? now : old + 1);
         gds_unlock(s);
+        *refused = st == GDS_ENOTLEADER;
     }
     UA_ByteString_clear(&enc);
     gds_crl_changed(s);
@@ -480,7 +483,8 @@ static void strip_gds_entries(gds_server *s, UA_TrustListDataType *t, const gds_
     }
 }
 
-static UA_StatusCode check_and_save(gds_server *s, UA_TrustListDataType *t, const gds_cas *cas) {
+static UA_StatusCode check_and_save(gds_server *s, UA_TrustListDataType *t, const gds_cas *cas,
+                                    bool *refused) {
     strip_gds_entries(s, t, cas);
     if(t->trustedCertificatesSize + t->trustedCrlsSize + t->issuerCertificatesSize +
            t->issuerCrlsSize >
@@ -493,13 +497,13 @@ static UA_StatusCode check_and_save(gds_server *s, UA_TrustListDataType *t, cons
     if(r == UA_STATUSCODE_GOOD && revoked > 0)
         r = UA_STATUSCODE_BADCERTIFICATEREVOKED;
     if(r == UA_STATUSCODE_GOOD)
-        r = save_entries(s, t, 0);
+        r = save_entries(s, t, 0, refused);
     return r;
 }
 
 /* The stored entries with the lists in `in`'s SpecifiedLists replaced
  * (§7.8.2.5: a partial update keeps the other lists). */
-static UA_StatusCode update_from(gds_server *s, const UA_TrustListDataType *in) {
+static UA_StatusCode update_from(gds_server *s, const UA_TrustListDataType *in, bool *refused) {
     gds_cas cas;
     bool haveCas = cas_load(s, &cas);
     UA_TrustListDataType cur;
@@ -523,7 +527,7 @@ static UA_StatusCode update_from(gds_server *s, const UA_TrustListDataType *in) 
             *nc = *ns;
     }
     if(r == UA_STATUSCODE_GOOD)
-        r = check_and_save(s, &cur, &cas);
+        r = check_and_save(s, &cur, &cas, refused);
     pthread_mutex_unlock(&s->tlLock);
     UA_TrustListDataType_clear(&cur);
     cas_free(&cas);
@@ -589,7 +593,7 @@ static void remove_crls_of(UA_TrustListDataType *t, X509 *ca) {
     }
 }
 
-static UA_StatusCode add_certificate(gds_server *s, const UA_ByteString *cert) {
+static UA_StatusCode add_certificate(gds_server *s, const UA_ByteString *cert, bool *refused) {
     X509 *x = gds_tl_parse_cert(cert);
     bool ca = x && gds_tl_is_ca(x);
     X509_free(x);
@@ -609,7 +613,7 @@ static UA_StatusCode add_certificate(gds_server *s, const UA_ByteString *cert) {
         r = UA_Array_appendCopy((void **)&cur.trustedCertificates, &cur.trustedCertificatesSize,
                                 cert, &UA_TYPES[UA_TYPES_BYTESTRING]);
     if(r == UA_STATUSCODE_GOOD)
-        r = check_and_save(s, &cur, &cas);
+        r = check_and_save(s, &cur, &cas, refused);
     pthread_mutex_unlock(&s->tlLock);
     UA_TrustListDataType_clear(&cur);
     cas_free(&cas);
@@ -627,7 +631,8 @@ static bool is_gds_thumb(const gds_server *s, const uint8_t tp[SHA1_LEN]) {
     return false;
 }
 
-static UA_StatusCode remove_certificate(gds_server *s, const uint8_t tp[SHA1_LEN], bool trusted) {
+static UA_StatusCode remove_certificate(gds_server *s, const uint8_t tp[SHA1_LEN], bool trusted,
+                                        bool *refused) {
     gds_cas cas;
     if(!cas_load(s, &cas))
         return UA_STATUSCODE_BADINTERNALERROR;
@@ -653,7 +658,7 @@ static UA_StatusCode remove_certificate(gds_server *s, const uint8_t tp[SHA1_LEN
         r = drop_revoked(s, &cur, &dropped); /* as in load_unrevoked */
         /* a CA another entry still needs: Bad_CertificateChainIncomplete */
         if(r == UA_STATUSCODE_GOOD)
-            r = check_and_save(s, &cur, &cas);
+            r = check_and_save(s, &cur, &cas, refused);
     }
     pthread_mutex_unlock(&s->tlLock);
     UA_TrustListDataType_clear(&cur);
@@ -666,12 +671,13 @@ static UA_StatusCode remove_certificate(gds_server *s, const uint8_t tp[SHA1_LEN
 static UA_StatusCode clean_entries(gds_server *s, UA_DateTime before) {
     UA_TrustListDataType cur;
     size_t dropped = 0;
+    bool refused = false; /* no call to audit: the caller logs the failure */
     pthread_mutex_lock(&s->tlLock);
     UA_StatusCode r = load_unrevoked(s, &cur, &dropped);
     /* The new CRL has moved the time already, unless the clock was set back
      * since the one before it. */
     if(r == UA_STATUSCODE_GOOD && (dropped > 0 || gds_trustlist_time(s) < before))
-        r = save_entries(s, &cur, before);
+        r = save_entries(s, &cur, before, &refused);
     pthread_mutex_unlock(&s->tlLock);
     UA_TrustListDataType_clear(&cur);
     return r;
@@ -850,12 +856,14 @@ static GDS_METHOD(tl_close_and_update) {
     UA_TrustListDataType_init(&in);
     r = UA_decodeBinary(&file, &in, &UA_TYPES[UA_TYPES_TRUSTLISTDATATYPE], NULL);
     UA_ByteString_clear(&file);
+    bool refused = false;
     if(r != UA_STATUSCODE_GOOD)
         r = UA_STATUSCODE_BADINVALIDARGUMENT; /* not a TrustListDataType */
     else
-        r = update_from(s, &in);
+        r = update_from(s, &in, &refused);
     UA_TrustListDataType_clear(&in);
-    audit(s, sessionContext, TL_NODE(CLOSEANDUPDATE), input, 1, r == UA_STATUSCODE_GOOD);
+    if(!refused)
+        audit(s, sessionContext, TL_NODE(CLOSEANDUPDATE), input, 1, r == UA_STATUSCODE_GOOD);
     UA_Boolean applyChangesRequired = false; /* no transactions: applied now */
     if(r == UA_STATUSCODE_GOOD)
         r = UA_Variant_setScalarCopy(&output[0], &applyChangesRequired,
@@ -877,13 +885,15 @@ static GDS_METHOD(tl_add_certificate) {
     if(gds_arg_bytes(&input[0], GDS_MAX_CERT_SIZE, &cert) != UA_STATUSCODE_GOOD ||
        gds_arg_scalar(&input[1], &UA_TYPES[UA_TYPES_BOOLEAN], &trusted) != UA_STATUSCODE_GOOD)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
+    bool refused = false;
     if(!*(const UA_Boolean *)trusted)
         r = UA_STATUSCODE_BADCERTIFICATEINVALID; /* §7.8.2.6: Trusted list only */
     else if(is_open(true))
         r = UA_STATUSCODE_BADINVALIDSTATE; /* open for writing */
     else
-        r = add_certificate(s, cert);
-    audit(s, sessionContext, TL_NODE(ADDCERTIFICATE), input, 2, r == UA_STATUSCODE_GOOD);
+        r = add_certificate(s, cert, &refused);
+    if(!refused)
+        audit(s, sessionContext, TL_NODE(ADDCERTIFICATE), input, 2, r == UA_STATUSCODE_GOOD);
     return r;
 }
 
@@ -902,13 +912,15 @@ static GDS_METHOD(tl_remove_certificate) {
        gds_arg_scalar(&input[1], &UA_TYPES[UA_TYPES_BOOLEAN], &trusted) != UA_STATUSCODE_GOOD)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     uint8_t tp[SHA1_LEN];
+    bool refused = false;
     if(!parse_thumbprint(thumb, tp))
         r = UA_STATUSCODE_BADINVALIDARGUMENT;
     else if(is_open(true))
         r = UA_STATUSCODE_BADINVALIDSTATE;
     else
-        r = remove_certificate(s, tp, *(const UA_Boolean *)trusted);
-    audit(s, sessionContext, TL_NODE(REMOVECERTIFICATE), input, 2, r == UA_STATUSCODE_GOOD);
+        r = remove_certificate(s, tp, *(const UA_Boolean *)trusted, &refused);
+    if(!refused)
+        audit(s, sessionContext, TL_NODE(REMOVECERTIFICATE), input, 2, r == UA_STATUSCODE_GOOD);
     return r;
 }
 
@@ -1028,6 +1040,7 @@ typedef struct {
     UA_ByteString cert;
     char actor[MAX_ACTOR];
     UA_StatusCode result;
+    bool refused; /* the store refused the commit */
     bool done;
     int refs;
     pthread_mutex_t lock;
@@ -1051,20 +1064,24 @@ static void trust_cb(UA_Server *ua, void *data) {
     trust_job *j = data;
     gds_server *s = j->s;
     UA_StatusCode r = UA_STATUSCODE_BADSHUTDOWN;
+    bool refused = false;
     /* A request that timed out stays queued; UA_Server_delete runs it after
      * it has freed the namespaces, so it must neither change nor audit */
     if(!__atomic_load_n(&s->stopping, __ATOMIC_ACQUIRE)) {
         r = gds_refuse_on_standby(s);
         if(r == UA_STATUSCODE_GOOD)
-            r = is_open(true) ? UA_STATUSCODE_BADINVALIDSTATE : add_certificate(s, &j->cert);
+            r = is_open(true) ? UA_STATUSCODE_BADINVALIDSTATE
+                              : add_certificate(s, &j->cert, &refused);
         UA_Variant in[2];
         UA_Boolean trusted = true;
         UA_Variant_setScalar(&in[0], &j->cert, &UA_TYPES[UA_TYPES_BYTESTRING]);
         UA_Variant_setScalar(&in[1], &trusted, &UA_TYPES[UA_TYPES_BOOLEAN]);
-        audit_as(s, j->actor, TL_NODE(ADDCERTIFICATE), in, 2, r == UA_STATUSCODE_GOOD);
+        if(!refused)
+            audit_as(s, j->actor, TL_NODE(ADDCERTIFICATE), in, 2, r == UA_STATUSCODE_GOOD);
     }
     pthread_mutex_lock(&j->lock);
     j->result = r;
+    j->refused = refused;
     j->done = true;
     pthread_cond_signal(&j->cond);
     pthread_mutex_unlock(&j->lock);
@@ -1117,11 +1134,13 @@ gds_status gds_server_trust_certificate(gds_server *s, const char *actor,
     }
     bool done = j->done;
     UA_StatusCode r = j->result;
+    bool refused = j->refused;
     pthread_mutex_unlock(&j->lock);
     trust_job_release(j);
     if(!done)
         return GDS_EREMOTE;
-    if(r == UA_STATUSCODE_BADINVALIDSTATE && gds_server_role(s) == GDS_NODE_STANDBY)
+    if(refused ||
+       (r == UA_STATUSCODE_BADINVALIDSTATE && gds_server_role(s) == GDS_NODE_STANDBY))
         return GDS_ENOTLEADER;
     return trust_status(r);
 }

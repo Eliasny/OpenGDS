@@ -183,6 +183,12 @@ Every value from the network is untrusted until checked, even after open62541 ha
 - Logging wraps `UA_Logger`; one JSON object per line. Log levels never change security behaviour.
 - The audit log is separate from the operational log, hash-chained (SHA-256), and written in the same store transaction as the change it records.
 
+## Host names (libgdsclient)
+
+`gdsc_session_open`, the pull agent and `gdsc_admin_connect` check that the server certificate names the host of the URL and the ApplicationUri (OPC 10000-4 §6.1.3 Table 100), before the SecureChannel is opened, on every connect and reconnect. A program that embeds them has to say in `hostCheck` what a wrong host name does: `GDSC_HOST_ENFORCE`, `GDSC_HOST_ENFORCE_LOCAL` for a URL from an LDS-ME (OPC 10000-12 §5.3.5), `GDSC_HOST_SUPPRESS` at the request of a privileged user, with a report in `hostMismatch`, or `GDSC_HOST_NONE` for Reverse Connect, where no URL is dialled. A zeroed field is Bad_InvalidArgument: the library cannot know whether the program may suppress the check, and a default that accepts would be a silent gap while one that refuses would surprise an embedder at run time only. The ApplicationUri check cannot be suppressed.
+
+`opengdsd` puts every name of `hostname` in its certificate (§5.5.1). The push engine reports a mismatch by default (`push_hostname_check`, docs/push.md).
+
 ## Secure defaults
 
 What a fresh `opengdsd` does with an empty config:
@@ -282,7 +288,10 @@ The plugin API (`include/opengds/`) is the seam UASM builds on, so its shape dec
 - Plugin errors fail closed: a policy plugin error refuses the request; an event sink error is logged and counted but never blocks an issuance (audit goes to the store first).
 - The CA slot runs in the signer, so CA plugins (UASM ceremonies, HSM profiles) get the signer's protections; store, policy, events, push and cluster plugins run in `opengdsd`.
 - The cluster slot (`opengds_set_role`) is the only way to change the node role; on a standby the core refuses state-changing methods with `Bad_InvalidState` before any plugin sees them.
+- A store may refuse any write with `GDS_ENOTLEADER`. The method then answers `Bad_InvalidState`, returns nothing and leaves no audit record of what was refused (issue #15). The core tells this case by the store's status, not by the OPC UA code: a call refused for another reason keeps its record.
 - Plugin API headers compile cleanly under `-std=c11 -Wpedantic -Werror` and C++17, and contain no open62541 types except stable ones (`UA_StatusCode`, `UA_NodeId`, `UA_ByteString`, and for method plugins `UA_Variant` and `UA_Argument`, which carry method arguments in OPC UA's own encoding), so a library upgrade does not break the ABI.
+- Nodes at run time (issue #49): an embedder adds, binds, re-permissions and removes nodes of its own while the server runs, from any thread. A method of a typed object has the BrowseName of its InstanceDeclaration (`GDS_METHOD_BROWSENAME_NS`; OPC 10000-3 §6.2.4) and takes the place of the type's method that open62541 references from the object. Properties are added with `gds_server_add_property` and set with `gds_server_set_property_value`. A value that does not fit the Property's DataType and ValueRank is an error and is never converted. For clients the address space stays read-only.
+- Nodes that OpenGDS owns: all of these calls refuse them with `GDS_EDENIED`, in whatever namespace they are, because changing one could change who approves a certificate request. `gds_node_owned` (`src/server/gds_nodes.c`) decides by the marks OpenGDS leaves, not by the look of a NodeId. So code that creates or binds a node outside the GDS namespace sets the `gds_server` as its node context (`UA_Server_setNodeContext`) and adds the node to `tests/unit/test_owned_nodes.c`.
 - Companion information models (UASM ask A12): an embedder that instantiates types of another model chooses it at open62541 build time with `MODELS` in `scripts/build_open62541.sh`. For example, `MODELS="DI;GDS"` gives the OPC 10000-100 SoftwareUpdate AddIn its DI types, and Part 21 onboarding adds `Onboarding`. The default build stays `GDS`, so OpenGDS on its own exposes no other namespace. The core finds the GDS namespace index by URI, so extra models never move it. A model open62541 does not ship is compiled with the nodeset compiler, and loaded with `gds_server_load_nodeset(s, namespace_<name>_generated)` (A5) before `gds_server_run`; this needs no new API.
 
 ## The Auditor under these rules

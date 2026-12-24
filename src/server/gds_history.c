@@ -258,6 +258,34 @@ static bool is_name(const UA_QualifiedName *qn, const char *name) {
     return qn->namespaceIndex == 0 && UA_String_equal(&qn->name, &n);
 }
 
+/* A field the event carried itself, "<namespace URI>#<BrowseName>" in the
+ * record; *found says whether the record has it. */
+static UA_StatusCode own_field(UA_Server *ua, const hrow *r, const UA_QualifiedName *qn,
+                               UA_Variant *out, bool *found) {
+    *found = false;
+    const UA_Variant *names = item(r, 7), *values = item(r, 8);
+    if(names->type != &UA_TYPES[UA_TYPES_STRING] || values->type != &UA_TYPES[UA_TYPES_VARIANT] ||
+       names->arrayLength != values->arrayLength)
+        return UA_STATUSCODE_GOOD;
+    UA_String uri = UA_STRING_NULL;
+    if(UA_Server_getNamespaceByIndex(ua, qn->namespaceIndex, &uri) != UA_STATUSCODE_GOOD)
+        return UA_STATUSCODE_GOOD;
+    const UA_String *n = names->data;
+    UA_StatusCode s = UA_STATUSCODE_GOOD;
+    for(size_t i = 0; i < names->arrayLength; i++) {
+        if(n[i].length == uri.length + 1 + qn->name.length &&
+           (uri.length == 0 || memcmp(n[i].data, uri.data, uri.length) == 0) &&
+           n[i].data[uri.length] == '#' &&
+           memcmp(n[i].data + uri.length + 1, qn->name.data, qn->name.length) == 0) {
+            s = UA_Variant_copy(&((const UA_Variant *)values->data)[i], out);
+            *found = true;
+            break;
+        }
+    }
+    UA_String_clear(&uri);
+    return s;
+}
+
 static UA_StatusCode field(UA_Server *ua, const hrow *r, const UA_SimpleAttributeOperand *op,
                            UA_Variant *out) {
     UA_Variant_init(out);
@@ -265,6 +293,7 @@ static UA_StatusCode field(UA_Server *ua, const hrow *r, const UA_SimpleAttribut
         return UA_STATUSCODE_GOOD; /* not a field of a record: null */
     const UA_QualifiedName *qn = &op->browsePath[0];
     UA_DateTime t = r->time;
+    bool own = false;
     if(is_name(qn, "EventId")) {
         UA_ByteString id;
         cp_write(&id, false, r->seq); /* stable: the record's place in the log */
@@ -285,12 +314,17 @@ static UA_StatusCode field(UA_Server *ua, const hrow *r, const UA_SimpleAttribut
         return UA_Variant_setScalarCopy(out, &id, &UA_TYPES[UA_TYPES_NODEID]);
     }
     if(is_name(qn, "SourceName")) {
+        /* the one the event gave, as the live event had it (the Respond
+         * records: their dialog is gone); else its source's DisplayName */
+        UA_StatusCode s = own_field(ua, r, qn, out, &own);
+        if(own || s != UA_STATUSCODE_GOOD)
+            return s;
         UA_NodeId id;
         UA_LocalizedText dn;
         if(!local_id(ua, item(r, 1)->data, &id) ||
            UA_Server_readDisplayName(ua, id, &dn) != UA_STATUSCODE_GOOD)
             return UA_STATUSCODE_GOOD;
-        UA_StatusCode s = UA_Variant_setScalarCopy(out, &dn.text, &UA_TYPES[UA_TYPES_STRING]);
+        s = UA_Variant_setScalarCopy(out, &dn.text, &UA_TYPES[UA_TYPES_STRING]);
         UA_LocalizedText_clear(&dn);
         return s;
     }
@@ -310,27 +344,8 @@ static UA_StatusCode field(UA_Server *ua, const hrow *r, const UA_SimpleAttribut
     for(size_t i = 0; i < sizeof(plain) / sizeof(plain[0]); i++)
         if(is_name(qn, plain[i].name))
             return UA_Variant_copy(item(r, plain[i].item), out);
-    /* a field of the event's own type: "<namespace URI>#<BrowseName>" */
-    const UA_Variant *names = item(r, 7), *values = item(r, 8);
-    if(names->type != &UA_TYPES[UA_TYPES_STRING] || values->type != &UA_TYPES[UA_TYPES_VARIANT] ||
-       names->arrayLength != values->arrayLength)
-        return UA_STATUSCODE_GOOD;
-    UA_String uri = UA_STRING_NULL;
-    if(UA_Server_getNamespaceByIndex(ua, qn->namespaceIndex, &uri) != UA_STATUSCODE_GOOD)
-        return UA_STATUSCODE_GOOD;
-    const UA_String *n = names->data;
-    UA_StatusCode s = UA_STATUSCODE_GOOD;
-    for(size_t i = 0; i < names->arrayLength; i++) {
-        if(n[i].length == uri.length + 1 + qn->name.length &&
-           (uri.length == 0 || memcmp(n[i].data, uri.data, uri.length) == 0) &&
-           n[i].data[uri.length] == '#' &&
-           memcmp(n[i].data + uri.length + 1, qn->name.data, qn->name.length) == 0) {
-            s = UA_Variant_copy(&((const UA_Variant *)values->data)[i], out);
-            break;
-        }
-    }
-    UA_String_clear(&uri);
-    return s;
+    /* a field of the event's own type */
+    return own_field(ua, r, qn, out, &own);
 }
 
 static UA_StatusCode fill(UA_Server *ua, const UA_EventFilter *f, const hrow *r,

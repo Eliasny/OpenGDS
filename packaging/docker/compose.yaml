@@ -6,6 +6,10 @@
 #   sudo chown 10002:10001 ca-passphrase && sudo chmod 0400 ca-passphrase
 #   docker compose -f packaging/docker/compose.yaml up -d
 #
+# Clients refuse a GDS certificate that does not name the address they use, so
+# give the opengdsd service the name they use (`hostname:` below) and list it
+# first in `hostname` of etc/opengds.conf, then any other name or address of
+# the Docker host. Without that the certificate names the container.
 # Only the signer container gets the passphrase and the CA volume. The two
 # share the socket volume, and the signer mounts the store read-only.
 # SPDX-License-Identifier: MPL-2.0
@@ -45,6 +49,7 @@ services:
   opengdsd:
     <<: *hardening
     user: "10001:10001"
+    # hostname: gds.example.com   # the name clients use; see above
     depends_on: [signer]
     ports: ["58810:58810"]
     volumes:

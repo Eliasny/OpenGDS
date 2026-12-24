@@ -4,22 +4,22 @@
 add_library(gdsaudit_avm STATIC avm_plan.c avm_planfile.c avm_run.c avm_history.c avm_target.c
             avm_tests.c)
 target_include_directories(gdsaudit_avm PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}"
-                           PRIVATE "${CMAKE_SOURCE_DIR}/src")
+                           PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(gdsaudit_avm PUBLIC gdsaudit_report gdsaudit_plan PkgConfig::GDSAUDIT_GIO
                       PRIVATE gds_hardening)
 
 add_executable(test_avm_plan test_avm_plan.c)
-target_include_directories(test_avm_plan PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_include_directories(test_avm_plan PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(test_avm_plan PRIVATE gdsaudit_avm gds_hardening)
 add_test(NAME avm_plan COMMAND test_avm_plan)
 
 add_executable(test_avm_tests test_avm_tests.c)
-target_include_directories(test_avm_tests PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_include_directories(test_avm_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(test_avm_tests PRIVATE gdsaudit_avm gds_hardening)
 add_test(NAME avm_tests COMMAND test_avm_tests)
 
 add_executable(test_avm_history test_avm_history.c)
-target_include_directories(test_avm_history PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_include_directories(test_avm_history PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(test_avm_history PRIVATE gdsaudit_avm gds_hardening)
 add_test(NAME avm_history COMMAND test_avm_history)
 
@@ -27,7 +27,7 @@ add_test(NAME avm_history COMMAND test_avm_history)
 # with no target (Linux here; Windows in the installer job, where avm_run
 # uses named pipes and the engine's --control events).
 add_executable(test_avm_engine test_avm_engine.c)
-target_include_directories(test_avm_engine PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_include_directories(test_avm_engine PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(test_avm_engine PRIVATE gdsaudit_avm gds_hardening)
 
 # The rest drives sh scripts and the self-test targets: full Linux builds only
@@ -39,7 +39,7 @@ set_tests_properties(avm_engine PROPERTIES TIMEOUT 300)
 # Saved targets and discovery parsing, then discovery through the engine
 # against push_test_server.
 add_executable(test_avm_target test_avm_target.c)
-target_include_directories(test_avm_target PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_include_directories(test_avm_target PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(test_avm_target PRIVATE gdsaudit_avm gds_hardening)
 add_test(NAME avm_target
          COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/../cli/test_discover.sh"
@@ -50,7 +50,7 @@ set_tests_properties(avm_target PROPERTIES TIMEOUT 120 ENVIRONMENT "PUSH_PORT=49
 # The UI's way of running the engine against push_test_server must give the
 # verdicts pinned for the headless run.
 add_executable(avm_selftest avm_selftest.c)
-target_include_directories(avm_selftest PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_include_directories(avm_selftest PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(avm_selftest PRIVATE gdsaudit_avm gds_hardening)
 set_target_properties(avm_selftest PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/..")
 add_test(NAME avm_run_vs_push_test_server
@@ -71,7 +71,7 @@ set_tests_properties(avm_plan_vs_headless PROPERTIES TIMEOUT 300 ENVIRONMENT "PU
 # Operator prompts through avm_run: the answer pipe and the answer line, with
 # a stand-in engine (fake_prompt_engine.sh).
 add_executable(test_avm_prompt test_avm_prompt.c)
-target_include_directories(test_avm_prompt PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_include_directories(test_avm_prompt PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(test_avm_prompt PRIVATE gdsaudit_avm gds_hardening)
 add_test(NAME avm_prompt
          COMMAND test_avm_prompt "${CMAKE_CURRENT_SOURCE_DIR}/fake_prompt_engine.sh"

@@ -51,6 +51,14 @@ add_executable(test_gds_units test_gds_units.c)
 target_link_libraries(test_gds_units PRIVATE gdsaudit_profile_gds)
 add_test(NAME auditor_gds_units COMMAND test_gds_units)
 
+# The mock GDS keeps one record for an ApplicationUri (§6.5.6)
+add_executable(test_mock_records test_mock_records.c)
+target_link_libraries(test_mock_records PRIVATE gdsaudit_profile_gds)
+add_test(NAME auditor_mock_gds_records
+         COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_mock_records.sh"
+                 "$<TARGET_FILE_DIR:mock_gds>" "$<TARGET_FILE:test_mock_records>"
+                 "${CMAKE_CURRENT_BINARY_DIR}/mock-records" 6252)
+set_tests_properties(auditor_mock_gds_records PROPERTIES TIMEOUT 60)
 # The verdict on a sign-in between two control sign-ins (gds.p18.*)
 add_executable(test_p18_signin test_p18_signin.c)
 target_link_libraries(test_p18_signin PRIVATE gdsaudit_profile_gds)

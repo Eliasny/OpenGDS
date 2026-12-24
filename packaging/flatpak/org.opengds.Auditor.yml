@@ -106,6 +106,9 @@ modules:
       - type: file
         path: ../../docs/upstream/patches/v1.5.11/0013-issuers-with-one-name.patch
         dest: opengds-patches
+      - type: file
+        path: ../../docs/upstream/patches/v1.5.11/0014-access-control-browse-targets.patch
+        dest: opengds-patches
 
   - name: gdsaudit
     buildsystem: simple

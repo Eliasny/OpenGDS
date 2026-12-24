@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "client/gdsc_push.h"
+#include "client/gdsc_session.h"
 #include "common/banned.h"
 
 static void free_issued(push_report *r) {
@@ -55,9 +56,8 @@ static gds_status run_trustlist(UA_Client *c, const push_job *job, push_report *
     return GDS_OK;
 }
 
-/* §7.7.4: CreateSigningRequest -> sign -> UpdateCertificate */
-static gds_status run_certificate(UA_Client *c, const push_job *job, push_report *rep,
-                                  bool *acr) {
+/* §7.7.4: CreateSigningRequest -> sign. Neither writes to the Server */
+static gds_status obtain_certificate(UA_Client *c, const push_job *job, push_report *rep) {
     gds_buf csr = {0};
     UA_StatusCode r =
         gdsc_create_signing_request(c, &job->certificateGroup, &job->certificateType, &csr);
@@ -73,11 +73,22 @@ static gds_status run_certificate(UA_Client *c, const push_job *job, push_report
         free_issued(rep);
         return s;
     }
+    if(job->mustNameHostOf &&
+       !gdsc_cert_names_host(&rep->issued, job->mustNameHostOf, job->localDomain)) {
+        (void)failed(rep, PUSH_STEP_SIGN, UA_STATUSCODE_BADCERTIFICATEHOSTNAMEINVALID);
+        return GDS_ESTATE;
+    }
+    return GDS_OK;
+}
+
+/* §7.7.4: UpdateCertificate */
+static gds_status update_certificate(UA_Client *c, const push_job *job, push_report *rep,
+                                     bool *acr) {
     const gds_buf *iss = rep->issuersN ? rep->issuers : job->issuers;
     size_t issN = rep->issuersN ? rep->issuersN : job->issuersN;
     bool a = false;
-    r = gdsc_update_certificate(c, &job->certificateGroup, &job->certificateType, &rep->issued,
-                                iss, issN, &a);
+    UA_StatusCode r = gdsc_update_certificate(c, &job->certificateGroup, &job->certificateType,
+                                              &rep->issued, iss, issN, &a);
     if(r != UA_STATUSCODE_GOOD)
         return failed(rep, PUSH_STEP_UPDATE_CERT, r);
     rep->certificateUpdated = true;
@@ -91,10 +102,18 @@ gds_status push_run(UA_Client *c, const push_job *job, push_report *rep) {
         return GDS_EINVAL;
     bool acr = false;
     gds_status s = GDS_OK;
-    if(job->trustList)
+    /* A certificate that may be refused is obtained before the TrustList is
+     * written. The TrustList is still updated before the certificate is
+     * (§7.7.2 Table 22): CreateSigningRequest changes nothing here */
+    const bool first = job->sign && job->mustNameHostOf;
+    if(first)
+        s = obtain_certificate(c, job, rep);
+    if(s == GDS_OK && job->trustList)
         s = run_trustlist(c, job, rep, &acr);
+    if(s == GDS_OK && job->sign && !first)
+        s = obtain_certificate(c, job, rep);
     if(s == GDS_OK && job->sign)
-        s = run_certificate(c, job, rep, &acr);
+        s = update_certificate(c, job, rep, &acr);
     if(s == GDS_OK && acr) {
         UA_StatusCode r = gdsc_apply_changes(c);
         if(r == UA_STATUSCODE_GOOD)

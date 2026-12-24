@@ -261,6 +261,11 @@ bool gds_session_is_app(const void *sessionContext, const UA_String *application
  * holds its private key. */
 bool gds_session_holds_cert(const void *sessionContext, const gds_buf *der);
 
+/* The node context (its address) of the dialog of a waiting approval request
+ * and of every node below it (gds_approvals.c): only a session with
+ * SecurityAdmin or RegistrationAuthorityAdmin browses and reads them. */
+extern char gds_approval_node;
+
 /* May this session Call on the node (RolePermissions of embedder nodes,
  * gds_nodes.c)? True when the node has none. Thread safe. */
 bool gds_node_call_allowed(struct gds_server *s, const void *sessionContext,

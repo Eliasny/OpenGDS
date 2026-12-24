@@ -260,13 +260,29 @@ static void on_search(GtkSearchEntry *e, gpointer data) {
 static void set_user_text(OgmManager *m);
 static void fetch_details(OgmManager *m);
 
+/* The Roles whose sessions receive the requests' dialogs, as far as the
+ * answers prove them. */
+static gboolean told_requests(guint32 may) {
+    return (may & (OGM_MAY_RESPOND | OGM_MAY_ADD_USER)) != 0;
+}
+
 /* What the session may call came back: only now the pages read again,
  * because each sets its buttons when it fills. */
 static void on_rights(OgmManager *m, UA_StatusCode status, gpointer job, gpointer data) {
     (void)data;
     const ogm_rights_job *j = job;
+    gboolean told = told_requests(m->may);
     /* no answer proves nothing: no button until the next one */
     m->may = status == UA_STATUSCODE_GOOD ? j->may : 0;
+    m->rightsRead = status == UA_STATUSCODE_GOOD;
+    /* A Role taken away or given (OPC 10000-18 §4.4.1): the list is no
+     * longer current, or the dialogs that wait were never sent */
+    if(status == UA_STATUSCODE_GOOD && !told_requests(m->may)) {
+        g_hash_table_remove_all(m->pending);
+        ogm_changed(m);
+    } else if(!told && told_requests(m->may)) {
+        ogui_session_condition_refresh(m->session);
+    }
     set_user_text(m);
     fetch_details(m);
     ogm_reload_apps(m);
@@ -439,6 +455,10 @@ void ogm_app_status(OgmManager *m, const ogm_app *a, ogui_cert_info *ci, gboolea
         (void)g_strlcpy(status, "No certificate", statusLen);
 }
 
+gboolean ogm_knows_requests(const OgmManager *m) {
+    return m->connected && (g_hash_table_size(m->pending) > 0 || told_requests(m->may));
+}
+
 static void update_counts(OgmManager *m) {
     guint n = m->apps ? m->apps->len : 0, servers = 0, clients = 0, both = 0;
     for(guint i = 0; i < n; i++) {
@@ -456,7 +476,7 @@ static void update_counts(OgmManager *m) {
         set_count(m, "apps.servers", servers, known);
         set_count(m, "apps.clients", clients, known);
         set_count(m, "apps.both", both, known);
-        set_count(m, "requests", g_hash_table_size(m->pending), m->connected);
+        set_count(m, "requests", g_hash_table_size(m->pending), ogm_knows_requests(m));
         return;
     }
     set_count(m, "apps", n, known);
@@ -464,13 +484,13 @@ static void update_counts(OgmManager *m) {
     set_count(m, "apps.clients", clients, known);
     set_count(m, "apps.both", both, known);
     guint req = g_hash_table_size(m->pending);
-    set_count(m, "requests", req, m->connected);
+    set_count(m, "requests", req, ogm_knows_requests(m));
     char buf[64] = "";
     if(known)
         (void)g_snprintf(buf, sizeof(buf), "%u application%s", n, n == 1 ? "" : "s");
     gtk_label_set_text(m->stApps, buf);
     (void)g_snprintf(buf, sizeof(buf), "%u request%s waiting", req, req == 1 ? "" : "s");
-    gtk_label_set_text(m->stRequests, m->connected ? buf : "");
+    gtk_label_set_text(m->stRequests, ogm_knows_requests(m) ? buf : "");
     OgmPage *rp = ogm_find_page(m, "requests");
     if(rp) {
         char *t = req ? g_strdup_printf("Certificate requests (%u)", req)
@@ -561,6 +581,20 @@ static gboolean is_request_dialog(const OguiEvent *e) {
     return e->conditionId && g_strcmp0(e->conditionName, "CertificateRequest") == 0;
 }
 
+/* The event list shows what happens; a refresh replays what was there, and
+ * a later one (a Role gained) also what is listed already. */
+static void list_event(OgmManager *m, const OguiEvent *e) {
+    if(m->events &&
+       (!e->refresh ||
+        (e->retain && !(e->conditionId && g_hash_table_contains(m->listed, e->conditionId)))))
+        ogui_event_list_add(m->events, e);
+    if(e->conditionId && e->retain) {
+        g_hash_table_insert(m->listed, g_strdup(e->conditionId), NULL); /* the set frees it */
+    } else if(e->conditionId) {
+        g_hash_table_remove(m->listed, e->conditionId);
+    }
+}
+
 static void on_event(OguiSession *s, OguiEvent *e, gpointer data) {
     (void)s;
     OgmManager *m = data;
@@ -583,9 +617,7 @@ static void on_event(OguiSession *s, OguiEvent *e, gpointer data) {
             ogm_changed(m);
         }
     }
-    /* the event list shows what happens; a refresh replays what was there */
-    if(m->events && (!e->refresh || e->retain))
-        ogui_event_list_add(m->events, e);
+    list_event(m, e);
     for(guint i = 0; i < m->pages->len; i++) {
         OgmPage *p = g_ptr_array_index(m->pages, i);
         if(p->event)
@@ -646,11 +678,13 @@ static void on_server(OgmManager *m, UA_StatusCode status, gpointer job, gpointe
     ogm_server_job *j = job;
     if(status != UA_STATUSCODE_GOOD) {
         m->may = 0;
+        m->rightsRead = FALSE;
         ogm_error(m, "Reading the server", status);
         return;
     }
     m->ns = j->ns;
     m->may = j->roles;
+    m->rightsRead = j->rightsRead;
     g_free(m->serverName);
     const char *name = ogui_session_server_name(m->session);
     m->serverName = g_strdup(name && *name ? name : j->serverName);
@@ -708,6 +742,7 @@ void ogm_manager_connected(OgmManager *m) {
     g_hash_table_foreach_remove(m->pending, of_another_connection, m);
     if(m->events)
         ogui_event_list_clear(m->events);
+    g_hash_table_remove_all(m->listed);
     ogui_signin_status(m->session, m->stEndpoint, m->stSecurity, m->stUser);
     ogm_server_job *j = g_new0(ogm_server_job, 1);
     ogm_run(m, ogm_job_server, j, server_job_free, on_server, NULL);
@@ -799,6 +834,7 @@ static void manager_free(gpointer p) {
     if(m->apps)
         g_ptr_array_unref(m->apps);
     g_hash_table_unref(m->pending);
+    g_hash_table_unref(m->listed);
     g_free(m->serverName);
     g_object_unref(m->session);
     g_object_unref(m->gone);
@@ -813,6 +849,7 @@ static OgmManager *manager_alloc(GtkApplication *app, OguiShell *shell, OguiSess
     m->gone = g_cancellable_new();
     m->pages = g_ptr_array_new();
     m->pending = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, pending_free);
+    m->listed = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     g_object_set_data_full(G_OBJECT(ogui_shell_window(shell)), "ogm-manager", m, manager_free);
     return m;
 }

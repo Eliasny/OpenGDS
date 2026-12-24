@@ -274,6 +274,31 @@ const char *gds_session_actor(const void *sessionContext) {
     return ss && !gds_session_anonymous(ss) ? ss->user : NULL;
 }
 
+/* One String of gds_audit_comment; `out` holds max + GDS_CUT_MARK bytes. */
+static UA_String cut(UA_String in, size_t max, char *out) {
+    if(in.length <= max)
+        return in;
+    size_t n = max; /* not inside a UTF-8 sequence, of at most 4 bytes */
+    while(max - n < 3 && (in.data[n] & 0xC0) == 0x80)
+        n--;
+    memcpy(out, in.data, n);
+    char mark[GDS_CUT_MARK];
+    size_t m = 0;
+    if(gds_path(mark, sizeof(mark), " [cut: %zu bytes]", in.length - n) == GDS_OK)
+        m = strlen(mark);
+    memcpy(out + n, mark, m);
+    UA_String r = {n + m, (UA_Byte *)out};
+    return r;
+}
+
+const UA_LocalizedText *gds_audit_comment(const UA_LocalizedText *c, gds_cut_comment *buf) {
+    if(gds_comment_ok(c))
+        return c;
+    buf->value.locale = cut(c->locale, GDS_MAX_COMMENT_LOCALE, buf->locale);
+    buf->value.text = cut(c->text, GDS_MAX_COMMENT, buf->text);
+    return &buf->value;
+}
+
 bool gds_audit_result(UA_StatusCode r) {
     return r != UA_STATUSCODE_GOODCOMPLETESASYNCHRONOUSLY && r != UA_STATUSCODE_BADUSERACCESSDENIED &&
            r != UA_STATUSCODE_BADSECURITYMODEINSUFFICIENT && r != UA_STATUSCODE_BADINVALIDSTATE;

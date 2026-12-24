@@ -52,7 +52,7 @@ the pass rule and every other verdict's rule.
    | --- | --- |
    | `w/own/cert.der` | The plain identity. Trust it, but do **not** give it the SecurityAdmin Role |
    | `w/admin/own/cert.der` | The admin identity. Trust it and map it to SecurityAdmin (or give `--admin-user` and `--admin-password-file` instead) |
-   | `w/ca/` | The Auditor TEST CA. Every certificate it issues says "OpenGDS Auditor TEST" and lives at most 30 days |
+   | `w/ca/` | The Auditor TEST CA. Every certificate it issues says "OpenGDS Auditor TEST" and lives at most 30 days; an expired one is made anew at the next run |
 
 4. **Get the target's certificate** (DER) and pin it with `--server-cert`.
    Most devices export it from their configuration tool or web page, or
@@ -313,6 +313,7 @@ gives the same verdicts, with these differences:
 | Most tests Not tested with `setup: admin session -> BadUserAccessDenied` | The target trusts `<work>/admin/own/cert.der` but does not map it to SecurityAdmin |
 | Tests Not tested with `(no answer: the Auditor's own session was lost or the call timed out)` | The target closed the connection or the session, or did not answer in time. Look in its log for a crash or a restart, then repeat the run |
 | Every session fails with Bad_CertificateChainIncomplete | The target's certificate is CA-issued: add `--target-trust` and `--target-crl` |
+| Exit code 2, `the Auditor's certificate ... expired on` | Its own identities live a year and are not renewed by themselves: delete the folder the message names, run `gdsaudit` again and trust the new certificate on the target. From 30 days before, a `#` line in the run gives the date |
 | `BadCertificateUntrusted` on the plain identity | Trust `<work>/own/cert.der` on the target |
 | Tests needing `user` are Not tested | Give `--user` and `--user-password-file` |
 | SRV-PER tests are Not tested | Give `--restart-cmd`, or answer the restart prompt (`--prompts`) |

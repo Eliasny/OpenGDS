@@ -19,7 +19,9 @@
  *                               pre-authorized one is refused before any
  *                               credential or registration (G.2 last ¶; §7.5)
  *   annexg.g2.cancel-in-setup   a push that fails is cancelled (§7.10.11) and
- *                               the device stays in setup (G.2 ¶9)
+ *                               the device stays in setup (G.2 ¶9); a signer
+ *                               that fails leaves nothing to cancel, as the
+ *                               certificate is obtained before any write
  *   annexg.g2.setup             register, push, configure the SecurityAdmin
  *                               Role, leave setup (G.2 ¶9); the device then
  *                               presents the issued certificate
@@ -288,11 +290,20 @@ static gds_status sign_refuses(void *ctx, const gds_buf *csr, gds_buf *out, gds_
     return GDS_ECRYPTO;
 }
 
+/* A certificate the device refuses: another ApplicationUri than its own */
+static gds_status sign_other_uri(void *ctx, const gds_buf *csr, gds_buf *out, gds_buf *iss,
+                                 size_t *issN) {
+    (void)ctx, (void)iss;
+    *issN = 0;
+    return testca_sign_csr(&F.ca, csr, "urn:opengds:test:another", TESTCA_MAX_DAYS, out);
+}
+
 static push_setup_job setup_job(const char *url, const gds_buf *deviceCert, enroll_rec *e,
                                 push_sign_fn sign) {
     push_setup_job j;
     memset(&j, 0, sizeof(j));
     j.conn.endpointUrl = url;
+    j.conn.hostCheck = GDSC_HOST_ENFORCE;
     j.conn.applicationUri = GDS_URI;
     j.conn.cert = &F.gdsCert;
     j.conn.key = &F.gdsKey;
@@ -326,6 +337,7 @@ static UA_StatusCode probe(const char *url, const gds_buf *trust, gdsc_identity 
     c.key = &F.gdsKey;
     c.trust = trust;
     c.trustN = 1;
+    c.hostCheck = GDSC_HOST_ENFORCE;
     c.identity = id;
     c.userName = id == GDSC_IDENTITY_USERNAME ? "setup" : NULL;
     c.password = id == GDSC_IDENTITY_USERNAME ? &F.password : NULL;
@@ -395,13 +407,19 @@ static void case_g2_cancel(void) {
     push_setup_job j = setup_job(F.urlSetup, &F.setupDeviceCert, &e, sign_refuses);
     push_setup_report rep;
     gds_status s = push_setup_run(&j, &rep);
+    const bool unwritten = s != GDS_OK && rep.failedStep == PUSH_SETUP_STEP_PUSH &&
+                           !rep.push.trustListUpdated && !rep.push.cancelled;
+    push_setup_report_clear(&rep);
+    j = setup_job(F.urlSetup, &F.setupDeviceCert, &e, sign_other_uri);
+    s = push_setup_run(&j, &rep);
     push_setup_state st;
     memset(&st, 0, sizeof(st));
     UA_StatusCode r = probe(F.urlSetup, &F.setupDeviceCert, GDSC_IDENTITY_USERNAME, &st);
     char d[240];
     describe(d, sizeof(d), &rep, s);
     result("annexg.g2.cancel-in-setup",
-           s != GDS_OK && rep.failedStep == PUSH_SETUP_STEP_PUSH && rep.push.cancelled &&
+           unwritten && s != GDS_OK && rep.failedStep == PUSH_SETUP_STEP_PUSH &&
+               rep.push.trustListUpdated && rep.push.cancelled &&
                rep.push.cancelCode == UA_STATUSCODE_GOOD && !rep.push.applied &&
                r == UA_STATUSCODE_GOOD && push_setup_in_setup(&st),
            d);
@@ -448,6 +466,7 @@ static void case_g2_setup(void) {
     c.crls = &F.crlDer;
     c.crlN = 1;
     c.identity = GDSC_IDENTITY_APP_CERT;
+    c.hostCheck = GDSC_HOST_ENFORCE;
     gdsc_session *s = NULL;
     r = gdsc_session_open(&c, &s);
     UA_IdentityMappingRuleType *rules = NULL;
@@ -503,6 +522,7 @@ static void case_rc_wrong_uri(void) {
     c.identity = GDSC_IDENTITY_USERNAME;
     c.userName = "setup";
     c.password = &F.password;
+    c.hostCheck = GDSC_HOST_NONE; /* no URL was dialled */
     gdsc_session *s = NULL;
     UA_StatusCode r = gdsc_session_open(&c, &s);
     gdsc_session_close(s);
@@ -512,6 +532,7 @@ static void case_rc_wrong_uri(void) {
 static void case_rc_setup(void) {
     enroll_rec e = {0, ""};
     push_setup_job j = setup_job(NULL, &F.reverseDeviceCert, &e, sign_ok);
+    j.conn.hostCheck = GDSC_HOST_NONE;
     j.conn.reversePort = F.reversePort;
     j.conn.reverseHost = "127.0.0.1";
     j.conn.reverseWaitMs = 15000;
@@ -568,6 +589,7 @@ static gdsc_pull_cfg pull_cfg(const char *url, const UA_ApplicationRecordDataTyp
     c.password = &F.password;
     c.finishDelayMs = 100;
     c.timeoutMs = CLIENT_TIMEOUT_MS;
+    c.hostCheck = GDSC_HOST_ENFORCE;
     c.persist = persist_stub;
     c.persistCtx = p;
     return c;
@@ -741,6 +763,7 @@ static UA_StatusCode aside_new(const gdsc_pull_cfg *cfg, const gdsc_pull_state *
     c.crlN = cfg->crlN;
     c.timeoutMs = cfg->timeoutMs;
     c.identity = GDSC_IDENTITY_APP_CERT;
+    c.hostCheck = cfg->hostCheck;
     gdsc_session *s = NULL;
     UA_StatusCode r = gdsc_session_open(&c, &s);
     if(r == UA_STATUSCODE_GOOD)
