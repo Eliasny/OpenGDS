@@ -581,6 +581,20 @@ static gboolean is_request_dialog(const OguiEvent *e) {
     return e->conditionId && g_strcmp0(e->conditionName, "CertificateRequest") == 0;
 }
 
+/* The event list shows what happens; a refresh replays what was there, and
+ * a later one (a Role gained) also what is listed already. */
+static void list_event(OgmManager *m, const OguiEvent *e) {
+    if(m->events &&
+       (!e->refresh ||
+        (e->retain && !(e->conditionId && g_hash_table_contains(m->listed, e->conditionId)))))
+        ogui_event_list_add(m->events, e);
+    if(e->conditionId && e->retain) {
+        g_hash_table_insert(m->listed, g_strdup(e->conditionId), NULL); /* the set frees it */
+    } else if(e->conditionId) {
+        g_hash_table_remove(m->listed, e->conditionId);
+    }
+}
+
 static void on_event(OguiSession *s, OguiEvent *e, gpointer data) {
     (void)s;
     OgmManager *m = data;
@@ -603,16 +617,7 @@ static void on_event(OguiSession *s, OguiEvent *e, gpointer data) {
             ogm_changed(m);
         }
     }
-    /* the event list shows what happens; a refresh replays what was there,
-     * and a later one (a Role gained) also what is listed already */
-    if(m->events &&
-       (!e->refresh ||
-        (e->retain && !(e->conditionId && g_hash_table_contains(m->listed, e->conditionId)))))
-        ogui_event_list_add(m->events, e);
-    if(e->conditionId && e->retain)
-        g_hash_table_add(m->listed, g_strdup(e->conditionId));
-    else if(e->conditionId)
-        g_hash_table_remove(m->listed, e->conditionId);
+    list_event(m, e);
     for(guint i = 0; i < m->pages->len; i++) {
         OgmPage *p = g_ptr_array_index(m->pages, i);
         if(p->event)

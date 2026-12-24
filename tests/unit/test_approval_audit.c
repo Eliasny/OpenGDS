@@ -433,7 +433,8 @@ static char cutComment[1023 + sizeof(CUT_MARK)];
 static void check_cut(UA_Client *ra, const UA_NodeId *d) {
     static char text[70000], locale[70000];
     memset(text, 'x', sizeof(text) - 1);
-    memcpy(text + 1023, "\xc3\xa9", 2); /* over the limit's 1,024th byte */
+    text[1023] = (char)0xc3; /* "é", over the limit's 1,024th byte */
+    text[1024] = (char)0xa9;
     memset(locale, 'l', sizeof(locale) - 1);
     memset(cutComment, 'x', 1023);
     memcpy(cutComment + 1023, CUT_MARK, sizeof(CUT_MARK));
@@ -520,6 +521,46 @@ static size_t dialogs_listed(UA_Client *c) {
     return n;
 }
 
+/* A path from the dialog to its Message, and the list of the type's
+ * instances: both find it only for a session that `sees`. */
+static void check_listed(UA_Client *c, const UA_NodeId *dialog, bool sees) {
+    UA_BrowsePath bp;
+    UA_BrowsePath_init(&bp);
+    UA_RelativePathElement el;
+    UA_RelativePathElement_init(&el);
+    el.referenceTypeId = UA_NODEID_NUMERIC(0, UA_NS0ID_HIERARCHICALREFERENCES);
+    el.includeSubtypes = true;
+    el.targetName = UA_QUALIFIEDNAME(0, "Message");
+    bp.startingNode = *dialog;
+    bp.relativePath.elements = &el;
+    bp.relativePath.elementsSize = 1;
+    UA_TranslateBrowsePathsToNodeIdsRequest req;
+    UA_TranslateBrowsePathsToNodeIdsRequest_init(&req);
+    req.browsePaths = &bp;
+    req.browsePathsSize = 1;
+    UA_TranslateBrowsePathsToNodeIdsResponse res =
+        UA_Client_Service_translateBrowsePathsToNodeIds(c, req);
+    CHECK(res.resultsSize == 1 && res.results[0].targetsSize == (sees ? 1u : 0u));
+    UA_TranslateBrowsePathsToNodeIdsResponse_clear(&res);
+    /* the type's instances do not list it either */
+    UA_NodeId type = UA_NODEID_NUMERIC(0, DIALOG_TYPE);
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = type;
+    bd.browseDirection = UA_BROWSEDIRECTION_INVERSE;
+    bd.referenceTypeId = UA_NODEID_NUMERIC(0, UA_NS0ID_HASTYPEDEFINITION);
+    UA_BrowseRequest br;
+    UA_BrowseRequest_init(&br);
+    br.nodesToBrowse = &bd;
+    br.nodesToBrowseSize = 1;
+    UA_BrowseResponse bres = UA_Client_Service_browse(c, br);
+    size_t found = 0;
+    for(size_t i = 0; bres.resultsSize == 1 && i < bres.results[0].referencesSize; i++)
+        found += UA_NodeId_equal(&bres.results[0].references[i].nodeId.nodeId, dialog);
+    CHECK_EQ_INT(found, sees ? 1 : 0);
+    UA_BrowseResponse_clear(&bres);
+}
+
 /* `waiting` dialogs: the two Roles browse and read this one, its children and
  * their Properties; the others find nothing and may read none of them. */
 static void check_nodes(const UA_NodeId *dialog, size_t waiting) {
@@ -529,8 +570,6 @@ static void check_nodes(const UA_NodeId *dialog, size_t waiting) {
         if(l.cls[i] == UA_NODECLASS_VARIABLE)
             CHECK_EQ_INT(browse(W[1].c, &l.id[i], &l), UA_STATUSCODE_GOOD);
     CHECK(l.n > 20);
-    /* a path from Approvals to the dialog's Message */
-    UA_QualifiedName name = UA_QUALIFIEDNAME(0, "Message");
     for(size_t k = 0; k < N_WATCHERS; k++) {
         UA_Client *c = W[k].c;
         bool sees = W[k].sees;
@@ -548,41 +587,7 @@ static void check_nodes(const UA_NodeId *dialog, size_t waiting) {
             check_read(c, &l.id[i], l.cls[i], want);
         }
         CHECK(nodes > 20);
-        UA_BrowsePath bp;
-        UA_BrowsePath_init(&bp);
-        UA_RelativePathElement el;
-        UA_RelativePathElement_init(&el);
-        el.referenceTypeId = UA_NODEID_NUMERIC(0, UA_NS0ID_HIERARCHICALREFERENCES);
-        el.includeSubtypes = true;
-        el.targetName = name;
-        bp.startingNode = *dialog;
-        bp.relativePath.elements = &el;
-        bp.relativePath.elementsSize = 1;
-        UA_TranslateBrowsePathsToNodeIdsRequest req;
-        UA_TranslateBrowsePathsToNodeIdsRequest_init(&req);
-        req.browsePaths = &bp;
-        req.browsePathsSize = 1;
-        UA_TranslateBrowsePathsToNodeIdsResponse res =
-            UA_Client_Service_translateBrowsePathsToNodeIds(c, req);
-        CHECK(res.resultsSize == 1 && res.results[0].targetsSize == (sees ? 1u : 0u));
-        UA_TranslateBrowsePathsToNodeIdsResponse_clear(&res);
-        /* the type's instances do not list it either */
-        UA_NodeId type = UA_NODEID_NUMERIC(0, DIALOG_TYPE);
-        UA_BrowseDescription bd;
-        UA_BrowseDescription_init(&bd);
-        bd.nodeId = type;
-        bd.browseDirection = UA_BROWSEDIRECTION_INVERSE;
-        bd.referenceTypeId = UA_NODEID_NUMERIC(0, UA_NS0ID_HASTYPEDEFINITION);
-        UA_BrowseRequest br;
-        UA_BrowseRequest_init(&br);
-        br.nodesToBrowse = &bd;
-        br.nodesToBrowseSize = 1;
-        UA_BrowseResponse bres = UA_Client_Service_browse(c, br);
-        size_t found = 0;
-        for(size_t i = 0; bres.resultsSize == 1 && i < bres.results[0].referencesSize; i++)
-            found += UA_NodeId_equal(&bres.results[0].references[i].nodeId.nodeId, dialog);
-        CHECK_EQ_INT(found, sees ? 1 : 0);
-        UA_BrowseResponse_clear(&bres);
+        check_listed(c, dialog, sees);
     }
     node_list_clear(&l);
 }
@@ -607,6 +612,15 @@ static bool field_named(const UA_String *name, const char *want) {
            memcmp(name->data + name->length - n, want, n) == 0;
 }
 
+static bool add_response(log_rows *l, const UA_Variant *v) {
+    if(!CHECK(UA_Variant_hasScalarType(v, &UA_TYPES[UA_TYPES_UINT32])))
+        return false;
+    size_t used = strlen(l->responses);
+    (void)snprintf(l->responses + used, sizeof(l->responses) - used, "%u;",
+                   (unsigned)*(const UA_UInt32 *)v->data);
+    return true;
+}
+
 /* The record's body (gds_audit.c): type, source, severity, message, status,
  * ServerId, ClientUserId, field names, field values. */
 static bool count_row(void *ctx, const gds_audit_row *row) {
@@ -627,13 +641,8 @@ static bool count_row(void *ctx, const gds_audit_row *row) {
         const UA_Variant *values = item[8].data;
         bool response = false;
         for(size_t i = 0; i < item[7].arrayLength; i++) {
-            if(field_named(&names[i], "SelectedResponse") &&
-               CHECK(UA_Variant_hasScalarType(&values[i], &UA_TYPES[UA_TYPES_UINT32]))) {
-                response = true;
-                size_t used = strlen(l->responses);
-                (void)snprintf(l->responses + used, sizeof(l->responses) - used, "%u;",
-                               (unsigned)*(const UA_UInt32 *)values[i].data);
-            }
+            if(field_named(&names[i], "SelectedResponse"))
+                response = add_response(l, &values[i]);
             if(!field_named(&names[i], "InputArguments") || values[i].arrayLength != 2)
                 continue;
             const UA_Variant *c = &((const UA_Variant *)values[i].data)[1];
