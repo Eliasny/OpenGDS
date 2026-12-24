@@ -52,8 +52,6 @@
 #define RESP_REJECT 1
 #define DIALOG_SEVERITY 500
 #define AUDIT_SEVERITY 500 /* as the other audited changes */
-#define MAX_COMMENT 1024 /* characters, Part 9 §5.6.4 Bad_InvalidArgument beyond */
-#define MAX_COMMENT_LOCALE 64 /* bytes of its LocaleId, as for names (gds_validate.c) */
 /* "... request <id> from <uri> for <service> awaits approval" */
 #define REQUEST_TEXT (GDS_MAX_APPLICATION_URI + GDS_MAX_KC_SERVICE + 160)
 
@@ -186,8 +184,8 @@ void gds_approvals_drop(gds_server *s, const UA_Guid *reqId) {
 /* ---- respond ---- */
 
 bool gds_comment_ok(const UA_LocalizedText *comment) {
-    return !comment || (comment->text.length <= MAX_COMMENT &&
-                        comment->locale.length <= MAX_COMMENT_LOCALE);
+    return !comment || (comment->text.length <= GDS_MAX_COMMENT &&
+                        comment->locale.length <= GDS_MAX_COMMENT_LOCALE);
 }
 
 void gds_respond_audit(gds_server *s, const gds_respond_record *rec) {

@@ -135,10 +135,9 @@ static void check_ack_record(gds_server *s) {
     UA_Variant_clear(&v);
 }
 
-static UA_StatusCode ack(gds_server *s, gds_session *as, const UA_NodeId *c,
-                         const UA_ByteString *eventId) {
+static UA_StatusCode ack_with(gds_server *s, gds_session *as, const UA_NodeId *c,
+                              const UA_ByteString *eventId, UA_LocalizedText comment) {
     UA_Variant in[2];
-    UA_LocalizedText comment = UA_LOCALIZEDTEXT("en", "seen");
     UA_Variant_setScalar(&in[0], (void *)(uintptr_t)eventId, &UA_TYPES[UA_TYPES_BYTESTRING]);
     UA_Variant_setScalar(&in[1], &comment, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]);
     UA_CallMethodRequest req;
@@ -153,6 +152,27 @@ static UA_StatusCode ack(gds_server *s, gds_session *as, const UA_NodeId *c,
     UA_StatusCode r = res.statusCode;
     UA_CallMethodResult_clear(&res);
     return r;
+}
+
+static UA_StatusCode ack(gds_server *s, gds_session *as, const UA_NodeId *c,
+                         const UA_ByteString *eventId) {
+    return ack_with(s, as, c, eventId, UA_LOCALIZEDTEXT("en", "seen"));
+}
+
+/* A Comment the record cannot hold in full (GDS_MAX_COMMENT and
+ * GDS_MAX_COMMENT_LOCALE): refused before anything changes, and recorded. */
+static void test_long_comment(gds_server *s, const UA_NodeId *c, const UA_ByteString *eventId) {
+    static char text[GDS_MAX_COMMENT + 2], locale[GDS_MAX_COMMENT_LOCALE + 2];
+    memset(text, 'x', sizeof(text) - 1);
+    memset(locale, 'l', sizeof(locale) - 1);
+    int64_t rows = audit_rows(s);
+    CHECK_EQ_INT(ack_with(s, &admin, c, eventId, UA_LOCALIZEDTEXT("en", text)),
+                 UA_STATUSCODE_BADINVALIDARGUMENT);
+    CHECK_EQ_INT(ack_with(s, &admin, c, eventId, UA_LOCALIZEDTEXT(locale, "seen")),
+                 UA_STATUSCODE_BADINVALIDARGUMENT);
+    CHECK(!flag(s, c, "AckedState", "Id"));
+    CHECK(flag(s, c, "Retain", NULL));
+    CHECK_EQ_INT(audit_rows(s), rows + 2);
 }
 
 /* ---- setup ---- */
@@ -277,11 +297,12 @@ static void test_acked(gds_server *s, gds_alarm *a) {
     int64_t rows = audit_rows(s);
     CHECK_EQ_INT(ack(s, &outsider, &c, &eventId), UA_STATUSCODE_BADUSERACCESSDENIED);
     CHECK_EQ_INT(ack(s, &admin, &c, &wrong), UA_STATUSCODE_BADEVENTIDUNKNOWN);
+    test_long_comment(s, &c, &eventId);
     CHECK_EQ_INT(ack(s, &admin, &c, &eventId), UA_STATUSCODE_GOOD);
     CHECK(flag(s, &c, "AckedState", "Id"));
     CHECK(!flag(s, &c, "Retain", NULL));
-    /* the refused and the accepted acknowledgement, not the denied call */
-    CHECK_EQ_INT(audit_rows(s), rows + 2);
+    /* the refused and the accepted acknowledgements, not the denied call */
+    CHECK_EQ_INT(audit_rows(s), rows + 4);
     check_ack_record(s);
     UA_ByteString_clear(&eventId);
     CHECK(gds_alarm_last_event_id(a, &eventId) == UA_STATUSCODE_GOOD && eventId.length > 0);

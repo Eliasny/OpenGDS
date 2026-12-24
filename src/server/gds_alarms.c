@@ -575,6 +575,8 @@ static GDS_METHOD(acknowledge) {
         r = UA_STATUSCODE_BADCONDITIONDISABLED; /* not retained */
     else if(a->acked)
         r = UA_STATUSCODE_BADCONDITIONBRANCHALREADYACKED;
+    else if(!gds_comment_ok(comment))
+        r = UA_STATUSCODE_BADINVALIDARGUMENT; /* before anything changes */
     else
         r = ack_apply(a, comment);
     ack_audit(a, gds_session_get(sessionContext), eventId, comment, r == UA_STATUSCODE_GOOD);

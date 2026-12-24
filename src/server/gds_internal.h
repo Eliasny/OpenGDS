@@ -515,6 +515,8 @@ UA_StatusCode gds_dialog_respond(gds_server *s, const UA_NodeId *sessionId, void
  * or at most 1,024 bytes of text and 64 of LocaleId. Anything else is
  * Bad_InvalidArgument (OPC 10000-9 §5.6.4). */
 bool gds_comment_ok(const UA_LocalizedText *comment);
+#define GDS_MAX_COMMENT 1024       /* bytes; Part 9 §5.6.4: Bad_InvalidArgument beyond */
+#define GDS_MAX_COMMENT_LOCALE 64  /* bytes of its LocaleId, as for names (gds_validate.c) */
 /* One Respond or Respond2 call on a dialog, for its audit record. */
 typedef struct {
     const UA_NodeId *dialog;         /* the ConditionId */
