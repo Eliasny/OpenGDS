@@ -118,7 +118,8 @@ typedef void (*ga_event_fn)(const ga_event *ev, void *user);
 bool ga_add_event_sink(ga_event_fn fn, void *user);
 void ga_clear_event_sinks(void);
 
-/* What the run_started event names; set by the front end before the run. */
+/* What the run_started event names; set by the front end before the run. The
+ * strings are not copied: they must stay valid until the run has ended. */
 void ga_set_run_info(const char *profile, const char *target);
 
 /* Ask the running profile to stop: async-signal-safe. The test in progress

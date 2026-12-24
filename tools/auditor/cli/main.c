@@ -493,6 +493,7 @@ typedef struct {
     const char *events, *report, *target, *prompts, *control;
     FILE *eventsFile;
     ga_results results;
+    char clientTarget[64];
 } front_end;
 
 /* Where the value of front-end option a goes, or NULL if a is not one */
@@ -619,11 +620,11 @@ static void install_abort_handler(void) {
 #endif
 
 static bool start_front_end(front_end *fe, const char *profile) {
-    char listen[64];
     const char *target = fe->target;
     if(!strcmp(profile, "client")) {
-        snprintf(listen, sizeof(listen), "fake GDS on port %s", target ? target : "4850");
-        target = listen;
+        snprintf(fe->clientTarget, sizeof(fe->clientTarget), "fake GDS on port %s",
+                 target ? target : "4850");
+        target = fe->clientTarget;
     }
     ga_set_run_info(profile, target);
     if(fe->events) {
