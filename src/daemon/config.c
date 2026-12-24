@@ -123,6 +123,22 @@ static bool set_check(const char *v, char *dst) {
     return true;
 }
 
+/* No label of s is empty, or begins or ends with '-'. One dot at the end is
+ * dropped */
+static bool host_name(char *s) {
+    size_t n = strlen(s);
+    if(n > 1 && s[n - 1] == '.')
+        s[--n] = '\0';
+    for(size_t i = 0, start = 0; i <= n; i++) {
+        if(i < n && s[i] != '.')
+            continue;
+        if(i == start || s[start] == '-' || s[i - 1] == '-')
+            return false;
+        start = i + 1;
+    }
+    return true;
+}
+
 /* A name or an IP literal that can stand in a URL; an IPv6 literal may be
  * written in brackets. out gets it without them */
 static bool host_entry(const char *b, const char *e, char out[GDS_MAX_HOST + 1]) {
@@ -141,7 +157,8 @@ static bool host_entry(const char *b, const char *e, char out[GDS_MAX_HOST + 1])
         return false;
     const UA_String u = UA_STRING(url);
     bool isIp = false;
-    return gds_url_host(&u, host, sizeof(host), &isIp) == GDS_OK && strcmp(host, out) == 0;
+    return gds_url_host(&u, host, sizeof(host), &isIp) == GDS_OK && strcmp(host, out) == 0 &&
+           (isIp || host_name(out));
 }
 
 /* hostname = <name or address>[, ...] */

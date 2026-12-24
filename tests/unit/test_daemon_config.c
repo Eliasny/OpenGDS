@@ -66,10 +66,17 @@ static void test_hosts(void) {
           strcmp(c.moreHosts[0], "10.0.0.7") == 0 &&
           strcmp(c.moreHosts[1], "2001:db8::7") == 0 && strcmp(c.moreHosts[2], "gds_2") == 0);
     CHECK(parse(BASE "hostname = a,b,c,d,e,f,g,h\n", &c, &line) == GDS_OK && c.nMoreHosts == 7);
+    /* one dot at the end of a name is not stored */
+    CHECK(parse(BASE "hostname = gds.example.com.,a-b.example.\n", &c, &line) == GDS_OK &&
+          strcmp(c.hostname, "gds.example.com") == 0 && c.nMoreHosts == 1 &&
+          strcmp(c.moreHosts[0], "a-b.example") == 0);
     static const char *const bad[] = {
         "hostname = a,b,c,d,e,f,g,h,i\n", /* too many */
         "hostname = a,,b\n",           "hostname = a,\n",     "hostname = a b\n",
         "hostname = opc.tcp://a\n",    "hostname = a:4840\n", "hostname = a/b\n",
+        "hostname = .\n",             "hostname = a..b\n",   "hostname = a..\n",
+        "hostname = -a.example\n",    "hostname = a-.example\n",
+        "hostname = gds, .example\n",
     };
     for(size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         char text[1024];
