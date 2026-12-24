@@ -38,7 +38,7 @@ if(XVFB_RUN AND NOT OPENGDS_SANITIZE MATCHES "thread")
                          "$<TARGET_FILE_DIR:gdsaudit-gui>" "${CMAKE_CURRENT_BINARY_DIR}/clicks-run"
                          "${XVFB_RUN}")
         set_tests_properties(gui_clicks PROPERTIES TIMEOUT 600
-                             ENVIRONMENT "PUSH_PORT=6251;G_DEBUG=fatal-criticals;GSETTINGS_BACKEND=memory;GTK_A11Y=none;NO_AT_BRIDGE=1;GSK_RENDERER=cairo;LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/lsan.supp:print_suppressions=0")
+                             ENVIRONMENT "PUSH_PORT=6253;G_DEBUG=fatal-criticals;GSETTINGS_BACKEND=memory;GTK_A11Y=none;NO_AT_BRIDGE=1;GSK_RENDERER=cairo;LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/lsan.supp:print_suppressions=0")
     endif()
 else()
     message(STATUS "gdsaudit-gui: xvfb-run not found, gui_smoke and gui_clicks tests skipped")

@@ -2,7 +2,7 @@
 # gdsaudit-gui --clicks (ui/clicks.c) on a virtual display, against a
 # push_test_server, with plans, saved targets and stored runs made here.
 # Usage: run_gui_clicks.sh <bindir> <workdir> <xvfb-run>
-#   PUSH_PORT  port (default 6251)
+#   PUSH_PORT  port (default 6253)
 # SPDX-License-Identifier: MPL-2.0
 set -u
 . "$(dirname "$0")/../../../tests/listening.sh" # listening()
@@ -12,7 +12,7 @@ rm -rf "$2"
 mkdir -p "$2"
 chmod 700 "$2"
 W=$(cd "$2" && pwd)
-PORT=${PUSH_PORT:-6251}
+PORT=${PUSH_PORT:-6253}
 SERVER=
 trap '[ -n "$SERVER" ] && kill "$SERVER" 2>/dev/null; true' EXIT INT TERM
 export XDG_CONFIG_HOME="$W/config" XDG_DATA_HOME="$W/data"
