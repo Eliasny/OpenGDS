@@ -38,6 +38,8 @@ typedef struct {
     UA_String uri; /* expected ApplicationUri; empty: not known yet */
     bool hold;     /* Reverse Connect: see reverse_round */
     UA_StatusCode verdict;
+    UA_Client *opened; /* set once gdsc_session_open has succeeded */
+    bool said;
 } cert_tap;
 
 struct gdsc_session {
@@ -216,6 +218,13 @@ static UA_StatusCode check_names(cert_tap *t, const UA_ByteString *cert) {
         t->hostMismatch = true;
         if(t->enforceHost)
             return UA_STATUSCODE_BADCERTIFICATEHOSTNAMEINVALID;
+        /* a later SecureChannel: the open's caller cannot be told */
+        if(t->opened && !t->said) {
+            t->said = true;
+            UA_LOG_ERROR(UA_Client_getConfig(t->opened)->logging, UA_LOGCATEGORY_SECURECHANNEL,
+                         "The Server certificate does not name the host %s; let pass, as the "
+                         "host name check is suppressed", t->host);
+        }
     }
     if(t->uri.length &&
        UA_CertificateUtils_verifyApplicationUri(cert, &t->uri) != UA_STATUSCODE_GOOD)
@@ -669,6 +678,7 @@ UA_StatusCode gdsc_session_open(const gdsc_session_cfg *pc, gdsc_session **out) 
         gdsc_session_close(s);
         return r;
     }
+    s->tap->opened = s->client;
     *out = s;
     return UA_STATUSCODE_GOOD;
 }

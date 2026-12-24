@@ -104,7 +104,10 @@ typedef struct {
     const gds_buf *issuers;
     size_t issuerN;
     gdsc_host_check hostCheck;
-    /* NULL, or zeroed by the caller: gdsc_session_open puts the Server's
+    /* Where a suppressed mismatch is reported: that of the open here, and one
+     * on a later SecureChannel (a reconnect) as one line on the client's
+     * logger, standard error, once per session.
+     * NULL, or zeroed by the caller: gdsc_session_open puts the Server's
      * certificate here when it does not name the host of endpointUrl, whether
      * it was refused for that or not. The name is compared only after the
      * certificate has passed the trust checks: an untrusted certificate leaves

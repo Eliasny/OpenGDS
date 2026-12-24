@@ -329,6 +329,55 @@ static void test_reconnect(void) {
     server_stop(&s);
 }
 
+/* How often standard error gets text while client connects anew */
+static int said_at_reconnect(UA_Client *client, const char *url, const char *text) {
+    FILE *file = tmpfile();
+    const int saved = dup(STDERR_FILENO);
+    if(!CHECK(file && saved >= 0 && fflush(stderr) == 0 &&
+              dup2(fileno(file), STDERR_FILENO) >= 0))
+        return -1;
+    (void)UA_Client_disconnect(client);
+    const UA_StatusCode r = UA_Client_connect(client, url);
+    (void)dup2(saved, STDERR_FILENO);
+    (void)close(saved);
+    CHECK_EQ_INT(r, UA_STATUSCODE_GOOD);
+    char err[4096];
+    CHECK(fseek(file, 0, SEEK_SET) == 0);
+    err[fread(err, 1, sizeof(err) - 1, file)] = '\0';
+    (void)fclose(file);
+    (void)fputs(err, stderr);
+    int n = 0;
+    for(const char *at = err; (at = strstr(at, text)) != NULL; at++)
+        n++;
+    return n;
+}
+
+/* Suppressed: the open had nothing to report, so the wrong name that appears
+ * with the next SecureChannel is said on standard error, once a session */
+static void test_reconnect_suppressed(void) {
+    server s;
+    if(!CHECK(server_start(&s, base, &right, SERVER_URI))) {
+        server_stop(&s);
+        return;
+    }
+    const gds_buf both[2] = {right.cert, localName.cert};
+    gdsc_session_cfg c = session_cfg(url_of("localhost", base), &right, GDSC_HOST_SUPPRESS);
+    c.trust = both;
+    c.trustN = 2;
+    gdsc_session *session = NULL;
+    CHECK_EQ_INT(gdsc_session_open(&c, &session), UA_STATUSCODE_GOOD);
+    UA_Client *client = gdsc_session_release(session);
+    server_stop(&s);
+    if(CHECK(client != NULL) && CHECK(server_start(&s, base, &localName, SERVER_URI))) {
+        static const char line[] = "does not name the host localhost";
+        CHECK_EQ_INT(said_at_reconnect(client, c.endpointUrl, line), 1);
+        CHECK_EQ_INT(said_at_reconnect(client, c.endpointUrl, line), 0);
+    }
+    if(client)
+        UA_Client_delete(client);
+    server_stop(&s);
+}
+
 static void test_admin_connect(void) {
     server s;
     if(!CHECK(server_start(&s, base, &right, SERVER_URI))) {
@@ -453,6 +502,7 @@ int main(void) {
     test_local_domain();
     test_application_uri();
     test_reconnect();
+    test_reconnect_suppressed();
     test_admin_connect();
     test_pull_agent();
     test_reverse(&otherUri, (UA_UInt16)(base + 1), UA_STATUSCODE_BADCERTIFICATEURIINVALID, 0);
