@@ -80,6 +80,10 @@ void ogui_session_disconnect(OguiSession *s);
  * OpenSSL's for one, that the call still uses. */
 gboolean ogui_session_shutdown(OguiSession *s, guint timeoutMs);
 gboolean ogui_session_is_connected(OguiSession *s);
+/* A number that changes with every sign-in and sign-out (it stays when a
+ * connection is lost): what was learned under another number belongs to
+ * another connection. An "event" always belongs to the current one. */
+guint ogui_session_connection(OguiSession *s);
 
 /* Facts of the connected session, for the status bar (NULL when not
  * connected): the URL, the user ("dana" or the certificate's CN), the

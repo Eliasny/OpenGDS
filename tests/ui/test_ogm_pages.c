@@ -61,6 +61,7 @@ static struct {
     int tlOp;       /* the last trust list job's op, -1: none */
     int response;   /* the last answer to a request, -1: none */
     char comment[64];
+    guint reported; /* waiting requests the session has reported, see sign_in_late */
 } T;
 
 /* ---- widgets and windows ---- */
@@ -309,6 +310,29 @@ static void connect_as(OguiSession *s, const char *user, answer *a) {
     }
     g_clear_error(&e);
     ogui_connect_params_free(p);
+}
+
+static void on_reported(OguiSession *s, OguiEvent *e, gpointer data) {
+    (void)s, (void)data;
+    if(e->conditionId && e->retain && g_strcmp0(e->conditionName, "CertificateRequest") == 0)
+        T.reported++;
+}
+
+static gboolean both_reported(void) {
+    return T.reported >= 2;
+}
+
+/* A program that embeds the pages may call ogm_manager_connected a moment
+ * after its sign-in was answered. The server reports the waiting requests
+ * right after the sign-in: they must still be known afterwards. */
+static void sign_in_late(const char *user) {
+    answer a = {0};
+    T.reported = 0;
+    connect_as(T.session, user, &a);
+    CHECK_EQ_INT(wait_answer(&a), UA_STATUSCODE_GOOD);
+    CHECK(wait_for(both_reported));
+    ogm_manager_connected(T.m);
+    (void)settle();
 }
 
 static void sign_out(void) {
@@ -1308,6 +1332,7 @@ static void on_activate(GtkApplication *app, gpointer data) {
         return;
     }
     T.session = ogui_session_new(T.own, T.key);
+    g_signal_connect(T.session, "event", G_CALLBACK(on_reported), NULL);
     T.second = ogui_session_new(T.own, T.key);
     T.shell = ogui_shell_new(app, "Pages test");
     gtk_window_set_default_size(main_window(), 1360, 860);
@@ -1318,8 +1343,9 @@ static void on_activate(GtkApplication *app, gpointer data) {
     answer a = {0};
     connect_as(T.second, "admin", &a);
     CHECK_EQ_INT(wait_answer(&a), UA_STATUSCODE_GOOD);
-    sign_in("admin");
-    if(CHECK(wait_for(two_requests))) {
+    sign_in_late("admin");
+    const gboolean ready = CHECK(wait_for(two_requests));
+    if(ready) {
         test_forms();
         close_extras();
         test_trust();
@@ -1332,7 +1358,7 @@ static void on_activate(GtkApplication *app, gpointer data) {
     UA_TrustListDataType_clear(&seen);
     /* closing with every tab still open: none of them may switch pages over
      * widgets that are gone */
-    CHECK(gtk_notebook_get_n_pages(ogui_shell_tabs(T.shell)) > 2);
+    CHECK(!ready || gtk_notebook_get_n_pages(ogui_shell_tabs(T.shell)) > 2);
     gtk_window_destroy(main_window());
     g_object_unref(T.session);
     g_object_unref(T.second);
