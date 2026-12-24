@@ -236,7 +236,7 @@ static void test_plan_files(void) {
     avm_plan_set(&p.name, "Line 3 GDS");
     same_run(&p, path);
     avm_plan_init(&q);
-    g_assert_true(avm_plan_load(&q, path, &e));
+    g_assert_true(avm_plan_load_file(&q, path, &e));
     g_assert_no_error(e);
     g_assert_true(q.profile == AVM_PROFILE_GDS && q.preset == AVM_PRESET_CERT && q.allowChanges);
     eq_str(q.url, "opc.tcp://gds:58810");
@@ -253,7 +253,7 @@ static void test_plan_files(void) {
     avm_plan_set(&p.triggerCmd, "/opt/start 'two words'");
     same_run(&p, path);
     avm_plan_init(&q);
-    g_assert_true(avm_plan_load(&q, path, &e));
+    g_assert_true(avm_plan_load_file(&q, path, &e));
     g_assert_true(q.profile == AVM_PROFILE_CLIENT && q.listenPort == 4999);
     /* the same words (on Windows the path comes back as '\\opt\\start',
      * quoted because of its backslashes) */
@@ -279,7 +279,7 @@ static void test_plan_files(void) {
                        "[report]\ndir = \"out\"\n";
     g_assert_true(g_file_set_contents(path, text, -1, NULL));
     avm_plan_init(&q);
-    g_assert_true(avm_plan_load(&q, path, &e));
+    g_assert_true(avm_plan_load_file(&q, path, &e));
     char *sub = g_path_get_dirname(path);
     char *cert = g_build_filename(sub, "certs", "plc.der", NULL);
     eq_str(q.serverCert, cert);
@@ -326,7 +326,7 @@ static void test_plan_files(void) {
     g_assert_true(g_file_set_contents(path, "profile = \"server\"\n[target]\npasword = 1\n", -1,
                                       NULL));
     avm_plan_init(&q);
-    g_assert_false(avm_plan_load(&q, path, &e));
+    g_assert_false(avm_plan_load_file(&q, path, &e));
     g_assert_nonnull(e);
     g_assert_nonnull(strstr(e->message, ":3"));
     g_clear_error(&e);
@@ -546,7 +546,7 @@ static void test_two_crls(void) {
     g_free(s);
     same_run(&p, path); /* saved, and opened again */
     avm_plan_init(&q);
-    g_assert_true(avm_plan_load(&q, path, &e));
+    g_assert_true(avm_plan_load_file(&q, path, &e));
     s = plan_part(&q);
     g_assert_nonnull(strstr(s, want));
     g_free(s);
@@ -636,6 +636,33 @@ static void test_slow(void) {
     g_free(dir);
 }
 
+/* The window keeps its plan's own name between sessions, and not the name
+ * the version before wrote there from a saved target. */
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): flat checks
+static void test_last_name(void) {
+    char *dir = g_dir_make_tmp("avm-last-XXXXXX", NULL);
+    char *last = g_build_filename(dir, "last-plan.toml", NULL);
+    g_assert_true(g_file_set_contents(last, "profile = \"server\"\nname = \"Old box\"\n", -1,
+                                      NULL));
+    GError *e = NULL;
+    AvmPlan p;
+    avm_plan_init(&p);
+    g_assert_true(avm_plan_load(&p, last, &e));
+    eq_str(p.name, "");
+    avm_plan_set(&p.name, "Line 3");
+    g_assert_true(avm_plan_save(&p, last, &e));
+    g_assert_no_error(e);
+    avm_plan_clear(&p);
+    avm_plan_init(&p);
+    g_assert_true(avm_plan_load(&p, last, &e));
+    eq_str(p.name, "Line 3");
+    avm_plan_clear(&p);
+    g_unlink(last);
+    g_rmdir(dir);
+    g_free(last);
+    g_free(dir);
+}
+
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/avm/plan/presets", test_presets);
@@ -650,5 +677,6 @@ int main(int argc, char **argv) {
     g_test_add_func("/avm/plan/two-crls", test_two_crls);
     g_test_add_func("/avm/plan/preset-of-file", test_preset_of_file);
     g_test_add_func("/avm/plan/slow", test_slow);
+    g_test_add_func("/avm/plan/last-name", test_last_name);
     return g_test_run();
 }

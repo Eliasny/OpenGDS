@@ -241,8 +241,27 @@ gboolean avm_keyfile_save(GKeyFile *k, const char *path, GError **error) {
     return ok;
 }
 
+/* A line of last-plan.toml: its name is the plan's own. The version before
+ * kept a saved target's name there and wrote no such line. A comment, so
+ * that it reads the file still. */
+#define OWN_NAME "# x.own_name = true\n"
+
 gboolean avm_plan_save(const AvmPlan *p, const char *path, GError **error) {
-    return avm_plan_save_file(p, path, error);
+    char *text = NULL;
+    if(!avm_plan_save_file(p, path, error) || !g_file_get_contents(path, &text, NULL, error))
+        return FALSE;
+    char *marked = g_strconcat(text, OWN_NAME, NULL);
+    gboolean ok = g_file_set_contents(path, marked, -1, error);
+    g_free(marked);
+    g_free(text);
+    return ok;
+}
+
+static gboolean has_own_name(const char *path) {
+    char *text = NULL;
+    gboolean own = g_file_get_contents(path, &text, NULL, NULL) && strstr(text, "\n" OWN_NAME);
+    g_free(text);
+    return own;
 }
 
 static void load_numbers(AvmPlan *p, GKeyFile *k, const char *group) {
@@ -327,9 +346,13 @@ static gboolean load_legacy(AvmPlan *p, const char *path, GError **error) {
 }
 
 gboolean avm_plan_load(AvmPlan *p, const char *path, GError **error) {
-    if(!g_file_test(path, G_FILE_TEST_EXISTS) && g_str_has_suffix(path, "last-plan.toml"))
-        return load_legacy(p, path, error);
-    return avm_plan_load_file(p, path, error);
+    gboolean old = !g_file_test(path, G_FILE_TEST_EXISTS) && g_str_has_suffix(path, "last-plan.toml");
+    if(!(old ? load_legacy(p, path, error) : avm_plan_load_file(p, path, error)))
+        return FALSE;
+    /* no name of a saved target may follow to another address */
+    if(old || !has_own_name(path))
+        avm_plan_set(&p->name, "");
+    return TRUE;
 }
 
 char *avm_plan_default_path(void) {

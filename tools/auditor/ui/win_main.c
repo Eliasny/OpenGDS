@@ -1349,9 +1349,6 @@ GtkWindow *win_main_new(GtkApplication *app) {
     avm_plan_init(&a->plan);
     char *saved = avm_plan_default_path();
     (void)avm_plan_load(&a->plan, saved, NULL); /* the plan as the user left it, if any */
-    /* It is no plan file any more, and the version before kept a saved
-     * target's name here: neither name may follow to another address. */
-    avm_plan_set(&a->plan.name, "");
     g_free(saved);
     a->shell = ogui_shell_new(app, "OpenGDS Auditor");
     a->win = ogui_shell_window(a->shell);
