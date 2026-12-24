@@ -2,7 +2,7 @@
 
 OpenGDS manages devices that cannot pull their own certificates with the push model of OPC 10000-12 v1.05.07 §7.7. An administrator can start a push with `gdsadm push now`, and `opengdsd` can push on its own schedule (see Scheduled pushes below).
 
-`gdsadm` is an Administration Component, as Part 12 calls it. It uses only standard OPC UA methods on the GDS and on the device, so any vendor's admin tool could do the same, and `gdsadm` works with any GDS and any push-capable Server. For example, it takes both Bad_EntryExists (§6.5.6) and the Bad_AlreadyExists of `opengdsd` as "this ApplicationUri is registered already".
+`gdsadm` is an Administration Component, as Part 12 calls it. It uses only standard OPC UA methods on the GDS and on the device, so any vendor's admin tool could do the same, and `gdsadm` works with any GDS and any push-capable Server. For example, it takes both Bad_EntryExists (§6.5.6) and the Bad_AlreadyExists that earlier versions of `opengdsd` answered as "this ApplicationUri is registered already".
 
 ## What `gdsadm push now` does
 

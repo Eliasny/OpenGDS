@@ -39,7 +39,7 @@ The full model lives in `docs/security-model.md` (W4). The architecture answers 
 | Attacker | Can | Must not be able to |
 | --- | --- | --- |
 | Anyone on the network | Open TCP connections, send malformed messages, flood | Crash the daemon, exhaust memory, make it sign anything, learn which applications exist |
-| A registered application (ApplicationSelfAdmin) | Call pull methods for its own record | Get a certificate with another ApplicationUri, renew someone else's certificate, read other records |
+| A registered application (ApplicationSelfAdmin) | Call pull methods for its own record; update and unregister that record | Get a certificate with another ApplicationUri, get a new name into a certificate without an administrator, renew someone else's certificate, read or change other records |
 | A compromised admin client or stolen admin credential | Whatever that role allows | Act outside its role; erase the audit trail; get the CA key |
 | Remote code execution in `opengdsd` | Everything the network process can do | Read the CA key, sign a certificate whose contents do not match a stored, approved record, rewrite the audit chain without detection, write outside the state directory, start a shell |
 | A malicious target under test (Auditor) | Return hostile answers to the Auditor | Crash the Auditor, make it write outside its results folder, make it leave a live target in a broken state |
@@ -191,7 +191,7 @@ What a fresh `opengdsd` does with an empty config:
 | Endpoints | SignAndEncrypt only; ECC policies first, then Aes256_Sha256_RsaPss, Aes128_Sha256_RsaOaep, Basic256Sha256; SecureChannelEnhancements on | Config can remove policies; cannot add None, Basic128Rsa15 or Basic256 |
 | None policy | Discovery only (GetEndpoints, FindServers); the library flag `securityPolicyNoneDiscoveryOnly` set and verified at start-up | Not configurable |
 | User tokens | X.509 user certificates; UserName only if a password user exists, and never over a None channel; Anonymous never | Config |
-| Approval | Manual for new applications; auto-approve only for renewals by the holder of the prior certificate | Policy properties (SecurityAdmin) |
+| Approval | Manual for new applications; auto-approve only for renewals by the holder of the prior certificate that name nothing new | Policy properties (SecurityAdmin) |
 | Admin roles | No role has an identity until `gdsctl init`; `init` refuses one identity for all three admin roles without `--single-admin` | `gdsctl`, Part 18 methods |
 | Key sizes | RSA at least 2048 (3072 for new CAs), ECC P-256 or stronger | Config can raise, not lower |
 | Validity | 1 year application certificates, ±10% jitter | Policy |
@@ -248,6 +248,7 @@ Release builds also use LTO and are reproducible (`-ffile-prefix-map`, `SOURCE_D
 - `fuzz_trustlist.c`: TrustListDataType decode, limits and install, on both sides.
 - `fuzz_app_record.c`: ApplicationRecordDataType validation in RegisterApplication / UpdateApplication.
 - `fuzz_query.c`: QueryApplications filters and paging.
+- `fuzz_like.c`: the LIKE patterns of the Query filters.
 - `fuzz_methods.c`: every Part 12 method callback called in-process (`UA_Server_call`) with fuzzed variant arguments, sessions and roles; asserts that no call from a non-admin session changes the store.
 - `fuzz_signer_msg.c`: the signer protocol, both sides (`gds_signer_handle` and the reply decoder).
 - `fuzz_daemon_config.c`: the daemon config parser.

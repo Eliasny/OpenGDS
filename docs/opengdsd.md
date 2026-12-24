@@ -47,7 +47,7 @@ The `opengds-signer: sandbox:` and `opengdsd: sandbox:` log lines (`Landlock ABI
    - **CertificateAuthorityAdmin** may request certificates for any application.
    - **SecurityAdmin** may change Roles and users at run time (see Roles and users) and read the audit history.
 
-   An application can manage itself through a client certificate issued by this GDS (ApplicationSelfAdmin), until that certificate is revoked.
+   An application can manage itself through a client certificate issued by this GDS (ApplicationSelfAdmin), until that certificate is revoked: it reads, updates and unregisters its own record and calls the certificate methods for itself (see Application records).
 
 2. Store the CA key passphrase. Under systemd it belongs to the signer's unit: `systemd-creds encrypt --name=ca-passphrase - /etc/opengds/ca-passphrase.cred` (see `packaging/systemd/opengds-signer@.service`). Otherwise use a 0600 file named in `ca_passphrase_file`. The passphrase is never passed on argv or in the environment.
 
@@ -85,6 +85,27 @@ The service instance name is `mdns_server_name` (default: `application_name`, wh
 
 mDNS is off by default. Part 12 §5.2: multicast DNS is insecure by nature and should be disabled where an attacker could impersonate another host. A client still checks the GDS certificate against its trust list (the CA certificate, see Clients), so a forged announce can redirect a client but not make it trust a forged GDS. The announce is built in with `OPENGDS_WITH_MDNS` (CMake, on by default), which needs open62541 built with multicast discovery (`scripts/build_open62541.sh`, `MDNS=MDNSD`, the default).
 
+## Application records
+
+`RegisterApplication` and `UpdateApplication` accept an ApplicationRecordDataType (OPC 10000-12 §6.5.5) that keeps these rules, and answer Bad_InvalidArgument otherwise:
+
+- The ApplicationUri is a URI of printable ASCII characters without spaces. FindApplications (§6.5.4) asks the same of its argument.
+- A Server, ClientAndServer or DiscoveryServer has at least one DiscoveryUrl.
+- A DiscoveryUrl for reverse connections begins with `rcp+`, such as `rcp+opc.tcp://hmi.plant:4843`. A Client that supports reverse connections has the capability `RCP`, and then all its DiscoveryUrls begin with `rcp+`: one without the other is refused.
+- A capability identifier has 1 to 32 bytes and no space, comma or control character. `NA` and `LDS` each stand alone (Annex D). Identifiers that Annex D does not list are accepted.
+
+Registering an ApplicationUri that has a record answers Bad_EntryExists (§6.5.6). The ApplicationUri of a record cannot be changed: UpdateApplication answers Bad_WriteNotSupported (§6.5.7).
+
+A DiscoveryAdmin may update and unregister any record. An application that connects with its certificate from this GDS may do both for its own record (§6.5.7, §6.5.8). Unregistering revokes its certificates.
+
+The certificate the GDS issues is built from the record (docs/ca.md), so an application that changes its own record can change what its next certificate names. Two limits apply unless `approval` is `auto`: a renewal that adds a name waits for an administrator (below), and while a certificate request of the application is waiting or being signed, an update by the application that adds a name answers Bad_InvalidState. A name here is the first ApplicationName (the certificate's common name), or the host of a DiscoveryUrl of anything but a Client.
+
+QueryApplications and QueryServers take LIKE patterns (OPC 10000-4 §7.7.3): `%`, `_`, `\`, `[abc]`, `[a-f]` and `[^abc]`, compared case sensitive. A pattern with a list that does not end, or with `\` as its last character, matches nothing. An empty filter matches everything.
+
+QueryServers has no NextRecordId; a client continues with the recordId of the last entry (§6.5.11). One answer therefore never splits the URLs of a record: it can hold more entries than maxRecordsToReturn when the first record alone has more. An answer that would have more than 1000 entries is refused with Bad_ResponseTooLarge, so ask for at most 1000. QueryApplications returns at most 1000 records and sets NextRecordId when there are more.
+
+Both queries and FindApplications give the application name that fits the session's locales best: the same locale, else the same language, else the record's first name.
+
 ## When an application renews
 
 GetCertificateStatus (OPC 10000-12 §7.9.10) answers UpdateRequired TRUE when the application has to request a new certificate from the GDS. `opengdsd` answers TRUE when it holds no certificate of that group and type for the application, and when the newest one is due: `renew_before_days` days before it expires (default 30, 1 to 3650), but not before two thirds of its lifetime, so that a certificate that lives 30 days or less is not due as soon as it is issued. An application that asks often enough then renews while its certificate is still valid. With `approval = renewals` such a request over a secure channel that uses that certificate needs no administrator.
@@ -95,7 +116,7 @@ GetCertificateStatus (OPC 10000-12 §7.9.10) answers UpdateRequired TRUE when th
 
 | `approval` | Approved on arrival | Waits for an administrator |
 |---|---|---|
-| `renewals` (default) | a request from an application over a secure channel that uses its newest valid certificate of that group and type (the holder of the prior certificate) | every other request |
+| `renewals` (default) | a request from an application over a secure channel that uses its newest valid certificate of that group and type (the holder of the prior certificate), when the new certificate would name nothing that one lacks | every other request |
 | `manual` | none | every request |
 | `auto` | every request (test benches) | none |
 
@@ -230,7 +251,7 @@ A CSV file (RFC 4180, UTF-8) starts with a header row that names its columns, in
 | `ApplicationNameLocale` | no | the name's locale, default `en` |
 | `ProductUri` | no | the URI the vendor gave the product, not the ApplicationUri |
 | `DiscoveryUrls` | Servers | URLs separated by spaces |
-| `ServerCapabilities` | no | Annex D identifiers separated by spaces, e.g. `DA LDS` |
+| `ServerCapabilities` | no | Annex D identifiers separated by spaces, e.g. `DA AC` |
 
 ```csv
 ApplicationUri,ApplicationName,ApplicationType,DiscoveryUrls,ServerCapabilities
@@ -240,7 +261,7 @@ urn:plant:hmi,HMI,Client,,
 
 A JSON file is `{"Applications": [...]}` with each element an ApplicationRecordDataType in the OPC UA JSON encoding (OPC 10000-6 §5.4), for example `{"ApplicationUri": "urn:plant:hmi", "ApplicationType": 1, "ApplicationNames": [{"Locale": "en", "Text": "HMI"}]}`. An ApplicationId in the file is ignored, because the GDS assigns it.
 
-The report has one tab-separated line per record: the line number in the file (or the element number in JSON), the ApplicationUri, and `registered` with the new ApplicationId, `exists`, `invalid` or `failed` with the status code. A record whose ApplicationUri is registered already (the GDS answers Bad_EntryExists, §6.5.6, or Bad_AlreadyExists as `opengdsd` does) is left as it is, so an import can be run again after fixing the failed rows. The exit code is 1 when any record was invalid or failed. The file may hold at most 100,000 records and 16 MiB.
+The report has one tab-separated line per record: the line number in the file (or the element number in JSON), the ApplicationUri, and `registered` with the new ApplicationId, `exists`, `invalid` or `failed` with the status code. A record whose ApplicationUri is registered already (the GDS answers Bad_EntryExists, §6.5.6; Bad_AlreadyExists, which earlier versions of `opengdsd` answered, counts too) is left as it is, so an import can be run again after fixing the failed rows. The exit code is 1 when any record was invalid or failed. The file may hold at most 100,000 records and 16 MiB.
 
 ## Roles and users
 
@@ -280,7 +301,8 @@ that session would be refused for its rights:
 
 | Method | TRUE for |
 |---|---|
-| RegisterApplication, UpdateApplication, UnregisterApplication | DiscoveryAdmin |
+| RegisterApplication | DiscoveryAdmin |
+| UpdateApplication, UnregisterApplication | DiscoveryAdmin, and a session with an application certificate from this GDS |
 | RevokeCertificate; TrustList AddCertificate, RemoveCertificate, Write, CloseAndUpdate | CertificateAuthorityAdmin |
 | Respond and Respond2 of a waiting request, GetCertificateRequest | RegistrationAuthorityAdmin |
 | The Role and user methods of OPC 10000-18 | SecurityAdmin over SignAndEncrypt |
