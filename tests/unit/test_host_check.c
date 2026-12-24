@@ -334,8 +334,13 @@ static int said_at_reconnect(UA_Client *client, const char *url, const char *tex
     FILE *file = tmpfile();
     const int saved = dup(STDERR_FILENO);
     if(!CHECK(file && saved >= 0 && fflush(stderr) == 0 &&
-              dup2(fileno(file), STDERR_FILENO) >= 0))
+              dup2(fileno(file), STDERR_FILENO) >= 0)) {
+        if(file)
+            (void)fclose(file);
+        if(saved >= 0)
+            (void)close(saved);
         return -1;
+    }
     (void)UA_Client_disconnect(client);
     const UA_StatusCode r = UA_Client_connect(client, url);
     (void)dup2(saved, STDERR_FILENO);
