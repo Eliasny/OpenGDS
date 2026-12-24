@@ -1,0 +1,5 @@
+# push_test_server --break delete-drops-endpoint (run_faults.sh)
+SRV-TL-02,pass
+SRV-UPD-01,pass
+SRV-UPD-13,fail
+SRV-RESTORE,fail

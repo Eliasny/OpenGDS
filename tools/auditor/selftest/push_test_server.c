@@ -27,7 +27,7 @@
  *       [--admin-cert gds.der]... [--no-anonymous] [--accept-keys] [--setup]
  *       [--reverse-connect opc.tcp://host:port]...
  *       [--lose-admin kill|hang|close] [--max-sessions N] [--slow-csr SECONDS]
- *       [--stall SECONDS]
+ *       [--stall SECONDS] [--session-timeout MS] [--away SECONDS]
  *       [--variant <name>] [--break <mutant>] [--list-mutants]
  * --setup: start in the application setup state until the SecurityAdmin
  * Role has an identity (push_setup.h).
@@ -43,11 +43,14 @@
  * one thread, so it answers nothing else meanwhile.
  * --stall: once, one second after a RemoveCertificate was put in use, the
  * whole process sleeps SECONDS, as a busy device may.
+ * --session-timeout: a Session idle longer than MS is closed.
+ * --away: a restart takes SECONDS (3 without it).
  * --max-sessions: refuse another Session with Bad_TooManySessions, as a
  * small device does.
  * --variant: behaviour OPC 10000-12 allows that the target does not have
  * otherwise (profile_server/run_variants.sh): apply-at-once, no-transactions,
- * restarts, empty-slot, event-subtypes, kc-delete-keeps.
+ * restarts, empty-slot, event-subtypes, kc-delete-keeps, lists-at-once,
+ * no-delete, audit-late, kc-other-profile, expired-time-invalid.
  */
 #include <open62541/plugin/accesscontrol_default.h>
 #include <open62541/plugin/create_certificate.h>
@@ -322,6 +325,7 @@ static void stall_after_removal(void) {
  * response is out the loop stops, and the process starts again after it was
  * away for a while. */
 #define RESTART_AWAY_S 3
+static long awaySec = RESTART_AWAY_S; /* --away */
 static bool restarting;
 
 static void restart_due(UA_Server *server, void *data) {
@@ -581,7 +585,8 @@ static int usage(const char *argv0) {
             "          [--admin-cert gds.der]... [--no-anonymous] [--accept-keys] [--setup]\n"
             "          [--reverse-connect URL]... [--lose-admin kill|hang|close]\n"
             "          [--max-sessions N] [--slow-csr S] [--stall S] [--break MUTANT]\n"
-            "          [--variant NAME] [--list-mutants]\n",
+            "          [--variant NAME] [--list-mutants]\n"
+            "          [--session-timeout MS] [--away S]\n",
             argv0);
     return 2;
 }
@@ -592,6 +597,7 @@ int main(int argc, char **argv) {
     long port = 4841;
     long maxSessions = 0; /* 0: the library's default */
     long slowCsr = 0;
+    long sessionTimeout = 0; /* 0: the library's default */
     const char *pki = "./pki-push";
     const char *trust[MAX_SEED], *crls[MAX_SEED], *reverse[MAX_SEED];
     size_t trustN = 0, crlN = 0, reverseN = 0;
@@ -624,6 +630,12 @@ int main(int argc, char **argv) {
                 return usage(argv[0]);
         } else if(!strcmp(a, "--max-sessions")) {
             if(!gds_parse_long(v, 1, 1000, &maxSessions))
+                return usage(argv[0]);
+        } else if(!strcmp(a, "--session-timeout")) {
+            if(!gds_parse_long(v, 100, 600000, &sessionTimeout))
+                return usage(argv[0]);
+        } else if(!strcmp(a, "--away")) {
+            if(!gds_parse_long(v, 1, 600, &awaySec))
                 return usage(argv[0]);
         } else if(!strcmp(a, "--slow-csr")) {
             if(!gds_parse_long(v, 1, 600, &slowCsr))
@@ -789,6 +801,8 @@ int main(int argc, char **argv) {
 
     if(maxSessions)
         config->maxSessions = (UA_UInt16)maxSessions;
+    if(sessionTimeout)
+        config->maxSessionTimeout = (UA_Double)sessionTimeout;
 
     /* Policy None only for discovery (GetEndpoints), never for sessions */
     config->securityPolicyNoneDiscoveryOnly = !pm_breaking("allow-none");
@@ -852,7 +866,7 @@ int main(int argc, char **argv) {
     for(size_t i = 0; i < adminUsersSize; i++)
         OPENSSL_cleanse(adminUsers[i].pass, sizeof(adminUsers[i].pass));
     if(restarting)
-        (void)sleep(RESTART_AWAY_S);
+        (void)sleep((unsigned)awaySec);
     if(again || restarting) { /* from the defaults, or with the pushed state */
         printf("push_test_server: starting again\n");
         fflush(NULL);

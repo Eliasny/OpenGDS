@@ -1,0 +1,109 @@
+#!/bin/sh
+# The server profile against push_test_server with a fault, a small limit or a
+# slow restart that the mutant runs (run_vs_push.sh) do not have: the verdicts
+# are pinned (expected/fault_<name>.csv).
+#   accepted-uri         a change in use at once, and a wrong URI accepted:
+#                        SRV-UPD-03 fails, the right certificate is put back
+#   delete-noop          an Object that never showed its credential: not a
+#                        Pass of SRV-KC-09
+#   no-endpoint-cert     the certificate in use is deleted: a Fail, and the
+#                        restore is incomplete
+#   kept-session         a removed certificate's session stays, and idle
+#                        sessions are closed after 6 s: still a Fail
+#   idle-handle          an idle file handle stays, and idle sessions are
+#                        closed after 6 s: still a Fail
+#   silent-add           AddCertificate is never answered: Not tested
+#   one-session-restore  one Session: the restore waits for it and passes
+#   lost-restore         the admin session is lost for good: the restore fails
+#   long-away            a restart of 35 s: the time counts from the response
+#   one-session-at-once  one Session, and the change closes its channel:
+#                        Not tested, no crash
+# Usage: run_faults.sh <bindir> <workdir> <expected-dir> <port>
+#   ONLY  run only this one
+# SPDX-License-Identifier: MPL-2.0
+set -u
+. "$(dirname "$0")/../../../tests/listening.sh" # listening()
+B=$(cd "$1" && pwd)
+rm -rf "$2"
+mkdir -p "$2"
+chmod 700 "$2"
+W=$(cd "$2" && pwd)
+E=$(cd "$3" && pwd)
+PORT=$4
+ONLY=${ONLY:-}
+RC=0
+SRV=""
+# KILL: a process stopped by --lose-admin hang does not end on TERM
+trap '[ -n "$SRV" ] && kill -KILL "$SRV" 2>/dev/null; true' EXIT INT TERM
+
+"$B/gdsaudit" server --work "$W/aud" --init-only > /dev/null || exit 2
+# two names: push_test_server stores each --trust file under its own
+cp "$W/aud/own/cert.der" "$W/auditor-plain.der"
+cp "$W/aud/admin/own/cert.der" "$W/auditor-admin.der"
+
+# fault <name> <exit code> <tests> <gdsaudit options> [push_test_server options]
+# (exit code 1: the run cannot restore the target)
+fault() {
+    name=$1
+    want=$2
+    tests=$3
+    opts=$4
+    shift 4
+    PORT=$((PORT + 1))
+    [ -n "$ONLY" ] && [ "$ONLY" != "$name" ] && return
+    echo "=== $name: push_test_server $*"
+    "$B/push_test_server" --port "$PORT" --pki "$W/pki-$name" \
+        --trust "$W/auditor-plain.der" --trust "$W/auditor-admin.der" \
+        --admin-cert "$W/auditor-admin.der" "$@" > "$W/server-$name.log" 2>&1 &
+    SRV=$!
+    i=0
+    until listening "$W/server-$name.log"; do
+        i=$((i + 1))
+        if [ $i -gt 100 ]; then
+            echo "push_test_server did not start:"
+            cat "$W/server-$name.log"
+            exit 2
+        fi
+        sleep 0.1
+    done
+    # shellcheck disable=SC2086 # opts is a list of options
+    "$B/gdsaudit" server --url "opc.tcp://127.0.0.1:$PORT" --tofu --work "$W/aud" \
+        --allow-changes $opts --only "$tests" --expect "$E/fault_$name.csv" \
+        > "$W/$name.tap" 2>&1
+    got=$?
+    kill -KILL "$SRV" 2>/dev/null
+    wait "$SRV" 2>/dev/null
+    SRV=""
+    cat "$W/$name.tap"
+    if [ $got -ne "$want" ] || ! grep -q "^# expectations: 0 mismatch" "$W/$name.tap"; then
+        echo "FAILED: $name: exit code $got, want $want, or a verdict not as pinned"
+        tail -40 "$W/server-$name.log"
+        RC=1
+    fi
+}
+
+CHANGE=SRV-TL-02,SRV-UPD-01,SRV-TXN-03
+fault accepted-uri 0 "SRV-TL-02,SRV-UPD-01,SRV-UPD-03,SRV-TXN-03" "--settle-timeout 20" \
+    --variant apply-at-once --break update-no-uri-check
+fault delete-noop 0 "SRV-KC-01,SRV-KC-09" "" --break kc-delete-noop
+fault no-endpoint-cert 1 "SRV-TL-02,SRV-UPD-01,SRV-UPD-13,SRV-RESTORE" "--settle-timeout 10" \
+    --break delete-drops-endpoint
+fault kept-session 0 "$CHANGE,SRV-WIRE-07" "--settle-timeout 15" \
+    --break wire-keep-removed-sessions --session-timeout 6000
+fault idle-handle 0 "SRV-TL-02,SRV-TL-18" "--slow --settle-timeout 20" \
+    --break no-activity-timeout --session-timeout 6000
+fault silent-add 0 "SRV-TL-02,SRV-TL-09" "--request-timeout 5 --settle-timeout 10" \
+    --break addcert-silent
+grep -q "^# 1 test(s) Not tested because .*AddCertificate (BadTimeout)" "$W/silent-add.tap" ||
+    { [ -n "$ONLY" ] && [ "$ONLY" != silent-add ]; } ||
+    { echo "FAILED: silent-add: the report does not name the call"; RC=1; }
+fault one-session-restore 0 "$CHANGE,SRV-RESTORE" "--settle-timeout 20" \
+    --max-sessions 1 --session-timeout 10000
+fault lost-restore 1 "$CHANGE,SRV-WIRE-04,SRV-RESTORE" "--request-timeout 5 --settle-timeout 10" \
+    --lose-admin hang
+fault long-away 0 "$CHANGE" "--settle-timeout 90" --variant restarts --away 35
+fault one-session-at-once 0 "SRV-TL-02,SRV-UPD-01" "--settle-timeout 20" \
+    --variant apply-at-once --max-sessions 1 --session-timeout 10000
+
+[ $RC -eq 0 ] && echo "the pinned verdicts"
+exit $RC

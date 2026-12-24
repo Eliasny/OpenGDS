@@ -11,6 +11,14 @@
 #   empty-slot       a CertificateType without a certificate
 #   event-subtypes   the audit events are of subtypes
 #   kc-delete-keeps  DeleteCredential keeps the Object without a credential
+#   lists-at-once    no transactions: a trust list is in use before the
+#                    response, a certificate waits for ApplyChanges
+#   no-delete        no DeleteCertificate
+#   audit-late       an audit event follows its change seconds later, after
+#                    unrelated events
+#   kc-other-profile CreateCredential takes one ProfileUri only, another one
+#   expired-time-invalid  an expired client certificate is refused with
+#                    Bad_CertificateTimeInvalid (with a fault that lists it)
 # Usage: run_variants.sh <bindir> <workdir> <expected-dir> <port>
 #   ONLY  run only this variant
 # SPDX-License-Identifier: MPL-2.0
@@ -26,7 +34,8 @@ PORT=$4
 ONLY=${ONLY:-}
 RC=0
 SRV=""
-trap '[ -n "$SRV" ] && kill "$SRV" 2>/dev/null; true' EXIT INT TERM
+# the server's pid is in $W/server.pid: --restart-cmd replaces it
+trap '[ -n "$SRV" ] && kill "$(cat "$W/server.pid")" 2>/dev/null; true' EXIT INT TERM
 
 "$B/gdsaudit" server --work "$W/aud" --init-only > /dev/null || exit 2
 # two names: push_test_server stores each --trust file under its own
@@ -41,10 +50,21 @@ variant() {
     PORT=$((PORT + 1))
     [ -n "$ONLY" ] && [ "$ONLY" != "$name" ] && return
     echo "=== push_test_server --variant $name"
-    "$B/push_test_server" --port "$PORT" --pki "$W/pki-$name" --variant "$name" \
+    set -- --port "$PORT" --pki "$W/pki-$name" --variant "$name" \
         --trust "$W/auditor-plain.der" --trust "$W/auditor-admin.der" \
-        --admin-cert "$W/auditor-admin.der" "$@" > "$W/server-$name.log" 2>&1 &
+        --admin-cert "$W/auditor-admin.der" "$@"
+    # --restart-cmd: stop the server and start it again on the same PKI
+    {
+        echo '#!/bin/sh'
+        echo "pid=\$(cat '$W/server.pid')"
+        echo 'kill "$pid"; while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done'
+        printf "'%s' " "$B/push_test_server" "$@"
+        echo ">> '$W/server-$name.log' 2>&1 &"
+        echo "echo \$! > '$W/server.pid'"
+    } > "$W/restart.sh"
+    "$B/push_test_server" "$@" > "$W/server-$name.log" 2>&1 &
     SRV=$!
+    echo "$SRV" > "$W/server.pid"
     i=0
     until listening "$W/server-$name.log"; do
         i=$((i + 1))
@@ -56,10 +76,10 @@ variant() {
         sleep 0.1
     done
     "$B/gdsaudit" server --url "opc.tcp://127.0.0.1:$PORT" --tofu --work "$W/aud" \
-        --slow --allow-changes --settle-timeout 40 --only "$tests" --expect "$E/variant_$name.csv" \
-        > "$W/$name.tap" 2>&1
+        --slow --allow-changes --settle-timeout 40 --restart-cmd "sh '$W/restart.sh'" \
+        --only "$tests" --expect "$E/variant_$name.csv" > "$W/$name.tap" 2>&1
     got=$?
-    kill "$SRV" 2>/dev/null
+    kill "$(cat "$W/server.pid")" 2>/dev/null
     wait "$SRV" 2>/dev/null
     SRV=""
     cat "$W/$name.tap"
@@ -78,6 +98,11 @@ variant restarts "$CHANGE,SRV-UPD-13,SRV-TXN-11,SRV-WIRE-01,SRV-WIRE-03,SRV-AUD-
 variant empty-slot "SRV-CAP-03,SRV-CAP-09,$CHANGE,SRV-UPD-11"
 variant event-subtypes "$CHANGE,SRV-AUD-01,SRV-AUD-02"
 variant kc-delete-keeps "SRV-KC-01,SRV-KC-04,SRV-KC-05,SRV-KC-09,SRV-KC-10"
+variant lists-at-once "$CHANGE,SRV-PER-04"
+variant no-delete "$CHANGE,SRV-UPD-13,SRV-TXN-02"
+variant audit-late "$CHANGE,SRV-AUD-01,SRV-AUD-02"
+variant kc-other-profile "SRV-KC-01,SRV-KC-02"
+variant expired-time-invalid "SRV-REJ-02" --break rejected-records-expired
 
 [ $RC -eq 0 ] && echo "allowed behaviour: no Fail, the pinned verdicts"
 exit $RC

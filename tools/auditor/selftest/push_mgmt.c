@@ -51,6 +51,9 @@ static const struct {
 } mutants[] = {
     {"drop-last-chunk", "SRV-TL-02", "TrustList Write drops the last chunk before CloseAndUpdate"},
     {"update-refuse-valid", "SRV-UPD-01", "UpdateCertificate refuses every certificate"},
+    {"addcert-silent", "SRV-TL-09", "AddCertificate is never answered"},
+    {"delete-drops-endpoint", "SRV-UPD-13",
+     "ApplyChanges deletes the certificate in use: the endpoints have none"},
     {"apply-ignored", "SRV-TXN-03",
      "ApplyChanges returns Good but drops a transaction that holds a certificate"},
     {"anon-admin", "SRV-SEC-01", "an anonymous session has SecurityAdmin"},
@@ -271,7 +274,9 @@ static const char *variant;
 bool pm_variant_set(const char *name) {
     static const char *const names[] = {"apply-at-once", "no-transactions", "restarts",
                                         "empty-slot", "event-subtypes",
-                                        "kc-delete-keeps"};
+                                        "kc-delete-keeps",
+                                        "lists-at-once", "no-delete", "audit-late",
+                                        "kc-other-profile", "expired-time-invalid"};
     for(size_t i = 0; i < GDS_ARRAY_SIZE(names); i++)
         if(strcmp(names[i], name) == 0) {
             variant = names[i];
@@ -779,6 +784,12 @@ static UA_StatusCode close_and_update(const UA_NodeId *sessionId, pm_file *f) {
         r = UA_STATUSCODE_BADREQUESTTOOLARGE;
     else
         r = certs_check(&in); /* §7.8.2.5: on error the whole list is discarded */
+    if(pm_variant("lists-at-once")) {
+        if(r == UA_STATUSCODE_GOOD)
+            r = install_list(&in);
+        UA_TrustListDataType_clear(&in);
+        return r;
+    }
     if(r == UA_STATUSCODE_GOOD)
         r = txn_join(sessionId);
     if(r == UA_STATUSCODE_GOOD)
@@ -791,6 +802,7 @@ static UA_StatusCode close_and_update(const UA_NodeId *sessionId, pm_file *f) {
 
 static UA_StatusCode apply(bool closeNow);
 static UA_StatusCode apply_done(UA_StatusCode r);
+static UA_StatusCode renegotiate_at_once(void);
 
 static UA_StatusCode tlClose(METHOD_ARGS) {
     UNUSED_ARGS;
@@ -827,7 +839,8 @@ static UA_StatusCode tlCloseAndUpdate(METHOD_ARGS) {
         r = apply_done(apply(false));
     if(r != UA_STATUSCODE_GOOD)
         return r;
-    UA_Boolean applyRequired = !breaking("apply-required-false") && !pm_variant("apply-at-once");
+    UA_Boolean applyRequired = !breaking("apply-required-false") && !pm_variant("apply-at-once") &&
+                               !pm_variant("lists-at-once");
     return UA_Variant_setScalarCopy(&output[0], &applyRequired, &UA_TYPES[UA_TYPES_BOOLEAN]);
 }
 
@@ -1094,7 +1107,7 @@ static UA_StatusCode scUpdateCertificate(METHOD_ARGS) {
     if(breaking("txn-persist-uncommitted"))
         persist_queued_cert();
     D.group = true;
-    if(pm_variant("apply-at-once") && (r = apply_done(apply(false))) != UA_STATUSCODE_GOOD)
+    if(pm_variant("apply-at-once") && (r = renegotiate_at_once()) != UA_STATUSCODE_GOOD)
         return r;
     UA_Boolean applyRequired = !pm_variant("apply-at-once");
     return UA_Variant_setScalarCopy(&output[0], &applyRequired, &UA_TYPES[UA_TYPES_BOOLEAN]);
@@ -1204,7 +1217,57 @@ static void audit_common(UA_KeyValuePair *f, UA_UInt32 method) {
     UA_Variant_setScalar(&f[6].value, &user, &UA_TYPES[UA_TYPES_STRING]);
 }
 
+/* Variant audit-late: a change first raises LATE_NOISE events of another
+ * type, and its own audit event LATE_MS later */
+#define LATE_NOISE 40
+#define LATE_MS 3000
+
+static void noise(void) {
+    for(int i = 0; i < LATE_NOISE; i++)
+        audit_event(ns0(UA_NS0ID_SYSTEMEVENTTYPE), UA_NS0ID_SERVER, "unrelated", NULL, 0);
+}
+
+static void raise_late(UA_ServerCallback cb) {
+    UA_EventLoop *el = UA_Server_getConfig(P.server)->eventLoop;
+    UA_DateTime due = el->dateTime_nowMonotonic(el) + LATE_MS * UA_DATETIME_MSEC;
+    if(UA_Server_addTimedCallback(P.server, cb, NULL, due, NULL) != UA_STATUSCODE_GOOD)
+        UA_LOG_WARNING(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "no late audit event");
+}
+
+static void trustlist_event(void);
+static void certificate_event(void);
+static UA_NodeId lateType; /* of the certificate: a numeric id, nothing to free */
+
+static void late_trustlist(UA_Server *server, void *data) {
+    (void)server, (void)data;
+    trustlist_event();
+}
+
+static void late_certificate(UA_Server *server, void *data) {
+    (void)server, (void)data;
+    certificate_event();
+}
+
 static void audit_trustlist(void) {
+    if(pm_variant("audit-late")) {
+        noise();
+        raise_late(late_trustlist);
+    } else {
+        trustlist_event();
+    }
+}
+
+static void audit_certificate(void) {
+    lateType = P.certType;
+    if(pm_variant("audit-late")) {
+        noise();
+        raise_late(late_certificate);
+    } else {
+        certificate_event();
+    }
+}
+
+static void trustlist_event(void) {
     if(breaking("audit-no-trustlist-event"))
         return;
     UA_NodeId tl = ns0(DAG_TL_NODE);
@@ -1221,7 +1284,7 @@ static void audit_trustlist(void) {
     audit_event(type, DAG_TL_NODE, "TrustList updated", f, n);
 }
 
-static void audit_certificate(void) {
+static void certificate_event(void) {
     if(breaking("audit-no-cert-event"))
         return;
     UA_NodeId group = ns0(DAG_NODE);
@@ -1229,7 +1292,7 @@ static void audit_certificate(void) {
     audit_common(f, UA_NS0ID_SERVERCONFIGURATION_APPLYCHANGES);
     size_t n = 7;
     f[n].key = UA_QUALIFIEDNAME(0, "/CertificateType");
-    UA_Variant_setScalar(&f[n++].value, &P.certType, &UA_TYPES[UA_TYPES_NODEID]);
+    UA_Variant_setScalar(&f[n++].value, &lateType, &UA_TYPES[UA_TYPES_NODEID]);
     if(!breaking("audit-cert-event-no-group")) {
         f[n].key = UA_QUALIFIEDNAME(0, "/CertificateGroup");
         UA_Variant_setScalar(&f[n++].value, &group, &UA_TYPES[UA_TYPES_NODEID]);
@@ -1382,7 +1445,10 @@ static void reason_write(const char *text) {
 }
 
 /* An ApplyChanges still waiting for respond_due at shutdown */
+static void renegotiate_free(void);
+
 static void notice_free(void) {
+    renegotiate_free();
     UA_ByteString_clear(&N.cert);
     UA_NodeId_clear(&N.type);
 }
@@ -1446,6 +1512,46 @@ static void notice_due(UA_Server *server, void *data) {
     UA_DateTime due = el->dateTime_nowMonotonic(el) + PM_PUBLISH_MS * UA_DATETIME_MSEC;
     if(UA_Server_addTimedCallback(server, respond_due, NULL, due, NULL) != UA_STATUSCODE_GOOD)
         respond_due(server, NULL); /* at once, then */
+}
+
+/* Variant apply-at-once: the change is in use before the response, and the
+ * channels close after it (§7.10.9: once the response is returned) */
+static struct {
+    bool due;
+    UA_ByteString cert; /* the last one put in use */
+    UA_NodeId type;
+} L;
+
+static void close_channels(UA_Server *server, void *data) {
+    (void)data;
+    L.due = false;
+    UA_StatusCode c = UA_Server_updateCertificate(
+        server, ns0(UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP), L.type,
+        L.cert, NULL);
+    if(c != UA_STATUSCODE_GOOD)
+        UA_LOG_WARNING(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "closing the channels -> %s",
+                       UA_StatusCode_name(c));
+}
+
+static void renegotiate_free(void) {
+    UA_ByteString_clear(&L.cert);
+    UA_NodeId_clear(&L.type);
+}
+
+static UA_StatusCode renegotiate_at_once(void) {
+    UA_ByteString_clear(&L.cert);
+    UA_NodeId_clear(&L.type);
+    UA_StatusCode r = UA_ByteString_copy(&P.cert, &L.cert) | UA_NodeId_copy(&P.certType, &L.type);
+    if(r == UA_STATUSCODE_GOOD)
+        r = apply_done(apply(false));
+    if(r != UA_STATUSCODE_GOOD || L.due)
+        return r; /* a close already on its way takes this certificate */
+    UA_EventLoop *el = UA_Server_getConfig(P.server)->eventLoop;
+    /* due at once: the loop sends the response first */
+    r = UA_Server_addTimedCallback(P.server, close_channels, NULL,
+                                   el->dateTime_nowMonotonic(el), NULL);
+    L.due = r == UA_STATUSCODE_GOOD;
+    return r;
 }
 
 static UA_StatusCode notice_start(UA_Variant *output) {
@@ -1514,6 +1620,13 @@ static UA_StatusCode scApplyChanges(METHOD_ARGS) {
         if(notice_start(output) == UA_STATUSCODE_GOOD)
             return UA_STATUSCODE_GOODCOMPLETESASYNCHRONOUSLY; /* notice_due completes it */
     }
+    if(P.hasDelete && breaking("delete-drops-endpoint")) {
+        UA_ServerConfig *cfg = UA_Server_getConfig(P.server);
+        /* GetEndpoints takes serverCertificate from the SecurityPolicy */
+        for(size_t i = 0; i < cfg->securityPoliciesSize; i++)
+            UA_ByteString_clear(&cfg->securityPolicies[i].localCertificate);
+        return apply_done(UA_STATUSCODE_GOOD);
+    }
     /* §7.10.7: the endpoints use the certificate, so it is not deleted */
     if(P.hasDelete && !breaking("delete-in-use"))
         return apply_done(UA_STATUSCODE_BADINVALIDSTATE);
@@ -1580,10 +1693,6 @@ static UA_StatusCode scGetCertificates(METHOD_ARGS) {
     size_t nCerts = P.deleted ? 0 : 1;
     if(P.deleted)
         nTypes = 0;
-    if(pm_variant("empty-slot")) {
-        types[1] = ns0(UA_NS0ID_RSAMINAPPLICATIONCERTIFICATETYPE);
-        nTypes = nCerts = 2;
-    }
     r = UA_Variant_setArrayCopy(&output[0], types, nTypes, &UA_TYPES[UA_TYPES_NODEID]);
     if(r == UA_STATUSCODE_GOOD)
         r = UA_Variant_setArrayCopy(&output[1], certs, nCerts, &UA_TYPES[UA_TYPES_BYTESTRING]);
@@ -1659,8 +1768,9 @@ static UA_StatusCode optional_methods(UA_Server *server) {
     arg(&out[0], "Certificate", UA_NS0ID_BYTESTRING, false);
     r |= add_method(server, UA_NS0ID_SERVERCONFIGURATION_CREATESELFSIGNEDCERTIFICATE,
                     "CreateSelfSignedCertificate", scCreateSelfSigned, 7, in, 1, out);
-    r |= add_method(server, UA_NS0ID_SERVERCONFIGURATION_DELETECERTIFICATE, "DeleteCertificate",
-                    scDeleteCertificate, 2, in, 0, NULL);
+    if(!pm_variant("no-delete"))
+        r |= add_method(server, UA_NS0ID_SERVERCONFIGURATION_DELETECERTIFICATE,
+                        "DeleteCertificate", scDeleteCertificate, 2, in, 0, NULL);
     return r;
 }
 
@@ -1805,8 +1915,9 @@ static bool any_open(void) {
     return write;
 }
 
-static UA_StatusCode list_change_allowed(void) {
-    if(any_open())
+/* open: what forbids the change */
+static UA_StatusCode list_change_allowed(bool open) {
+    if(open)
         return UA_STATUSCODE_BADINVALIDSTATE;
     return P.txn && !breaking("txn-interleave") ? UA_STATUSCODE_BADTRANSACTIONPENDING
                                                 : UA_STATUSCODE_GOOD;
@@ -1983,6 +2094,8 @@ static bool in_list(const UA_ByteString *l, size_t n, const UA_ByteString *x) {
 
 static UA_StatusCode tlAddCertificate(METHOD_ARGS) {
     UNUSED_ARGS;
+    if(breaking("addcert-silent")) /* never completed: the caller gets no answer */
+        return UA_STATUSCODE_GOODCOMPLETESASYNCHRONOUSLY;
     (void)output;
     (void)outputSize;
     UA_StatusCode r = need_channel(sessionId, false);
@@ -1993,7 +2106,7 @@ static UA_StatusCode tlAddCertificate(METHOD_ARGS) {
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     const UA_ByteString *cert = input[0].data;
     bool trusted = *(const UA_Boolean *)input[1].data;
-    if(!breaking("addcert-while-open") && (r = list_change_allowed()) != UA_STATUSCODE_GOOD)
+    if(!breaking("addcert-while-open") && (r = list_change_allowed(any_open())) != UA_STATUSCODE_GOOD)
         return r;
     if(!trusted && !breaking("addcert-issuer-allowed"))
         return UA_STATUSCODE_BADCERTIFICATEINVALID; /* issuers come with CRLs: Write only */
@@ -2116,7 +2229,8 @@ static UA_StatusCode tlRemoveCertificate(METHOD_ARGS) {
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     const UA_String *thumb = input[0].data;
     bool trusted = *(const UA_Boolean *)input[1].data;
-    if((r = list_change_allowed()) != UA_STATUSCODE_GOOD)
+    /* a list open for reading only does not stop a removal */
+    if((r = list_change_allowed(write_open())) != UA_STATUSCODE_GOOD)
         return r;
     UA_TrustListDataType cur;
     if((r = current_list(&cur)) != UA_STATUSCODE_GOOD)
@@ -2172,7 +2286,8 @@ static UA_StatusCode advertise(UA_Server *server) {
     UA_Variant_setScalar(&v, &max, &UA_TYPES[UA_TYPES_UINT32]);
     r |= UA_Server_writeValue(server, ns0(UA_NS0ID_SERVERCONFIGURATION_MAXTRUSTLISTSIZE), v);
     /* SupportsTransactions (Optional) is not in the library's ns0 instance */
-    UA_Boolean yes = !pm_variant("apply-at-once") && !pm_variant("no-transactions");
+    UA_Boolean yes = !pm_variant("apply-at-once") && !pm_variant("no-transactions") &&
+                     !pm_variant("lists-at-once");
     UA_VariableAttributes va = UA_VariableAttributes_default;
     UA_Variant_setScalar(&va.value, &yes, &UA_TYPES[UA_TYPES_BOOLEAN]);
     va.dataType = UA_TYPES[UA_TYPES_BOOLEAN].typeId;
@@ -2377,6 +2492,8 @@ static UA_StatusCode verify_client(UA_CertificateGroup *g, const UA_ByteString *
     if(breaking("wire-ignore-crl") && r == UA_STATUSCODE_BADCERTIFICATEREVOKED)
         return UA_STATUSCODE_GOOD;
     reject_note(cert, r);
+    if(r != UA_STATUSCODE_GOOD && pm_variant("expired-time-invalid") && !in_time(cert))
+        return UA_STATUSCODE_BADCERTIFICATETIMEINVALID;
     return r;
 }
 

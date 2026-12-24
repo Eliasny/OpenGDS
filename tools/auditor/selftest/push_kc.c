@@ -157,6 +157,10 @@ static UA_StatusCode create_args(size_t inN, const UA_Variant *in) {
         return UA_STATUSCODE_GOOD;
     if(!valid_uri(in[1].data) || !valid_uri(in[2].data))
         return UA_STATUSCODE_BADINVALIDARGUMENT;
+    /* variant kc-other-profile: one profile only, not the usual one */
+    const UA_String only = UA_STRING("urn:opengds:test:profile");
+    if(pm_variant("kc-other-profile") && !UA_String_equal(in[2].data, &only))
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
     const UA_String *urls = in[3].data;
     for(size_t i = 0; i < in[3].arrayLength; i++)
         if(!valid_url(&urls[i]))

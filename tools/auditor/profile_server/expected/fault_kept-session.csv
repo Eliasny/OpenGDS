@@ -1,0 +1,5 @@
+# push_test_server --break wire-keep-removed-sessions --session-timeout 6000 (run_faults.sh)
+SRV-TL-02,pass
+SRV-UPD-01,pass
+SRV-TXN-03,pass
+SRV-WIRE-07,fail

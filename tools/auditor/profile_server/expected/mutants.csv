@@ -58,6 +58,7 @@ update-accept-bad-key,SRV-UPD-10,fail
 getcerts-mismatched,SRV-UPD-11,fail
 selfsigned-overwrite,SRV-UPD-12,fail
 delete-in-use,SRV-UPD-13,fail
+delete-drops-endpoint,SRV-UPD-13,fail
 apply-required-false,SRV-TXN-01,fail
 apply-early,SRV-TXN-02,fail
 apply-ignored,SRV-TXN-03,fail
@@ -80,6 +81,7 @@ wire-trust-all,SRV-WIRE-06,fail
 wire-keep-removed-sessions,SRV-WIRE-07,fail
 wire-crl-no-reeval,SRV-WIRE-08,fail
 rejected-not-recorded,SRV-REJ-01,warn
+no-rejected-list-method,SRV-REJ-01,fail
 rejected-records-invalid,SRV-REJ-02,fail
 rejected-garbage,SRV-REJ-03,fail
 group-rejected-broken,SRV-REJ-04,fail
@@ -92,7 +94,7 @@ setup-no-cert,SRV-SET-02,fail
 setup-exit-no-role,SRV-SET-03,fail
 setup-sticky,SRV-SET-04,fail
 setup-open-after,SRV-SET-05,warn
-reset-no-shutdown,SRV-SET-06,warn
+reset-no-shutdown,SRV-SET-06,fail
 audit-no-trustlist-event,SRV-AUD-01,fail
 audit-no-cert-event,SRV-AUD-02,fail
 kc-create-noop,SRV-KC-01,fail
