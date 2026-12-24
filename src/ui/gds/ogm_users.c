@@ -30,6 +30,7 @@ typedef struct {
 typedef struct {
     gboolean roles;     /* the Roles tab, not the Users tab */
     GtkWidget *users, *rolesTable, *stack, *note;
+    GtkWidget *usersStack, *usersNote; /* in place of the users' table only */
     ogm_access_job *data; /* the last read */
     UA_StatusCode status;
     gboolean loading;
@@ -200,6 +201,26 @@ static gboolean hit(const char *find, const char *a, const char *b) {
     return h;
 }
 
+/* Why the users' table is empty. */
+static void show_users_note(users_page *up) {
+    const ogm_access_job *d = up->data;
+    const char *note = NULL;
+    char line[512];
+    if(d && g_list_model_get_n_items(G_LIST_MODEL(ogui_table_store(up->users))) == 0) {
+        /* Users is readable by a SecurityAdmin only (OPC 10000-18 §5.2.1) */
+        if(d->usersStatus == UA_STATUSCODE_BADUSERACCESSDENIED) {
+            note = "Only a SecurityAdmin sees the users.";
+        } else if(d->usersStatus != UA_STATUSCODE_GOOD) {
+            ogui_status_line(d->usersStatus, "Reading the users", line, sizeof(line));
+            note = line;
+        } else if(up->find && *up->find) {
+            note = "No user matches.";
+        }
+    }
+    gtk_label_set_text(GTK_LABEL(up->usersNote), note ? note : "");
+    gtk_stack_set_visible_child_name(GTK_STACK(up->usersStack), note ? "note" : "table");
+}
+
 static void fill(OgmPage *p) {
     users_page *up = P(p);
     const ogm_access_job *d = up->data;
@@ -247,6 +268,7 @@ static void fill(OgmPage *p) {
         if(keep)
             ogui_table_select(up->users, keep);
         g_free(keep);
+        show_users_note(up);
     }
     OguiRow *rsel = ogui_table_selected(up->rolesTable);
     char *rkeep = rsel ? g_strdup(ogui_row_get_id(rsel)) : NULL;
@@ -269,6 +291,9 @@ static void fill(OgmPage *p) {
     if(rkeep)
         ogui_table_select(up->rolesTable, rkeep);
     g_free(rkeep);
+    if(up->roles && !note && up->find && *up->find &&
+       g_list_model_get_n_items(G_LIST_MODEL(rst)) == 0)
+        note = "No role matches.";
     gtk_label_set_text(GTK_LABEL(up->note), note ? note : "");
     gtk_stack_set_visible_child_name(GTK_STACK(up->stack), note ? "note" : "lists");
     show_props(p);
@@ -668,6 +693,13 @@ static void page_free(OgmPage *p) {
     g_free(P(p));
 }
 
+static GtkWidget *note_label(void) {
+    GtkWidget *l = gtk_label_new("");
+    gtk_widget_add_css_class(l, "ogui-dim");
+    gtk_label_set_wrap(GTK_LABEL(l), TRUE);
+    return l;
+}
+
 static OgmPage *page_new(OgmManager *m, gboolean roles) {
     static const ogui_column ucols[] = {
         {"Name", 200, OGUI_COL_TEXT, U_NAME},
@@ -706,7 +738,11 @@ static OgmPage *page_new(OgmManager *m, gboolean roles) {
         up->users = ogui_table_new(ucols, G_N_ELEMENTS(ucols));
         ogui_table_on_select(up->users, on_select, p);
         GtkWidget *paned = gtk_paned_new(GTK_ORIENTATION_VERTICAL);
-        gtk_paned_set_start_child(GTK_PANED(paned), up->users);
+        up->usersNote = note_label();
+        up->usersStack = gtk_stack_new();
+        gtk_stack_add_named(GTK_STACK(up->usersStack), up->users, "table");
+        gtk_stack_add_named(GTK_STACK(up->usersStack), up->usersNote, "note");
+        gtk_paned_set_start_child(GTK_PANED(paned), up->usersStack);
         GtkWidget *bottom = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
         gtk_box_append(GTK_BOX(bottom), ogui_subheader_new("What each role may do"));
         gtk_widget_set_vexpand(up->rolesTable, TRUE);
@@ -715,9 +751,7 @@ static OgmPage *page_new(OgmManager *m, gboolean roles) {
         gtk_paned_set_position(GTK_PANED(paned), 280);
         lists = paned;
     }
-    up->note = gtk_label_new("");
-    gtk_widget_add_css_class(up->note, "ogui-dim");
-    gtk_label_set_wrap(GTK_LABEL(up->note), TRUE);
+    up->note = note_label();
     up->stack = gtk_stack_new();
     gtk_stack_add_named(GTK_STACK(up->stack), lists, "lists");
     gtk_stack_add_named(GTK_STACK(up->stack), up->note, "note");

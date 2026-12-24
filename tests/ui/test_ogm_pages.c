@@ -1337,7 +1337,7 @@ static gboolean says_read_failed(void) {
 /* A user who holds the Role, and a request that is listed: the page does
  * not say that only that Role may decide it. */
 static void test_rights_unread_listed(void) {
-    const char *only = "Only a RegistrationAuthorityAdmin can read and decide a request.";
+    const char *only = "Only a RegistrationAuthorityAdmin can read and decide requests.";
     sign_in("approver");
     CHECK(wait_for(two_requests));
     open_page("requests");

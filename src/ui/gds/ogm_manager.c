@@ -478,6 +478,8 @@ void ogm_app_status(OgmManager *m, const ogm_app *a, ogui_cert_info *ci, gboolea
         (void)g_strlcpy(status, "Request waiting", statusLen);
     else if(*hasCert)
         ogui_validity_text(ci, time(NULL), OGUI_EXPIRY_WARN_DAYS, status, statusLen);
+    else if(a->certsStatus == UA_STATUSCODE_BADUSERACCESSDENIED) /* the column is narrow */
+        (void)g_strlcpy(status, "Certificate not shown", statusLen);
     else if(a->certsStatus != UA_STATUSCODE_GOOD)
         (void)g_strlcpy(status, "Certificate not readable", statusLen);
     else

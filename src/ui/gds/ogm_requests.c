@@ -210,7 +210,10 @@ static void row_texts(OgmManager *m, const ogm_pending *q, char **t) {
     t[R_WAITING] = waiting_text(q->time);
     const ogm_request_job *d = q->detail;
     if(!d) {
-        t[R_APP] = g_strdup(q->detailStatus == UA_STATUSCODE_GOOD ? "…" : "");
+        /* "…" while it loads; nothing is loaded for who may not read it */
+        t[R_APP] = g_strdup((m->may & OGM_MAY_READ_REQUEST) && q->detailStatus == UA_STATUSCODE_GOOD
+                                ? "…"
+                                : "");
         t[R_URI] = g_strdup("");
         t[R_KIND] = g_strdup("");
         t[R_GROUP] = g_strdup("");
@@ -340,25 +343,26 @@ static void show_detail(OgmPage *p) {
     update_actions(p);
     GListStore *st = ogui_table_store(rp->cmp);
     g_list_store_remove_all(st);
-    if(!q) {
-        gtk_label_set_text(GTK_LABEL(rp->empty), empty_text(m));
+    const ogm_request_job *d = q ? q->detail : NULL;
+    const char *nothing = NULL; /* said in place of the details and their buttons */
+    if(!q)
+        nothing = empty_text(m);
+    else if(!d && !(m->may & OGM_MAY_READ_REQUEST)) /* GetCertificateRequest is not its to call */
+        nothing = m->rightsRead ? "Only a RegistrationAuthorityAdmin can read and decide requests."
+                                : rights_unread;
+    if(nothing) {
+        gtk_label_set_text(GTK_LABEL(rp->empty), nothing);
         gtk_stack_set_visible_child_name(GTK_STACK(rp->stack), "empty");
         return;
     }
     gtk_stack_set_visible_child_name(GTK_STACK(rp->stack), "detail");
-    const ogm_request_job *d = q->detail;
     char *name = d && d->hasRec ? rec_name(&d->rec) : NULL;
     char *head = g_strdup_printf("Request from %s", name ? name : "an application");
     gtk_label_set_text(GTK_LABEL(rp->header), head);
     g_free(head);
     if(!d) {
         char line[512] = "Reading the request…";
-        /* the server does not let this session read it (GetCertificateRequest) */
-        if(!m->rightsRead)
-            (void)g_strlcpy(line, rights_unread, sizeof(line));
-        else if(!(m->may & OGM_MAY_READ_REQUEST))
-            (void)g_strlcpy(line, "Only a RegistrationAuthorityAdmin can read and decide a request.", sizeof(line));
-        else if(q->detailStatus != UA_STATUSCODE_GOOD)
+        if(q->detailStatus != UA_STATUSCODE_GOOD)
             ogui_status_line(q->detailStatus, "Reading the request", line, sizeof(line));
         cmp_row(st, "Request", "", "", line, FALSE);
         gtk_label_set_text(GTK_LABEL(rp->certType), "");
