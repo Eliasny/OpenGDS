@@ -1,6 +1,7 @@
 /* OpenGDS - gdsctl, the offline host tool (docs/architecture.md).
  *
  *   gdsctl verify-audit --store <store.db> --journal <file> [--journal <file> ...]
+ *                       [--crl <file> ...] [--ca-cert <file> ...]
  *   gdsctl backup --store <store.db> --ca-dir <dir> --out <archive>
  *                 --passphrase-file <file> [--kdf-cost <10..20>]
  *   gdsctl restore --archive <archive> --passphrase-file <file>
@@ -8,8 +9,14 @@
  *   gdsctl push-targets add|remove|list --store <store.db> ... (push_targets.c)
  *   gdsctl --help | --version   the usage, or "gdsctl <version>"
  *
+ * verify-audit takes ca.crl and ca.der from each journal's directory and its
+ * nistP256/ and nistP384/: a certificate that is revoked and no longer in the
+ * store is counted, not a finding. --crl and --ca-cert (DER) are for a journal
+ * copied without them.
+ *
  * verify-audit exit status: 0 everything verifies, 1 findings (listed on
- * stdout), 2 usage or a store or journal that cannot be read. backup: 0
+ * stdout), 2 usage, a store, journal, CRL or CA certificate that cannot be
+ * read, or a CRL that no CA certificate verifies. backup: 0
  * written, 2 error. restore: 0 restored, 1 findings (nothing restored), 2
  * error. The passphrase file holds the backup passphrase (one line); it is
  * not the CA key passphrase, which is in no archive: the CA keys in it stay
@@ -39,11 +46,14 @@ typedef struct {
     long kdfCost;
     const char *journals[MAX_JOURNALS];
     size_t nJournals;
+    const char *crls[MAX_JOURNALS], *caCerts[MAX_JOURNALS];
+    size_t nCrls, nCaCerts;
 } options;
 
 static void print_usage(FILE *stream) {
     fprintf(stream,
             "usage: gdsctl verify-audit --store <store.db> --journal <file> [--journal <file> ...]\n"
+            "                           [--crl <file> ...] [--ca-cert <file> ...]\n"
             "       gdsctl backup --store <store.db> --ca-dir <dir> --out <archive>\n"
             "                     --passphrase-file <file> [--kdf-cost <10..20>]\n"
             "       gdsctl restore --archive <archive> --passphrase-file <file>\n"
@@ -87,6 +97,14 @@ static bool option(options *o, const char *k, char *v) {
         return gds_parse_long(v, GDS_BACKUP_MIN_LOG2N, GDS_BACKUP_MAX_LOG2N, &o->kdfCost);
     if(strcmp(k, "--journal") == 0 && o->cmd != CMD_BACKUP && o->nJournals < MAX_JOURNALS) {
         o->journals[o->nJournals++] = v;
+        return true;
+    }
+    if(strcmp(k, "--crl") == 0 && o->cmd == CMD_VERIFY && o->nCrls < MAX_JOURNALS) {
+        o->crls[o->nCrls++] = v;
+        return true;
+    }
+    if(strcmp(k, "--ca-cert") == 0 && o->cmd == CMD_VERIFY && o->nCaCerts < MAX_JOURNALS) {
+        o->caCerts[o->nCaCerts++] = v;
         return true;
     }
     return false;
@@ -207,9 +225,9 @@ static int restore(const options *o) {
         return 2;
     }
     printf("restored %lld files: %lld certificates, %lld audit rows, %lld issued entries, "
-           "%lld signed but not committed\n",
+           "%lld signed but not committed, %lld revoked, record removed\n",
            (long long)sum.entries, (long long)sum.va.certificates, (long long)sum.va.auditRows,
-           (long long)sum.va.issued, (long long)sum.va.findings);
+           (long long)sum.va.issued, (long long)sum.va.findings, (long long)sum.revoked);
     return 0;
 }
 
@@ -240,8 +258,14 @@ int main(int argc, char **argv) {
         return 2;
     }
     gds_va_summary sum;
-    r = gds_verify_audit(st, o.journals, o.nJournals, report, &o, &sum);
+    const gds_va_crl_files files = {o.crls, o.nCrls, o.caCerts, o.nCaCerts, true};
+    gds_va_crl_result crl;
+    r = gds_verify_audit_crl(st, o.journals, o.nJournals, &files, report, &o, &sum, &crl);
     gds_store_close(st);
+    if(r != GDS_OK && crl.badFile[0]) {
+        fprintf(stderr, "gdsctl: verify-audit: %s: %s\n", crl.badFile, crl.why);
+        return 2;
+    }
     if(r != GDS_OK) {
         fprintf(stderr, "gdsctl: verify-audit: %s\n", gds_status_name(r));
         return 2;
@@ -251,7 +275,12 @@ int main(int argc, char **argv) {
         printf("no audit log\n");
     else
         printf("%lld audit rows\n", (long long)sum.auditRows);
-    printf("journals: %zu, %lld issued entries\n", o.nJournals, (long long)sum.issued);
+    printf("journals: %zu, %lld issued entries", o.nJournals, (long long)sum.issued);
+    if(crl.crls)
+        printf(", %lld revoked, record removed\n", (long long)crl.revoked);
+    else
+        printf("\nno CRL: revoked certificates cannot be told apart from \"signed, not "
+               "committed\" without the CRL (--crl)\n");
     printf("findings: %lld\n", (long long)sum.findings);
     return sum.findings ? 1 : 0;
 }
