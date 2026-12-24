@@ -51,6 +51,11 @@ add_executable(test_gds_units test_gds_units.c)
 target_link_libraries(test_gds_units PRIVATE gdsaudit_profile_gds)
 add_test(NAME auditor_gds_units COMMAND test_gds_units)
 
+# The verdict on a sign-in between two control sign-ins (gds.p18.*)
+add_executable(test_p18_signin test_p18_signin.c)
+target_link_libraries(test_p18_signin PRIVATE gdsaudit_profile_gds)
+add_test(NAME auditor_p18_signin COMMAND test_p18_signin)
+
 # The spec tests against the mock GDS. The expected verdicts are pinned in
 # expected/mock_gds.csv: a verdict that changes (also to Pass) fails CI.
 add_test(NAME gds_spec_vs_mock_gds

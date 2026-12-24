@@ -35,6 +35,19 @@ extern const size_t spec_part18_count;
 extern const ga_test spec_model_tests[];
 extern const size_t spec_model_count;
 
+/* A control of gds.p18.*: a sign-in as --user (test_spec_part18.c) */
+typedef struct {
+    bool have;            /* false: no --user, so none was tried */
+    UA_StatusCode status;
+} spec_control;
+
+/* The verdict on a sign-in, or on ChangePassword with the right old password,
+ * made between the controls before and after it, seconds for all three:
+ * GA_PASS (as expected, go on), GA_FAIL or GA_NOT_TESTED. why gets the reason
+ * of the last two. */
+ga_verdict spec_p18_signin(spec_control before, UA_StatusCode step, spec_control after,
+                           double seconds, bool expectRefused, char *why, size_t whyLen);
+
 /* The most calls a walk through QueryApplications can need, whatever its
  * page size (test_spec_query.c) */
 size_t spec_query_page_limit(gds_target *t);
