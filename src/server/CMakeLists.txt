@@ -28,6 +28,7 @@ add_library(gds_server STATIC
     gds_registrar.c
     gds_revoke.c
     gds_server.c
+    gds_set_cert.c
     gds_tlcheck.c
     gds_trustlist.c
     gds_validate.c)

@@ -191,6 +191,21 @@ GDS_MUST_CHECK gds_status gds_server_set_peer_servers(gds_server *s,
 GDS_MUST_CHECK gds_status gds_server_add_privilege_provider(gds_server *s,
                                                             const gds_privilege_provider *p);
 
+/* ---- the GDS's own certificate ----
+ * Exchanges the application instance certificate and its private key (both
+ * DER, the key RSA) while the server runs. Every SecurityPolicy takes the new
+ * pair, and the SecureChannels that use the old one are closed (OPC 10000-12
+ * §7.10.9), so each client has to connect again. The pair is copied.
+ * The exchange runs on the server's thread and the caller waits up to 10 s:
+ * call this from any thread except that one.
+ * GDS_EINVAL: not DER, not RSA or the key is not the certificate's (nothing
+ * changed); GDS_ESTATE: an embedding program's user list is being changed,
+ * try again; GDS_EREMOTE: the 10 s are over or the server does not run (the
+ * exchange may still happen); GDS_ENOMEM; GDS_EIO: it failed, with a line on
+ * stderr. */
+GDS_MUST_CHECK gds_status gds_server_set_own_cert(gds_server *s, const gds_buf *cert,
+                                                  const gds_buf *key);
+
 /* The underlying open62541 server (tests). */
 UA_Server *gds_server_ua(gds_server *s);
 

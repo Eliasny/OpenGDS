@@ -53,7 +53,9 @@
 
 typedef struct {
     gds_server *server;
-    gds_buf cert, key;          /* the GDS's own certificate and key (borrowed) */
+    /* the GDS's own certificate and key; copied at start, and replaced by
+     * push_engine_set_cert */
+    gds_buf cert, key;
     /* The GDS's issuing CA certificates (borrowed): a Server certificate
      * one of them issued is the GDS's; any other is replaced at once.
      * None: every CA in the trust list counts as the GDS's. */
@@ -79,6 +81,11 @@ typedef struct push_engine push_engine;
 GDS_MUST_CHECK gds_status push_engine_start(const push_engine_cfg *cfg, push_engine **out);
 /* Waits for running jobs, then stops. */
 void push_engine_stop(push_engine *e);
+/* The GDS's own certificate and key were renewed: the engine takes copies, and
+ * the jobs that start from now on present them; a running job finishes with
+ * the old pair. Any thread. On failure the old pair stays. */
+GDS_MUST_CHECK gds_status push_engine_set_cert(push_engine *e, const gds_buf *cert,
+                                               const gds_buf *key);
 /* Tick now (tests, SIGHUP). */
 void push_engine_kick(push_engine *e);
 

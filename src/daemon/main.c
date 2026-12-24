@@ -5,8 +5,8 @@
  *
  * Starts opengds-signer (when `signer` is configured) over a socketpair so
  * the CA key never enters this process (decision G1), issues the GDS's
- * own certificate through it on first start, and serves until SIGINT or
- * SIGTERM. Once started it sandboxes itself (common/sandbox.h: Landlock,
+ * own certificate through it on first start, renews it while it runs
+ * (own_renew.c), and serves until SIGINT or SIGTERM. Once started it sandboxes itself (common/sandbox.h: Landlock,
  * seccomp; docs/opengdsd.md). Configuration: src/daemon/config.h.
  * SPDX-License-Identifier: MPL-2.0 */
 #include <fcntl.h>
@@ -25,6 +25,7 @@
 #include "config.h"
 #include "gds_server.h"
 #include "own_cert.h"
+#include "own_renew.h"
 #include "push_engine.h"
 #include "store.h"
 #include "common/no_prompt.h"
@@ -197,6 +198,10 @@ typedef struct {
     gds_buf cert, key;
     gds_server *server;
     push_engine *push;
+    char hostBuf[HOST_MAX];
+    gdsd_own_params own; /* what the own certificate is made from */
+    bool renewLater;     /* the start could not get a new certificate */
+    gdsd_renew *renew;
     gds_buf issuers[GDS_CA_ISSUERS];
     size_t issuersN;
 } daemon_state;
@@ -238,13 +243,13 @@ static gds_status start(daemon_state *d) {
         fprintf(stderr, "opengdsd: CA: %s\n", gds_status_name(r));
         return r;
     }
-    char hostBuf[HOST_MAX];
-    gdsd_own_params op = {d->cfg.dataDir, d->cfg.applicationUri, d->cfg.applicationName,
-                          d->cfg.productUri, endpoint_host(&d->cfg, hostBuf, sizeof(hostBuf)),
-                          d->cfg.port, d->cfg.renewBeforeDays,
-                          (const char (*)[GDS_MAX_HOST + 1])d->cfg.moreHosts, d->cfg.nMoreHosts,
-                          d->cfg.loopbackOnly};
-    r = gdsd_start_own_cert(&op, d->store, d->ca, SIGNER_TIMEOUT_MS, &d->cert, &d->key);
+    d->own = (gdsd_own_params){
+        d->cfg.dataDir, d->cfg.applicationUri, d->cfg.applicationName, d->cfg.productUri,
+        endpoint_host(&d->cfg, d->hostBuf, sizeof(d->hostBuf)), d->cfg.port,
+        d->cfg.renewBeforeDays, (const char (*)[GDS_MAX_HOST + 1])d->cfg.moreHosts,
+        d->cfg.nMoreHosts, d->cfg.loopbackOnly};
+    r = gdsd_start_own_cert(&d->own, d->store, d->ca, SIGNER_TIMEOUT_MS, &d->cert, &d->key,
+                            &d->renewLater);
     if(r != GDS_OK)
         return r;
     gds_server_config sc = {0};
@@ -318,7 +323,17 @@ static gds_status start_push(daemon_state *d) {
     return r;
 }
 
+/* The own certificate's renewal (own_renew.c), after the sandbox */
+static gds_status start_renew(daemon_state *d) {
+    const gdsd_renew_cfg rc = {&d->own, d->server, d->push, &d->cert, d->renewLater};
+    gds_status r = gdsd_renew_start(&rc, &d->renew);
+    if(r != GDS_OK)
+        fprintf(stderr, "opengdsd: certificate renewal: %s\n", gds_status_name(r));
+    return r;
+}
+
 static void stop(daemon_state *d) {
+    gdsd_renew_stop(d->renew); /* before the engine and the server it uses */
     push_engine_stop(d->push); /* before the server it uses */
     for(size_t i = 0; i < d->issuersN; i++)
         gds_buf_free(&d->issuers[i]);
@@ -406,6 +421,8 @@ int main(int argc, char **argv) {
         r = sandbox(&d, argv[2]);
     if(r == GDS_OK)
         r = start_push(&d);
+    if(r == GDS_OK)
+        r = start_renew(&d);
     if(r == GDS_OK)
         r = gds_server_run(d.server, &running);
     stop(&d);

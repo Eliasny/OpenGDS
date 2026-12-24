@@ -9,6 +9,7 @@
 #include "common/buf.h"
 #include "common/url_host.h"
 #include "config.h"
+#include "gds_server.h"
 #include "store.h"
 
 typedef struct {
@@ -24,15 +25,34 @@ typedef struct {
 } gdsd_own_params;
 
 /* DER certificate and key from data_dir/own/, issued by the CA on first
- * start, when it is due for renewal (common/renew.h), or when it does not name
- * every host above. The DiscoveryUrls of the GDS's own record follow them. */
+ * start, when it is due for renewal (common/renew.h), when it does not name
+ * every host above, when the key is not its own, and when the CA did not sign
+ * it. When a new one is wanted and cannot be had, but the present one is not
+ * expired, fits its key and was signed by this CA, that one is returned and
+ * *later is set (later: NULL, or the caller's). The DiscoveryUrls of the GDS's
+ * own record follow the hosts. */
 GDS_MUST_CHECK gds_status gdsd_own_cert(const gdsd_own_params *p, gds_store *st, gds_ca *ca,
-                                        gds_buf *cert, gds_buf *key);
+                                        gds_buf *cert, gds_buf *key, bool *later);
 
 /* gdsd_own_cert as opengdsd starts it, with the line on stderr for a
  * failure. signerTimeoutMs: what the CA's connection to the signer waits. */
 GDS_MUST_CHECK gds_status gdsd_start_own_cert(const gdsd_own_params *p, gds_store *st,
                                               gds_ca *ca, int signerTimeoutMs, gds_buf *cert,
-                                              gds_buf *key);
+                                              gds_buf *key, bool *later);
+
+/* ---- the steps that own_renew.c takes while the server runs ---- */
+
+/* A new RSA key and a request for it, DER */
+GDS_MUST_CHECK gds_status gdsd_own_key_csr(gds_buf *keyDer, gds_buf *csrDer);
+/* The GDS's record, through the server; registered again when it is gone */
+GDS_MUST_CHECK gds_status gdsd_own_register(const gdsd_own_params *p, gds_server *s,
+                                            const char *actor, UA_NodeId *appId);
+/* Both files of data_dir/own/ */
+GDS_MUST_CHECK gds_status gdsd_own_write(const gdsd_own_params *p, const gds_buf *cert,
+                                         const gds_buf *key);
+/* From when on the certificate is due, Unix seconds; 0 when it cannot be read */
+int64_t gdsd_own_renew_at(const gds_buf *cert, uint32_t leadDays);
+/* Its notAfter, as 2027-01-31T12:00:00Z */
+GDS_MUST_CHECK gds_status gdsd_own_not_after(const gds_buf *cert, char *out, size_t outLen);
 
 #endif

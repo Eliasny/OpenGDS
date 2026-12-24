@@ -39,6 +39,7 @@ typedef struct {
 } gds_alarm_op;
 
 typedef struct gds_ptl gds_ptl;
+typedef struct gds_cert_job gds_cert_job; /* gds_set_cert.c */
 
 /* A KeyCredentialService (gds_keycred.c); fixed before the server runs. */
 typedef struct {
@@ -169,6 +170,10 @@ struct gds_server {
     pthread_mutex_t peerLock;
     UA_ApplicationDescription *peers;
     size_t nPeers;
+    /* queued gds_server_set_own_cert (gds_set_cert.c); certLock is a leaf
+     * lock */
+    pthread_mutex_t certLock;
+    gds_cert_job *certJobs;
     /* CertificateManager rights hook (UASM ask A14); fixed before run */
     gds_may_manage_fn mayManage;
     void *mayManageCtx;
@@ -676,6 +681,10 @@ GDS_MUST_CHECK UA_StatusCode gds_add_directory_method(gds_server *s, UA_UInt32 i
 GDS_MUST_CHECK UA_StatusCode gds_authz_install(gds_server *s, const gds_authz_config *cfg,
                                                const gds_buf *ownCert);
 void gds_authz_free(gds_server *s);
+/* The GDS certificate was exchanged; takes *cert. Server thread. */
+void gds_authz_set_own_cert(gds_server *s, gds_buf *cert);
+/* The exchanges that never ran; after UA_Server_delete. */
+void gds_own_cert_jobs_free(gds_server *s);
 /* Add a method node under parent with these arguments; the
  * InputArguments and OutputArguments get inId / outId when not null. */
 GDS_MUST_CHECK UA_StatusCode gds_add_method(gds_server *s, UA_NodeId node, UA_NodeId parent,

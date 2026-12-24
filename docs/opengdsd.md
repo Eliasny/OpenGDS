@@ -67,11 +67,31 @@ hostname = gds.example.com, gds, 192.0.2.10
 
 The first entry is the one that is announced and listened on: `opengdsd` listens on the addresses that name resolves to, and does not start if it cannot. The other entries are names and addresses that lead there; they do not open further listen sockets. Every entry goes into the certificate and into the DiscoveryUrls of the GDS's own record. A name is one host name or IP address, without scheme or port; an IPv6 address may stand in brackets. No label of a name is empty or begins or ends with a hyphen; one dot at the end is allowed and dropped. Without `hostname` the machine's host name is used. With `loopback_only = true` the certificate names `localhost` and `127.0.0.1`. When the certificate in `data_dir/own/` does not name all of them, for instance after `hostname` changed, `opengdsd` gets a new one at its next start. A client that pinned the old certificate itself, rather than the CA, has to be given the new one. At that start the DiscoveryUrls of the GDS's own record are set to what `opengds.conf` says.
 
-`opengdsd` renews its certificate itself: when it starts and the certificate is due, it makes a new key and gets a new certificate the same way as on the first start. It is due by the rule for applications (`renew_before_days`, see "When an application renews"): with the default, in the last 30 days. It looks only when it starts, so a process that would run longer than its certificate is valid must be restarted in time, after the certificate has become due.
+### Renewal
+
+`opengdsd` renews its certificate itself, when it starts and while it runs. The certificate is due by the rule for applications (`renew_before_days`, see "When an application renews"): with the default, in the last 30 days. Then `opengdsd` makes a new key, has the CA sign a certificate for it, writes `data_dir/own/key.der` and `cert.der`, and serves the new pair without a restart. The push engine presents it from its next job on. A change of the computer's clock is noticed within an hour.
+
+**What clients see:** the SecureChannels that use the old certificate are closed (OPC 10000-12 §7.10.9), so every client loses its connection for a moment and has to connect again, with the default about once in eleven months. A client that trusts the CA needs nothing else. One that pinned the old certificate itself has to be given the new one.
+
+A renewal is logged as
+
+```
+opengdsd: the GDS's own certificate was renewed; valid until 2027-11-24T10:00:00Z
+```
+
+**If it fails**, the log says at which step and why, and the old certificate stays in use:
+
+```
+opengdsd: renewing the GDS's own certificate: signing: access denied; the old certificate stays in use, next try in an hour
+```
+
+See to the step that is named (for signing: the signer runs, and its own log says why it refused; for `writing data_dir/own/`: the disk is not full and the directory is writable by `opengdsd`) before the certificate expires. `opengdsd` tries again every hour; a restart tries at once.
+
+At start `opengdsd` also gets a new certificate when the key in `data_dir/own/` is not the certificate's, and when the CA it uses did not sign it, for instance when the data directory came together with another CA directory. If a new certificate is wanted and cannot be had, but the present one has not expired, fits its key and was signed by this CA, `opengdsd` starts with it, says so, and tries again after an hour. Only a certificate that has expired, does not fit its key or is from another CA stops the start then.
 
 The certificate cannot be managed by push (OPC 10000-12 §7.10): `Server.ServerConfiguration` has no push Methods and no CertificateGroups, which §7.10.1 asks for only from a Server that supports PushManagement. The Object itself stays for MulticastDnsEnabled and UserManagement.
 
-An application that embeds OpenGDS gives the GDS its certificate (`ownCert` and `ownKey` in `gds_server.h`) and changes it with a restart. It can configure a list of trusted user certificates (`userPkiDir` in `gds_server.h`). The Object then also has CertificateGroups with DefaultUserTokenGroup alone, ApplyChanges and GetRejectedList: a SecurityAdmin reads and changes that list with them, and GetRejectedList returns the user certificates that were refused.
+An application that embeds OpenGDS gives the GDS its certificate (`ownCert` and `ownKey` in `gds_server.h`) and renews it with `gds_server_set_own_cert`, which closes the SecureChannels in the same way. It can configure a list of trusted user certificates (`userPkiDir` in `gds_server.h`). The Object then also has CertificateGroups with DefaultUserTokenGroup alone, ApplyChanges and GetRejectedList: a SecurityAdmin reads and changes that list with them, and GetRejectedList returns the user certificates that were refused.
 
 ## Clients
 
@@ -392,7 +412,7 @@ The archive of a GDS that runs without a signer (neither `signer` nor `signer_so
 
 ### Restoring
 
-Stop `opengdsd` and the signer. `gdsctl restore` never replaces anything, so move the old state away first, all of it: SQLite would apply an old `opengds.db-wal` to the restored store, and `opengdsd` would go on using a certificate it finds in `own/`, even one from another CA. As root:
+Stop `opengdsd` and the signer. `gdsctl restore` never replaces anything, so move the old state away first, all of it: SQLite would apply an old `opengds.db-wal` to the restored store, and `opengdsd` would go on using a certificate it finds in `own/` if the restored CA signed it. As root:
 
 ```sh
 systemctl stop opengds.service opengds-signer.socket     # the signer ends with its connection

@@ -3,6 +3,7 @@
  * what opengdsd says when the signer does not answer in time.
  * SPDX-License-Identifier: MPL-2.0 */
 #include <openssl/evp.h>
+#include <openssl/pem.h>
 #include <openssl/x509.h>
 
 #include <fcntl.h>
@@ -54,19 +55,26 @@ static void test_rule(void) {
             fprintf(stderr, "  row %zu\n", i);
 }
 
-/* Replace data/own/cert.der by the same certificate, valid from now + from
- * to now + to (seconds), and return it. */
-static bool redate_own(const char *certPath, const char *keyPath, long long from, long long to,
-                       gds_buf *out) {
-    gds_buf cert = {0}, key = {0};
-    if(!CHECK(gds_file_read(certPath, 65536, &cert) == GDS_OK) ||
-       !CHECK(gds_file_read(keyPath, 65536, &key) == GDS_OK)) {
-        gds_buf_free(&cert);
+static const char *caKeyPath; /* of the test's CA */
+static char caPassphrase[] = "renew-test-passphrase";
+
+static EVP_PKEY *ca_key(void) {
+    FILE *f = fopen(caKeyPath, "r");
+    EVP_PKEY *k = f ? PEM_read_PrivateKey(f, NULL, NULL, caPassphrase) : NULL;
+    if(f)
+        (void)fclose(f);
+    return k;
+}
+
+/* Replace data/own/cert.der by the same certificate of the same CA, valid from
+ * now + from to now + to (seconds), and return it. */
+static bool redate_own(const char *certPath, long long from, long long to, gds_buf *out) {
+    gds_buf cert = {0};
+    if(!CHECK(gds_file_read(certPath, 65536, &cert) == GDS_OK))
         return false;
-    }
-    const unsigned char *pc = cert.data, *pk = key.data;
+    const unsigned char *pc = cert.data;
     X509 *x = d2i_X509(NULL, &pc, (long)cert.len);
-    EVP_PKEY *k = d2i_AutoPrivateKey(NULL, &pk, (long)key.len);
+    EVP_PKEY *k = ca_key();
     unsigned char *der = NULL;
     int n = -1;
     if(x && k && X509_gmtime_adj(X509_getm_notBefore(x), (long)from) &&
@@ -78,16 +86,15 @@ static bool redate_own(const char *certPath, const char *keyPath, long long from
     X509_free(x);
     EVP_PKEY_free(k);
     gds_buf_free(&cert);
-    gds_buf_free_secret(&key);
     return ok;
 }
 
 /* The start of opengdsd with this certificate: is it renewed? */
 static void start_with(const gdsd_own_params *p, gds_store *st, gds_ca *ca, const char *certPath,
-                       const char *keyPath, long long from, long long to, bool renewed) {
+                       long long from, long long to, bool renewed) {
     gds_buf had = {0}, cert = {0}, key = {0};
-    if(redate_own(certPath, keyPath, from, to, &had) &&
-       CHECK(gdsd_own_cert(p, st, ca, &cert, &key) == GDS_OK) &&
+    if(redate_own(certPath, from, to, &had) &&
+       CHECK(gdsd_own_cert(p, st, ca, &cert, &key, NULL) == GDS_OK) &&
        !CHECK((cert.len != had.len || memcmp(cert.data, had.data, cert.len) != 0) == renewed))
         fprintf(stderr, "  from %lld to %lld, lead %u\n", from, to, p->renewBeforeDays);
     gds_buf_free(&had);
@@ -105,8 +112,8 @@ static bool names(const char *certPath, const char *host) {
 
 /* A data directory whose certificate names one host, started with more: a new
  * one long before it is due, which names them all (OPC 10000-4 §5.5.1) */
-static void test_more_names(gdsd_own_params p, gds_store *st, gds_ca *ca, const char *certPath,
-                            const char *keyPath) {
+static void test_more_names(gdsd_own_params p, gds_store *st, gds_ca *ca,
+                            const char *certPath) {
     p.renewBeforeDays = 0;
     /* only the loopback: both of its names */
     CHECK(names(certPath, "localhost") && names(certPath, "127.0.0.1"));
@@ -114,39 +121,40 @@ static void test_more_names(gdsd_own_params p, gds_store *st, gds_ca *ca, const 
     static const char more[2][GDS_MAX_HOST + 1] = {"gds.example", "192.0.2.7"};
     p.moreHosts = more;
     p.moreHostsN = 2;
-    start_with(&p, st, ca, certPath, keyPath, -HOUR, 365 * DAY, true);
+    start_with(&p, st, ca, certPath, -HOUR, 365 * DAY, true);
     CHECK(names(certPath, "localhost") && names(certPath, "127.0.0.1") &&
           names(certPath, "gds.example") && names(certPath, "192.0.2.7"));
-    start_with(&p, st, ca, certPath, keyPath, -HOUR, 365 * DAY, false);
+    start_with(&p, st, ca, certPath, -HOUR, 365 * DAY, false);
     p.moreHostsN = 0; /* a name less is no reason */
-    start_with(&p, st, ca, certPath, keyPath, -HOUR, 365 * DAY, false);
+    start_with(&p, st, ca, certPath, -HOUR, 365 * DAY, false);
 }
 
 static void test_own_cert(const char *dir, gds_store *st, gds_ca *ca) {
-    char data[1024], certPath[1100], keyPath[1100];
+    char data[1024], certPath[1100], caKey[1100];
     if(!CHECK(gds_path(data, sizeof(data), "%s/data", dir) == GDS_OK) ||
        !CHECK(gds_path(certPath, sizeof(certPath), "%s/own/cert.der", data) == GDS_OK) ||
-       !CHECK(gds_path(keyPath, sizeof(keyPath), "%s/own/key.der", data) == GDS_OK))
+       !CHECK(gds_path(caKey, sizeof(caKey), "%s/ca/ca.key.pem", dir) == GDS_OK))
         return;
+    caKeyPath = caKey;
     (void)unlink(certPath); /* of an earlier run */
     gdsd_own_params p = {data, "urn:opengds:test:renew", "OpenGDS renew test",
                          "urn:opengds:test", "localhost", 4840, 0, NULL, 0, true};
     gds_buf cert = {0}, key = {0};
-    bool issued = CHECK(gdsd_own_cert(&p, st, ca, &cert, &key) == GDS_OK);
+    bool issued = CHECK(gdsd_own_cert(&p, st, ca, &cert, &key, NULL) == GDS_OK);
     gds_buf_free(&cert);
     gds_buf_free_secret(&key);
     if(!issued)
         return;
-    start_with(&p, st, ca, certPath, keyPath, -334 * DAY, 31 * DAY, false);
-    start_with(&p, st, ca, certPath, keyPath, -336 * DAY, 29 * DAY, true);
-    start_with(&p, st, ca, certPath, keyPath, -HOUR, 20 * DAY - HOUR, false);
-    start_with(&p, st, ca, certPath, keyPath, -14 * DAY, 6 * DAY, true);
-    start_with(&p, st, ca, certPath, keyPath, HOUR, 365 * DAY, true); /* not yet valid */
+    start_with(&p, st, ca, certPath, -334 * DAY, 31 * DAY, false);
+    start_with(&p, st, ca, certPath, -336 * DAY, 29 * DAY, true);
+    start_with(&p, st, ca, certPath, -HOUR, 20 * DAY - HOUR, false);
+    start_with(&p, st, ca, certPath, -14 * DAY, 6 * DAY, true);
+    start_with(&p, st, ca, certPath, HOUR, 365 * DAY, true); /* not yet valid */
     p.renewBeforeDays = 20;
-    start_with(&p, st, ca, certPath, keyPath, -336 * DAY, 29 * DAY, false);
+    start_with(&p, st, ca, certPath, -336 * DAY, 29 * DAY, false);
     p.renewBeforeDays = 60;
-    start_with(&p, st, ca, certPath, keyPath, -306 * DAY, 59 * DAY, true);
-    test_more_names(p, st, ca, certPath, keyPath);
+    start_with(&p, st, ca, certPath, -306 * DAY, 59 * DAY, true);
+    test_more_names(p, st, ca, certPath);
 }
 
 /* The start with a signer that is a socket and nothing behind it: *said is
@@ -172,7 +180,7 @@ static void start_without_signer(const char *dir, gds_store *st, bool ends, gds_
     (void)unlink(path);
     int fd = open(err, O_WRONLY | O_CREAT | O_TRUNC, 0600), was = dup(2);
     CHECK(fd >= 0 && was >= 0 && dup2(fd, 2) == 2);
-    gds_status r = gdsd_start_own_cert(&p, st, ca, 1000, &cert, &key);
+    gds_status r = gdsd_start_own_cert(&p, st, ca, 1000, &cert, &key, NULL);
     CHECK(dup2(was, 2) == 2);
     CHECK_EQ_INT(r, GDS_EREMOTE);
     (void)close(was);

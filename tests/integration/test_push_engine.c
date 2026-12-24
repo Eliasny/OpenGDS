@@ -49,6 +49,9 @@
  *   host-name      an endpoint whose host the device's certificate lacks:
  *                  reported and pushed, or enforced and nothing pushed; let
  *                  pass it is audited also when no session comes up
+ *   own-cert       push_engine_set_cert: the next jobs present the new
+ *                  certificate (one the device does not trust, so it lists
+ *                  it), and after the old pair is set again they succeed
  *   setup-state    a device whose self-signed certificate the GDS trusts,
  *                  but which is in the application setup state (Annex G.2):
  *                  the job fails and nothing is pushed
@@ -849,6 +852,31 @@ static void case_host_name(long port) {
     UA_ByteString_clear(&second);
 }
 
+static bool job_failed(void) {
+    return status_of(SERVER_URI).lastResult != UA_STATUSCODE_GOOD;
+}
+
+/* The engine has its own copies: the caller's are gone when the jobs run. The
+ * device refuses a certificate it does not trust and keeps it in its rejected
+ * list, which shows which one the engine presented */
+static void case_own_cert(void) {
+    UA_ByteString cert = UA_BYTESTRING_NULL, key = UA_BYTESTRING_NULL;
+    bool ok = self_signed("engine test renewed", GDS_URI, &cert, &key);
+    gds_buf c = {cert.data, cert.length}, k = {key.data, key.length};
+    ok = ok && !device_rejected(&cert) && push_engine_set_cert(F.engine, &c, &k) == GDS_OK;
+    UA_ByteString seen = UA_BYTESTRING_NULL;
+    ok = ok && UA_ByteString_copy(&cert, &seen) == UA_STATUSCODE_GOOD;
+    UA_ByteString_clear(&cert);
+    UA_ByteString_clear(&key);
+    ok = ok && wait_for(job_failed, WAIT_S) && device_rejected(&seen);
+    result("own-cert-new", ok, UA_StatusCode_name(status_of(SERVER_URI).lastResult));
+    resultWanted = UA_STATUSCODE_GOOD;
+    ok = ok && push_engine_set_cert(F.engine, &F.gdsCert, &F.gdsKey) == GDS_OK &&
+         wait_for(has_result, WAIT_S);
+    result("own-cert-back", ok, UA_StatusCode_name(status_of(SERVER_URI).lastResult));
+    UA_ByteString_clear(&seen);
+}
+
 /* The target moves to a device in setup. Its self-signed certificate
  * is refused until the GDS trusts it: a trusted certificate need not be a CA */
 static void case_setup_state(const char *bin, long port) {
@@ -997,7 +1025,7 @@ static bool setup(const char *bin, long devPort) {
                gds_store_open(db, &F.store) == GDS_OK && gds_ca_openssl_open(&cc, &F.ca) == GDS_OK &&
                    gds_ca_get_ca_cert(F.ca, &F.caDer) == GDS_OK &&
                    gds_ca_get_crl(F.ca, &F.crlDer) == GDS_OK &&
-                   gdsd_own_cert(&op, F.store, F.ca, &F.gdsCert, &F.gdsKey) == GDS_OK &&
+                   gdsd_own_cert(&op, F.store, F.ca, &F.gdsCert, &F.gdsKey, NULL) == GDS_OK &&
                    make_test_cas(tcaDir) && make_unrelated_ca(ucaDir) && seed_trust_list() &&
                    write_users(),
                NULL))
@@ -1121,6 +1149,7 @@ int main(int argc, char **argv) {
         case_moved_reset();
         case_host_name_no_session(argv[1], port + 5);
         case_host_name(port);
+        case_own_cert();
         case_setup_state(argv[1], port + 3);
         result("slot", __atomic_load_n(&F.nextCalls, __ATOMIC_RELAXED) > 0 &&
                            __atomic_load_n(&F.doneCalls, __ATOMIC_RELAXED) > 0,
