@@ -194,7 +194,15 @@ Prepare three things in the GDS:
   Some tests sign in with a wrong password on purpose, and a GDS may limit
   sign-ins after that, most of all from a certificate it does not know. Trust
   or register the Auditor's certificate at the GDS under test, and leave five
-  minutes between runs (a test that meets such a limit is Not tested).
+  minutes between runs.
+  `gds.p18.user_rule_grants_role`, `change_password`, `disable_user` and
+  `remove_self` therefore sign in as `--user` just before and just after each
+  sign-in they judge. A refusal is a finding only when both work within five
+  seconds; else the test is Not tested. A disabled user or an old password
+  that is accepted is always a Fail.
+  Two things cannot be told. Without `--user` these four tests are Not tested
+  when a sign-in is refused. A GDS that locks out by user name instead of by
+  client is not seen by a control with another user name.
 - **`--user`: the administrator.** It needs these Roles for the whole
   profile. BadUserAccessDenied in the evidence of a test means that one of
   them is missing; the certificate and KeyCredential tests that need the call
