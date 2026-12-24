@@ -106,6 +106,34 @@ static void test_condition(void) {
     clear(f);
 }
 
+/* The answer to a dialog: SelectedResponse and Respond2's Comment, which
+ * is its second argument. Other events with arguments show neither. */
+static void test_answer(void) {
+    UA_Variant f[GW_NFIELDS];
+    base(f, UA_NS0ID_AUDITCONDITIONRESPONDEVENTTYPE, "Method/Respond2", "rejected");
+    UA_Int32 resp = 1;
+    UA_LocalizedText c = UA_LOCALIZEDTEXT("en", "not ours\x1b");
+    UA_Variant args[2];
+    UA_Variant_setScalar(&args[0], &resp, &UA_TYPES[UA_TYPES_INT32]);
+    UA_Variant_setScalar(&args[1], &c, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]);
+    UA_Variant_setArrayCopy(&f[GW_ARGUMENTS], args, 2, &UA_TYPES[UA_TYPES_VARIANT]);
+    UA_UInt32 selected = 1;
+    UA_Variant_setScalarCopy(&f[GW_RESPONSE], &selected, &UA_TYPES[UA_TYPES_UINT32]);
+    char *t = render(false, f, "AuditConditionRespondEventType", false);
+    CHECK(t && strstr(t, "Method/Respond2: rejected  response=1  comment=not ours\\x1b\n"));
+    free(t);
+    char *j = render(true, f, "AuditConditionRespondEventType", false);
+    CHECK(j && strstr(j, "\"selectedResponse\":1,\"comment\":\"not ours\\u001b\",\"refresh\""));
+    free(j);
+    UA_NodeId other = UA_NODEID_NUMERIC(0, UA_NS0ID_AUDITUPDATEMETHODEVENTTYPE);
+    UA_Variant_clear(&f[GW_EVENT_TYPE]);
+    UA_Variant_setScalarCopy(&f[GW_EVENT_TYPE], &other, &UA_TYPES[UA_TYPES_NODEID]);
+    t = render(false, f, "AuditUpdateMethodEventType", false);
+    CHECK(t && !strstr(t, "response=") && !strstr(t, "comment="));
+    free(t);
+    clear(f);
+}
+
 /* What a GDS sends is data: no terminal control, valid JSON. */
 static void test_escaping(void) {
     UA_Variant f[GW_NFIELDS];
@@ -149,6 +177,7 @@ static void test_c1(void) {
 int main(void) {
     test_audit();
     test_condition();
+    test_answer();
     test_escaping();
     test_c1();
     return CHECK_DONE();

@@ -15,7 +15,8 @@
  * that user receive: the Roles of `--user` decide (docs/opengdsd.md).
  *
  * Output: one line per event, as text (UTC time, severity, EventType,
- * SourceName, Message, then the Condition and audit fields the event has)
+ * SourceName, Message, then the Condition and audit fields the event has,
+ * for the answer to a dialog its SelectedResponse and Comment)
  * or with --json one JSON object per line (JSON Lines). Text is printed
  * with control characters escaped, so a GDS cannot drive the terminal.
  * Stops after --count events, after --seconds, or on SIGINT/SIGTERM
@@ -179,6 +180,26 @@ static void json_node_field(json_obj *j, const char *k, const UA_Variant *v) {
     UA_String_clear(&s);
 }
 
+/* The answer an AuditConditionRespondEventType records (OPC 10000-9
+ * §5.10.5): SelectedResponse, and the Comment of Respond2, which is the
+ * call's second argument (§5.6.4). NULL where there is none. */
+static const UA_UInt32 *answer_of(const UA_Variant *f, const UA_String **comment) {
+    UA_NodeId respond = UA_NODEID_NUMERIC(0, UA_NS0ID_AUDITCONDITIONRESPONDEVENTTYPE);
+    *comment = NULL;
+    if(!UA_Variant_hasScalarType(&f[GW_EVENT_TYPE], &UA_TYPES[UA_TYPES_NODEID]) ||
+       !UA_NodeId_equal(f[GW_EVENT_TYPE].data, &respond))
+        return NULL;
+    const UA_Variant *args = &f[GW_ARGUMENTS];
+    if(args->type == &UA_TYPES[UA_TYPES_VARIANT] && args->arrayLength == 2) {
+        const UA_String *c = as_string(&((const UA_Variant *)args->data)[1]);
+        if(c && c->length)
+            *comment = c;
+    }
+    return UA_Variant_hasScalarType(&f[GW_RESPONSE], &UA_TYPES[UA_TYPES_UINT32])
+               ? f[GW_RESPONSE].data
+               : NULL;
+}
+
 static void print_json(FILE *o, const UA_Variant *f, const char *typeName, bool refresh) {
     json_obj j = {o, true};
     fputc('{', o);
@@ -212,6 +233,13 @@ static void print_json(FILE *o, const UA_Variant *f, const char *typeName, bool 
     if(user && user->length) /* open62541 gives "" to events without the field */
         json_string_field(&j, "clientUserId", user);
     json_bool_field(&j, "status", &f[GW_STATUS]);
+    const UA_String *comment;
+    const UA_UInt32 *response = answer_of(f, &comment);
+    if(response) {
+        key(&j, "selectedResponse");
+        fprintf(o, "%u", (unsigned)*response);
+    }
+    json_string_field(&j, "comment", comment);
     key(&j, "refresh");
     fputs(refresh ? "true" : "false", o);
     fputs("}\n", o);
@@ -268,6 +296,14 @@ static void print_text(FILE *o, const UA_Variant *f, const char *typeName, bool 
     bool ok;
     if(as_bool(&f[GW_STATUS], &ok))
         fprintf(o, "  status=%s", ok ? "ok" : "failed");
+    const UA_String *comment;
+    const UA_UInt32 *response = answer_of(f, &comment);
+    if(response)
+        fprintf(o, "  response=%u", (unsigned)*response);
+    if(comment) {
+        fputs("  comment=", o);
+        gdsadm_put_text(o, comment->data, comment->length);
+    }
     if(refresh)
         fputs("  (refresh)", o);
     fputc('\n', o);
@@ -357,6 +393,10 @@ static UA_StatusCode subscribe(UA_Client *c, event_queue *eq, UA_UInt32 *subId) 
         [GW_ACTIVE] = {"ActiveState", "Id", UA_NS0ID_ALARMCONDITIONTYPE, UA_ATTRIBUTEID_VALUE},
         [GW_CLIENT_USER] = {"ClientUserId", NULL, UA_NS0ID_AUDITEVENTTYPE, UA_ATTRIBUTEID_VALUE},
         [GW_STATUS] = {"Status", NULL, UA_NS0ID_AUDITEVENTTYPE, UA_ATTRIBUTEID_VALUE},
+        [GW_ARGUMENTS] = {"InputArguments", NULL, UA_NS0ID_AUDITUPDATEMETHODEVENTTYPE,
+                          UA_ATTRIBUTEID_VALUE},
+        [GW_RESPONSE] = {"SelectedResponse", NULL, UA_NS0ID_AUDITCONDITIONRESPONDEVENTTYPE,
+                         UA_ATTRIBUTEID_VALUE},
     };
     UA_SimpleAttributeOperand sel[GW_NFIELDS];
     UA_QualifiedName paths[GW_NFIELDS][2];

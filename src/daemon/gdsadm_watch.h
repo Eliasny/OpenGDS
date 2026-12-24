@@ -26,6 +26,8 @@ typedef enum {
     GW_ACTIVE,        /* AlarmConditionType ActiveState/Id (OPC 10000-9 §5.8.2) */
     GW_CLIENT_USER,   /* AuditEventType ClientUserId (OPC 10000-5 §6.4.3) */
     GW_STATUS,        /* AuditEventType Status */
+    GW_ARGUMENTS,     /* AuditUpdateMethodEventType InputArguments */
+    GW_RESPONSE,      /* AuditConditionRespondEventType SelectedResponse (OPC 10000-9 §5.10.5) */
     GW_NFIELDS
 } gw_field;
 
