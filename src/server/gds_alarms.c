@@ -494,6 +494,12 @@ gds_status gds_server_set_alarm(gds_alarm *a, bool active, uint16_t severity,
 
 /* ---- Acknowledge (OPC 10000-9 §5.7.3) ---- */
 
+/* The library's EventIds are 16 bytes. A longer one than this comes only
+ * with a refused call: both fields of its record then hold its first bytes
+ * followed by the text " [cut: N bytes]", N the bytes left out, so that it
+ * does not make the record too large for the store. */
+#define MAX_AUDIT_EVENT_ID 64
+
 static void ack_audit(gds_alarm *a, const gds_session *ss, const UA_ByteString *eventId,
                       const UA_LocalizedText *comment, bool ok) {
     gds_caller c;
@@ -502,8 +508,36 @@ static void ack_audit(gds_alarm *a, const gds_session *ss, const UA_ByteString *
     c.abi_minor = GDS_PLUGIN_ABI_MINOR;
     c.struct_size = sizeof(c);
     c.userName = gds_session_anonymous(ss) ? NULL : ss->user;
-    gds_event_field f[2];
+    /* SourceName and the call, as OPC 10000-9 §5.10.2 has an audit event */
+    UA_String name = UA_STRING("Method/Acknowledge");
+    UA_NodeId method = UA_NS0ID(ACKNOWLEDGEABLECONDITIONTYPE_ACKNOWLEDGE);
+    gds_cut_comment buf;
+    comment = gds_audit_comment(comment, &buf);
+    UA_Byte idBytes[MAX_AUDIT_EVENT_ID + GDS_CUT_MARK];
+    UA_ByteString cutId;
+    if(eventId->length > MAX_AUDIT_EVENT_ID) {
+        memcpy(idBytes, eventId->data, MAX_AUDIT_EVENT_ID);
+        char mark[GDS_CUT_MARK];
+        size_t m = 0;
+        if(gds_path(mark, sizeof(mark), " [cut: %zu bytes]",
+                    eventId->length - MAX_AUDIT_EVENT_ID) == GDS_OK)
+            m = strlen(mark);
+        memcpy(idBytes + MAX_AUDIT_EVENT_ID, mark, m);
+        cutId.data = idBytes;
+        cutId.length = MAX_AUDIT_EVENT_ID + m;
+        eventId = &cutId;
+    }
+    UA_Variant args[2];
+    UA_Variant_setScalar(&args[0], (void *)(uintptr_t)eventId, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    UA_Variant_setScalar(&args[1], (void *)(uintptr_t)comment, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]);
+    gds_event_field f[5];
     memset(f, 0, sizeof(f));
+    f[2].name = "SourceName";
+    UA_Variant_setScalar(&f[2].value, &name, &UA_TYPES[UA_TYPES_STRING]);
+    f[3].name = "MethodId";
+    UA_Variant_setScalar(&f[3].value, &method, &UA_TYPES[UA_TYPES_NODEID]);
+    f[4].name = "InputArguments";
+    UA_Variant_setArray(&f[4].value, args, 2, &UA_TYPES[UA_TYPES_VARIANT]);
     f[0].name = "ConditionEventId";
     UA_Variant_setScalar(&f[0].value, (void *)(uintptr_t)eventId, &UA_TYPES[UA_TYPES_BYTESTRING]);
     f[1].name = "Comment";
@@ -520,7 +554,7 @@ static void ack_audit(gds_alarm *a, const gds_session *ss, const UA_ByteString *
     ev.message = ok ? "Alarm acknowledged" : "Alarm acknowledgement refused";
     ev.status = ok;
     ev.fields = f;
-    ev.fieldsSize = 2;
+    ev.fieldsSize = 5;
     ev.visibleTo = a->ackRoles;
     ev.visibleToSize = a->nAckRoles;
     if(gds_server_raise_audit_event(a->s, &c, &ev, NULL) != GDS_OK)
@@ -563,6 +597,8 @@ static GDS_METHOD(acknowledge) {
         r = UA_STATUSCODE_BADCONDITIONDISABLED; /* not retained */
     else if(a->acked)
         r = UA_STATUSCODE_BADCONDITIONBRANCHALREADYACKED;
+    else if(!gds_comment_ok(comment))
+        r = UA_STATUSCODE_BADINVALIDARGUMENT; /* before anything changes */
     else
         r = ack_apply(a, comment);
     ack_audit(a, gds_session_get(sessionContext), eventId, comment, r == UA_STATUSCODE_GOOD);

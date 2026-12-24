@@ -282,7 +282,9 @@ static gboolean answered(void) {
 
 static UA_StatusCode wait_answer(answer *a) {
     waiting = a;
-    return CHECK(wait_for(answered)) ? a->status : UA_STATUSCODE_BADTIMEOUT;
+    UA_StatusCode r = CHECK(wait_for(answered)) ? a->status : UA_STATUSCODE_BADTIMEOUT;
+    waiting = NULL; /* a is the caller's, on its stack */
+    return r;
 }
 
 /* A job of the other administrator. */
@@ -1311,6 +1313,155 @@ static void test_waiting(void) {
     close_extras();
 }
 
+/* ---- the rights that could not be read ---- */
+
+/* The session ends before the job that reads the rights runs. */
+static void lose_rights_read(OguiJobFunc job, gpointer data, gpointer unused) {
+    observe(job, data, unused);
+    if(job == ogm_job_rights)
+        ogui_session_disconnect(T.session);
+}
+
+static gboolean says_read_failed(void) {
+    return shows(main_window(), "Reading what this user may do failed. Choose Refresh.");
+}
+
+/* A user who holds the Role, and a request that is listed: the page does
+ * not say that only that Role may decide it. */
+static void test_rights_unread_listed(void) {
+    const char *only = "Only a RegistrationAuthorityAdmin can read and decide a request.";
+    sign_in("approver");
+    CHECK(wait_for(two_requests));
+    open_page("requests");
+    CHECK(!says_read_failed());
+    ogm_set_job_observer(T.m, lose_rights_read, NULL);
+    ogm_manager_refresh(T.m);
+    CHECK(wait_for(settled));
+    ogm_set_job_observer(T.m, observe, NULL);
+    CHECK_EQ_INT(g_hash_table_size(T.m->pending), 2);
+    CHECK(says_read_failed()); /* the request whose details were read */
+    /* one that came after the failure has none */
+    GHashTableIter it;
+    gpointer v;
+    g_hash_table_iter_init(&it, T.m->pending);
+    while(g_hash_table_iter_next(&it, NULL, &v)) {
+        ogm_pending *q = v;
+        CHECK(q->detail != NULL);
+        ogm_request_job_free(q->detail);
+        q->detail = NULL;
+    }
+    page("requests")->refresh(page("requests"));
+    CHECK(says_read_failed() && !shows(main_window(), only));
+    close_extras();
+}
+
+static void test_rights_unread(void) {
+    printf("=== the rights could not be read\n");
+    const char *others = "Waiting requests are shown to a RegistrationAuthorityAdmin or a "
+                         "SecurityAdmin.";
+    sign_out();
+    sign_in("operator");
+    open_page("requests");
+    CHECK(shows(main_window(), others) && !says_read_failed());
+    ogm_set_job_observer(T.m, lose_rights_read, NULL);
+    ogm_manager_refresh(T.m);
+    CHECK(wait_for(settled));
+    ogm_set_job_observer(T.m, observe, NULL);
+    CHECK(says_read_failed() && !shows(main_window(), others));
+    close_extras();
+    sign_out();
+    test_rights_unread_listed();
+    sign_out();
+    sign_in("admin");
+}
+
+/* ---- a Role given to an open session ---- */
+
+static gboolean no_requests(void) {
+    return idle() && g_hash_table_size(T.m->pending) == 0;
+}
+
+static void set_approver(const UA_NodeId *role, ogm_user_op op) {
+    ogm_user_job *j = ogm_user_job_new(op, "operator");
+    CHECK_EQ_INT(UA_NodeId_copy(role, &j->role), UA_STATUSCODE_GOOD);
+    CHECK_EQ_INT(other_run(ogm_job_user, j), UA_STATUSCODE_GOOD);
+    ogm_user_job_free(j);
+}
+
+/* The rows of the Events panel that say a request awaits approval. */
+static guint listed_requests(void) {
+    GListModel *st = G_LIST_MODEL(ogui_table_store(T.m->events));
+    guint n = 0;
+    for(guint i = 0; i < g_list_model_get_n_items(st); i++) {
+        OguiRow *r = g_list_model_get_item(st, i);
+        const char *message = ogui_row_get_text(r, 3);
+        n += message && strstr(message, "awaits approval") != NULL;
+        g_object_unref(r);
+    }
+    return n;
+}
+
+/* The waiting requests are told to two Roles only: a session that gets one
+ * sees them after Refresh, and one that loses it shows no stale list. */
+static void test_role_given(void) {
+    printf("=== requests and a Role given to an open session\n");
+    ogm_access_job *a = g_new0(ogm_access_job, 1);
+    UA_NodeId role = UA_NODEID_NULL;
+    CHECK_EQ_INT(other_run(ogm_job_load_access, a), UA_STATUSCODE_GOOD);
+    for(guint i = 0; a->roles && i < a->roles->len; i++) {
+        const ogm_role *r = g_ptr_array_index(a->roles, i);
+        if(g_strcmp0(r->name, "RegistrationAuthorityAdmin") == 0)
+            CHECK_EQ_INT(UA_NodeId_copy(&r->id, &role), UA_STATUSCODE_GOOD);
+    }
+    ogm_access_job_free(a);
+    sign_out();
+    sign_in("operator");
+    CHECK(no_requests() && !ogm_knows_requests(T.m));
+    set_approver(&role, OGM_ROLE_ADD_IDENTITY);
+    ogm_manager_refresh(T.m);
+    CHECK(wait_for(two_requests));
+    set_approver(&role, OGM_ROLE_REMOVE_IDENTITY);
+    ogm_manager_refresh(T.m);
+    CHECK(wait_for(no_requests));
+    CHECK(!ogm_knows_requests(T.m));
+    /* given again: the server replays what the Events panel has listed */
+    CHECK_EQ_INT(listed_requests(), 2);
+    set_approver(&role, OGM_ROLE_ADD_IDENTITY);
+    ogm_manager_refresh(T.m);
+    CHECK(wait_for(two_requests));
+    run_for(200);
+    CHECK_EQ_INT(listed_requests(), 2);
+    set_approver(&role, OGM_ROLE_REMOVE_IDENTITY);
+    ogm_manager_refresh(T.m);
+    CHECK(wait_for(no_requests));
+    UA_NodeId_clear(&role);
+    sign_out();
+    sign_in("admin");
+}
+
+/* SecurityAdmin alone is told of the requests too: the server reports them,
+ * and a Refresh leaves the list as it is. */
+static void test_secadmin(void) {
+    printf("=== requests and a user with SecurityAdmin only\n");
+    sign_out();
+    sign_in("secadmin");
+    CHECK(wait_for(two_requests));
+    CHECK(ogm_knows_requests(T.m));
+    ogm_manager_refresh(T.m);
+    (void)settle();
+    CHECK_EQ_INT(g_hash_table_size(T.m->pending), 2);
+    CHECK(ogm_knows_requests(T.m));
+    /* a second ConditionRefresh with both known: neither dropped nor doubled */
+    T.reported = 0;
+    ogui_session_condition_refresh(T.session);
+    CHECK(wait_for(both_reported));
+    run_for(200);
+    CHECK_EQ_INT(g_hash_table_size(T.m->pending), 2);
+    CHECK_EQ_INT(listed_requests(), 2);
+    sign_out();
+    sign_in("admin");
+}
+
 /* ---- the program ---- */
 
 static void nothing(GSimpleAction *a, GVariant *v, gpointer data) {
@@ -1346,6 +1497,12 @@ static void on_activate(GtkApplication *app, gpointer data) {
     sign_in_late("admin");
     const gboolean ready = CHECK(wait_for(two_requests));
     if(ready) {
+        test_role_given();
+        CHECK(wait_for(two_requests));
+        test_secadmin();
+        CHECK(wait_for(two_requests));
+        test_rights_unread();
+        CHECK(wait_for(two_requests));
         test_forms();
         close_extras();
         test_trust();
