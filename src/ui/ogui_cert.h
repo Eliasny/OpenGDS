@@ -57,6 +57,9 @@ typedef struct {
     uint64_t crlNumber;            /* 0 when the CRL has no CRLNumber */
     bool hasCrlNumber;
     size_t entries;                /* revoked serials */
+    /* a deltaCRLIndicator (RFC 5280 5.2.4) or an issuingDistributionPoint
+     * (5.2.5): the list may not cover every certificate of the authority */
+    bool partial;
 } ogui_crl_info;
 
 /* Parse DER (or PEM, one certificate) into *out. Returns false and leaves
@@ -72,6 +75,15 @@ bool ogui_crl_lists(const unsigned char *crl, size_t crlLen, const unsigned char
 /* Does the CRL's issuer equal the certificate's subject? */
 bool ogui_crl_issued_by(const unsigned char *crl, size_t crlLen, const unsigned char *cert,
                         size_t certLen);
+
+/* a is newer: by CRLNumber when both carry one, else by thisUpdate */
+bool ogui_crl_newer(const ogui_crl_info *a, const ogui_crl_info *b);
+
+/* The CRL names this certificate's subject as its issuer and the
+ * certificate's key verifies the CRL's signature (the names are compared
+ * first). FALSE when either does not parse. */
+bool ogui_crl_signed_by(const unsigned char *crl, size_t crlLen, const unsigned char *ca,
+                        size_t caLen);
 
 typedef enum {
     OGUI_VALIDITY_OK = 0,

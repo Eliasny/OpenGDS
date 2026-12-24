@@ -84,7 +84,14 @@ void ogm_run_owned(OgmManager *m, OguiJobFunc job, gpointer jobData, GDestroyNot
 
 void ogm_run(OgmManager *m, OguiJobFunc job, gpointer jobData, GDestroyNotify freeJob, OgmDone done,
              gpointer data) {
+    if(m->observer)
+        m->observer(job, jobData, m->observerData);
     ogm_run_owned(m, job, jobData, freeJob, done, data, NULL);
+}
+
+void ogm_set_job_observer(OgmManager *m, OgmJobObserver f, gpointer data) {
+    m->observer = f;
+    m->observerData = data;
 }
 
 /* ---- pages, tools, properties ---- */

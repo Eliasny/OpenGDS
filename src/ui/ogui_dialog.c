@@ -236,16 +236,31 @@ static void message(GtkWindow *parent, const char *heading, const char *markup, 
     gtk_widget_grab_focus(close);
 }
 
+/* "BadOutOfRange (0x803C0000)" */
+static void code_text(guint32 status, char *out, size_t len) {
+    ogui_status_text t = ogui_status_describe(status);
+    if(t.name)
+        (void)g_snprintf(out, len, "%s (0x%08X)", t.name, (unsigned)status);
+    else
+        (void)g_snprintf(out, len, "0x%08X", (unsigned)status);
+}
+
+void ogui_show_error_text(GtkWindow *parent, const char *heading, const char *text,
+                          guint32 status) {
+    char *body = g_markup_escape_text(text, -1);
+    char code[64];
+    code_text(status, code, sizeof(code));
+    message(parent, heading, body, code);
+    g_free(body);
+}
+
 void ogui_show_error(GtkWindow *parent, const char *action, guint32 status) {
     ogui_status_text t = ogui_status_describe(status);
     char *heading = g_strdup_printf("%s failed", action ? action : "The step");
     char *body = t.todo[0] ? g_markup_printf_escaped("%s\n%s", t.what, t.todo)
                            : g_markup_printf_escaped("%s", t.what);
     char code[64];
-    if(t.name)
-        (void)g_snprintf(code, sizeof(code), "%s (0x%08X)", t.name, (unsigned)status);
-    else
-        (void)g_snprintf(code, sizeof(code), "0x%08X", (unsigned)status);
+    code_text(status, code, sizeof(code));
     message(parent, heading, body, code);
     g_free(heading);
     g_free(body);

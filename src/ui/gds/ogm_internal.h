@@ -40,6 +40,10 @@ typedef struct {
     UA_StatusCode detailStatus;
 } ogm_pending;
 
+/* Sees every job of ogm_run on the main thread before it starts. Only tests
+ * set one. */
+typedef void (*OgmJobObserver)(OguiJobFunc job, gpointer jobData, gpointer data);
+
 struct _OgmManager {
     GtkApplication *app;
     OguiShell *shell;
@@ -69,6 +73,8 @@ struct _OgmManager {
      * nor its pages. */
     GCancellable *gone;
     GtkWidget *sessionTool;     /* the first tool, Connect or Disconnect; NULL when embedded */
+    OgmJobObserver observer;    /* NULL: none */
+    gpointer observerData;
 };
 
 /* ---- the manager (ogm_manager.c) ---- */
@@ -91,6 +97,7 @@ void ogm_run(OgmManager *m, OguiJobFunc job, gpointer jobData, GDestroyNotify fr
              gpointer data);
 void ogm_run_owned(OgmManager *m, OguiJobFunc job, gpointer jobData, GDestroyNotify freeJob,
                    OgmDone done, gpointer data, GDestroyNotify freeData);
+void ogm_set_job_observer(OgmManager *m, OgmJobObserver f, gpointer data); /* NULL: none */
 void ogm_reload_apps(OgmManager *m);
 void ogm_changed(OgmManager *m);         /* apps or requests: tell the pages */
 const ogm_app *ogm_app_by_id(OgmManager *m, const UA_NodeId *id);

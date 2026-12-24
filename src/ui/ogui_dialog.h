@@ -48,6 +48,9 @@ void ogui_confirm(GtkWindow *parent, const ogui_confirm_spec *spec, OguiConfirmF
 /* An error message for a failed step: `action` ("Approve the request") and
  * the OPC UA StatusCode. Modal to parent; returns at once. */
 void ogui_show_error(GtkWindow *parent, const char *action, guint32 status);
+/* The same with the caller's heading and sentence instead of the table's. */
+void ogui_show_error_text(GtkWindow *parent, const char *heading, const char *text,
+                          guint32 status);
 /* The same with an own text (no StatusCode). */
 void ogui_show_message(GtkWindow *parent, const char *title, const char *text);
 

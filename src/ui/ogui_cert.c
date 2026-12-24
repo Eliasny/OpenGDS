@@ -6,6 +6,7 @@
 #include <openssl/bio.h>
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/objects.h>
 #include <openssl/pem.h>
@@ -235,7 +236,8 @@ bool ogui_cert_parse(const unsigned char *data, size_t len, ogui_cert_info *c) {
     key_text(pk, c);
     signature_text(x, c);
     san_text(x, c);
-    c->isCa = X509_check_ca(x) >= 1 && (X509_get_extension_flags(x) & EXFLAG_CA);
+    /* basicConstraints cA alone, as opengdsd decides what a CA is */
+    c->isCa = (X509_get_extension_flags(x) & EXFLAG_CA) != 0;
     c->selfSigned = (X509_get_extension_flags(x) & EXFLAG_SS) != 0;
     uint32_t ku = X509_get_key_usage(x);
     if(ku != UINT32_MAX) {
@@ -274,6 +276,8 @@ bool ogui_crl_parse(const unsigned char *data, size_t len, ogui_crl_info *out) {
         }
         ASN1_INTEGER_free(num);
     }
+    out->partial = X509_CRL_get_ext_by_NID(x, NID_delta_crl, -1) >= 0 ||
+                   X509_CRL_get_ext_by_NID(x, NID_issuing_distribution_point, -1) >= 0;
     STACK_OF(X509_REVOKED) *r = X509_CRL_get_REVOKED(x);
     out->entries = r ? (size_t)sk_X509_REVOKED_num(r) : 0;
     X509_CRL_free(x);
@@ -299,6 +303,27 @@ bool ogui_crl_issued_by(const unsigned char *crl, size_t crlLen, const unsigned 
     X509_CRL_free(c);
     X509_free(x);
     return same;
+}
+
+bool ogui_crl_newer(const ogui_crl_info *a, const ogui_crl_info *b) {
+    return a->hasCrlNumber && b->hasCrlNumber ? a->crlNumber > b->crlNumber
+                                              : a->thisUpdate > b->thisUpdate;
+}
+
+bool ogui_crl_signed_by(const unsigned char *crl, size_t crlLen, const unsigned char *ca,
+                        size_t caLen) {
+    X509_CRL *c = load_crl(crl, crlLen);
+    X509 *x = load_cert(ca, caLen);
+    bool signedBy = false;
+    if(c && x && X509_NAME_cmp(X509_CRL_get_issuer(c), X509_get_subject_name(x)) == 0) {
+        EVP_PKEY *key = X509_get0_pubkey(x);
+        (void)ERR_set_mark(); /* a signature of another key is no error here */
+        signedBy = key && X509_CRL_verify(c, key) == 1;
+        (void)ERR_pop_to_mark();
+    }
+    X509_CRL_free(c);
+    X509_free(x);
+    return signedBy;
 }
 
 ogui_validity ogui_cert_validity(const ogui_cert_info *c, time_t now, int warnDays) {
