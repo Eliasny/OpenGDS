@@ -61,14 +61,25 @@
  *                                                (10000-6 §6.2.2)
  *   it is valid now; notBefore may be up to
  *   5 minutes ahead of our clock                 Bad_CertificateTimeInvalid
- *   each IssuerCertificate issued the one before,
- *   the first one the certificate                Bad_CertificateChainIncomplete
- *   the chain ends at a CA of the TrustList      Bad_CertificateUntrusted
- * The TrustList is that of the run, or the stored one when it cannot be read.
- * Otherwise the certificate and key stay, the request is dropped, the step is
- * GDSC_PULL_STEP_SIGN and the next run asks again. When the TrustList cannot
- * be read and the stored one does not vouch for the certificate, the request
- * stays pending instead (step GDSC_PULL_STEP_TRUSTLIST).
+ *   a path of CA certificates, each valid now as
+ *   above, leads from it to one of the TrustList.
+ *   Where there is none:
+ *     the only issuer of a certificate on the way
+ *     is no CA certificate           Bad_CertificateIssuerUseNotAllowed
+ *     or is not valid now            Bad_CertificateIssuerTimeInvalid
+ *     else no IssuerCertificate signed ours
+ *                                    Bad_CertificateChainIncomplete
+ *     else                           Bad_CertificateUntrusted
+ * The IssuerCertificates may come in any order, and what the path does not
+ * need is ignored (§7.9.5 asks for no order); the state keeps the path. The
+ * TrustList is that of the run, or the stored one when it cannot be read.
+ *
+ * A certificate that fails is not installed: the certificate and key stay, the
+ * request is dropped and the step is GDSC_PULL_STEP_SIGN. A later run asks
+ * again when the GDS says that an update is required, or holds a certificate
+ * that we do not have (GetCertificates). When the TrustList cannot be read and
+ * the stored one does not vouch for the certificate, the request stays pending
+ * instead (step GDSC_PULL_STEP_TRUSTLIST).
  *
  * A run that came with a pending request sends no new one (Table 21: "a new
  * request must be sent in the next cycle"). A request that failed is the run's
@@ -86,7 +97,8 @@
  *                in the answer that got lost: the run takes it from
  *                GetCertificates (§7.9.5), with the issuer chain from the
  *                TrustList, checked as above, and goes on. The run ends too
- *                when GetCertificates or that TrustList cannot be had.
+ *                when GetCertificates cannot be had, or the TrustList cannot
+ *                be read and the stored one does not vouch for it.
  *   a refusal    any other Bad answer, or no such certificate: the request is
  *                dropped and the next run sends a new one (Table 21).
  *
