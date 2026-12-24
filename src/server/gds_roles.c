@@ -569,6 +569,11 @@ static bool role_of(gds_server *s, const UA_NodeId *objectId, role_ref *out) {
     return false;
 }
 
+bool gds_roles_is_role(gds_server *s, const UA_NodeId *nodeId) {
+    role_ref role;
+    return role_of(s, nodeId, &role);
+}
+
 /* Decode the method's argument into a rule for role; Good or the
  * method's result code. */
 static UA_StatusCode decode_rule(gds_rule_kind kind, size_t n, const UA_Variant *in,

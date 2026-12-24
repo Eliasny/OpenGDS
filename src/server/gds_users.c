@@ -660,6 +660,8 @@ UA_StatusCode gds_users_install(gds_server *s) {
     if(UA_Server_readNodeClass(s->ua, um, &nc) != UA_STATUSCODE_GOOD)
         r = create_user_management(s->ua);
     if(r == UA_STATUSCODE_GOOD)
+        r = UA_Server_setNodeContext(s->ua, um, s); /* the mark of gds_node_owned */
+    if(r == UA_STATUSCODE_GOOD)
         r = bind(s, UA_NS0ID_USERMANAGEMENT_ADDUSER, m_add_user);
     if(r == UA_STATUSCODE_GOOD)
         r = bind(s, UA_NS0ID_USERMANAGEMENT_MODIFYUSER, m_modify_user);

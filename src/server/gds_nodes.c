@@ -1,5 +1,5 @@
-/* OpenGDS - runtime embedder nodes: RolePermissions and removal (UASM ask
- * A9, issue #49).
+/* OpenGDS - runtime embedder nodes: RolePermissions, removal and the nodes
+ * an embedder may not touch (UASM ask A9, issue #49).
  *
  * RolePermissions (OPC 10000-3 §5.2.9; the permission bits are
  * PermissionType, §8.55) are kept in a table here, keyed by NodeId, under
@@ -13,6 +13,11 @@
  * is computed per session from its Roles, as UserExecutable is, for
  * example the UserWritable Property of an OPC 10000-20 FileType (§4.2.1).
  * The table is kept under bindLock too.
+ *
+ * OpenGDS's own nodes (gds_node_owned) are told by the marks OpenGDS
+ * leaves where it creates or binds a node, never by the look of a NodeId:
+ * an embedder may use namespace 1 too, and may open dialogs of its own
+ * below any object.
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/nodeids.h>
 
@@ -20,10 +25,12 @@
 #include <string.h>
 
 #include "gds_internal.h"
+#include "gds_roles.h"
 #include "common/banned.h"
 
 #define MAX_PERM_NODES 4096
 #define MAX_ROLE_BOOLEANS 256
+#define MAX_OWNER_WALK 16
 #define PERMISSION_MASK 0x1FFFFu /* PermissionType bits 0..16 */
 
 typedef struct {
@@ -43,6 +50,126 @@ struct gds_role_bool {
     unsigned roleBits;
     bool anonymous, authenticated;
 };
+
+/* ---- nodes that OpenGDS owns ---- */
+
+/* The marks: the GDS namespace; the gds_server as node context, on the
+ * methods and Variables OpenGDS answers itself in namespace 0, on the
+ * UserManagement Object, and in namespace 1 on the Approvals Object, its
+ * method and the dialog of every waiting request; the Roles it serves with
+ * the Properties it bound on them; and the FileType and TrustListType
+ * methods the plugin trust lists took over, unless the embedder had bound
+ * them first (its callback then still answers for its own files). */
+static bool is_marked(gds_server *s, const UA_NodeId *id) {
+    if(id->namespaceIndex == s->ns)
+        return true;
+    void *mark = NULL;
+    if(UA_Server_getNodeContext(s->ua, *id, &mark) != UA_STATUSCODE_GOOD)
+        return false; /* no such node */
+    return mark == s || gds_roles_is_role(s, id) || gds_roles_is_secret(id) ||
+           (gds_ptl_bound(s, id) && !gds_embed_bound(s, id));
+}
+
+typedef struct {
+    UA_NodeId todo[MAX_OWNER_WALK]; /* Variables whose parents are still to be seen */
+    size_t n;
+    bool owned;
+} owner_walk;
+
+/* The nodes this Variable is a component or Property of: a marked one
+ * settles the question, another Variable is looked at next. What cannot be
+ * settled counts as owned. */
+static void walk_up(gds_server *s, const UA_NodeId *variable, owner_walk *w) {
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = *variable;
+    bd.browseDirection = UA_BROWSEDIRECTION_INVERSE;
+    bd.referenceTypeId = UA_NS0ID(AGGREGATES);
+    bd.includeSubtypes = true;
+    bd.resultMask = UA_BROWSERESULTMASK_NODECLASS;
+    UA_BrowseResult br = UA_Server_browse(s->ua, 0, &bd);
+    w->owned = br.statusCode != UA_STATUSCODE_GOOD;
+    for(size_t i = 0; i < br.referencesSize && !w->owned; i++) {
+        const UA_ReferenceDescription *rd = &br.references[i];
+        w->owned = is_marked(s, &rd->nodeId.nodeId);
+        if(w->owned || rd->nodeClass != UA_NODECLASS_VARIABLE)
+            continue;
+        if(w->n < MAX_OWNER_WALK &&
+           UA_NodeId_copy(&rd->nodeId.nodeId, &w->todo[w->n]) == UA_STATUSCODE_GOOD)
+            w->n++;
+        else
+            w->owned = true;
+    }
+    UA_BrowseResult_clear(&br);
+}
+
+/* In namespaces 0 and 1, where OpenGDS creates nodes, the Variables of a
+ * marked node belong to it: the fields of a dialog, a method's arguments. */
+bool gds_node_owned(gds_server *s, const UA_NodeId *nodeId) {
+    if(is_marked(s, nodeId))
+        return true;
+    UA_NodeClass nc = UA_NODECLASS_UNSPECIFIED;
+    if(nodeId->namespaceIndex > 1 ||
+       UA_Server_readNodeClass(s->ua, *nodeId, &nc) != UA_STATUSCODE_GOOD ||
+       nc != UA_NODECLASS_VARIABLE)
+        return false;
+    owner_walk w;
+    memset(&w, 0, sizeof(w));
+    walk_up(s, nodeId, &w);
+    for(size_t i = 0; i < w.n && !w.owned; i++)
+        walk_up(s, &w.todo[i], &w);
+    for(size_t i = 0; i < w.n; i++)
+        UA_NodeId_clear(&w.todo[i]);
+    return w.owned;
+}
+
+/* ---- namespace 0 objects of the embedder ---- */
+
+/* bindLock held. The NodeIds of the standard's NodeSet are all numeric, so
+ * the number is enough. */
+static bool ns0_added_locked(const gds_server *s, UA_UInt32 id) {
+    for(size_t i = 0; i < s->nNs0Objects; i++)
+        if(s->ns0Objects[i] == id)
+            return true;
+    return false;
+}
+
+static bool is_ns0_number(const UA_NodeId *id) {
+    return id->namespaceIndex == 0 && id->identifierType == UA_NODEIDTYPE_NUMERIC;
+}
+
+gds_status gds_ns0_object_add(gds_server *s, const UA_NodeId *nodeId) {
+    if(!is_ns0_number(nodeId))
+        return GDS_OK;
+    gds_status st = GDS_OK;
+    pthread_mutex_lock(&s->bindLock);
+    if(!ns0_added_locked(s, nodeId->identifier.numeric)) {
+        if(s->nNs0Objects < GDS_MAX_NS0_OBJECTS)
+            s->ns0Objects[s->nNs0Objects++] = nodeId->identifier.numeric;
+        else
+            st = GDS_ETOOBIG;
+    }
+    pthread_mutex_unlock(&s->bindLock);
+    return st;
+}
+
+bool gds_ns0_object_added(gds_server *s, const UA_NodeId *nodeId) {
+    if(!is_ns0_number(nodeId))
+        return false;
+    pthread_mutex_lock(&s->bindLock);
+    bool added = ns0_added_locked(s, nodeId->identifier.numeric);
+    pthread_mutex_unlock(&s->bindLock);
+    return added;
+}
+
+bool gds_namespace_exists(gds_server *s, UA_UInt16 nsIndex) {
+    UA_String uri = UA_STRING_NULL;
+    bool found = UA_Server_getNamespaceByIndex(s->ua, nsIndex, &uri) == UA_STATUSCODE_GOOD;
+    UA_String_clear(&uri);
+    return found;
+}
+
+/* ---- RolePermissions ---- */
 
 /* bindLock held */
 static size_t find_perms(const gds_server *s, const UA_NodeId *node) {
@@ -150,7 +277,7 @@ gds_status gds_server_set_role_permissions(gds_server *s, const UA_NodeId *nodeI
     if(!s || !nodeId || UA_NodeId_isNull(nodeId) || n > GDS_MAX_ROLE_PERMISSIONS ||
        (n && !perms))
         return GDS_EINVAL;
-    if(nodeId->namespaceIndex == s->ns)
+    if(gds_node_owned(s, nodeId))
         return GDS_EDENIED;
     UA_NodeClass nc = UA_NODECLASS_UNSPECIFIED;
     if(UA_Server_readNodeClass(s->ua, *nodeId, &nc) != UA_STATUSCODE_GOOD)
@@ -326,7 +453,7 @@ gds_status gds_server_set_role_boolean(gds_server *s, const UA_NodeId *nodeId,
     if(!s || !nodeId || UA_NodeId_isNull(nodeId) || n == 0 || !roles ||
        n > GDS_MAX_CALLER_ROLES)
         return GDS_EINVAL;
-    if(nodeId->namespaceIndex == 0 || nodeId->namespaceIndex == s->ns)
+    if(nodeId->namespaceIndex == 0 || gds_node_owned(s, nodeId))
         return GDS_EDENIED;
     UA_NodeClass nc = UA_NODECLASS_UNSPECIFIED;
     if(UA_Server_readNodeClass(s->ua, *nodeId, &nc) != UA_STATUSCODE_GOOD)
@@ -360,8 +487,10 @@ gds_status gds_server_set_role_boolean(gds_server *s, const UA_NodeId *nodeId,
 gds_status gds_server_remove_node(gds_server *s, const UA_NodeId *nodeId) {
     if(!s || !nodeId || UA_NodeId_isNull(nodeId))
         return GDS_EINVAL;
-    if(nodeId->namespaceIndex == 0 || nodeId->namespaceIndex == s->ns)
+    if(nodeId->namespaceIndex == 0 || gds_node_owned(s, nodeId))
         return GDS_EDENIED;
+    /* open62541 deletes a child only when all its parents go, so a node of
+     * OpenGDS's that was referenced from this one stays */
     UA_StatusCode r = UA_Server_deleteNode(s->ua, *nodeId, true);
     if(r != UA_STATUSCODE_GOOD)
         return r == UA_STATUSCODE_BADNODEIDUNKNOWN ? GDS_ENOTFOUND : gds_ua_status(r);

@@ -45,8 +45,9 @@ extern "C" {
 #endif
 
 #define GDS_PLUGIN_ABI_MAJOR 1u
-#define GDS_PLUGIN_ABI_MINOR 4u /* 1: gds_caller.clientCertificate (A14); 2: push scheduling;
-                                  3: gds_keycred_source; 4: gds_server_export_ca_keys */
+#define GDS_PLUGIN_ABI_MINOR 5u /* 1: gds_caller.clientCertificate (A14); 2: push scheduling;
+                                  3: gds_keycred_source; 4: gds_server_export_ca_keys;
+                                  5: Properties, GDS_METHOD_BROWSENAME_NS (#49) */
 
 /* The values of MessageSecurityMode (OPC 10000-4 §7.20). */
 typedef enum {
@@ -158,6 +159,7 @@ typedef struct {
 #define GDS_MAX_PLUGIN_METHODS 1024
 #define GDS_MAX_METHOD_ROLES 16
 #define GDS_MAX_METHOD_ARGS 32
+#define GDS_MAX_NS0_OBJECTS 1024
 
 struct gds_server;
 typedef UA_StatusCode (*gds_nodeset_fn)(UA_Server *server);
@@ -169,14 +171,23 @@ typedef UA_StatusCode (*gds_method_fn)(void *ctx, const gds_caller *caller,
 
 /* The method changes nothing: allowed on a standby node. */
 #define GDS_METHOD_READ_ONLY 0x1u
+/* gds_server_add_method: the BrowseName is in namespace nsIndex instead of
+ * the NodeId's (minor 5). A method of a typed object needs it, because it
+ * has the BrowseName of its InstanceDeclaration (OPC 10000-3 §6.2.4,
+ * §6.4.4.4.1) whatever namespace the instance is in: 0:InvalidateKeys and
+ * 0:ForceKeyRotation of a SecurityGroupType object (OPC 10000-14 §8.4.1) are
+ * added with GDS_METHOD_BROWSENAME_NS(0). GDS_EINVAL when the server has no
+ * such namespace. */
+#define GDS_METHOD_BROWSENAME_NS(nsIndex) (0x2u | ((uint32_t)(UA_UInt16)(nsIndex) << 16))
 
 typedef struct {
     uint32_t abi_major;
     uint32_t abi_minor;
     size_t struct_size;
     /* gds_server_add_method: the new node, its parent object and its
-     * BrowseName (in the NodeId's namespace) and DisplayName (NULL: the
-     * BrowseName). gds_server_bind_method: only methodId is used. */
+     * BrowseName (in the NodeId's namespace, or see
+     * GDS_METHOD_BROWSENAME_NS) and DisplayName (NULL: the BrowseName).
+     * gds_server_bind_method: only methodId is used. */
     UA_NodeId methodId;
     UA_NodeId parentId;
     const char *browseName;
@@ -207,27 +218,109 @@ GDS_MUST_CHECK gds_status gds_server_load_nodeset(struct gds_server *s, gds_node
  * parentId with a HasComponent reference (Organizes under Objects). The
  * NodeId may be in namespace 0: this open62541 build leaves out standard
  * nodes of features it does not build, such as PublishSubscribe (i=14443)
- * and its OPC 10000-14 SKS methods, and the embedder adds them. Never in
- * the GDS namespace (GDS_EINVAL). */
+ * and its OPC 10000-14 SKS methods, and the embedder adds them (at most
+ * GDS_MAX_NS0_OBJECTS objects there, GDS_ETOOBIG). Never in the GDS
+ * namespace (GDS_EINVAL).
+ * An object of a type gets the type's Mandatory Properties and components;
+ * set the Properties with gds_server_set_property_value. The type's
+ * Mandatory methods are shared: the object references the type's own
+ * method nodes. Answer them in one of two ways: bind the type's method once
+ * with gds_server_bind_method, and the callback's objectId tells the
+ * objects apart; or give the object a method of its own with
+ * gds_server_add_method. Optional methods and Properties are not there
+ * until they are added. */
 GDS_MUST_CHECK gds_status gds_server_add_object(struct gds_server *s, const UA_NodeId *nodeId,
                                                 const UA_NodeId *parentId,
                                                 const char *browseName,
                                                 const UA_NodeId *typeDefinition);
-/* Adds a method node and binds def->fn to it. */
+/* Adds a method node and binds def->fn to it. When the object references a
+ * method of its type with the same BrowseName, the new one takes its
+ * place: that reference is removed from the object (the type keeps its
+ * method), and a client that calls the object with the type's MethodId
+ * reaches the new method too (OPC 10000-4 §5.12.2). Removing the new method
+ * does not bring the type's back. */
 GDS_MUST_CHECK gds_status gds_server_add_method(struct gds_server *s, const gds_method_def *def);
 /* Binds def->fn to an existing method node (from a NodeSet, or a
  * namespace 0 method such as the OPC 10000-14 GetSecurityKeys once it is
- * added). The GDS namespace's own methods cannot be bound (GDS_EDENIED). */
+ * added). OpenGDS's own methods cannot be bound (GDS_EDENIED, see "nodes
+ * that OpenGDS owns" below). */
 GDS_MUST_CHECK gds_status gds_server_bind_method(struct gds_server *s, const gds_method_def *def);
 
 /* ---- runtime changes (UASM ask A9, issue #49) ----
  * gds_server_add_object, gds_server_add_method, gds_server_bind_method,
- * gds_server_set_role_permissions and gds_server_remove_node may be called
- * while the server runs, from any thread, including the plugin worker that
- * runs a method callback (for example AddSecurityGroup creating one
- * SecurityGroupType object, OPC 10000-14 §8.3). A call that is running
- * when its method is removed finishes normally; later calls fail with
- * Bad_NodeIdUnknown or Bad_MethodInvalid. */
+ * gds_server_add_property, gds_server_set_property_value,
+ * gds_server_set_role_permissions, gds_server_set_role_boolean and
+ * gds_server_remove_node may be called while the server runs, from any
+ * thread, including the plugin worker that runs a method callback (for
+ * example AddSecurityGroup creating one SecurityGroupType object, OPC
+ * 10000-14 §8.5.2). A call that is running when its method is removed
+ * finishes normally; later calls fail with Bad_NodeIdUnknown or
+ * Bad_MethodInvalid.
+ *
+ * All of them refuse the nodes that OpenGDS owns (GDS_EDENIED), also as the
+ * object that a new node would be added to:
+ *   - every node of the GDS namespace, and every Property of such a node;
+ *   - in namespace 1 the Approvals object, its GetCertificateRequest method
+ *     and the dialog of each waiting request, with their fields;
+ *   - every Role that OpenGDS serves, also one that gds_server_add_role
+ *     added, with the methods and Properties OpenGDS answers on it;
+ *   - in namespace 0 the UserManagement object and what else OpenGDS
+ *     answers itself: Respond, Respond2 and Acknowledge of the OPC 10000-9
+ *     condition types, ServiceLevel, EstimatedReturnTime and Auditing, and
+ *     from the first gds_server_add_trust_list on the methods of FileType
+ *     and TrustListType (an embedder that answers those for files of its
+ *     own binds them before that call).
+ * The embedder's own nodes are free to change in namespace 1 too, and so
+ * are the alarms, dialogs and trust lists it added (a trust list's methods
+ * are the types', above). */
+
+/* A Property of one of the embedder's objects: a Variable of PropertyType
+ * referenced with HasProperty (OPC 10000-3 §7.8), read-only for clients. */
+#define GDS_MAX_PROPERTY_DIMENSIONS 8
+
+typedef struct {
+    uint32_t abi_major;
+    uint32_t abi_minor;
+    size_t struct_size;
+    UA_NodeId objectId;
+    /* The Property's NodeId; null: a new numeric one in the object's
+     * namespace (not in namespace 0, whose NodeIds the standard gives). */
+    UA_NodeId propertyId;
+    UA_NodeId dataType;
+    UA_Variant value; /* copied */
+    /* BrowseName and DisplayName. A standard Property has a BrowseName in
+     * namespace 0, whatever namespace its NodeId is in. */
+    const char *name;
+    UA_Int32 valueRank; /* UA_VALUERANK_*, or 1..GDS_MAX_PROPERTY_DIMENSIONS */
+    UA_UInt16 nsIndex;  /* of the BrowseName */
+} gds_property_def;
+
+/* Adds a Property. The value must fit dataType and valueRank, and is never
+ * converted: its type is the DataType, a subtype of it, or the built-in
+ * type the DataType is encoded as (Double for Duration, Int32 for an
+ * enumeration; OPC 10000-3 §5.8.2). GDS_EINVAL: a value that does not fit
+ * or is empty, an unknown DataType or namespace, an objectId that is not an
+ * Object. GDS_ENOTFOUND: no such object. GDS_EEXISTS: the NodeId is taken or
+ * the object has a Property with this BrowseName (OPC 10000-3 §4.5.2).
+ * GDS_EDENIED: a node OpenGDS owns, or an object of namespace 0 that
+ * gds_server_add_object did not add. Two threads that add the same Property
+ * at the same moment may both succeed: the embedder orders its own calls. */
+GDS_MUST_CHECK gds_status gds_server_add_property(struct gds_server *s,
+                                                  const gds_property_def *def);
+/* Sets the value of the Property of objectId with the BrowseName
+ * nsIndex:name, whether gds_server_add_property added it or the object got
+ * it from its type, for example 0:SecurityGroupId of a SecurityGroupType
+ * object. The value is copied and must fit the Property's DataType and
+ * ValueRank, as above. A client reads the old value or the new one, never a
+ * mix, and as SourceTimestamp the time of this call (OPC 10000-4 §7.11.3).
+ * Errors as for gds_server_add_property; GDS_ENOTFOUND also when the object
+ * has no such Property, GDS_EINVAL for a role Boolean (below). The state of
+ * an alarm or a dialog is changed with its own calls, not through this one:
+ * no event would tell of it. */
+GDS_MUST_CHECK gds_status gds_server_set_property_value(struct gds_server *s,
+                                                        const UA_NodeId *objectId,
+                                                        UA_UInt16 nsIndex, const char *name,
+                                                        const UA_Variant *value);
 
 /* RolePermissions of a node (OPC 10000-3 §5.2.9, §8.55 PermissionType):
  * which Roles get which permissions. Enforced by OpenGDS for Call: a
@@ -243,8 +336,8 @@ typedef struct {
 } gds_role_permission;
 
 /* Replaces the node's RolePermissions; n == 0 removes them (the node then
- * has none, and only the method checks apply). The node must exist and
- * must not be in the GDS namespace. */
+ * has none, and only the method checks apply). The node must exist
+ * (GDS_ENOTFOUND) and must not be OpenGDS's own (GDS_EDENIED). */
 GDS_MUST_CHECK gds_status gds_server_set_role_permissions(struct gds_server *s,
                                                           const UA_NodeId *nodeId,
                                                           const gds_role_permission *perms,
@@ -254,8 +347,9 @@ GDS_MUST_CHECK gds_status gds_server_set_role_permissions(struct gds_server *s,
 bool gds_caller_permitted(struct gds_server *s, const gds_caller *caller,
                           const UA_NodeId *nodeId, uint32_t permissions);
 /* Deletes an embedder node with its references and the children open62541
- * deletes with it, unbinds the plugin methods among them and drops their
- * RolePermissions. Namespace 0 and the GDS namespace: GDS_EDENIED. */
+ * deletes with it (those without another parent), unbinds the plugin
+ * methods among them and drops their RolePermissions. Namespace 0 and the
+ * nodes OpenGDS owns: GDS_EDENIED. */
 GDS_MUST_CHECK gds_status gds_server_remove_node(struct gds_server *s, const UA_NodeId *nodeId);
 
 /* A Boolean variable whose value depends on who reads it (UASM ask A17):
@@ -265,8 +359,8 @@ GDS_MUST_CHECK gds_status gds_server_remove_node(struct gds_server *s, const UA_
  * RegistrarAdmin may write (OPC 10000-21 §9.2.10). Roles are as for
  * gds_method_def.roles; Anonymous makes it TRUE for every session and
  * AuthenticatedUser for every session with user credentials. The node
- * must be an existing Boolean variable outside namespace 0 and the GDS
- * namespace (GDS_EDENIED); its value is computed from now on and writes
+ * must be an existing Boolean variable outside namespace 0 and not one
+ * OpenGDS owns (GDS_EDENIED); its value is computed from now on and writes
  * are refused. Calling again replaces the Roles. Thread safe. */
 GDS_MUST_CHECK gds_status gds_server_set_role_boolean(struct gds_server *s,
                                                       const UA_NodeId *nodeId,
