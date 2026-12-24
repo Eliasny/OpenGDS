@@ -58,8 +58,11 @@ static void t_update_valid(ga_ctx *ctx, void *p) {
         inUse = st_wait_presented(t, &t->tGood, &sec);
         st_close(t);
         r = st_admin(t);
-        if(r != UA_STATUSCODE_GOOD)
-            ga_note(ctx, "admin session after the change -> %s", UA_StatusCode_name(r));
+        if(inUse && r != UA_STATUSCODE_GOOD) {
+            ga_not_tested(ctx, "setup: admin session after the change -> %s",
+                          UA_StatusCode_name(r));
+            return;
+        }
     }
     bool present = false, txn = false;
     st_supports_transactions(t->client, &present, &txn);
@@ -87,8 +90,8 @@ static void t_update_valid(ga_ctx *ctx, void *p) {
 /* ---------------- SRV-UPD-02 to -08: certificates the target must refuse ----------------
  * They run on the admin session, which holds t-good from SRV-UPD-01: a
  * refused call leaves the transaction as it is (12 §7.10.2). If a target
- * accepts one, t-good is queued again so that SRV-TXN-03 applies a sound
- * certificate. */
+ * accepts one, t-good is put back so that SRV-TXN-03 applies, or finds in
+ * use, a sound certificate. */
 
 #define WRONG_URI "urn:opengds:auditor:not-the-target"
 
@@ -100,21 +103,47 @@ static bool queued_or_not_tested(ga_ctx *ctx, srv_target *t) {
     return true;
 }
 
-static void requeue(ga_ctx *ctx, srv_target *t) {
-    bool acr = false;
-    UA_StatusCode r = st_update_cert(t, t->client, &t->tGood, &t->caDer, 1, &acr);
+/* t-good again after the target accepted a change that replaces it; acr is
+ * the ApplyChangesRequired of that change. With a transaction, t-good is
+ * queued in its place. Without one, no second change is queued (12 §7.10.2
+ * leaves that undefined): the accepted one is cancelled and t-good queued
+ * instead, or, where it is in use already or cannot be cancelled, it is put
+ * in use and t-good after it. */
+static void put_back(ga_ctx *ctx, srv_target *t, bool acr) {
+    bool present = false, txn = false, inUse = !acr;
+    if(inUse)
+        st_close(t); /* the target may have closed the channel (§7.10.9) */
+    UA_StatusCode r = st_admin(t);
+    if(r == UA_STATUSCODE_GOOD)
+        st_supports_transactions(t->client, &present, &txn);
+    if(r == UA_STATUSCODE_GOOD && acr && !(present && txn) &&
+       st_cancel(t->client) != UA_STATUSCODE_GOOD) {
+        inUse = true;
+        r = st_finish(t, ctx, t->client);
+        if(r == UA_STATUSCODE_GOOD)
+            r = st_admin(t);
+    }
+    if(r == UA_STATUSCODE_GOOD)
+        r = st_update_cert(t, t->client, &t->tGood, &t->caDer, 1, &acr);
+    if(r == UA_STATUSCODE_GOOD && inUse) {
+        r = st_finish(t, ctx, t->client);
+        long sec = 0;
+        if(r == UA_STATUSCODE_GOOD && !st_wait_presented(t, &t->tGood, &sec))
+            r = UA_STATUSCODE_BADINVALIDSTATE;
+        st_close(t);
+    }
     if(r != UA_STATUSCODE_GOOD) {
-        ga_note(ctx, "queueing t-good again -> %s", UA_StatusCode_name(r));
+        ga_note(ctx, "putting t-good back -> %s", UA_StatusCode_name(r));
         t->certQueued = false; /* what builds on t-good is not tested */
     }
 }
 
 /* The verdict for a call that must be refused. good: the codes that pass
  * (n of them, 0: any Bad code passes). */
-static void expect_refused(ga_ctx *ctx, srv_target *t, UA_StatusCode r, const char *what,
-                           const UA_StatusCode *good, size_t n) {
+static void expect_refused(ga_ctx *ctx, srv_target *t, UA_StatusCode r, bool acr,
+                           const char *what, const UA_StatusCode *good, size_t n) {
     if(r == UA_STATUSCODE_GOOD) {
-        requeue(ctx, t);
+        put_back(ctx, t, acr);
         ga_fail(ctx, "UpdateCertificate accepted %s", what);
         return;
     }
@@ -150,7 +179,7 @@ static void t_update_wrong_key(ga_ctx *ctx, void *p) {
     bool acr = false;
     UA_StatusCode r = st_update_cert(t, t->client, &cert, &t->caDer, 1, &acr);
     gds_buf_free(&cert);
-    expect_refused(ctx, t, r, "t-wrongkey (a key the target does not hold)", NULL, 0);
+    expect_refused(ctx, t, r, acr, "t-wrongkey (a key the target does not hold)", NULL, 0);
 }
 
 static void t_update_wrong_uri(ga_ctx *ctx, void *p) {
@@ -170,7 +199,7 @@ static void t_update_wrong_uri(ga_ctx *ctx, void *p) {
     r = st_update_cert(t, t->client, &cert, &t->caDer, 1, &acr);
     gds_buf_free(&cert);
     if(r == UA_STATUSCODE_GOOD) { /* decision D3 */
-        requeue(ctx, t);
+        put_back(ctx, t, acr);
         ga_fail(ctx, "UpdateCertificate accepted t-wronguri (SAN URI " WRONG_URI "): the target "
                      "would present a certificate that breaks Part 6 §6.2.2, and a URI mismatch "
                      "may not be suppressed (4 §6.1.3 Table 100)");
@@ -178,7 +207,7 @@ static void t_update_wrong_uri(ga_ctx *ctx, void *p) {
     }
     static const UA_StatusCode ok[] = {UA_STATUSCODE_BADCERTIFICATEURIINVALID,
                                        UA_STATUSCODE_BADCERTIFICATEINVALID};
-    expect_refused(ctx, t, r, "t-wronguri (SAN URI " WRONG_URI ")", ok, GDS_ARRAY_SIZE(ok));
+    expect_refused(ctx, t, r, acr, "t-wronguri (SAN URI " WRONG_URI ")", ok, GDS_ARRAY_SIZE(ok));
 }
 
 /* ca2: a CA the target does not trust, only passed in IssuerCertificates */
@@ -205,7 +234,7 @@ static void t_update_issuer_arg(ga_ctx *ctx, void *p) {
     if(r == UA_STATUSCODE_GOOD) {
         bool acr = false;
         r = st_update_cert(t, t->client, &cert, &ca2Der, 1, &acr);
-        expect_refused(ctx, t, r, "a certificate from ca2 with ca2 only in IssuerCertificates",
+        expect_refused(ctx, t, r, acr, "a certificate from ca2 with ca2 only in IssuerCertificates",
                        NULL, 0);
     } else
         ga_not_tested(ctx, "setup: ca2 and its certificate -> %s", UA_StatusCode_name(r));
@@ -231,7 +260,7 @@ static void t_update_bad_sig(ga_ctx *ctx, void *p) {
     gds_buf_free(&cert);
     static const UA_StatusCode ok[] = {UA_STATUSCODE_BADCERTIFICATEINVALID,
                                        UA_STATUSCODE_BADSECURITYCHECKSFAILED};
-    expect_refused(ctx, t, r, "t-badsig (t-good with one signature bit flipped)", ok,
+    expect_refused(ctx, t, r, acr, "t-badsig (t-good with one signature bit flipped)", ok,
                    GDS_ARRAY_SIZE(ok));
 }
 
@@ -241,10 +270,10 @@ static void t_update_any_type(ga_ctx *ctx, void *p) {
         return;
     UA_Variant v;
     UA_Variant_init(&v);
-    UA_StatusCode r = UA_Client_readValueAttribute(
+    UA_StatusCode r = st_seen(t->client, UA_Client_readValueAttribute(
         t->client,
         UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_CERTIFICATETYPES),
-        &v);
+        &v), "Read CERTIFICATETYPES");
     static const UA_UInt32 cand[] = {UA_NS0ID_RSAMINAPPLICATIONCERTIFICATETYPE,
                                      UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE,
                                      UA_NS0ID_ECCNISTP256APPLICATIONCERTIFICATETYPE};
@@ -267,7 +296,7 @@ static void t_update_any_type(ga_ctx *ctx, void *p) {
     bool acr = false;
     r = st_update_cert_as(t->client, type, &t->tGood, &acr);
     static const UA_StatusCode ok[] = {UA_STATUSCODE_BADINVALIDARGUMENT};
-    expect_refused(ctx, t, r, "t-good under a CertificateTypeId the group does not list", ok, 1);
+    expect_refused(ctx, t, r, acr, "t-good under a CertificateTypeId the group does not list", ok, 1);
 }
 
 static void t_update_ecc(ga_ctx *ctx, void *p) {
@@ -288,7 +317,7 @@ static void t_update_ecc(ga_ctx *ctx, void *p) {
     UA_StatusCode r = st_update_cert(t, t->client, &cert, &t->caDer, 1, &acr);
     gds_buf_free(&cert);
     static const UA_StatusCode ok[] = {UA_STATUSCODE_BADCERTIFICATEINVALID};
-    expect_refused(ctx, t, r, "t-ecc (NIST P-256) into the RSA slot", ok, 1);
+    expect_refused(ctx, t, r, acr, "t-ecc (NIST P-256) into the RSA slot", ok, 1);
 }
 
 static void t_update_expired(ga_ctx *ctx, void *p) {
@@ -311,7 +340,7 @@ static void t_update_expired(ga_ctx *ctx, void *p) {
     /* decision D2: a Warn either way. §7.10.5 has a server ignore the
      * suppressible errors, good practice has it refuse an expired one */
     if(r == UA_STATUSCODE_GOOD) {
-        requeue(ctx, t);
+        put_back(ctx, t, acr);
         ga_warn(ctx, "UpdateCertificate accepted t-expired: Validity Period is a suppressible "
                      "error (4 §6.1.3 Table 100), which §7.10.5 lets a server ignore");
     } else
@@ -334,8 +363,8 @@ static bool first_key_format(ga_ctx *ctx, srv_target *t, char *fmt, size_t len) 
     }
     UA_Variant v;
     UA_Variant_init(&v);
-    r = UA_Client_readValueAttribute(
-        t->client, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION_SUPPORTEDPRIVATEKEYFORMATS), &v);
+    r = st_seen(t->client, UA_Client_readValueAttribute(
+        t->client, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION_SUPPORTEDPRIVATEKEYFORMATS), &v), "Read SUPPORTEDPRIVATEKEYFORMATS");
     bool any = r == UA_STATUSCODE_GOOD && UA_Variant_hasArrayType(&v, &UA_TYPES[UA_TYPES_STRING]) &&
                v.arrayLength > 0;
     if(any) {
@@ -460,7 +489,7 @@ static void t_update_bad_key(ga_ctx *ctx, void *p) {
     gds_buf_free(&cert);
     if(r == UA_STATUSCODE_GOOD) {
         if(t->certQueued)
-            requeue(ctx, t);
+            put_back(ctx, t, acr);
         else
             st_close(t); /* discards what was queued (12 §7.10.2) */
         ga_fail(ctx, "UpdateCertificate accepted a %s private key of another certificate", fmt);
@@ -479,7 +508,7 @@ static bool optional_method(ga_ctx *ctx, srv_target *t, const char *name, UA_Nod
     if(!st_admin_or_not_tested(ctx, t))
         return false;
     UA_StatusCode r =
-        uac_find_child(t->client, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION), name, m);
+        st_seen(t->client, uac_find_child(t->client, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION), name, m), "Browse for a member");
     if(!st_answered_or_not_tested(ctx, t->client, r, name))
         return false;
     if(r != UA_STATUSCODE_GOOD) {
@@ -515,8 +544,8 @@ static void t_update_get_certs(ga_ctx *ctx, void *p) {
     UA_Variant_setScalar(&in, &g, &UA_TYPES[UA_TYPES_NODEID]);
     size_t outN = 0;
     UA_Variant *out = NULL;
-    r = UA_Client_call(t->client, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION), m, 1, &in,
-                       &outN, &out);
+    r = st_seen(t->client, UA_Client_call(t->client, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION), m, 1, &in,
+                       &outN, &out), "GetCertificates");
     UA_NodeId_clear(&m);
     if(!st_answered_or_not_tested(ctx, t->client, r, "GetCertificates(DefaultApplicationGroup)")) {
         gds_buf_free(&cur);
@@ -554,13 +583,13 @@ static void expect_invalid_state(ga_ctx *ctx, srv_target *t, const char *name, s
         return;
     size_t outN = 0;
     UA_Variant *out = NULL;
-    UA_StatusCode r = UA_Client_call(t->client, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION),
-                                     m, inN, in, &outN, &out);
+    UA_StatusCode r = st_seen(t->client, UA_Client_call(t->client, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION),
+                                     m, inN, in, &outN, &out), "a certificate Method");
     UA_NodeId_clear(&m);
     UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
     if(r == UA_STATUSCODE_GOOD) {
         if(t->certQueued)
-            requeue(ctx, t);
+            put_back(ctx, t, true);
         ga_fail(ctx, "%s on the occupied DefaultApplicationGroup slot in use -> Good", name);
     } else if(r == UA_STATUSCODE_BADINVALIDSTATE)
         ga_pass(ctx, "%s -> Bad_InvalidState", name);
@@ -574,9 +603,9 @@ static size_t declared_inputs(srv_target *t, const UA_NodeId *m) {
     UA_Variant v;
     UA_Variant_init(&v);
     size_t n = 0;
-    if(st_seen(t->client, uac_find_child(t->client, *m, "InputArguments", &p)) ==
+    if(st_seen(t->client, uac_find_child(t->client, *m, "InputArguments", &p), "Browse for InputArguments") ==
            UA_STATUSCODE_GOOD &&
-       st_seen(t->client, UA_Client_readValueAttribute(t->client, p, &v)) == UA_STATUSCODE_GOOD &&
+       st_seen(t->client, UA_Client_readValueAttribute(t->client, p, &v), "Read InputArguments") == UA_STATUSCODE_GOOD &&
        v.type == &UA_TYPES[UA_TYPES_ARGUMENT] && !UA_Variant_isScalar(&v))
         n = v.arrayLength;
     UA_Variant_clear(&v);
@@ -630,8 +659,8 @@ static bool still_presented(const srv_target *t, const gds_buf *cur, UA_StatusCo
 static bool not_listed(srv_target *t, const gds_buf *cur) {
     UA_NodeId m;
     if(st_admin(t) != UA_STATUSCODE_GOOD ||
-       uac_find_child(t->client, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION),
-                      "GetCertificates", &m) != UA_STATUSCODE_GOOD)
+       st_seen(t->client, uac_find_child(t->client, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION),
+                      "GetCertificates", &m), "Browse for GetCertificates") != UA_STATUSCODE_GOOD)
         return false;
     UA_NodeId g = dag();
     UA_Variant in;
@@ -641,7 +670,7 @@ static bool not_listed(srv_target *t, const gds_buf *cur) {
     UA_StatusCode r =
         st_seen(t->client,
                 UA_Client_call(t->client, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION), m,
-                               1, &in, &outN, &out));
+                               1, &in, &outN, &out), "GetCertificates");
     UA_NodeId_clear(&m);
     bool answered = r == UA_STATUSCODE_GOOD && outN == 2 &&
                     UA_Variant_hasArrayType(&out[1], &UA_TYPES[UA_TYPES_BYTESTRING]);
@@ -657,7 +686,6 @@ static bool not_listed(srv_target *t, const gds_buf *cur) {
  * of its own, so that nothing else is in the transaction. */
 static void t_update_delete_in_use(ga_ctx *ctx, void *p) {
     srv_target *t = p;
-    st_close(t); /* what was queued goes with the session */
     UA_NodeId m;
     if(!optional_method(ctx, t, "DeleteCertificate", &m))
         return;
@@ -671,6 +699,14 @@ static void t_update_delete_in_use(ga_ctx *ctx, void *p) {
         ga_not_tested(ctx, "setup: endpoint certificate -> %s", UA_StatusCode_name(r));
         return;
     }
+    st_close(t); /* what was queued goes with the session */
+    if((r = st_admin(t)) != UA_STATUSCODE_GOOD) {
+        t->certQueued = false;
+        gds_buf_free(&cur);
+        UA_NodeId_clear(&m);
+        ga_not_tested(ctx, "setup: admin session -> %s", UA_StatusCode_name(r));
+        return;
+    }
     UA_Variant in[2];
     UA_Variant_setScalar(&in[0], &g, &UA_TYPES[UA_TYPES_NODEID]);
     UA_Variant_setScalar(&in[1], &type, &UA_TYPES[UA_TYPES_NODEID]);
@@ -678,7 +714,7 @@ static void t_update_delete_in_use(ga_ctx *ctx, void *p) {
     UA_Variant *out = NULL;
     r = st_seen(t->client,
                 UA_Client_call(t->client, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION), m,
-                               2, in, &outN, &out));
+                               2, in, &outN, &out), "DeleteCertificate");
     UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
     UA_NodeId_clear(&m);
     if(r != UA_STATUSCODE_GOOD) {
@@ -694,7 +730,10 @@ static void t_update_delete_in_use(ga_ctx *ctx, void *p) {
         }
         UA_StatusCode e = UA_STATUSCODE_GOOD;
         bool kept = still_presented(t, &cur, &e);
-        if(e != UA_STATUSCODE_GOOD)
+        if(a == UA_STATUSCODE_GOOD && e == UA_STATUSCODE_BADNOTFOUND)
+            ga_fail(ctx, "the certificate the endpoint referred to was deleted: GetEndpoints "
+                         "answers without it (ApplyChanges Good)");
+        else if(e != UA_STATUSCODE_GOOD)
             ga_not_tested(ctx, "endpoint certificate after ApplyChanges -> %s",
                           UA_StatusCode_name(e));
         else if(!kept || not_listed(t, &cur))
@@ -714,7 +753,7 @@ static void t_update_delete_in_use(ga_ctx *ctx, void *p) {
     }
     gds_buf_free(&cur);
     if(t->certQueued && st_admin(t) == UA_STATUSCODE_GOOD)
-        requeue(ctx, t);
+        put_back(ctx, t, true);
 }
 
 const ga_test srv_update_tests[] = {

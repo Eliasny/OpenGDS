@@ -74,12 +74,25 @@ UA_Client *st_new_client(const srv_target *t, st_role role, bool withPinned,
     return cl;
 }
 
-/* The last call of the running test that got no answer (Good: none) */
+/* The last call of the running test that got no answer (Good: none), and
+ * the name of the first one */
 static UA_StatusCode unanswered = UA_STATUSCODE_GOOD;
+static char unansweredCall[64];
+static bool gated; /* a gate made the running test Not tested for it */
+/* For the end of the report */
+static size_t lostTests;
+static char lostCalls[640];
 
-UA_StatusCode st_seen(UA_Client *c, UA_StatusCode r) {
+static void note_unanswered(UA_StatusCode r, const char *what) {
+    if(unanswered == UA_STATUSCODE_GOOD &&
+       gds_path(unansweredCall, sizeof(unansweredCall), "%s", what) != GDS_OK)
+        unansweredCall[0] = '\0';
+    unanswered = r;
+}
+
+UA_StatusCode st_seen(UA_Client *c, UA_StatusCode r, const char *what) {
     if(c && st_no_answer(c, r))
-        unanswered = r;
+        note_unanswered(r, what);
     return r;
 }
 
@@ -89,7 +102,7 @@ static void seen_connect(UA_StatusCode r) {
     if(r == UA_STATUSCODE_BADTIMEOUT || r == UA_STATUSCODE_BADCONNECTIONCLOSED ||
        r == UA_STATUSCODE_BADSECURECHANNELCLOSED || r == UA_STATUSCODE_BADTOOMANYSESSIONS ||
        r == UA_STATUSCODE_BADCONNECTIONREJECTED)
-        unanswered = r;
+        note_unanswered(r, "connect");
 }
 
 UA_StatusCode st_poll_begin(void) {
@@ -100,13 +113,27 @@ void st_poll_end(UA_StatusCode kept) {
     unanswered = kept;
 }
 
+/* One more test without a verdict because `call` got no answer */
+static void count_lost(UA_StatusCode r) {
+    lostTests++;
+    char one[96];
+    size_t used = strlen(lostCalls);
+    if(gds_path(one, sizeof(one), "%s (%s)", unansweredCall, UA_StatusCode_name(r)) != GDS_OK ||
+       strstr(lostCalls, one))
+        return;
+    if(gds_path(lostCalls + used, sizeof(lostCalls) - used, "%s%s", used ? ", " : "", one) !=
+       GDS_OK)
+        lostCalls[used] = '\0'; /* the list is full: the count still says how many */
+}
+
+size_t st_lost(const char **calls) {
+    *calls = lostCalls;
+    return lostTests;
+}
+
 const char *st_unanswered(void *profile, bool writes) {
-    if(!writes) {
-        unanswered = UA_STATUSCODE_GOOD;
-        return NULL;
-    }
     srv_target *t = profile;
-    if(unanswered == UA_STATUSCODE_GOOD && t->client) {
+    if(writes && unanswered == UA_STATUSCODE_GOOD && t->client) {
         UA_Variant v;
         UA_Variant_init(&v);
         UA_StatusCode r = UA_Client_readValueAttribute(
@@ -119,12 +146,15 @@ const char *st_unanswered(void *profile, bool writes) {
             bool channel = r == UA_STATUSCODE_BADCONNECTIONCLOSED ||
                            r == UA_STATUSCODE_BADSECURECHANNELCLOSED;
             if(!channel || st_admin(t) != UA_STATUSCODE_GOOD)
-                unanswered = r;
+                note_unanswered(r, "Read ServerState after the test");
         }
     }
     UA_StatusCode seen = unanswered;
+    if(seen != UA_STATUSCODE_GOOD && (writes || gated))
+        count_lost(seen);
     unanswered = UA_STATUSCODE_GOOD; /* for the next test */
-    if(seen == UA_STATUSCODE_GOOD)
+    gated = false;
+    if(!writes || seen == UA_STATUSCODE_GOOD)
         return NULL;
     static char why[160];
     if(gds_path(why, sizeof(why), "no answer on the Auditor's own connection (%s): lost, timed "
@@ -209,8 +239,10 @@ UA_StatusCode st_admin(srv_target *t) {
 
 bool st_admin_or_not_tested(ga_ctx *ctx, srv_target *t) {
     UA_StatusCode r = st_admin(t);
-    if(r != UA_STATUSCODE_GOOD)
+    if(r != UA_STATUSCODE_GOOD) {
         ga_not_tested(ctx, "setup: admin session -> %s", UA_StatusCode_name(r));
+        gated = unanswered != UA_STATUSCODE_GOOD;
+    }
     return r == UA_STATUSCODE_GOOD;
 }
 
@@ -244,6 +276,8 @@ bool st_no_answer(UA_Client *c, UA_StatusCode r) {
 bool st_answered_or_not_tested(ga_ctx *ctx, UA_Client *c, UA_StatusCode r, const char *what) {
     if(!st_no_answer(c, r))
         return true;
+    note_unanswered(r, what);
+    gated = true;
     ga_not_tested(ctx, "%s -> %s (no answer: the Auditor's own session was lost or the call "
                        "timed out)",
                   what, UA_StatusCode_name(r));
@@ -335,7 +369,8 @@ UA_StatusCode st_endpoints(const srv_target *t, UA_EndpointDescription **eps, si
     return r;
 }
 
-UA_StatusCode st_presented(const srv_target *t, gds_buf *out) {
+/* The serverCertificate of the endpoint as it is, chain and all */
+static UA_StatusCode presented_blob(const srv_target *t, gds_buf *out) {
     out->data = NULL;
     out->len = 0;
     UA_EndpointDescription *eps = NULL;
@@ -359,12 +394,22 @@ UA_StatusCode st_presented(const srv_target *t, gds_buf *out) {
         r = UA_STATUSCODE_BADNOTFOUND;
     else
         r = gds_status_to_ua(gds_buf_dup(pick->serverCertificate.data,
-                                         uac_first_cert_len(&pick->serverCertificate), out));
+                                         pick->serverCertificate.length, out));
     UA_Array_delete(eps, n, &UA_TYPES[UA_TYPES_ENDPOINTDESCRIPTION]);
     return r;
 }
 
-static UA_StatusCode call(UA_Client *c, UA_NodeId obj, UA_UInt32 method, size_t inN,
+UA_StatusCode st_presented(const srv_target *t, gds_buf *out) {
+    UA_StatusCode r = presented_blob(t, out);
+    if(r == UA_STATUSCODE_GOOD) {
+        UA_ByteString b = {out->len, out->data};
+        out->len = uac_first_cert_len(&b);
+    }
+    return r;
+}
+
+static UA_StatusCode call(const char *what, UA_Client *c, UA_NodeId obj, UA_UInt32 method,
+                          size_t inN,
                           const UA_Variant *in, size_t minOut, size_t *outN, UA_Variant **out) {
     *outN = 0;
     *out = NULL;
@@ -378,7 +423,7 @@ static UA_StatusCode call(UA_Client *c, UA_NodeId obj, UA_UInt32 method, size_t 
         *out = NULL;
         *outN = 0;
     }
-    return st_seen(c, r);
+    return st_seen(c, r, what);
 }
 
 /* Close a handle on the error path; the status is not the test's result. */
@@ -387,7 +432,7 @@ static void close_handle(UA_Client *c, UA_UInt32 h) {
     UA_Variant_setScalar(&in, &h, &UA_TYPES[UA_TYPES_UINT32]);
     size_t n = 0;
     UA_Variant *o = NULL;
-    if(call(c, tl_node(), UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_CLOSE,
+    if(call("Close", c, tl_node(), UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_CLOSE,
             1, &in, 0, &n, &o) == UA_STATUSCODE_GOOD)
         free_out(o, n);
 }
@@ -404,13 +449,13 @@ static void ask_role(srv_target *t) {
     size_t n = 0;
     UA_Variant *out = NULL;
     UA_StatusCode list =
-        call(t->client, ns0(UA_NS0ID_SERVERCONFIGURATION),
+        call("GetRejectedList", t->client, ns0(UA_NS0ID_SERVERCONFIGURATION),
              UA_NS0ID_SERVERCONFIGURATION_GETREJECTEDLIST, 0, NULL, 0, &n, &out);
     free_out(out, n);
     UA_UInt32 masks = ST_MASK_ALL;
     UA_Variant in;
     UA_Variant_setScalar(&in, &masks, &UA_TYPES[UA_TYPES_UINT32]);
-    UA_StatusCode open = call(
+    UA_StatusCode open = call("OpenWithMasks", 
         t->client, tl_node(),
         UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_OPENWITHMASKS,
         1, &in, 1, &n, &out);
@@ -445,7 +490,20 @@ bool st_apply_pending(UA_Client *c) {
     return c && UA_Client_getConfig(c)->clientContext != NULL;
 }
 
+/* When the response of the last change arrived: what the waits after it
+ * count from (decision D7), the time the target is away included */
+static time_t changedAt;
+
+time_t st_changed_at(void) {
+    return changedAt ? changedAt : time(NULL);
+}
+
+void st_mark_changed(void) {
+    changedAt = time(NULL);
+}
+
 static void acr_seen(UA_Client *c, bool v, const char *what) {
+    st_mark_changed();
     if(v)
         pending_set(c, true);
     acrLog.calls++;
@@ -467,7 +525,7 @@ UA_StatusCode st_tl_open_write(UA_Client *c, const UA_TrustListDataType *tl, siz
     UA_Variant_setScalar(&in[0], &mode, &UA_TYPES[UA_TYPES_BYTE]);
     size_t outN = 0;
     UA_Variant *out = NULL;
-    r = call(c, tl_node(), UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_OPEN,
+    r = call("Open", c, tl_node(), UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_OPEN,
              1, in, 1, &outN, &out);
     ga_note(ctx, "Open(Write|EraseExisting) -> %s", UA_StatusCode_name(r));
     if(r != UA_STATUSCODE_GOOD) {
@@ -487,7 +545,7 @@ UA_StatusCode st_tl_open_write(UA_Client *c, const UA_TrustListDataType *tl, siz
                               file.data + pos};
         UA_Variant_setScalar(&in[0], &h, &UA_TYPES[UA_TYPES_UINT32]);
         UA_Variant_setScalar(&in[1], &part, &UA_TYPES[UA_TYPES_BYTESTRING]);
-        r = call(c, tl_node(), UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_WRITE,
+        r = call("Write", c, tl_node(), UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_WRITE,
                  2, in, 0, &outN, &out);
         if(r != UA_STATUSCODE_GOOD)
             break;
@@ -514,7 +572,7 @@ UA_StatusCode st_tl_finish(UA_Client *c, UA_UInt32 h, bool update, bool *applyRe
     size_t outN = 0;
     UA_Variant *out = NULL;
     if(!update) { /* Close discards the written data (12 §7.8.2.1) */
-        UA_StatusCode r = call(c, tl_node(),
+        UA_StatusCode r = call("Close", c, tl_node(),
                                UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_CLOSE,
                                1, &in, 0, &outN, &out);
         ga_note(ctx, "Close -> %s", UA_StatusCode_name(r));
@@ -522,7 +580,7 @@ UA_StatusCode st_tl_finish(UA_Client *c, UA_UInt32 h, bool update, bool *applyRe
             free_out(out, outN);
         return r;
     }
-    UA_StatusCode r = call(c, tl_node(),
+    UA_StatusCode r = call("CloseAndUpdate", c, tl_node(),
                            UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_CLOSEANDUPDATE,
                            1, &in, 1, &outN, &out);
     ga_note(ctx, "CloseAndUpdate -> %s", UA_StatusCode_name(r));
@@ -576,7 +634,7 @@ UA_StatusCode st_read_trustlist_raw(UA_Client *c, UA_UInt32 masks, gds_buf *raw)
     UA_Variant_setScalar(&in[0], &masks, &UA_TYPES[UA_TYPES_UINT32]);
     size_t outN = 0;
     UA_Variant *o = NULL;
-    UA_StatusCode r = call(
+    UA_StatusCode r = call("OpenWithMasks", 
         c, tl_node(), UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_OPENWITHMASKS,
         1, in, 1, &outN, &o);
     if(r != UA_STATUSCODE_GOOD)
@@ -591,7 +649,7 @@ UA_StatusCode st_read_trustlist_raw(UA_Client *c, UA_UInt32 masks, gds_buf *raw)
         UA_Int32 len = 16384;
         UA_Variant_setScalar(&in[0], &h, &UA_TYPES[UA_TYPES_UINT32]);
         UA_Variant_setScalar(&in[1], &len, &UA_TYPES[UA_TYPES_INT32]);
-        r = call(c, tl_node(), UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_READ,
+        r = call("Read", c, tl_node(), UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_READ,
                  2, in, 1, &outN, &o);
         if(r != UA_STATUSCODE_GOOD)
             break;
@@ -612,7 +670,7 @@ UA_StatusCode st_read_trustlist_raw(UA_Client *c, UA_UInt32 masks, gds_buf *raw)
             break;
     }
     UA_Variant_setScalar(&in[0], &h, &UA_TYPES[UA_TYPES_UINT32]);
-    UA_StatusCode rc = call(c, tl_node(),
+    UA_StatusCode rc = call("Close", c, tl_node(),
                             UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_CLOSE,
                             1, in, 0, &outN, &o);
     if(rc == UA_STATUSCODE_GOOD)
@@ -629,11 +687,12 @@ UA_StatusCode st_read_trustlist_raw(UA_Client *c, UA_UInt32 masks, gds_buf *raw)
 UA_StatusCode st_apply(UA_Client *c) {
     size_t outN = 0;
     UA_Variant *out = NULL;
-    UA_StatusCode r = call(c, ns0(UA_NS0ID_SERVERCONFIGURATION),
+    UA_StatusCode r = call("ApplyChanges", c, ns0(UA_NS0ID_SERVERCONFIGURATION),
                            UA_NS0ID_SERVERCONFIGURATION_APPLYCHANGES, 0, NULL, 0, &outN, &out);
     if(r == UA_STATUSCODE_GOOD) {
         free_out(out, outN);
         pending_set(c, false);
+        st_mark_changed();
     }
     return r;
 }
@@ -641,7 +700,7 @@ UA_StatusCode st_apply(UA_Client *c) {
 UA_StatusCode st_cancel(UA_Client *c) {
     size_t outN = 0;
     UA_Variant *out = NULL;
-    UA_StatusCode r = call(c, ns0(UA_NS0ID_SERVERCONFIGURATION),
+    UA_StatusCode r = call("CancelChanges", c, ns0(UA_NS0ID_SERVERCONFIGURATION),
                            UA_NS0ID_SERVERCONFIGURATION_CANCELCHANGES, 0, NULL, 0, &outN, &out);
     if(r == UA_STATUSCODE_GOOD) {
         free_out(out, outN);
@@ -689,7 +748,7 @@ static bool same_bytes(const gds_buf *a, const gds_buf *b) {
 
 bool st_wait_presented(const srv_target *t, const gds_buf *want, long *sec) {
     UA_StatusCode kept = unanswered;
-    time_t start = time(NULL);
+    time_t start = st_changed_at();
     bool seen = false;
     for(;;) {
         gds_buf now = {0};
@@ -707,7 +766,7 @@ bool st_wait_presented(const srv_target *t, const gds_buf *want, long *sec) {
 bool st_wait_trustlist(srv_target *t, const UA_TrustListDataType *want, long *sec, char *why,
                        size_t whyLen) {
     UA_StatusCode kept = unanswered;
-    time_t start = time(NULL);
+    time_t start = st_changed_at();
     bool equal = false;
     for(;;) {
         UA_TrustListDataType back;
@@ -751,7 +810,7 @@ UA_StatusCode st_csr_for(UA_Client *c, UA_NodeId group, UA_NodeId type, bool reg
     UA_Variant_setScalar(&in[4], &n, &UA_TYPES[UA_TYPES_BYTESTRING]);
     size_t outN = 0;
     UA_Variant *out = NULL;
-    UA_StatusCode r = call(c, ns0(UA_NS0ID_SERVERCONFIGURATION),
+    UA_StatusCode r = call("CreateSigningRequest", c, ns0(UA_NS0ID_SERVERCONFIGURATION),
                            UA_NS0ID_SERVERCONFIGURATION_CREATESIGNINGREQUEST, 5, in, 1, &outN, &out);
     if(r != UA_STATUSCODE_GOOD)
         return r;
@@ -799,7 +858,7 @@ static UA_StatusCode update_call(UA_Client *c, UA_NodeId type, const gds_buf *ce
     UA_Variant_setScalar(&in[5], &pk, &UA_TYPES[UA_TYPES_BYTESTRING]);
     size_t outN = 0;
     UA_Variant *out = NULL;
-    UA_StatusCode r = call(c, ns0(UA_NS0ID_SERVERCONFIGURATION),
+    UA_StatusCode r = call("UpdateCertificate", c, ns0(UA_NS0ID_SERVERCONFIGURATION),
                            UA_NS0ID_SERVERCONFIGURATION_UPDATECERTIFICATE, 6, in, 1, &outN, &out);
     if(r != UA_STATUSCODE_GOOD)
         return r;
@@ -826,11 +885,13 @@ UA_StatusCode st_update_cert_as(UA_Client *c, UA_NodeId type, const gds_buf *cer
 
 void st_supports_transactions(UA_Client *c, bool *present, bool *value) {
     *present = *value = false;
+    if(!c)
+        return;
     UA_Variant v;
     UA_Variant_init(&v);
     if(st_seen(c, UA_Client_readValueAttribute(
-                      c, ns0(UA_NS0ID_SERVERCONFIGURATION_SUPPORTSTRANSACTIONS), &v)) ==
-           UA_STATUSCODE_GOOD &&
+                      c, ns0(UA_NS0ID_SERVERCONFIGURATION_SUPPORTSTRANSACTIONS), &v),
+               "Read SupportsTransactions") == UA_STATUSCODE_GOOD &&
        UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_BOOLEAN])) {
         *present = true;
         *value = *(UA_Boolean *)v.data;
@@ -988,9 +1049,9 @@ UA_StatusCode st_learn(srv_target *t, ga_ctx *ctx) {
         return r;
     UA_Variant v;
     UA_Variant_init(&v);
-    r = UA_Client_readValueAttribute(
+    r = st_seen(t->client, UA_Client_readValueAttribute(
         t->client, ns0(UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_CERTIFICATETYPES),
-        &v);
+        &v), "Read CERTIFICATETYPES");
     const void *arr = NULL;
     size_t an = 0;
     if(r == UA_STATUSCODE_GOOD)
@@ -1040,6 +1101,17 @@ static UA_StatusCode restore_admin(srv_target *t) {
     return r;
 }
 
+/* The presented certificate, asked for until the settle timeout */
+static UA_StatusCode presented_within_settle(const srv_target *t, gds_buf *out) {
+    time_t start = time(NULL);
+    for(;;) {
+        UA_StatusCode r = st_presented(t, out);
+        if(r == UA_STATUSCODE_GOOD || (long)(time(NULL) - start) > t->settleSec)
+            return r;
+        nap_ms(500);
+    }
+}
+
 /* Put the original certificate and trust list back. Without transactions
  * each change is finished on its own (12 §7.10.9 leaves several undefined). */
 static UA_StatusCode push_snapshot(srv_target *t, bool putCert, UA_StatusCode *rc) {
@@ -1050,10 +1122,18 @@ static UA_StatusCode push_snapshot(srv_target *t, bool putCert, UA_StatusCode *r
         *rc = st_update_cert(t, t->client, &t->snapCert, NULL, 0, &acr);
         if(*rc == UA_STATUSCODE_GOOD && !(present && txn))
             *rc = st_finish(t, NULL, t->client);
+        if(*rc == UA_STATUSCODE_GOOD && !acr) {
+            /* in use at once: the target closes the channels after it
+             * (§7.10.9), so the trust list goes over a new one */
+            long sec = 0;
+            st_close(t);
+            if(!st_wait_presented(t, &t->snapCert, &sec))
+                *rc = UA_STATUSCODE_BADINVALIDSTATE;
+        }
     }
     UA_TrustListDataType l;
     UA_TrustListDataType_init(&l);
-    UA_StatusCode r = st_admin(t);
+    UA_StatusCode r = restore_admin(t);
     if(r == UA_STATUSCODE_GOOD)
         r = UA_TrustListDataType_copy(&t->snap, &l);
     l.specifiedLists = ST_MASK_ALL;
@@ -1077,8 +1157,8 @@ UA_StatusCode st_restore(srv_target *t, char *why, size_t whyLen) {
     }
     gds_buf now = {0};
     UA_StatusCode rc = UA_STATUSCODE_GOOD;
-    bool certChanged = st_presented(t, &now) == UA_STATUSCODE_GOOD &&
-                       (now.len != t->snapCert.len || memcmp(now.data, t->snapCert.data, now.len) != 0);
+    UA_StatusCode pr = presented_within_settle(t, &now);
+    bool certChanged = pr == UA_STATUSCODE_GOOD && !same_bytes(&now, &t->snapCert);
     gds_buf_free(&now);
     bool keptKey = certChanged && t->keyReplaced;
     certChanged = certChanged && !keptKey;
@@ -1086,6 +1166,10 @@ UA_StatusCode st_restore(srv_target *t, char *why, size_t whyLen) {
     /* "restored" only once both are read back */
     long sec = 0;
     char diff[160] = "";
+    /* the change that cut the session may still hold the target's last one */
+    if(r == UA_STATUSCODE_GOOD)
+        r = restore_admin(t);
+    st_mark_changed(); /* also when nothing needed pushing: the full settle timeout */
     if(r == UA_STATUSCODE_GOOD && !st_wait_trustlist(t, &t->snap, &sec, diff, sizeof(diff))) {
         st_close(t);
         say(why, whyLen, "trust list not restored: %s after %ld s", diff, sec);
@@ -1107,6 +1191,12 @@ UA_StatusCode st_restore(srv_target *t, char *why, size_t whyLen) {
                        UA_StatusCode_name(rc),
                        x509_thumbprint(&t->snapCert, tp) == GDS_OK ? tp : "?");
         return rc;
+    }
+    if(pr != UA_STATUSCODE_GOOD) {
+        say(why, whyLen, "trust list restored, but which certificate is in use cannot be read "
+                         "(GetEndpoints -> %s): the original one is not put back",
+            UA_StatusCode_name(pr));
+        return pr;
     }
     if(keptKey)
         say(why, whyLen, "trust list restored; the certificate stays the TEST one of SRV-UPD-09, "
@@ -1212,11 +1302,11 @@ void st_discard(UA_Client *c) {
     if(!c)
         return;
     UA_NodeId m;
-    if(uac_find_child(c, ns0(UA_NS0ID_SERVERCONFIGURATION), "CancelChanges", &m) ==
+    if(st_seen(c, uac_find_child(c, ns0(UA_NS0ID_SERVERCONFIGURATION), "CancelChanges", &m), "Browse for CancelChanges") ==
        UA_STATUSCODE_GOOD) {
         size_t outN = 0;
         UA_Variant *out = NULL;
-        (void)UA_Client_call(c, ns0(UA_NS0ID_SERVERCONFIGURATION), m, 0, NULL, &outN, &out);
+        (void)st_seen(c, UA_Client_call(c, ns0(UA_NS0ID_SERVERCONFIGURATION), m, 0, NULL, &outN, &out), "CancelChanges");
         free_out(out, outN);
     }
     UA_NodeId_clear(&m);
@@ -1320,7 +1410,7 @@ UA_StatusCode st_peer_connect(const srv_target *t, const gds_buf *cert, const gd
     /* A certificate of the target that this client cannot verify would look
      * like a refusal of the client's: no answer about it then */
     gds_buf presented = {0};
-    if(st_presented(t, &presented) == UA_STATUSCODE_GOOD) {
+    if(presented_blob(t, &presented) == UA_STATUSCODE_GOOD) {
         UA_ByteString cb = {presented.len, presented.data};
         UA_CertificateGroup *g = &UA_Client_getConfig(c)->certificateVerification;
         UA_StatusCode v = g->verifyCertificate(g, &cb);

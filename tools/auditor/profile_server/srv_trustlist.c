@@ -41,7 +41,7 @@ static UA_StatusCode last_update(UA_Client *c, UA_DateTime *out) {
     *out = 0;
     UA_Variant v;
     UA_Variant_init(&v);
-    UA_StatusCode r = UA_Client_readValueAttribute(c, ns0(TLM(LASTUPDATETIME)), &v);
+    UA_StatusCode r = st_seen(c, UA_Client_readValueAttribute(c, ns0(TLM(LASTUPDATETIME)), &v), "Read LASTUPDATETIME");
     if(r == UA_STATUSCODE_GOOD && UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_DATETIME]))
         *out = *(UA_DateTime *)v.data;
     else if(r == UA_STATUSCODE_GOOD)
@@ -92,7 +92,7 @@ static void t_tl_open_modes(ga_ctx *ctx, void *p) {
         UA_Variant_setScalar(&in, &m, &UA_TYPES[UA_TYPES_BYTE]);
         size_t outN = 0;
         UA_Variant *out = NULL;
-        r = UA_Client_call(c, ns0(TLOBJ), ns0(TLM(OPEN)), 1, &in, &outN, &out);
+        r = st_seen(c, UA_Client_call(c, ns0(TLOBJ), ns0(TLM(OPEN)), 1, &in, &outN, &out), "Open");
         const UA_UInt32 *h = uac_out_scalar(out, outN, 0, &UA_TYPES[UA_TYPES_UINT32]);
         ga_note(ctx, "Open(0x%02x) -> %s%s", m, UA_StatusCode_name(r),
                 r == UA_STATUSCODE_GOOD && h ? " with a handle" : "");
@@ -103,7 +103,7 @@ static void t_tl_open_modes(ga_ctx *ctx, void *p) {
             UA_Variant_setScalar(&cin, &hv, &UA_TYPES[UA_TYPES_UINT32]);
             size_t coN = 0;
             UA_Variant *co = NULL;
-            (void)UA_Client_call(c, ns0(TLOBJ), ns0(TLM(CLOSE)), 1, &cin, &coN, &co);
+            (void)st_seen(c, UA_Client_call(c, ns0(TLOBJ), ns0(TLM(CLOSE)), 1, &cin, &coN, &co), "Close");
             if(co)
                 UA_Array_delete(co, coN, &UA_TYPES[UA_TYPES_VARIANT]);
         } else if(r != UA_STATUSCODE_BADNOTSUPPORTED) {
@@ -355,6 +355,7 @@ static void refuse_entry(ga_ctx *ctx, srv_target *t, const gds_buf *bad, const c
         UA_StatusCode b = write_apply(t, &l0, ctx);
         ga_note(ctx, "putting the previous list back -> %s", UA_StatusCode_name(b));
     }
+    UA_TrustListDataType_clear(&l0);
     UA_TrustListDataType_clear(&l1);
     if(r != UA_STATUSCODE_GOOD)
         ga_not_tested(ctx, "setup -> %s", UA_StatusCode_name(r));
@@ -427,7 +428,7 @@ static UA_StatusCode add_cert(UA_Client *c, const gds_buf *cert, bool trusted) {
     UA_Variant_setScalar(&in[1], &tr, &UA_TYPES[UA_TYPES_BOOLEAN]);
     size_t outN = 0;
     UA_Variant *out = NULL;
-    UA_StatusCode r = UA_Client_call(c, ns0(TLOBJ), ns0(TLM(ADDCERTIFICATE)), 2, in, &outN, &out);
+    UA_StatusCode r = st_seen(c, UA_Client_call(c, ns0(TLOBJ), ns0(TLM(ADDCERTIFICATE)), 2, in, &outN, &out), "AddCertificate");
     if(out)
         UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
     return r;
@@ -447,7 +448,7 @@ static UA_StatusCode remove_cert(UA_Client *c, const gds_buf *cert, bool trusted
     size_t outN = 0;
     UA_Variant *out = NULL;
     UA_StatusCode r =
-        UA_Client_call(c, ns0(TLOBJ), ns0(TLM(REMOVECERTIFICATE)), 2, in, &outN, &out);
+        st_seen(c, UA_Client_call(c, ns0(TLOBJ), ns0(TLM(REMOVECERTIFICATE)), 2, in, &outN, &out), "RemoveCertificate");
     if(out)
         UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
     return r;
@@ -541,7 +542,7 @@ static UA_StatusCode call_h(UA_Client *c, UA_UInt32 method, UA_UInt32 h, const U
         UA_Variant_setScalar(&in[1], (void *)(uintptr_t)data, &UA_TYPES[UA_TYPES_BYTESTRING]);
     size_t outN = 0;
     UA_Variant *out = NULL;
-    UA_StatusCode r = UA_Client_call(c, ns0(TLOBJ), ns0(method), data ? 2 : 1, in, &outN, &out);
+    UA_StatusCode r = st_seen(c, UA_Client_call(c, ns0(TLOBJ), ns0(method), data ? 2 : 1, in, &outN, &out), "a trust list Method");
     if(out)
         UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
     return r;
@@ -556,7 +557,7 @@ static bool add_while_reading(ga_ctx *ctx, srv_target *t, const gds_buf *extra) 
     size_t outN = 0;
     UA_Variant *out = NULL;
     UA_StatusCode r = st_seen(t->client, UA_Client_call(t->client, ns0(TLOBJ), ns0(TLM(OPEN)), 1,
-                                                        &in, &outN, &out));
+                                                        &in, &outN, &out), "Open");
     const UA_UInt32 *hp = uac_out_scalar(out, outN, 0, &UA_TYPES[UA_TYPES_UINT32]);
     UA_UInt32 h = hp ? *hp : 0;
     if(out)
@@ -596,7 +597,7 @@ static void t_tl_add_open(ga_ctx *ctx, void *p) {
     UA_Variant_setScalar(&in, &mode, &UA_TYPES[UA_TYPES_BYTE]);
     size_t outN = 0;
     UA_Variant *out = NULL;
-    UA_StatusCode r = UA_Client_call(t->client, ns0(TLOBJ), ns0(TLM(OPEN)), 1, &in, &outN, &out);
+    UA_StatusCode r = st_seen(t->client, UA_Client_call(t->client, ns0(TLOBJ), ns0(TLM(OPEN)), 1, &in, &outN, &out), "Open");
     const UA_UInt32 *hp = uac_out_scalar(out, outN, 0, &UA_TYPES[UA_TYPES_UINT32]);
     UA_UInt32 h = hp ? *hp : 0;
     if(out)
@@ -608,7 +609,9 @@ static void t_tl_add_open(ga_ctx *ctx, void *p) {
     }
     r = add_cert(t->client, &extra, true);
     UA_Variant_setScalar(&in, &h, &UA_TYPES[UA_TYPES_UINT32]);
-    UA_StatusCode cr = UA_Client_call(t->client, ns0(TLOBJ), ns0(TLM(CLOSE)), 1, &in, &outN, &out);
+    out = NULL; /* freed above, and a Close that fails leaves it as it is */
+    outN = 0;
+    UA_StatusCode cr = st_seen(t->client, UA_Client_call(t->client, ns0(TLOBJ), ns0(TLM(CLOSE)), 1, &in, &outN, &out), "Close");
     if(out)
         UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
     ga_note(ctx, "Close -> %s", UA_StatusCode_name(cr));
@@ -771,10 +774,10 @@ static void t_tl_remove_crl(ga_ctx *ctx, void *p) {
 static double activity_timeout(UA_Client *c) {
     UA_NodeId n;
     double ms = 60000.0; /* the default of §7.8.2.1 */
-    if(uac_find_child(c, ns0(TLOBJ), "ActivityTimeout", &n) == UA_STATUSCODE_GOOD) {
+    if(st_seen(c, uac_find_child(c, ns0(TLOBJ), "ActivityTimeout", &n), "Browse for ActivityTimeout") == UA_STATUSCODE_GOOD) {
         UA_Variant v;
         UA_Variant_init(&v);
-        if(UA_Client_readValueAttribute(c, n, &v) == UA_STATUSCODE_GOOD &&
+        if(st_seen(c, UA_Client_readValueAttribute(c, n, &v), "Read ActivityTimeout") == UA_STATUSCODE_GOOD &&
            UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_DOUBLE])) {
             double d = *(UA_Double *)v.data;
             if(d > 0 && d < 3600000.0)
@@ -814,7 +817,7 @@ static void t_tl_idle(ga_ctx *ctx, void *p) {
     size_t outN = 0;
     UA_Variant *out = NULL;
     if(r == UA_STATUSCODE_GOOD)
-        r = UA_Client_call(c, ns0(TLOBJ), ns0(TLM(OPEN)), 1, &in, &outN, &out);
+        r = st_seen(c, UA_Client_call(c, ns0(TLOBJ), ns0(TLM(OPEN)), 1, &in, &outN, &out), "Open");
     const UA_UInt32 *hp = uac_out_scalar(out, outN, 0, &UA_TYPES[UA_TYPES_UINT32]);
     UA_UInt32 h = hp ? *hp : 0;
     if(out)
@@ -835,11 +838,18 @@ static void t_tl_idle(ga_ctx *ctx, void *p) {
     UA_DateTime end = UA_DateTime_nowMonotonic() + (UA_DateTime)((ms + 10000.0) * UA_DATETIME_MSEC);
     while(UA_DateTime_nowMonotonic() < end) {
         (void)UA_Client_run_iterate(c, 200);
-        UA_Variant v; /* a Read keeps the admin session from timing out */
-        UA_Variant_init(&v);
-        (void)UA_Client_readValueAttribute(t->client,
-                                           ns0(UA_NS0ID_SERVER_SERVERSTATUS_STATE), &v);
-        UA_Variant_clear(&v);
+        /* a Read on each keeps both sessions from timing out, the one that
+         * holds the handle above all: the handle is idle, not the session */
+        UA_Client *const keep[2] = {t->client, c};
+        for(size_t i = 0; i < 2; i++) {
+            UA_Variant v;
+            UA_Variant_init(&v);
+            (void)st_seen(keep[i],
+                          UA_Client_readValueAttribute(keep[i],
+                                                       ns0(UA_NS0ID_SERVER_SERVERSTATUS_STATE), &v),
+                          "Read ServerState");
+            UA_Variant_clear(&v);
+        }
     }
     UA_StatusCode cu = call_h(c, TLM(CLOSEANDUPDATE), h, NULL);
     ga_note(ctx, "CloseAndUpdate after the idle time -> %s", UA_StatusCode_name(cu));
@@ -849,7 +859,11 @@ static void t_tl_idle(ga_ctx *ctx, void *p) {
     bool same = r == UA_STATUSCODE_GOOD && st_lists_equal(&l0, &l1, why, sizeof(why));
     UA_TrustListDataType_clear(&l0);
     UA_TrustListDataType_clear(&l1);
-    if(cu == UA_STATUSCODE_GOOD)
+    if(cu == UA_STATUSCODE_BADSESSIONIDINVALID || cu == UA_STATUSCODE_BADSESSIONCLOSED)
+        ga_not_tested(ctx, "the session that held the handle was gone before CloseAndUpdate (%s), "
+                           "so this says nothing about the handle",
+                      UA_StatusCode_name(cu));
+    else if(cu == UA_STATUSCODE_GOOD)
         ga_fail(ctx, "CloseAndUpdate succeeded on a handle idle longer than ActivityTimeout");
     else if(!same)
         ga_fail(ctx, "CloseAndUpdate failed but the list changed: %s", why);
@@ -863,8 +877,8 @@ static UA_StatusCode cancelled_txn(UA_Client *c, const UA_TrustListDataType *tl,
     UA_NodeId cancel = UA_NODEID_NULL;
     bool present = false, txn = false; /* CancelChanges belongs to transactions (12 §7.10.3) */
     st_supports_transactions(c, &present, &txn);
-    *has = txn && uac_find_child(c, ns0(UA_NS0ID_SERVERCONFIGURATION), "CancelChanges",
-                                 &cancel) == UA_STATUSCODE_GOOD;
+    *has = txn && st_seen(c, uac_find_child(c, ns0(UA_NS0ID_SERVERCONFIGURATION), "CancelChanges",
+                                 &cancel), "Browse for CancelChanges") == UA_STATUSCODE_GOOD;
     if(!*has) {
         UA_NodeId_clear(&cancel);
         ga_note(ctx, "no CancelChanges or SupportsTransactions not TRUE: the cancelled "
@@ -876,7 +890,7 @@ static UA_StatusCode cancelled_txn(UA_Client *c, const UA_TrustListDataType *tl,
     size_t outN = 0;
     UA_Variant *out = NULL;
     if(r == UA_STATUSCODE_GOOD)
-        r = UA_Client_call(c, ns0(UA_NS0ID_SERVERCONFIGURATION), cancel, 0, NULL, &outN, &out);
+        r = st_seen(c, UA_Client_call(c, ns0(UA_NS0ID_SERVERCONFIGURATION), cancel, 0, NULL, &outN, &out), "CancelChanges");
     if(out)
         UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
     UA_NodeId_clear(&cancel);
@@ -944,7 +958,7 @@ static void t_tl_size(ga_ctx *ctx, void *p) {
     if(!st_admin_or_not_tested(ctx, t))
         return;
     UA_NodeId size;
-    UA_StatusCode r = uac_find_child(t->client, ns0(TLOBJ), "Size", &size);
+    UA_StatusCode r = st_seen(t->client, uac_find_child(t->client, ns0(TLOBJ), "Size", &size), "Browse for Size");
     if(!st_answered_or_not_tested(ctx, t->client, r, "Size"))
         return;
     if(r != UA_STATUSCODE_GOOD) {
@@ -953,7 +967,7 @@ static void t_tl_size(ga_ctx *ctx, void *p) {
     }
     UA_Variant v;
     UA_Variant_init(&v);
-    r = UA_Client_readValueAttribute(t->client, size, &v);
+    r = st_seen(t->client, UA_Client_readValueAttribute(t->client, size, &v), "Read Size");
     UA_NodeId_clear(&size);
     bool num = UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_UINT64]);
     unsigned long long n = num ? (unsigned long long)*(UA_UInt64 *)v.data : 0;
@@ -974,7 +988,7 @@ static void t_tl_updatefreq(ga_ctx *ctx, void *p) {
     if(!st_admin_or_not_tested(ctx, t))
         return;
     UA_NodeId uf;
-    UA_StatusCode r = uac_find_child(t->client, ns0(TLOBJ), "UpdateFrequency", &uf);
+    UA_StatusCode r = st_seen(t->client, uac_find_child(t->client, ns0(TLOBJ), "UpdateFrequency", &uf), "Browse for UpdateFrequency");
     if(!st_answered_or_not_tested(ctx, t->client, r, "UpdateFrequency"))
         return;
     if(r != UA_STATUSCODE_GOOD) {
@@ -983,7 +997,7 @@ static void t_tl_updatefreq(ga_ctx *ctx, void *p) {
         return;
     }
     UA_Byte ual = 0;
-    r = UA_Client_readUserAccessLevelAttribute(t->client, uf, &ual);
+    r = st_seen(t->client, UA_Client_readUserAccessLevelAttribute(t->client, uf, &ual), "Read UserAccessLevel");
     UA_NodeId_clear(&uf);
     if(!st_answered_or_not_tested(ctx, t->client, r, "UserAccessLevel of UpdateFrequency"))
         return;

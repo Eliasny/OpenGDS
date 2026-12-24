@@ -71,7 +71,7 @@ static UA_StatusCode kc_create(UA_Client *c, const char *name, const char *res,
     size_t outN = 0;
     UA_Variant *out = NULL;
     UA_StatusCode r = st_seen(
-        c, uac_call(c, "CreateCredential", ns0(KC_FOLDER), ns0(KC_CREATE), 4, in, 1, &outN, &out));
+        c, uac_call(c, "CreateCredential", ns0(KC_FOLDER), ns0(KC_CREATE), 4, in, 1, &outN, &out), "a KeyCredential Method");
     if(r == UA_STATUSCODE_GOOD) {
         const UA_NodeId *n = uac_out_scalar(out, outN, 0, &UA_TYPES[UA_TYPES_NODEID]);
         r = n ? UA_NodeId_copy(n, node) : UA_STATUSCODE_BADTYPEMISMATCH;
@@ -91,7 +91,7 @@ static UA_StatusCode kc_call(UA_Client *c, const UA_NodeId *node, const char *na
     if(r == UA_STATUSCODE_GOOD)
         r = uac_call(c, name, *node, m, inN, in, minOut, outN, out);
     UA_NodeId_clear(&m);
-    return st_seen(c, r);
+    return st_seen(c, r, "Browse for a KeyCredential member");
 }
 
 static UA_StatusCode kc_delete(UA_Client *c, const UA_NodeId *node) {
@@ -160,7 +160,7 @@ static UA_StatusCode kc_read(UA_Client *c, const UA_NodeId *node, const char *pr
     if(r == UA_STATUSCODE_GOOD)
         r = UA_Client_readValueAttribute(c, n, v);
     UA_NodeId_clear(&n);
-    return st_seen(c, r);
+    return st_seen(c, r, "Read a KeyCredential Property");
 }
 
 static bool kc_string_is(const UA_Variant *v, const char *want) {
@@ -213,6 +213,7 @@ static void kc_known_args(UA_Client *c, kc_args *a) {
     req.nodesToBrowse = &bd;
     req.nodesToBrowseSize = 1;
     UA_BrowseResponse resp = UA_Client_Service_browse(c, req);
+    (void)st_seen(c, resp.responseHeader.serviceResult, "Browse");
     UA_NodeId first;
     bool any = resp.responseHeader.serviceResult == UA_STATUSCODE_GOOD && resp.resultsSize == 1 &&
                resp.results[0].referencesSize > 0 &&
@@ -243,7 +244,7 @@ static bool one_reference(UA_Client *c, const UA_NodeId *node, UA_UInt32 refType
     req.nodesToBrowse = &bd;
     req.nodesToBrowseSize = 1;
     UA_BrowseResponse resp = UA_Client_Service_browse(c, req);
-    bool ok = st_seen(c, resp.responseHeader.serviceResult) == UA_STATUSCODE_GOOD &&
+    bool ok = st_seen(c, resp.responseHeader.serviceResult, "Browse") == UA_STATUSCODE_GOOD &&
               resp.resultsSize == 1 && resp.results[0].referencesSize == 1 &&
               UA_NodeId_copy(&resp.results[0].references[0].nodeId.nodeId, out) ==
                   UA_STATUSCODE_GOOD;
@@ -358,12 +359,29 @@ static void t_kc_invalid(ga_ctx *ctx, void *p) {
     srv_target *t = p;
     if(!admin_ready(ctx, t))
         return;
-    static const struct {
+    /* a refusal says something about one argument only where the others are
+     * ones the target takes: the call with all of them valid comes first */
+    kc_args a;
+    kc_known_args(t->client, &a);
+    char valid[64];
+    kc_name(valid, sizeof(valid), "kc-valid");
+    UA_NodeId made;
+    UA_StatusCode v = kc_create(t->client, valid, a.res, a.prof, a.url, &made);
+    if(v != UA_STATUSCODE_GOOD) {
+        ga_not_tested(ctx, "setup: CreateCredential with all arguments valid -> %s (SRV-KC-01 "
+                           "checks it)",
+                      UA_StatusCode_name(v));
+        return;
+    }
+    UA_StatusCode dv = kc_delete(t->client, &made);
+    ga_note(ctx, "DeleteCredential of the all-valid one -> %s", UA_StatusCode_name(dv));
+    UA_NodeId_clear(&made);
+    const struct {
         const char *what, *res, *prof, *url;
     } cases[3] = {
-        {"ResourceUri", "not a uri", KC_PROFILE, KC_ENDPOINT},
-        {"ProfileUri", KC_RESOURCE, "::not-a-uri", KC_ENDPOINT},
-        {"EndpointUrl", KC_RESOURCE, KC_PROFILE, "127.0.0.1:1883"},
+        {"ResourceUri", "not a uri", a.prof, a.url},
+        {"ProfileUri", a.res, "::not-a-uri", a.url},
+        {"EndpointUrl", a.res, a.prof, "127.0.0.1:1883"},
     };
     const char *good = NULL, *other = NULL;
     UA_StatusCode otherCode = UA_STATUSCODE_GOOD;
@@ -597,6 +615,11 @@ static void t_kc_delete(ga_ctx *ctx, void *p) {
     srv_target *t = p;
     if(!have_object(ctx, t))
         return;
+    /* only a credential the Object held before says anything afterwards */
+    UA_Variant v;
+    UA_StatusCode ri = kc_read(t->client, &t->kcNode, "CredentialId", &v);
+    bool held = ri == UA_STATUSCODE_GOOD && kc_string_is(&v, KC_CREDID);
+    UA_Variant_clear(&v);
     UA_StatusCode r = kc_delete(t->client, &t->kcNode);
     ga_note(ctx, "DeleteCredential -> %s", UA_StatusCode_name(r));
     if(absent(r)) {
@@ -610,7 +633,7 @@ static void t_kc_delete(ga_ctx *ctx, void *p) {
     UA_QualifiedName bn;
     UA_QualifiedName_init(&bn);
     UA_StatusCode rb = st_seen(t->client,
-                               UA_Client_readBrowseNameAttribute(t->client, t->kcNode, &bn));
+                               UA_Client_readBrowseNameAttribute(t->client, t->kcNode, &bn), "Read the KeyCredential's BrowseName");
     UA_QualifiedName_clear(&bn);
     ga_note(ctx, "Read BrowseName of the Object -> %s", UA_StatusCode_name(rb));
     if(rb != UA_STATUSCODE_GOOD) {
@@ -619,15 +642,19 @@ static void t_kc_delete(ga_ctx *ctx, void *p) {
         return;
     }
     /* the Object may stay, without the credential */
-    UA_Variant v;
-    UA_StatusCode ri = kc_read(t->client, &t->kcNode, "CredentialId", &v);
+    ri = kc_read(t->client, &t->kcNode, "CredentialId", &v);
     bool old = ri == UA_STATUSCODE_GOOD && kc_string_is(&v, KC_CREDID);
+    bool empty = ri == UA_STATUSCODE_GOOD && (UA_Variant_isEmpty(&v) || kc_string_is(&v, ""));
     UA_Variant_clear(&v);
     t->kcCreated = false;
     if(old)
         ga_fail(ctx, "DeleteCredential returned Good, but the Object still has the CredentialId");
+    else if(held && empty)
+        ga_pass(ctx, "DeleteCredential -> Good; the Object stays with an empty CredentialId");
     else
-        ga_pass(ctx, "DeleteCredential -> Good; the Object stays without the CredentialId");
+        ga_not_tested(ctx, "DeleteCredential -> Good and the Object stays, but its CredentialId "
+                           "%s: whether the credential is gone cannot be told",
+                      held ? "cannot be read as empty" : "did not show the credential before");
 }
 
 /* SRV-KC-10 (12 §8.6.5): ServiceStatus of a credential whose endpoint is

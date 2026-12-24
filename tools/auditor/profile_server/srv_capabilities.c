@@ -427,7 +427,7 @@ static bool alone_capability(UA_Client *c) {
     UA_Variant_init(&v);
     bool found = false;
     if(st_seen(c, UA_Client_readValueAttribute(
-                      c, ns0(UA_NS0ID_SERVERCONFIGURATION_SERVERCAPABILITIES), &v)) ==
+                      c, ns0(UA_NS0ID_SERVERCONFIGURATION_SERVERCAPABILITIES), &v), "Read ServerCapabilities") ==
            UA_STATUSCODE_GOOD &&
        UA_Variant_hasArrayType(&v, &UA_TYPES[UA_TYPES_STRING])) {
         static const char *const alone[] = {"NA", "LDS"};
@@ -710,7 +710,7 @@ static bool empty_slot(UA_Client *c, const UA_NodeId *group, const UA_NodeId *ty
     size_t outN = 0;
     UA_Variant *out = NULL;
     UA_StatusCode r = st_seen(c, UA_Client_call(c, ns0(UA_NS0ID_SERVERCONFIGURATION), m, 1, &in,
-                                                &outN, &out));
+                                                &outN, &out), "GetCertificates");
     UA_NodeId_clear(&m);
     bool held = false;
     bool shape = r == UA_STATUSCODE_GOOD && outN == 2 &&
@@ -746,7 +746,7 @@ static UA_StatusCode new_key_csr(UA_Client *c, UA_NodeId group, UA_NodeId type) 
     UA_StatusCode r = st_seen(c, UA_Client_call(
                                      c, ns0(UA_NS0ID_SERVERCONFIGURATION),
                                      ns0(UA_NS0ID_SERVERCONFIGURATION_CREATESIGNINGREQUEST), 5, in,
-                                     &outN, &out));
+                                     &outN, &out), "CreateSigningRequest");
     UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
     return r;
 }

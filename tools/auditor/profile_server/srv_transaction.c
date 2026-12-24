@@ -71,7 +71,7 @@ static UA_StatusCode last_update(UA_Client *c, UA_DateTime *out) {
     *out = 0;
     UA_Variant v;
     UA_Variant_init(&v);
-    UA_StatusCode r = UA_Client_readValueAttribute(c, ns0(LUT_NODE), &v);
+    UA_StatusCode r = st_seen(c, UA_Client_readValueAttribute(c, ns0(LUT_NODE), &v), "Read LastUpdateTime");
     if(r == UA_STATUSCODE_GOOD && UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_DATETIME]))
         *out = *(UA_DateTime *)v.data;
     else if(r == UA_STATUSCODE_GOOD)
@@ -256,7 +256,7 @@ static void t_cancel(ga_ctx *ctx, void *p) {
     if(!after_apply(ctx, t))
         return;
     UA_NodeId m;
-    if(uac_find_child(t->client, ns0(UA_NS0ID_SERVERCONFIGURATION), "CancelChanges", &m) !=
+    if(st_seen(t->client, uac_find_child(t->client, ns0(UA_NS0ID_SERVERCONFIGURATION), "CancelChanges", &m), "Browse for CancelChanges") !=
        UA_STATUSCODE_GOOD) {
         UA_NodeId_clear(&m);
         ga_not_supported(ctx, "ServerConfiguration has no CancelChanges");
@@ -372,7 +372,7 @@ static void t_interleave(ga_ctx *ctx, void *p) {
     UA_Variant_setScalar(&in[0], &mode, &UA_TYPES[UA_TYPES_BYTE]);
     size_t outN = 0;
     UA_Variant *out = NULL;
-    UA_StatusCode r = UA_Client_call(b, ns0(TL_OBJ), ns0(TL_M(OPEN)), 1, in, &outN, &out);
+    UA_StatusCode r = st_seen(b, UA_Client_call(b, ns0(TL_OBJ), ns0(TL_M(OPEN)), 1, in, &outN, &out), "Open");
     UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
     pending(ctx, "Open(Write|EraseExisting)", r, &good, &other);
     UA_ByteString pc = {t->peerCert.len, t->peerCert.data};
@@ -381,7 +381,7 @@ static void t_interleave(ga_ctx *ctx, void *p) {
     UA_Variant_setScalar(&in[1], &tr, &UA_TYPES[UA_TYPES_BOOLEAN]);
     out = NULL;
     outN = 0;
-    r = UA_Client_call(b, ns0(TL_OBJ), ns0(TL_M(ADDCERTIFICATE)), 2, in, &outN, &out);
+    r = st_seen(b, UA_Client_call(b, ns0(TL_OBJ), ns0(TL_M(ADDCERTIFICATE)), 2, in, &outN, &out), "AddCertificate");
     UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
     pending(ctx, "AddCertificate(peer-good)", r, &good, &other);
     st_discard(b);
@@ -428,6 +428,13 @@ static void t_apply_open(ga_ctx *ctx, void *p) {
     UA_StatusCode r = st_admin(t);
     if(r != UA_STATUSCODE_GOOD || !t->applied) {
         ga_not_tested(ctx, "builds on SRV-TXN-03 (%s)", UA_StatusCode_name(r));
+        return;
+    }
+    bool present = false, txn = false;
+    st_supports_transactions(t->client, &present, &txn);
+    if(!(present && txn)) {
+        ga_not_tested(ctx, "SupportsTransactions is not TRUE: §7.10.2 leaves a second change "
+                           "before ApplyChanges undefined, so none is queued");
         return;
     }
     /* a transaction (t->pushed queued), then a second list written, still open */
@@ -619,7 +626,7 @@ static UA_StatusCode diag_one(UA_Client *c, const UA_NodeId *diag, const char *n
                               UA_DataValue *out) {
     UA_DataValue_init(out);
     UA_NodeId n;
-    UA_StatusCode r = uac_find_child(c, *diag, name, &n);
+    UA_StatusCode r = st_seen(c, uac_find_child(c, *diag, name, &n), "Browse for a member");
     if(r != UA_STATUSCODE_GOOD)
         return r;
     UA_ReadValueId rv;
@@ -631,7 +638,7 @@ static UA_StatusCode diag_one(UA_Client *c, const UA_NodeId *diag, const char *n
     req.nodesToRead = &rv;
     req.nodesToReadSize = 1;
     UA_ReadResponse resp = UA_Client_Service_read(c, req);
-    r = resp.responseHeader.serviceResult;
+    r = st_seen(c, resp.responseHeader.serviceResult, "Read TransactionDiagnostics");
     if(r == UA_STATUSCODE_GOOD && resp.resultsSize != 1)
         r = UA_STATUSCODE_BADUNEXPECTEDERROR;
     if(r == UA_STATUSCODE_GOOD)
@@ -693,8 +700,8 @@ static bool diag_node(ga_ctx *ctx, srv_target *t, UA_NodeId *diag) {
     *diag = UA_NODEID_NULL;
     if(!transactions(ctx, t))
         return false;
-    if(uac_find_child(t->client, ns0(UA_NS0ID_SERVERCONFIGURATION), "TransactionDiagnostics",
-                      diag) != UA_STATUSCODE_GOOD) {
+    if(st_seen(t->client, uac_find_child(t->client, ns0(UA_NS0ID_SERVERCONFIGURATION), "TransactionDiagnostics",
+                      diag), "Browse for TransactionDiagnostics") != UA_STATUSCODE_GOOD) {
         UA_NodeId_clear(diag);
         ga_not_supported(ctx, "ServerConfiguration has no TransactionDiagnostics");
         return false;
@@ -786,7 +793,7 @@ static void t_diag_cancel(ga_ctx *ctx, void *p) {
     UA_NodeId diag, m;
     if(!diag_node(ctx, t, &diag))
         return;
-    if(uac_find_child(t->client, ns0(UA_NS0ID_SERVERCONFIGURATION), "CancelChanges", &m) !=
+    if(st_seen(t->client, uac_find_child(t->client, ns0(UA_NS0ID_SERVERCONFIGURATION), "CancelChanges", &m), "Browse for CancelChanges") !=
        UA_STATUSCODE_GOOD) {
         UA_NodeId_clear(&diag);
         ga_not_supported(ctx, "ServerConfiguration has no CancelChanges");

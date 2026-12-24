@@ -164,8 +164,9 @@ static void chan_free(UA_Client *c) {
 }
 
 /* A new certificate from ca for the key in use, put in use on c with
- * UpdateCertificate and ApplyChanges; t->tGood follows it. *setup is false
- * if the failure came before ApplyChanges. */
+ * UpdateCertificate, and ApplyChanges if the response asks for it (*acr);
+ * t->tGood follows it. *setup is false if the failure came after a
+ * successful UpdateCertificate. */
 static UA_StatusCode chan_renew(srv_target *t, UA_Client *c, const char *cn, bool *setup,
                                 bool *acr) {
     *setup = true;
@@ -207,9 +208,10 @@ static long chan_watch(const srv_target *t, UA_Client *c) {
     return waited;
 }
 
-/* SRV-WIRE-02 (12 §7.10.9): once the ApplyChanges response is returned the
- * Server forces the SecureChannels affected to renegotiate. The admin
- * channel that applied a new certificate is watched: the server closes it,
+/* SRV-WIRE-02 (12 §7.10.9): once the response is returned, of ApplyChanges or
+ * of an UpdateCertificate that needs none, the Server forces the
+ * SecureChannels affected to renegotiate. The admin channel that put a new
+ * certificate in use is watched: the server closes it,
  * or a renewal presents the new certificate (which the client takes as a
  * changed certificate and closes). */
 static void t_wire_channels(ga_ctx *ctx, void *p) {
@@ -224,12 +226,7 @@ static void t_wire_channels(ga_ctx *ctx, void *p) {
     UA_StatusCode r = chan_open(t, &c);
     if(r == UA_STATUSCODE_GOOD)
         r = chan_renew(t, c, "t-wire-02", &setup, &acr);
-    if(r == UA_STATUSCODE_GOOD && !acr) {
-        chan_free(c);
-        ga_not_tested(ctx, "ApplyChangesRequired FALSE: no ApplyChanges after which §7.10.9 has "
-                           "the channels renegotiate");
-        return;
-    }
+    const char *change = acr ? "ApplyChanges" : "UpdateCertificate";
     if(r != UA_STATUSCODE_GOOD) {
         bool early = W.closed;
         chan_free(c);
@@ -247,14 +244,17 @@ static void t_wire_channels(ga_ctx *ctx, void *p) {
     bool closed = W.closed;
     chan_free(c);
     if(!closed)
-        ga_fail(ctx, "the channel that applied t-wire-02 is still open on the old certificate "
-                     "after the settle timeout (%ld s)",
-                t->settleSec);
+        ga_fail(ctx, "the channel of the %s that put t-wire-02 in use is still open on the old "
+                     "certificate after the settle timeout (%ld s)",
+                change, t->settleSec);
     else if(waited > CHAN_WARN_SEC)
-        ga_warn(ctx, "the channel that applied t-wire-02 was renegotiated only after %ld s", waited);
+        ga_warn(ctx, "the channel of the %s that put t-wire-02 in use was renegotiated only after "
+                     "%ld s",
+                change, waited);
     else
-        ga_pass(ctx, "the channel that applied t-wire-02 was closed or renegotiated within %ld s",
-                waited);
+        ga_pass(ctx, "the channel of the %s that put t-wire-02 in use was closed or renegotiated "
+                     "within %ld s",
+                change, waited);
 }
 
 static void notice_change(UA_Client *c, UA_UInt32 subId, void *subCtx, UA_UInt32 monId,
@@ -489,17 +489,19 @@ static UA_StatusCode swap_crl(UA_TrustListDataType *l, const gds_buf *old, const
     return swapped ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADNOTFOUND;
 }
 
-/* Write l on the admin session, finish it and wait until it is read back */
-static UA_StatusCode push_apply(srv_target *t, const UA_TrustListDataType *l, ga_ctx *ctx) {
+/* Write l on the admin session, finish it and wait until it is read back.
+ * *sec: the seconds from the response of the change until it was. */
+static UA_StatusCode push_apply(srv_target *t, const UA_TrustListDataType *l, ga_ctx *ctx,
+                                long *sec) {
     UA_StatusCode r = st_admin(t);
     bool acr = false;
     if(r == UA_STATUSCODE_GOOD)
         r = st_write_trustlist(t->client, l, 4096, &acr, ctx);
     if(r == UA_STATUSCODE_GOOD)
         r = st_finish(t, ctx, t->client);
-    long sec = 0;
     char why[160] = "";
-    if(r == UA_STATUSCODE_GOOD && !st_wait_trustlist(t, l, &sec, why, sizeof(why))) {
+    *sec = 0;
+    if(r == UA_STATUSCODE_GOOD && !st_wait_trustlist(t, l, sec, why, sizeof(why))) {
         ga_note(ctx, "%s", why);
         r = UA_STATUSCODE_BADINVALIDSTATE;
     }
@@ -526,8 +528,9 @@ static void t_wire_revoked(ga_ctx *ctx, void *p) {
         r = st_read_trustlist(t->client, ST_MASK_ALL, &l);
     if(r == UA_STATUSCODE_GOOD)
         r = swap_crl(&l, &t->caCrl, &crl);
+    long sec = 0;
     if(r == UA_STATUSCODE_GOOD)
-        r = push_apply(t, &l, ctx);
+        r = push_apply(t, &l, ctx, &sec);
     UA_TrustListDataType_clear(&l);
     gds_buf_free(&crl);
     if(r != UA_STATUSCODE_GOOD) {
@@ -544,6 +547,10 @@ static void t_wire_revoked(ga_ctx *ctx, void *p) {
     gds_buf_free_secret(&key);
     if(r == UA_STATUSCODE_GOOD)
         ga_fail(ctx, "session created as peer-revoked although ca's applied CRL lists it");
+    else if(st_cert_refusal(r) && sec > ST_SLOW_SEC)
+        ga_warn(ctx, "peer-revoked refused (%s), but the CRL was read back only %ld s after the "
+                     "response",
+                UA_StatusCode_name(r), sec);
     else if(st_cert_refusal(r))
         ga_pass(ctx, "peer-revoked refused: %s", UA_StatusCode_name(r));
     else
@@ -592,15 +599,16 @@ static void t_wire_unknown(ga_ctx *ctx, void *p) {
 #define WATCH_REQUEST_MS 5000
 
 /* Read ServerStatus/State on c until the target refuses the Read: the session
- * is gone. Within 30 s passes, within the settle timeout warns, else fails.
+ * is gone. The time counts from the response of the change, the time the
+ * target was away included (D7). Within 30 s passes, within the settle timeout warns, else fails.
  * A Read without an answer proves nothing either way: read again, and if it
  * stays like that the test is Not tested. */
 static void watch_closed(ga_ctx *ctx, const srv_target *t, UA_Client *c, const char *what) {
     UA_Client_getConfig(c)->timeout = WATCH_REQUEST_MS;
-    time_t start = time(NULL), answered = start;
+    time_t start = st_changed_at(), answered = time(NULL);
     long waited = 0;
     UA_StatusCode r = UA_STATUSCODE_GOOD;
-    while(waited <= t->settleSec) {
+    do {
         UA_Variant v;
         UA_Variant_init(&v);
         r = UA_Client_readValueAttribute(c, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_STATE),
@@ -614,7 +622,7 @@ static void watch_closed(ga_ctx *ctx, const srv_target *t, UA_Client *c, const c
             break;
         }
         waited = (long)(time(NULL) - start);
-    }
+    } while(waited <= t->settleSec);
     if(r == UA_STATUSCODE_BADTIMEOUT)
         ga_not_tested(ctx, "the session of %s: no answer to a Read for %ld s, past the settle "
                            "timeout (%ld s): the session may be open or closed",
@@ -641,11 +649,13 @@ static UA_StatusCode remove_trusted(UA_Client *c, const gds_buf *cert) {
     UA_Variant_setScalar(&in[1], &tr, &UA_TYPES[UA_TYPES_BOOLEAN]);
     size_t outN = 0;
     UA_Variant *out = NULL;
-    UA_StatusCode r = UA_Client_call(
+    UA_StatusCode r = st_seen(c, UA_Client_call(
         c, UA_NODEID_NUMERIC(0, TL_OBJ),
         UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_REMOVECERTIFICATE),
-        2, in, &outN, &out);
+        2, in, &outN, &out), "RemoveCertificate");
     UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
+    if(r == UA_STATUSCODE_GOOD)
+        st_mark_changed();
     return r;
 }
 
@@ -667,8 +677,9 @@ static void t_wire_removed(ga_ctx *ctx, void *p) {
     if(r == UA_STATUSCODE_GOOD)
         r = UA_Array_appendCopy((void **)&l.issuerCrls, &l.issuerCrlsSize, &crl,
                                 &UA_TYPES[UA_TYPES_BYTESTRING]);
+    long sec = 0;
     if(r == UA_STATUSCODE_GOOD)
-        r = push_apply(t, &l, ctx);
+        r = push_apply(t, &l, ctx, &sec);
     UA_TrustListDataType_clear(&l);
     UA_Client *c = NULL;
     if(r == UA_STATUSCODE_GOOD)
@@ -685,6 +696,7 @@ static void t_wire_removed(ga_ctx *ctx, void *p) {
                       UA_StatusCode_name(r), UA_StatusCode_name(rm), UA_StatusCode_name(ra));
         return;
     }
+    st_close(t); /* an idle admin session would time out during the watch */
     watch_closed(ctx, t, c, "peer-good after RemoveCertificate");
     st_client_free(c);
 }
@@ -701,7 +713,8 @@ static void t_wire_crl_session(ga_ctx *ctx, void *p) {
     UA_TrustListDataType_init(&l);
     gds_buf crl = {0};
     UA_Client *c = NULL;
-    UA_StatusCode r = push_apply(t, &t->pushed, ctx);
+    long sec = 0;
+    UA_StatusCode r = push_apply(t, &t->pushed, ctx, &sec);
     if(r == UA_STATUSCODE_GOOD)
         r = st_peer_connect(t, &t->peerCert, &t->peerKey, &c);
     if(r == UA_STATUSCODE_GOOD)
@@ -711,7 +724,7 @@ static void t_wire_crl_session(ga_ctx *ctx, void *p) {
     if(r == UA_STATUSCODE_GOOD)
         r = swap_crl(&l, &t->caCrl, &crl);
     if(r == UA_STATUSCODE_GOOD)
-        r = push_apply(t, &l, ctx);
+        r = push_apply(t, &l, ctx, &sec);
     UA_TrustListDataType_clear(&l);
     gds_buf_free(&crl);
     if(r != UA_STATUSCODE_GOOD) {
@@ -720,6 +733,7 @@ static void t_wire_crl_session(ga_ctx *ctx, void *p) {
                       UA_StatusCode_name(r));
         return;
     }
+    st_close(t); /* an idle admin session would time out during the watch */
     watch_closed(ctx, t, c, "peer-good after a CRL that lists it");
     st_client_free(c);
 }

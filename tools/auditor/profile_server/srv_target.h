@@ -5,6 +5,8 @@
 #ifndef GDSAUDIT_SRV_TARGET_H
 #define GDSAUDIT_SRV_TARGET_H
 
+#include <time.h>
+
 #include <open62541/client.h>
 
 #include "common/limits.h"
@@ -123,10 +125,13 @@ GDS_MUST_CHECK bool st_no_answer(UA_Client *c, UA_StatusCode r);
  * ...)") and false is returned. */
 GDS_MUST_CHECK bool st_answered_or_not_tested(ga_ctx *ctx, UA_Client *c, UA_StatusCode r,
                                               const char *what);
-/* The status of a call on a connection of the Auditor's own: without an
- * answer the running test gets no verdict (st_unanswered). r is passed
- * through. */
-UA_StatusCode st_seen(UA_Client *c, UA_StatusCode r);
+/* The status of the call `what` on a connection of the Auditor's own:
+ * without an answer a test that writes gets no verdict (st_unanswered). r is
+ * passed through. */
+UA_StatusCode st_seen(UA_Client *c, UA_StatusCode r, const char *what);
+/* How many tests of the run are Not tested because the connection was lost or
+ * a call got no answer; *calls names the calls. */
+size_t st_lost(const char **calls);
 /* After a test: why its verdict cannot stand, or NULL. A call of the test
  * got no answer, or the admin session no longer answers. */
 const char *st_unanswered(void *profile, bool writes);
@@ -216,8 +221,12 @@ bool st_apply_pending(UA_Client *c);
 GDS_MUST_CHECK UA_StatusCode st_finish(srv_target *t, ga_ctx *ctx, UA_Client *c);
 /* Wait for GetEndpoints to answer, up to --settle-timeout. */
 void st_wait_server(const srv_target *t);
-/* Wait until the endpoint presents want, or the settle timeout. *sec: the
- * seconds it took. */
+/* When the response of the last change arrived (now, if none did), and the
+ * same for a change made without one of the st_* helpers. */
+time_t st_changed_at(void);
+void st_mark_changed(void);
+/* Wait until the endpoint presents want, or the settle timeout. Both waits
+ * count from st_changed_at(). *sec: the seconds it took. */
 GDS_MUST_CHECK bool st_wait_presented(const srv_target *t, const gds_buf *want, long *sec);
 /* Wait until a new admin session reads the trust list want, or the settle
  * timeout. why says what differed at the last read, or why none worked. */

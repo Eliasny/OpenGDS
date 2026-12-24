@@ -26,7 +26,7 @@ static bool same(const gds_buf *a, const gds_buf *b) {
 static UA_StatusCode read_lut(UA_Client *c, UA_DateTime *out) {
     UA_Variant v;
     UA_Variant_init(&v);
-    UA_StatusCode r = UA_Client_readValueAttribute(c, UA_NODEID_NUMERIC(0, LUT_NODE), &v);
+    UA_StatusCode r = st_seen(c, UA_Client_readValueAttribute(c, UA_NODEID_NUMERIC(0, LUT_NODE), &v), "Read LastUpdateTime");
     if(r == UA_STATUSCODE_GOOD && !UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_DATETIME]))
         r = UA_STATUSCODE_BADTYPEMISMATCH;
     if(r == UA_STATUSCODE_GOOD)
@@ -202,14 +202,15 @@ static void t_per_csr_key(ga_ctx *ctx, void *p) {
                 UA_StatusCode_name(r));
 }
 
-/* SRV-PER-04's verdict; r: reading the state after the restart */
+/* SRV-PER-04's verdict; r: reading the state after the restart. listAtOnce:
+ * the list written was in use at once, so it says nothing. */
 static void uncommitted_verdict(ga_ctx *ctx, UA_StatusCode r, const state *before,
-                                const state *after, const gds_buf *cert) {
+                                const state *after, const gds_buf *cert, bool listAtOnce) {
     char why[160] = "";
     bool certQueued = same(&after->cert, cert);
     bool certKept = same(&after->cert, &before->cert);
-    bool listKept = r == UA_STATUSCODE_GOOD && st_lists_equal(&before->list, &after->list, why,
-                                                              sizeof(why));
+    bool listKept = listAtOnce || (r == UA_STATUSCODE_GOOD &&
+                                   st_lists_equal(&before->list, &after->list, why, sizeof(why)));
     if(r != UA_STATUSCODE_GOOD)
         ga_fail(ctx, "after the restart the trust list cannot be read as admin: %s",
                 UA_StatusCode_name(r));
@@ -221,7 +222,8 @@ static void uncommitted_verdict(ga_ctx *ctx, UA_StatusCode r, const state *befor
         ga_not_tested(ctx, "after the restart neither the old certificate nor t-per-04 is "
                            "presented (SRV-PER-01 covers a revert)");
     else
-        ga_pass(ctx, "after the restart the old certificate and trust list are in use");
+        ga_pass(ctx, "after the restart the old certificate%s in use",
+                listAtOnce ? " is" : " and trust list are");
 }
 
 /* SRV-PER-04 (12 §7.10.2): a transaction not applied is gone after a
@@ -260,11 +262,17 @@ static void t_per_uncommitted(ga_ctx *ctx, void *p) {
         ga_not_tested(ctx, "ApplyChangesRequired FALSE: a change is in use at once");
         return;
     }
+    /* without transactions a second change before ApplyChanges is undefined
+     * (§7.10.2): the certificate alone is queued then */
+    bool present = false, txn = false, listAtOnce = false;
     if(r == UA_STATUSCODE_GOOD)
+        st_supports_transactions(t->client, &present, &txn);
+    if(r == UA_STATUSCODE_GOOD && present && txn)
         r = st_list_copy_add(&before.list, &extra, NULL, &l);
-    if(r == UA_STATUSCODE_GOOD) {
+    if(r == UA_STATUSCODE_GOOD && present && txn) {
         l.specifiedLists = ST_MASK_ALL;
         r = st_write_trustlist(t->client, &l, 16384, &acr, ctx);
+        listAtOnce = r == UA_STATUSCODE_GOOD && !acr;
     }
     UA_TrustListDataType_clear(&l);
     gds_buf_free(&extra);
@@ -282,7 +290,7 @@ static void t_per_uncommitted(ga_ctx *ctx, void *p) {
         return;
     }
     r = state_read(t, &after);
-    uncommitted_verdict(ctx, r, &before, &after, &cert);
+    uncommitted_verdict(ctx, r, &before, &after, &cert, listAtOnce);
     gds_buf_free(&cert);
     state_clear(&before);
     state_clear(&after);

@@ -551,6 +551,12 @@ static int server_main(int argc, char **argv) {
             rc = 1;
         }
     }
+    const char *calls = NULL;
+    size_t lost = st_lost(&calls);
+    if(lost)
+        printf("# %zu test(s) Not tested because the connection was lost or a call was not "
+               "answered: %s\n",
+               lost, calls);
 cleanup:
     st_clear(&t);
     return rc;

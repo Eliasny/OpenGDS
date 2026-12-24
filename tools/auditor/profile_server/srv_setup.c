@@ -72,7 +72,7 @@ static UA_StatusCode read_state(UA_Client *c, UA_ServerState *out);
 static UA_StatusCode read_scalar(UA_Client *c, UA_UInt32 id, const UA_DataType *type, void *out) {
     UA_Variant v;
     UA_Variant_init(&v);
-    UA_StatusCode r = UA_Client_readValueAttribute(c, UA_NODEID_NUMERIC(0, id), &v);
+    UA_StatusCode r = st_seen(c, UA_Client_readValueAttribute(c, UA_NODEID_NUMERIC(0, id), &v), "Read a ServerConfiguration Property");
     if(r == UA_STATUSCODE_GOOD && !UA_Variant_hasScalarType(&v, type))
         r = UA_STATUSCODE_BADTYPEMISMATCH;
     if(r == UA_STATUSCODE_GOOD)
@@ -85,7 +85,7 @@ static UA_StatusCode read_state(UA_Client *c, UA_ServerState *out) {
     UA_Variant v;
     UA_Variant_init(&v);
     UA_StatusCode r =
-        UA_Client_readValueAttribute(c, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_STATE), &v);
+        st_seen(c, UA_Client_readValueAttribute(c, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_STATE), &v), "Read ServerState");
     if(r == UA_STATUSCODE_GOOD && UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_INT32]))
         *out = (UA_ServerState) * (const UA_Int32 *)v.data;
     else if(r == UA_STATUSCODE_GOOD && UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_SERVERSTATE]))
@@ -181,7 +181,7 @@ static void t_set_cert(ga_ctx *ctx, void *p) {
 }
 
 /* Push the snapshot plus the test CA and t-good (from a CSR), then apply. */
-static UA_StatusCode push_and_apply(srv_target *t, ga_ctx *ctx) {
+static UA_StatusCode push_and_apply(srv_target *t, ga_ctx *ctx, long *sec) {
     UA_StatusCode r = st_learn(t, ctx);
     if(r == UA_STATUSCODE_GOOD)
         r = st_snapshot(t, ctx);
@@ -213,8 +213,7 @@ static UA_StatusCode push_and_apply(srv_target *t, ga_ctx *ctx) {
     st_close(t); /* a new certificate closes the channels (12 §7.10.9) */
     if(r != UA_STATUSCODE_GOOD)
         return r;
-    long sec = 0;
-    return st_wait_presented(t, &t->tGood, &sec) ? UA_STATUSCODE_GOOD
+    return st_wait_presented(t, &t->tGood, sec) ? UA_STATUSCODE_GOOD
                                                  : UA_STATUSCODE_BADINVALIDSTATE;
 }
 
@@ -227,9 +226,9 @@ static bool role_identities(UA_Client *c, bool *anonymous) {
     UA_Variant v;
     UA_Variant_init(&v);
     bool held = false;
-    if(uac_find_child(c, UA_NODEID_NUMERIC(0, SECADMIN), "Identities", &p) ==
+    if(st_seen(c, uac_find_child(c, UA_NODEID_NUMERIC(0, SECADMIN), "Identities", &p), "Browse for Identities") ==
            UA_STATUSCODE_GOOD &&
-       UA_Client_readValueAttribute(c, p, &v) == UA_STATUSCODE_GOOD &&
+       st_seen(c, UA_Client_readValueAttribute(c, p, &v), "Read Identities") == UA_STATUSCODE_GOOD &&
        v.type == &UA_TYPES[UA_TYPES_IDENTITYMAPPINGRULETYPE] && !UA_Variant_isScalar(&v)) {
         const UA_IdentityMappingRuleType *rule = v.data;
         for(size_t i = 0; i < v.arrayLength; i++) {
@@ -267,7 +266,8 @@ static void t_set_no_role(ga_ctx *ctx, void *p) {
                            "push");
         return;
     }
-    r = push_and_apply(t, ctx);
+    long sec = 0;
+    r = push_and_apply(t, ctx, &sec);
     if(r != UA_STATUSCODE_GOOD) {
         ga_not_tested(ctx, "setup: push and apply the test CA and t-good -> %s (the trust list "
                            "and update tests check it)",
@@ -281,6 +281,10 @@ static void t_set_no_role(ga_ctx *ctx, void *p) {
                 UA_StatusCode_name(r));
     else if(!inSetup)
         ga_fail(ctx, "the target left application setup without a SecurityAdmin identity");
+    else if(sec > ST_SLOW_SEC)
+        ga_warn(ctx, "InApplicationSetup still TRUE, but t-good was in use only %ld s after the "
+                     "response",
+                sec);
     else
         ga_pass(ctx, "t-good in use and InApplicationSetup still TRUE (State %s)", state_name(s));
 }
@@ -291,9 +295,9 @@ static UA_StatusCode add_identity(UA_Client *c, const UA_IdentityMappingRuleType
     UA_Variant_setScalar(&in, (void *)(uintptr_t)rule, &UA_TYPES[UA_TYPES_IDENTITYMAPPINGRULETYPE]);
     size_t outN = 0;
     UA_Variant *out = NULL;
-    UA_StatusCode r = UA_Client_call(c, UA_NODEID_NUMERIC(0, UA_NS0ID_WELLKNOWNROLE_SECURITYADMIN),
+    UA_StatusCode r = st_seen(c, UA_Client_call(c, UA_NODEID_NUMERIC(0, UA_NS0ID_WELLKNOWNROLE_SECURITYADMIN),
                                      UA_NODEID_NUMERIC(0, UA_NS0ID_WELLKNOWNROLE_SECURITYADMIN_ADDIDENTITY),
-                                     1, &in, &outN, &out);
+                                     1, &in, &outN, &out), "AddIdentity");
     UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
     return r;
 }
@@ -310,10 +314,10 @@ static void remove_anonymous(ga_ctx *ctx, UA_Client *c) {
     UA_Variant_setScalar(&in, &rule, &UA_TYPES[UA_TYPES_IDENTITYMAPPINGRULETYPE]);
     size_t outN = 0;
     UA_Variant *out = NULL;
-    UA_StatusCode r = UA_Client_call(
+    UA_StatusCode r = st_seen(c, UA_Client_call(
         c, UA_NODEID_NUMERIC(0, SECADMIN),
         UA_NODEID_NUMERIC(0, UA_NS0ID_WELLKNOWNROLE_SECURITYADMIN_REMOVEIDENTITY), 1, &in, &outN,
-        &out);
+        &out), "RemoveIdentity");
     UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
     ga_note(ctx, "RemoveIdentity(Anonymous) -> %s", UA_StatusCode_name(r));
 }
@@ -365,6 +369,7 @@ static void t_set_role(ga_ctx *ctx, void *p) {
     UA_ServerState s = UA_SERVERSTATE_UNKNOWN;
     time_t start = time(NULL);
     long sec = 0;
+    UA_StatusCode kept = st_poll_begin(); /* the server may take time */
     for(;;) {
         st_close(t); /* read on a new session */
         r = setup_state(t, &inSetup, &s);
@@ -373,6 +378,7 @@ static void t_set_role(ga_ctx *ctx, void *p) {
             break;
         nap_ms(500);
     }
+    st_poll_end(kept);
     if(r != UA_STATUSCODE_GOOD) {
         ga_fail(ctx, "after AddIdentity InApplicationSetup cannot be read as admin: %s",
                 UA_StatusCode_name(r));
@@ -499,9 +505,9 @@ static void t_set_reset(ga_ctx *ctx, void *p) {
     UA_Variant *out = NULL;
     UA_StatusCode r = st_admin(t);
     if(r == UA_STATUSCODE_GOOD)
-        r = UA_Client_call(t->client, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION),
+        r = st_seen(t->client, UA_Client_call(t->client, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION),
                            UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION_RESETTOSERVERDEFAULTS),
-                           0, NULL, &outN, &out);
+                           0, NULL, &outN, &out), "ResetToServerDefaults");
     UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
     ga_note(ctx, "ResetToServerDefaults -> %s", UA_StatusCode_name(r));
     if(absent(r)) {
@@ -519,11 +525,15 @@ static void t_set_reset(ga_ctx *ctx, void *p) {
     watch_shutdown(t, &notice, &lost, ctx);
     r = setup_after_reset(t, &inSetup, ctx);
     st_poll_end(kept);
-    if(absent(r))
-        ga_not_supported(ctx, "no InApplicationSetup after the reset (Optional, §7.10.3)");
-    else if(r != UA_STATUSCODE_GOOD)
+    if(r != UA_STATUSCODE_GOOD && !absent(r))
         ga_fail(ctx, "after ResetToServerDefaults the target did not come back within %ld s (%s)",
                 t->settleSec, UA_StatusCode_name(r));
+    else if(!notice && !lost)
+        ga_fail(ctx, "ResetToServerDefaults -> Good, but the server did not shut down: no State "
+                     "Shutdown with a ShutdownReason, and the session stayed (§7.10.13: \"shall "
+                     "set the ServerState to SHUTDOWN\")");
+    else if(absent(r))
+        ga_not_supported(ctx, "no InApplicationSetup after the reset (Optional, §7.10.3)");
     else if(!inSetup)
         ga_warn(ctx, "after the reset InApplicationSetup is not TRUE: a Device that implements "
                      "OPC 10000-21 goes to onboarding (§7.10.13)");

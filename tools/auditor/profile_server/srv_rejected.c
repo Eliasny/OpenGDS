@@ -105,7 +105,10 @@ static UA_StatusCode refused_then_list(srv_target *t, const char *cn, const char
     st_client_free(c);
     gds_buf_free_secret(&key);
     ga_note(ctx, "session as %s -> %s", cn, UA_StatusCode_name(r));
-    *refused = r != UA_STATUSCODE_GOOD && st_cert_refusal(r);
+    /* an expired certificate may also be refused for its time */
+    *refused = r != UA_STATUSCODE_GOOD &&
+               (st_cert_refusal(r) ||
+                (kind == PEER_EXPIRED && r == UA_STATUSCODE_BADCERTIFICATETIMEINVALID));
     if(!*refused)
         return UA_STATUSCODE_GOOD;
     r = rejected_list(t->client, UA_NS0ID_SERVERCONFIGURATION,
@@ -140,16 +143,20 @@ static void t_rej_untrusted(ga_ctx *ctx, void *p) {
     gds_buf_free(&cert);
 }
 
+typedef enum { EXPIRED_LISTED, EXPIRED_ABSENT, EXPIRED_UNCHECKED } expired_case;
+
 /* Is an expired, self-signed client certificate that was refused in the
- * list? False also when it was not refused. */
-static bool expired_listed(ga_ctx *ctx, srv_target *t) {
+ * list? Unchecked: it was not refused, or the list was not read. */
+static expired_case expired_listed(ga_ctx *ctx, srv_target *t) {
     gds_buf cert = {0};
     UA_ByteString *l = NULL;
     size_t n = 0;
     bool refused = false;
     UA_StatusCode r = refused_then_list(t, "peer-expired", PEER_EXPIRED_URI, PEER_EXPIRED,
                                         &refused, &cert, &l, &n, ctx);
-    bool found = r == UA_STATUSCODE_GOOD && refused && listed(l, n, &cert);
+    expired_case found = EXPIRED_UNCHECKED;
+    if(r == UA_STATUSCODE_GOOD && refused)
+        found = listed(l, n, &cert) ? EXPIRED_LISTED : EXPIRED_ABSENT;
     UA_Array_delete(l, n, &UA_TYPES[UA_TYPES_BYTESTRING]);
     gds_buf_free(&cert);
     return found;
@@ -179,11 +186,21 @@ static void t_rej_invalid(ga_ctx *ctx, void *p) {
         ga_not_tested(ctx, "peer-badsig (signature broken) was not refused");
     else if(listed(l, n, &cert))
         ga_fail(ctx, "peer-badsig, whose signature is broken, is in the rejected list");
-    else if(expired_listed(ctx, t))
-        ga_warn(ctx, "peer-expired, refused and valid only until yesterday, is in the rejected "
-                     "list");
-    else
-        ga_pass(ctx, "peer-badsig and peer-expired not in the rejected list (%zu entries)", n);
+    else {
+        size_t entries = n;
+        expired_case e = expired_listed(ctx, t);
+        if(e == EXPIRED_LISTED)
+            ga_warn(ctx, "peer-expired, refused and valid only until yesterday, is in the "
+                         "rejected list");
+        else if(e == EXPIRED_ABSENT)
+            ga_pass(ctx, "peer-badsig and peer-expired not in the rejected list (%zu entries)",
+                    entries);
+        else
+            ga_pass(ctx, "peer-badsig not in the rejected list (%zu entries); the expired case "
+                         "was not checked: peer-expired was not refused for its certificate, or "
+                         "the list could not be read",
+                    entries);
+    }
     UA_Array_delete(l, n, &UA_TYPES[UA_TYPES_BYTESTRING]);
     gds_buf_free(&cert);
 }

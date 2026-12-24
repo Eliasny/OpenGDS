@@ -370,9 +370,9 @@ static const UA_UInt32 candidates[] = {
 static UA_StatusCode unlisted_type(UA_Client *c, UA_NodeId *out) {
     UA_Variant v;
     UA_Variant_init(&v);
-    UA_StatusCode r = UA_Client_readValueAttribute(
+    UA_StatusCode r = st_seen(c, UA_Client_readValueAttribute(
         c, ns0(UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_CERTIFICATETYPES),
-        &v);
+        &v), "Read CERTIFICATETYPES");
     if(r == UA_STATUSCODE_GOOD && !UA_Variant_hasArrayType(&v, &UA_TYPES[UA_TYPES_NODEID]))
         r = UA_STATUSCODE_BADTYPEMISMATCH;
     const UA_NodeId *types = r == UA_STATUSCODE_GOOD ? v.data : NULL;

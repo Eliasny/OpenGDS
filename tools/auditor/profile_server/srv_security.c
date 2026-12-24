@@ -57,7 +57,7 @@ static UA_StatusCode call(UA_Client *c, UA_UInt32 obj, UA_UInt32 method, size_t 
                           const UA_Variant *in, UA_Variant **out, size_t *outN) {
     *out = NULL;
     *outN = 0;
-    return UA_Client_call(c, ns0(obj), ns0(method), inN, in, outN, out);
+    return st_seen(c, UA_Client_call(c, ns0(obj), ns0(method), inN, in, outN, out), "a Method the test tries");
 }
 
 static void free_out(UA_Variant *out, size_t n) {
@@ -89,7 +89,7 @@ static UA_StatusCode open_probe(UA_Client *c, UA_UInt32 method, const UA_Variant
 
 static bool has_cancel(UA_Client *c) {
     UA_NodeId m;
-    bool ok = uac_find_child(c, ns0(UA_NS0ID_SERVERCONFIGURATION), "CancelChanges", &m) ==
+    bool ok = st_seen(c, uac_find_child(c, ns0(UA_NS0ID_SERVERCONFIGURATION), "CancelChanges", &m), "Browse for CancelChanges") ==
               UA_STATUSCODE_GOOD;
     UA_NodeId_clear(&m);
     return ok;
@@ -300,7 +300,7 @@ static size_t diag_readable(ga_ctx *ctx, UA_Client *c, UA_NodeId diag, const cha
     size_t readable = 0;
     for(size_t i = 0; i < GDS_ARRAY_SIZE(diagChildren); i++) {
         UA_NodeId v;
-        UA_StatusCode r = uac_find_child(c, diag, diagChildren[i], &v);
+        UA_StatusCode r = st_seen(c, uac_find_child(c, diag, diagChildren[i], &v), "Browse for a member");
         if(st_no_answer(c, r)) {
             ga_note(ctx, "%s: %s -> %s", who, diagChildren[i], UA_StatusCode_name(r));
             (*lost)++;
@@ -312,7 +312,7 @@ static size_t diag_readable(ga_ctx *ctx, UA_Client *c, UA_NodeId diag, const cha
         }
         UA_Variant val;
         UA_Variant_init(&val);
-        r = UA_Client_readValueAttribute(c, v, &val);
+        r = st_seen(c, UA_Client_readValueAttribute(c, v, &val), "Read TransactionDiagnostics");
         UA_Variant_clear(&val);
         UA_NodeId_clear(&v);
         ga_note(ctx, "%s: Read %s -> %s", who, diagChildren[i], UA_StatusCode_name(r));
@@ -334,8 +334,8 @@ static void t_sec_diag(ga_ctx *ctx, void *p) {
     if(!st_admin_or_not_tested(ctx, t))
         return;
     UA_NodeId diag;
-    UA_StatusCode r = uac_find_child(t->client, ns0(UA_NS0ID_SERVERCONFIGURATION),
-                                     "TransactionDiagnostics", &diag);
+    UA_StatusCode r = st_seen(t->client, uac_find_child(t->client, ns0(UA_NS0ID_SERVERCONFIGURATION),
+                                     "TransactionDiagnostics", &diag), "Browse for TransactionDiagnostics");
     if(!st_answered_or_not_tested(ctx, t->client, r, "TransactionDiagnostics"))
         return;
     if(r != UA_STATUSCODE_GOOD) {
