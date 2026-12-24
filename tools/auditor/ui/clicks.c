@@ -657,11 +657,10 @@ static gboolean no_prefill(void) {
 
 /* The Results headline starts with who. */
 static gboolean headline_of(const char *who) {
-    GtkWidget *root = c.a->page[AUD_TAB_RESULTS];
-    for(GtkWidget *w = root; w; w = next_widget(root, w))
-        if(gtk_widget_has_css_class(w, "aud-headline-title"))
-            return g_str_has_prefix(gtk_label_get_text(GTK_LABEL(w)), who);
-    return FALSE;
+    GtkWidget *root = c.a->page[AUD_TAB_RESULTS], *w = root;
+    while(w && !gtk_widget_has_css_class(w, "aud-headline-title"))
+        w = next_widget(root, w);
+    return w && g_str_has_prefix(gtk_label_get_text(GTK_LABEL(w)), who);
 }
 
 static gboolean head_target(void) {

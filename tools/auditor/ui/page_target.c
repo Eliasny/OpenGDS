@@ -506,8 +506,7 @@ static void on_nav(GtkWidget *nav, const char *id, gpointer data) {
     avm_plan_init(&p);
     if(avm_target_load(a->target->targetsPath, id + 2, &p, &e)) {
         /* a saved target holds the whole form; it has its name */
-        g_free(a->targetName);
-        a->targetName = g_strdup(id + 2);
+        avm_plan_set(&a->targetName, id + 2);
         avm_plan_clear(&a->plan);
         a->plan = p;
         g_clear_pointer(&a->planFile, g_free);
@@ -544,8 +543,7 @@ static void on_save_ok(GtkButton *b, gpointer data) {
     }
     GError *e = NULL;
     if(avm_target_save(a->target->targetsPath, name, &a->plan, &e)) {
-        g_free(a->targetName);
-        a->targetName = g_strdup(name);
+        avm_plan_set(&a->targetName, name);
         fill_nav(a);
         char *id = g_strconcat("t:", name, NULL);
         ogui_nav_select(a->target->nav, id);

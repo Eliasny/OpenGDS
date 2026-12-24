@@ -358,6 +358,7 @@ static void test_plan_files(void) {
 }
 
 /* A file cannot say "no test": without tests.only every test runs. */
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): flat checks
 static void test_no_tests(void) {
     char *dir = g_dir_make_tmp("avm-none-XXXXXX", NULL);
     char *path = g_build_filename(dir, "plan.toml", NULL);
