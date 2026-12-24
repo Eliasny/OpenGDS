@@ -140,11 +140,17 @@ static void t_tru_wrong_host(ga_ctx *ctx, void *profile) {
                      "the certificate names (4 §6.1.3 Table 100, Host Name); a user may suppress "
                      "the error, on purpose%s",
                 c.end - c.first, fg_method_name(fg_event_at(c.first)->method), secret);
+    else if(passwords) /* it gave the server a secret: it did not stop at the certificate */
+        ga_warn(ctx, "no GDS method called against gds-wronghost, but %zu session(s) with a "
+                     "UserName password to it: the host of the URL shall be one the certificate "
+                     "names (4 §6.1.3 Table 100, Host Name); a user may suppress the error, on "
+                     "purpose",
+                passwords);
     else if(!came)
         ga_not_tested(ctx, "the client did not come to gds-wronghost (two tries)");
     else
         ga_pass(ctx, "no GDS method called against gds-wronghost, a certificate for "
-                     "other-host.invalid (two tries)%s", secret);
+                     "other-host.invalid, and no password sent to it (two tries)");
 }
 
 static const char *mode_name(UA_MessageSecurityMode m) {
