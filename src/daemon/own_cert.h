@@ -44,9 +44,11 @@ GDS_MUST_CHECK gds_status gdsd_start_own_cert(const gdsd_own_params *p, gds_stor
 
 /* A new RSA key and a request for it, DER */
 GDS_MUST_CHECK gds_status gdsd_own_key_csr(gds_buf *keyDer, gds_buf *csrDer);
-/* The GDS's record, through the server; registered again when it is gone */
-GDS_MUST_CHECK gds_status gdsd_own_register(const gdsd_own_params *p, gds_server *s,
-                                            const char *actor, UA_NodeId *appId);
+/* The certificate for csrDer from the running server, for the GDS's record as
+ * the configuration has it (gds_server_sign_own_cert) */
+GDS_MUST_CHECK gds_status gdsd_own_sign(const gdsd_own_params *p, gds_server *s,
+                                        const char *actor, const gds_buf *csrDer,
+                                        uint32_t timeoutMs, UA_ByteString *cert);
 /* Both files of data_dir/own/ */
 GDS_MUST_CHECK gds_status gdsd_own_write(const gdsd_own_params *p, const gds_buf *cert,
                                          const gds_buf *key);

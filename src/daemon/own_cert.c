@@ -16,7 +16,9 @@
 #include <open62541/types_gds_generated.h>
 #include <openssl/evp.h>
 #include <openssl/x509.h>
+#include <sys/stat.h>
 
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -26,6 +28,7 @@
 #include "ca_ipc.h"
 #include "common/ids.h"
 #include "common/limits.h"
+#include "common/platform.h"
 #include "common/renew.h"
 #include "gds_server.h"
 #include "common/banned.h"
@@ -197,8 +200,8 @@ static void fill_record(const gdsd_own_params *p, UA_String *urls, size_t urlsN,
     a->rec.serverCapabilitiesSize = 1;
 }
 
-gds_status gdsd_own_register(const gdsd_own_params *p, gds_server *s, const char *actor,
-                             UA_NodeId *appId) {
+gds_status gdsd_own_sign(const gdsd_own_params *p, gds_server *s, const char *actor,
+                         const gds_buf *csrDer, uint32_t timeoutMs, UA_ByteString *cert) {
     char url[MAX_OWN_HOSTS][OWN_URL_MAX];
     UA_String urls[MAX_OWN_HOSTS];
     size_t urlsN = 0;
@@ -207,8 +210,8 @@ gds_status gdsd_own_register(const gdsd_own_params *p, gds_server *s, const char
         return r;
     own_app a;
     fill_record(p, urls, urlsN, &a);
-    bool created = false;
-    return gds_server_register_application(s, actor, &a.rec, appId, &created);
+    const UA_ByteString csr = {csrDer->len, csrDer->data};
+    return gds_server_sign_own_cert(s, actor, &a.rec, &csr, timeoutMs, cert);
 }
 
 /* The GDS's record, registered on first start. Its DiscoveryUrls are those of
@@ -325,16 +328,70 @@ static gds_status own_paths(const gdsd_own_params *p, char dir[GDS_MAX_PATH],
     return r;
 }
 
-/* The key first: a crash in between leaves a pair that does not fit, which the
- * next start replaces */
-gds_status gdsd_own_write(const gdsd_own_params *p, const gds_buf *cert, const gds_buf *key) {
-    char dir[GDS_MAX_PATH], certPath[GDS_MAX_PATH], keyPath[GDS_MAX_PATH];
-    gds_status r = own_paths(p, dir, certPath, keyPath);
+/* The files of a new pair before they take the place of the present one */
+typedef struct {
+    char cert[GDS_MAX_PATH], key[GDS_MAX_PATH], newCert[GDS_MAX_PATH], newKey[GDS_MAX_PATH];
+} own_files;
+
+static gds_status own_file_names(const gdsd_own_params *p, own_files *f) {
+    char dir[GDS_MAX_PATH];
+    gds_status r = own_paths(p, dir, f->cert, f->key);
     if(r == GDS_OK)
-        r = gds_file_write_atomic(keyPath, key->data, key->len, 0600);
+        r = gds_path(f->newCert, sizeof(f->newCert), "%s.new", f->cert);
     if(r == GDS_OK)
-        r = gds_file_write_atomic(certPath, cert->data, cert->len, 0644);
+        r = gds_path(f->newKey, sizeof(f->newKey), "%s.new", f->key);
     return r;
+}
+
+static gds_status there(const char *path, bool *out) {
+    struct stat sb;
+    *out = stat(path, &sb) == 0;
+    return *out || errno == ENOENT ? GDS_OK : GDS_EIO;
+}
+
+/* A write that was stopped: with cert.der.new there the new pair is complete
+ * and takes the place of the old one; a key.der.new alone has no certificate.
+ * *file: the one a failure is about. */
+static gds_status finish_write(const own_files *f, const char **file) {
+    bool cert = false, key = false;
+    *file = f->newCert;
+    gds_status r = there(f->newCert, &cert);
+    if(r == GDS_OK) {
+        *file = f->newKey;
+        r = there(f->newKey, &key);
+    }
+    if(r == GDS_OK && key && (cert ? gds_rename_replace(f->newKey, f->key) : unlink(f->newKey)) != 0)
+        r = GDS_EIO;
+    if(r == GDS_OK && cert) {
+        *file = f->newCert;
+        if(gds_rename_replace(f->newCert, f->cert) != 0)
+            r = GDS_EIO;
+    }
+    return r;
+}
+
+/* Both new files are complete before either takes the place of the old one, so
+ * that a stop in between leaves what finish_write can finish */
+gds_status gdsd_own_write(const gdsd_own_params *p, const gds_buf *cert, const gds_buf *key) {
+    own_files f;
+    const char *file = NULL;
+    gds_status r = own_file_names(p, &f);
+    if(r == GDS_OK)
+        r = finish_write(&f, &file); /* of an earlier one that failed */
+    if(r != GDS_OK)
+        return r;
+    r = gds_file_write_atomic(f.newKey, key->data, key->len, 0600);
+    if(r == GDS_OK)
+        r = gds_file_write_atomic(f.newCert, cert->data, cert->len, 0644);
+    if(r == GDS_OK && gds_rename_replace(f.newKey, f.key) != 0)
+        r = GDS_EIO;
+    if(r != GDS_OK) { /* the old pair is as it was */
+        (void)unlink(f.newCert);
+        (void)unlink(f.newKey);
+        return r;
+    }
+    /* a failure from here on leaves cert.der.new for the next start */
+    return gds_rename_replace(f.newCert, f.cert) == 0 ? GDS_OK : GDS_EIO;
 }
 
 typedef struct {
@@ -377,6 +434,16 @@ gds_status gdsd_own_cert(const gdsd_own_params *p, gds_store *st, gds_ca *ca, gd
         r = gds_mkdirs(dir, 0700);
     if(r != GDS_OK)
         return r;
+    own_files f;
+    const char *file = NULL;
+    r = own_file_names(p, &f);
+    if(r != GDS_OK)
+        return r;
+    r = finish_write(&f, &file);
+    if(r != GDS_OK) {
+        fprintf(stderr, "opengdsd: finishing the write of %s: %s\n", file, gds_status_name(r));
+        return r;
+    }
     present now = {false, true};
     if(gds_file_read(certPath, GDS_MAX_CERT_SIZE, cert) == GDS_OK &&
        gds_file_read(keyPath, GDS_MAX_CERT_SIZE, key) == GDS_OK)

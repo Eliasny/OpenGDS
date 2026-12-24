@@ -4,19 +4,18 @@
  * hour at a time so that a change of the clock is noticed. Then it makes a new
  * key and request, has the server sign it (the server's own locks: nothing
  * here touches the store or the CA), writes data_dir/own/ and hands the pair to
- * the server and to the push engine. A failure leaves the old certificate in
- * use.
+ * the server and to the push engine. A failure before the pair is written
+ * leaves the old certificate in use, and the next try is in an hour; a written
+ * pair is handed over again every minute until it is taken.
  * SPDX-License-Identifier: MPL-2.0 */
 #include "own_renew.h"
-
-#include <open62541/nodeids.h>
 
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
 
-#include "gds_plugin.h"
+#include "common/monotonic.h"
 #include "common/banned.h"
 
 #define OWN_ACTOR "opengds-own-certificate" /* ClientUserId of the audit events */
@@ -57,22 +56,12 @@ static void drop_new(gdsd_renew *r) {
 /* A new key, its certificate and both files; *what names the step that failed */
 static gds_status make_pair(gdsd_renew *r, const char **what) {
     gds_buf key = {0}, csr = {0}, cert = {0};
-    UA_NodeId app = UA_NODEID_NULL;
     UA_ByteString der = UA_BYTESTRING_NULL;
-    UA_ByteString *issuers = NULL;
-    size_t nIssuers = 0;
     *what = "a new key";
     gds_status st = gdsd_own_key_csr(&key, &csr);
     if(st == GDS_OK) {
-        *what = "the GDS's record";
-        st = gdsd_own_register(r->cfg.params, r->cfg.server, OWN_ACTOR, &app);
-    }
-    if(st == GDS_OK) {
         *what = "signing";
-        const UA_ByteString req = {csr.len, csr.data};
-        const UA_NodeId type = UA_NODEID_NUMERIC(0, UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE);
-        st = gds_server_sign_request(r->cfg.server, OWN_ACTOR, &app, NULL, &type, &req,
-                                     SIGN_TIMEOUT_MS, &der, &issuers, &nIssuers);
+        st = gdsd_own_sign(r->cfg.params, r->cfg.server, OWN_ACTOR, &csr, SIGN_TIMEOUT_MS, &der);
     }
     if(st == GDS_OK)
         st = gds_buf_dup(der.data, der.length, &cert);
@@ -89,8 +78,6 @@ static gds_status make_pair(gdsd_renew *r, const char **what) {
     }
     gds_buf_free(&csr);
     UA_ByteString_clear(&der);
-    UA_Array_delete(issuers, nIssuers, &UA_TYPES[UA_TYPES_BYTESTRING]);
-    UA_NodeId_clear(&app);
     return st;
 }
 
@@ -108,14 +95,15 @@ static int attempt(gdsd_renew *r) {
     }
     if(!r->serverHasIt) {
         gds_status st = gds_server_set_own_cert(r->cfg.server, &r->newCert, &r->newKey);
-        if(st == GDS_ESTATE || st == GDS_EREMOTE) {
-            failed("the server", st, minute);
-            return MINUTE;
-        }
-        if(st != GDS_OK) {
+        if(st == GDS_EINVAL) { /* no pair: nothing was changed */
             failed("the server", st, hour);
             drop_new(r);
             return HOUR;
+        }
+        if(st != GDS_OK) {
+            /* the files hold the new pair, and the server may serve it */
+            failed("the server", st, minute);
+            return MINUTE;
         }
         r->serverHasIt = true;
     }
@@ -154,7 +142,9 @@ static void *renew_main(void *p) {
     while(!r->stop) {
         const int64_t now = unix_now(), at = next_attempt(r, now);
         if(now < at) {
-            struct timespec until = {(time_t)(at - now > HOUR ? now + HOUR : at), 0};
+            /* at is on the wall clock; the wait does not follow it */
+            struct timespec until;
+            gds_deadline_in_ms((uint64_t)(at - now > HOUR ? HOUR : at - now) * 1000u, &until);
             (void)pthread_cond_timedwait(&r->cond, &r->lock, &until);
             continue;
         }
@@ -185,8 +175,13 @@ gds_status gdsd_renew_start(const gdsd_renew_cfg *cfg, gdsd_renew **out) {
     if(cfg->later)
         r->notEarlier = unix_now() + HOUR; /* the start has just tried */
     pthread_mutex_init(&r->lock, NULL);
-    pthread_cond_init(&r->cond, NULL);
-    gds_status st = gds_buf_dup(cfg->cert->data, cfg->cert->len, &r->cert);
+    gds_status st = gds_cond_init_monotonic(&r->cond);
+    if(st != GDS_OK) {
+        pthread_mutex_destroy(&r->lock);
+        free(r);
+        return st;
+    }
+    st = gds_buf_dup(cfg->cert->data, cfg->cert->len, &r->cert);
     if(st == GDS_OK && pthread_create(&r->thread, NULL, renew_main, r) != 0)
         st = GDS_ENOMEM;
     if(st != GDS_OK) {

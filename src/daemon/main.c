@@ -423,8 +423,12 @@ int main(int argc, char **argv) {
         r = start_push(&d);
     if(r == GDS_OK)
         r = start_renew(&d);
-    if(r == GDS_OK)
+    if(r == GDS_OK) {
+        /* the server and the engine have their own copies; a renewal makes a
+         * new key */
+        gds_buf_free_secret(&d.key);
         r = gds_server_run(d.server, &running);
+    }
     stop(&d);
     return r == GDS_OK ? 0 : 1;
 }
