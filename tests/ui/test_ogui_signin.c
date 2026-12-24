@@ -98,6 +98,10 @@ static gboolean has_label(GtkWidget *w, const char *text) {
     return GTK_IS_LABEL(w) && strcmp(gtk_label_get_text(GTK_LABEL(w)), text) == 0;
 }
 
+static gboolean has_text(GtkWidget *w, const char *part) {
+    return GTK_IS_LABEL(w) && strstr(gtk_label_get_text(GTK_LABEL(w)), part) != NULL;
+}
+
 static gboolean has_class(GtkWidget *w, const char *name) {
     return gtk_widget_has_css_class(w, name);
 }
@@ -617,6 +621,32 @@ static void refused_in_question(void) {
     g_clear_weak_pointer(&pending.win);
 }
 
+/* Spaces around an address are not part of it: the question about the
+ * certificate offers to trust it and speaks of no wrong host. Without a port
+ * the address is that of the second server, on 4840 */
+static void asked_with_spaces(const char *address) {
+    const char *url = T.url;
+    T.url = address;
+    const gboolean opened = open_dialog(&pending, T.password);
+    T.url = url;
+    if(!opened)
+        return;
+    GtkWidget *root = GTK_WIDGET(pending.win);
+    CHECK(fill(root, "CA certificate of the server (optional)", ""));
+    CHECK(fill(root, "Its revocation list (optional)", ""));
+    press(pending.connect);
+    if(CHECK(wait_for(asked))) {
+        GtkWindow *w = dialog_titled("Trust this server?");
+        GtkWidget *label = first_widget(GTK_WIDGET(w), has_label, "Trust this server");
+        GtkWidget *trust = label ? gtk_widget_get_ancestor(label, GTK_TYPE_BUTTON) : NULL;
+        CHECK(trust && gtk_widget_get_sensitive(trust));
+        CHECK(!first_widget(GTK_WIDGET(w), has_text, "does not name the host"));
+        gtk_window_close(w);
+        press(pending.cancel);
+    }
+    g_clear_weak_pointer(&pending.win);
+}
+
 static void test_wrong_host(void) {
     printf("=== 10. an address the certificate does not name\n");
     sign_out();
@@ -637,6 +667,11 @@ static void test_wrong_host(void) {
     T.url = right;
     CHECK_EQ_INT(connect_by(right, FALSE), UA_STATUSCODE_GOOD);
     CHECK(ogui_session_host_names(T.session) == NULL);
+    sign_out();
+    char *spaced = g_strconcat(" ", right, NULL);
+    asked_with_spaces(spaced);
+    asked_with_spaces("opc.tcp://127.0.0.1 ");
+    g_free(spaced);
     g_free(byAddress);
     g_strfreev(part);
 }

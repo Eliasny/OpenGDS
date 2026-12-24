@@ -188,6 +188,11 @@ static void on_unrealize(GtkWidget *w, gpointer data) {
     ((signin *)data)->destroyed = TRUE;
 }
 
+/* The address as typed, without the spaces around it; g_free it */
+static char *address(const signin *st) {
+    return g_strstrip(g_strdup(gtk_editable_get_text(GTK_EDITABLE(st->url))));
+}
+
 static void fetch_cert(signin *st, const char *url) {
     g_object_ref(st->win);
     ogui_fetch_server_cert(url, 10000, on_fetched, st);
@@ -268,7 +273,7 @@ static void take_cert(signin *st, GBytes *der, guint32 status) {
     set_busy(st, TRUE, "Waiting for your answer…");
     /* a certificate that does not name the address is said to be one before
      * anyone trusts it */
-    const char *url = gtk_editable_get_text(GTK_EDITABLE(st->url));
+    char *url = address(st);
     gsize len = 0;
     const guint8 *d = g_bytes_get_data(der, &len);
     const gds_buf leaf = {(uint8_t *)(uintptr_t)d, len};
@@ -282,6 +287,7 @@ static void take_cert(signin *st, GBytes *der, guint32 status) {
     }
     ogui_cert_trust_dialog_unusable(st->win, url, der, wrong, on_trust_answer, st);
     g_free(wrong);
+    g_free(url);
 }
 
 static void on_fetched(GBytes *der, guint32 status, gpointer data) {
@@ -327,7 +333,9 @@ static void take_answer(signin *st, guint32 status) {
     st->lastStatus = status;
     if(untrusted(status) && !st->askedTrust) {
         set_busy(st, TRUE, "Reading the server's certificate…");
-        fetch_cert(st, gtk_editable_get_text(GTK_EDITABLE(st->url)));
+        char *url = address(st);
+        fetch_cert(st, url);
+        g_free(url);
         return;
     }
     char line[512];
@@ -343,8 +351,9 @@ static void take_answer(signin *st, guint32 status) {
     else if((status & 0xFFFF0000u) == 0x810D0000u && st->askedTrust)
         text = NEEDS_CA; /* right after "Trust this server" */
     if((status & 0xFFFF0000u) == 0x80160000u) { /* BadCertificateHostNameInvalid */
-        char *what = host_refused_text(gtk_editable_get_text(GTK_EDITABLE(st->url)),
-                                       ogui_session_host_names(st->session));
+        char *url = address(st);
+        char *what = host_refused_text(url, ogui_session_host_names(st->session));
+        g_free(url);
         char *all = g_strdup_printf("%s (BadCertificateHostNameInvalid)", what);
         show_error(st, all);
         g_free(all);
@@ -370,7 +379,7 @@ static void start_connect(signin *st) {
     show_error(st, NULL);
     OguiConnectParams *p = ogui_connect_params_new();
     GString *err = g_string_new(NULL);
-    char *url = g_strstrip(g_strdup(gtk_editable_get_text(GTK_EDITABLE(st->url))));
+    char *url = address(st);
     p->url = url;
     st->certSignin = gtk_check_button_get_active(GTK_CHECK_BUTTON(st->byCert));
     if(st->certSignin) {
