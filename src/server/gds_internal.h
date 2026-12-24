@@ -39,6 +39,7 @@ typedef struct {
 } gds_alarm_op;
 
 typedef struct gds_ptl gds_ptl;
+typedef struct gds_cert_job gds_cert_job; /* gds_set_cert.c */
 
 /* A KeyCredentialService (gds_keycred.c); fixed before the server runs. */
 typedef struct {
@@ -220,6 +221,10 @@ struct gds_server {
     pthread_mutex_t peerLock;
     UA_ApplicationDescription *peers;
     size_t nPeers;
+    /* queued gds_server_set_own_cert (gds_set_cert.c); certLock is a leaf
+     * lock */
+    pthread_mutex_t certLock;
+    gds_cert_job *certJobs;
     /* CertificateManager rights hook (UASM ask A14); fixed before run */
     gds_may_manage_fn mayManage;
     void *mayManageCtx;
@@ -475,6 +480,10 @@ void gds_crl_changed(gds_server *s);
 GDS_MUST_CHECK gds_status gds_crl_times(gds_server *s, UA_DateTime *from, UA_DateTime *ticks);
 /* Did one of the GDS's CAs issue this certificate and revoke it? */
 GDS_MUST_CHECK gds_status gds_cert_revoked(gds_server *s, const UA_ByteString *der, bool *revoked);
+/* Whether this serial is revoked: by the store's mark, and with an issuer
+ * (a CA of the GDS) by that CA's CRL too. Takes storeLock and may ask the CA. */
+GDS_MUST_CHECK gds_status gds_serial_revoked(gds_server *s, const gds_ca_issuer *issuer,
+                                             const gds_buf *serial, bool *revoked);
 /* Takes such certificates out of both certificate lists of t; an error can
  * leave some in. */
 GDS_MUST_CHECK gds_status gds_drop_revoked(gds_server *s, UA_TrustListDataType *t,
@@ -733,6 +742,15 @@ GDS_MUST_CHECK UA_StatusCode gds_add_directory_method(gds_server *s, UA_UInt32 i
 GDS_MUST_CHECK UA_StatusCode gds_authz_install(gds_server *s, const gds_authz_config *cfg,
                                                const gds_buf *ownCert);
 void gds_authz_free(gds_server *s);
+/* Write SupportedRoles again after gds_server_add_role. */
+GDS_MUST_CHECK UA_StatusCode gds_authz_roles_changed(gds_server *s);
+/* For the tests: as if the hour between two fetches of the
+ * ServiceCertificate were over. */
+void gds_authz_retry_now(gds_server *s);
+/* The GDS certificate was exchanged; takes *cert. Server thread. */
+void gds_authz_set_own_cert(gds_server *s, gds_buf *cert);
+/* The exchanges that never ran; after UA_Server_delete. */
+void gds_own_cert_jobs_free(gds_server *s);
 /* Add a method node under parent with these arguments; the
  * InputArguments and OutputArguments get inId / outId when not null. */
 GDS_MUST_CHECK UA_StatusCode gds_add_method(gds_server *s, UA_NodeId node, UA_NodeId parent,

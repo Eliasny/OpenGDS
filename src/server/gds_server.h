@@ -51,7 +51,9 @@ typedef struct {
      * ApplicationUri followed by "/AuthorizationService" */
     const char *serviceUri;
     /* the ServiceCertificate (§9.6.4): DER certificates back to back, the
-     * one whose key signs the tokens first, then its issuers */
+     * one whose key signs the tokens first, then its issuers. At most 8,
+     * and nothing after them: else gds_server_new fails (the log names
+     * Bad_CertificateInvalid). */
     gds_buf serviceCertificate;
     /* signs the JWS signing input with that key, for alg (RS256, ES256 or
      * ES384; gds_jwt.h) */
@@ -60,8 +62,13 @@ typedef struct {
     const char *alg;
     /* Optional, in place of serviceCertificate: fetches the chain for the
      * ServiceUri (signCtx as ctx), at start and again when fewer than 30
-     * days remain on the certificate (at most once an hour), so a renewed
-     * certificate takes over without a restart (gds_ca_token_chain). */
+     * days remain on the certificate or it is no good (at most once an
+     * hour), so a renewed certificate takes over without a restart
+     * (gds_ca_token_chain). The chain has the form of serviceCertificate;
+     * one with more than 8 or with anything after them is not taken (at the
+     * start gds_server_new fails). No token is signed while the
+     * certificate, its chain or the CA of the GDS that issued it is expired
+     * or not yet valid, or the certificate is revoked (§9.6.4). */
     gds_status (*chain)(void *ctx, const char *serviceUri, gds_buf *out);
     /* AccessToken and RefreshToken lifetimes in seconds; refresh 0: no
      * RefreshTokens are issued */
@@ -190,6 +197,39 @@ GDS_MUST_CHECK gds_status gds_server_set_peer_servers(gds_server *s,
  * or a missing grant; GDS_ETOOBIG above 8 providers. */
 GDS_MUST_CHECK gds_status gds_server_add_privilege_provider(gds_server *s,
                                                             const gds_privilege_provider *p);
+
+/* ---- the GDS's own certificate ----
+ * Exchanges the application instance certificate and its private key (both
+ * DER, the key RSA) while the server runs. Every SecurityPolicy takes the new
+ * pair, and the SecureChannels that use the old one are closed (OPC 10000-12
+ * §7.10.9), so each client has to connect again. The pair is copied.
+ * The exchange runs on the server's thread and the caller waits up to 10 s:
+ * call this from any thread except that one. A call with the pair that is in
+ * place changes nothing and closes no SecureChannel.
+ * GDS_EINVAL: not DER, not RSA or the key is not the certificate's (nothing
+ * changed); GDS_ESTATE: an embedding program's user list is being changed,
+ * try again; GDS_EREMOTE: the 10 s are over or the server does not run (the
+ * exchange may still happen), or an earlier exchange still waits for the
+ * server's thread (nothing is queued); GDS_ENOMEM; GDS_EIO: it failed, with
+ * a line on stderr. Some SecurityPolicies may then hold the new pair already;
+ * calling again with the same pair finishes the exchange. */
+GDS_MUST_CHECK gds_status gds_server_set_own_cert(gds_server *s, const gds_buf *cert,
+                                                  const gds_buf *key);
+
+/* A certificate for the server itself from its own CA, for a caller that drops its key when
+ * the call fails. rec is the server's own record as it has to be; its applicationId is
+ * ignored. When no record has rec's ApplicationUri it is registered as by
+ * gds_server_register_application. When one has, only its DiscoveryUrls are compared: if they
+ * differ from rec's they are set to rec's (the certificate names their hosts), and an
+ * ApplicationRegistrationChangedAuditEventType event is written as for UpdateApplication.
+ * Then csr is signed as by gds_server_sign_request, with the DefaultApplicationGroup and its
+ * RsaSha256ApplicationCertificateType, with one difference: a request that is not signed
+ * within timeoutMs is set to Failed, so it is never signed later (GDS_EREMOTE). *cert: the
+ * certificate; clear it with UA_ByteString_clear. Other results as gds_server_sign_request. */
+GDS_MUST_CHECK gds_status gds_server_sign_own_cert(gds_server *s, const char *actor,
+                                                   const UA_ApplicationRecordDataType *rec,
+                                                   const UA_ByteString *csr, uint32_t timeoutMs,
+                                                   UA_ByteString *cert);
 
 /* The underlying open62541 server (tests). Two callbacks of its configuration
  * are OpenGDS's own: serviceNotificationCallback and

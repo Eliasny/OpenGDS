@@ -216,6 +216,25 @@ typedef struct {
     gds_tl_handle tl[GDS_SESSION_TL_HANDLES];
 } gds_session;
 
+/* One identity, decided the same way for ActivateSession and for the token
+ * service (gds_authz.c). who is zeroed; after a failure it is not used. */
+
+/* A user name and password: a user of the users file or a managed user. */
+GDS_MUST_CHECK bool gds_identity_password(const gds_users *users, const UA_String *name,
+                                          const UA_ByteString *pw, gds_session *who);
+/* A user certificate that has passed the DefaultUserTokenGroup, with its
+ * UserTokenSignature: a user of the users file, or one that only mapping
+ * rules can know. Bad past its end. */
+GDS_MUST_CHECK UA_StatusCode gds_identity_certificate(const gds_users *users,
+                                                      const UA_ByteString *der, gds_session *who);
+/* Give who the client application and Endpoint of session conn, which the
+ * rules look at. What it points to stays conn's: who is never freed. */
+void gds_identity_on(const gds_session *conn, gds_session *who);
+/* Decides the Roles of who (OPC 10000-18 §4.4.1); gds_session_roles then
+ * reads them. false: a certificate that neither the users file nor a rule
+ * names, which is no user. */
+bool gds_identity_roles(gds_session *who);
+
 /* Replace config->accessControl: anonymous and user name tokens over
  * encrypted channels only, and X509IdentityTokens when x509Users is set
  * (config->sessionPKI then validates the user certificates); sessionContext

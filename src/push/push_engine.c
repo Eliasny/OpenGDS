@@ -3,8 +3,8 @@
  * Threads: one engine thread ticks (lists the targets, notes the trust
  * list, asks the scheduler slot which due jobs start) and `concurrency`
  * workers run the jobs. `lock` guards the targets, the queue and the
- * counters; no gds_server or network call is made under it, except the
- * scheduler's next_jobs, which must not block.
+ * counters and the GDS's own pair; no gds_server or network call is made under
+ * it, except the scheduler's next_jobs, which must not block.
  * SPDX-License-Identifier: MPL-2.0 */
 #include "push_engine.h"
 
@@ -65,6 +65,7 @@ struct push_engine {
     gds_push_scheduler sched;
     UA_ByteString issuers[GDS_CA_ISSUERS]; /* views of cfg.issuers */
     size_t issuersN;
+    gds_buf cert, key; /* what a job takes a copy of (lock) */
     pthread_mutex_t lock;
     pthread_cond_t tickCond, workCond;
     target **targets;
@@ -150,6 +151,7 @@ typedef struct {
     char endpoint[GDS_MAX_PUSH_ENDPOINT];
     uint32_t reasons;
     push_state st; /* the state when the job started */
+    gds_buf cert, key; /* the GDS's own pair, this job's copy */
     char heldHost[GDS_MAX_HOST + 1];
 } job_in;
 
@@ -378,8 +380,8 @@ static gdsc_session *open_server(const push_engine *e, const job_in *in,
     memset(&c, 0, sizeof(c));
     c.endpointUrl = in->endpoint;
     c.serverUri = in->uri;
-    c.cert = &e->cfg.cert;
-    c.key = &e->cfg.key;
+    c.cert = &in->cert;
+    c.key = &in->key;
     c.trust = a.trust;
     c.trustN = a.trustN;
     c.issuers = a.issuers;
@@ -885,7 +887,9 @@ static void *worker_main(void *p) {
         e->running++;
         job_in in;
         memset(&in, 0, sizeof(in));
-        bool ok = UA_NodeId_copy(&t->appId, &in.appId) == UA_STATUSCODE_GOOD;
+        bool ok = UA_NodeId_copy(&t->appId, &in.appId) == UA_STATUSCODE_GOOD &&
+                  gds_buf_dup(e->cert.data, e->cert.len, &in.cert) == GDS_OK &&
+                  gds_buf_dup(e->key.data, e->key.len, &in.key) == GDS_OK;
         memcpy(in.uri, t->uri, sizeof(in.uri));
         memcpy(in.endpoint, t->endpoint, sizeof(in.endpoint));
         in.reasons = t->reasons;
@@ -912,6 +916,8 @@ static void *worker_main(void *p) {
             e->sched.job_done(e->sched.ctx, &done, out.result);
         }
         UA_NodeId_clear(&in.appId);
+        gds_buf_free(&in.cert);
+        gds_buf_free_secret(&in.key);
         pthread_mutex_lock(&e->lock);
         e->running--;
         t->running = false;
@@ -967,6 +973,13 @@ gds_status push_engine_start(const push_engine_cfg *cfg, push_engine **out) {
         return GDS_ENOMEM;
     e->cfg = *cfg;
     defaults(&e->cfg);
+    e->cfg.cert = e->cfg.key = (gds_buf){0}; /* the caller's; e has its own */
+    if(gds_buf_dup(cfg->cert.data, cfg->cert.len, &e->cert) != GDS_OK ||
+       gds_buf_dup(cfg->key.data, cfg->key.len, &e->key) != GDS_OK) {
+        gds_buf_free(&e->cert);
+        free(e);
+        return GDS_ENOMEM;
+    }
     for(size_t i = 0; cfg->issuers && i < cfg->issuersN && i < GDS_CA_ISSUERS; i++)
         e->issuers[e->issuersN++] = (UA_ByteString){cfg->issuers[i].len, cfg->issuers[i].data};
     e->timing.jitterMax = secs(e->cfg.jitterS);
@@ -1005,6 +1018,27 @@ gds_status push_engine_start(const push_engine_cfg *cfg, push_engine **out) {
     return GDS_OK;
 }
 
+gds_status push_engine_set_cert(push_engine *e, const gds_buf *cert, const gds_buf *key) {
+    if(!e || !cert || !key || !cert->len || !key->len)
+        return GDS_EINVAL;
+    gds_buf c = {0}, k = {0};
+    gds_status st = gds_buf_dup(cert->data, cert->len, &c);
+    if(st == GDS_OK)
+        st = gds_buf_dup(key->data, key->len, &k);
+    if(st == GDS_OK) {
+        pthread_mutex_lock(&e->lock);
+        gds_buf oldCert = e->cert, oldKey = e->key;
+        e->cert = c;
+        e->key = k;
+        pthread_mutex_unlock(&e->lock);
+        c = oldCert;
+        k = oldKey;
+    }
+    gds_buf_free(&c);
+    gds_buf_free_secret(&k);
+    return st;
+}
+
 void push_engine_kick(push_engine *e) {
     if(!e)
         return;
@@ -1030,6 +1064,8 @@ void push_engine_stop(push_engine *e) {
         target_free(e->targets[i]); /* nothing runs now */
     free((void *)e->targets);
     push_rejected_free(e->rejected);
+    gds_buf_free(&e->cert);
+    gds_buf_free_secret(&e->key);
     pthread_cond_destroy(&e->workCond);
     pthread_cond_destroy(&e->tickCond);
     pthread_mutex_destroy(&e->lock);

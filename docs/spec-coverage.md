@@ -60,11 +60,11 @@ the service Object, which is itself Optional.
 | FinishRequest (KeyCredential) | Method | M if service | §8.5.6 | `gds.kc.cancel` (pass), `gds.kc.finish_unknown` (pass), `gds.kc.request_flow` (pass) |
 | Revoke (KeyCredential) | Method | O | §8.5.7 | `gds.ev.keycred_revoked` (pass), `gds.kc.revoke` (pass), `gds.kc.revoke_unknown` (pass) |
 | KeyCredential audit events | Events | M if service | §8.5.8 - §8.5.11 | `gds.ev.keycred_requested_delivered` (pass), `gds.ev.keycred_revoked` (pass) |
-| AuthorizationServices / AuthorizationServiceType | Object | O | §9.6.4 | `gds.az.service` (pass) |
+| AuthorizationServices / AuthorizationServiceType | Object | O | §9.6.4 | `gds.az.service` (pass); the ServiceCertificate check before a token, SupportedRoles and the GeneratesEvent references: `unit_authz` |
 | RequestAccessToken | Method (deprecated) | O | §9.6.5 | **none** (not offered: deprecated) |
 | StartRequestToken | Method | O | §9.6.6 | `gds.az.sign_only` (pass), `gds.az.start_unknown_resource` (pass), `gds.az.token_flow` (pass); the AccessTokenRequestor Privilege (§9.2) ends when the certificate is revoked: `unit_revoked_app` (pass) |
-| FinishRequestToken | Method | O | §9.6.7 | `gds.az.finish_unknown` (pass), `gds.az.token_flow` (pass) |
-| RefreshToken | Method | O | §9.6.8 | `gds.az.refresh_rejected` (pass), `gds.az.token_refresh` (pass) |
+| FinishRequestToken | Method | O | §9.6.7 | `gds.az.finish_unknown` (pass), `gds.az.token_flow` (pass); the Roles of every kind of identity: `unit_authz` |
+| RefreshToken | Method | O | §9.6.8 | `gds.az.refresh_rejected` (pass), `gds.az.token_refresh` (pass); who gets a RefreshToken: `unit_authz` |
 | GetServiceDescription | Method | M if service | §9.6.9 | `gds.az.description` (pass) |
 | AccessTokenRequestedAuditEventType | Event | M if service | §9.6.10 | `gds.az.audit_requested` (pass) |
 | AccessTokenIssuedAuditEventType | Event | M if service | §9.6.11 | `gds.az.audit_issued` (pass) |
@@ -178,7 +178,10 @@ These items have no test yet, and each needs work before it can have one:
 - AccessTokens for the UserName and X.509 UserTokenPolicies. The Auditor
   has no user credentials of the target, so `gds.az.token_flow` uses the
   Session's own identity (an Anonymous policy, §9.3 Implicit); opengdsd's
-  unit test `unit_authz` covers the other two policies and the lockout.
+  unit test `unit_authz` covers the other two policies and the lockout. It
+  also covers what the Auditor cannot bring about on a target: a bad
+  ServiceCertificate, a failed signing and the Roles of managed and rule-only
+  users.
 - RequestAccessToken (§9.6.5), which the spec deprecates; opengdsd does not
   offer it.
 - Groups without an RSA type. The Auditor requests
@@ -193,8 +196,8 @@ These items have no test yet, and each needs work before it can have one:
   Variable is read-only to sessions): open62541 1.5 has no public call
   to start or stop the announce at run time.
 - Push management of the GDS itself: not supported (§7.10.1). `opengdsd`
-  renews its own certificate when it starts (`docs/opengdsd.md`, "The GDS's
-  own certificate"), not while it runs. So the Methods of
+  renews its own certificate itself, at start and while it runs
+  (`docs/opengdsd.md`, "The GDS's own certificate"). So the Methods of
   ServerConfigurationType that are Mandatory there (§7.10.3) are left out on
   purpose, and so are CreateCredential and the KeyCredentialConfiguration
   folder (§8.6).

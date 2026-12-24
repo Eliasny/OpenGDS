@@ -67,11 +67,44 @@ hostname = gds.example.com, gds, 192.0.2.10
 
 The first entry is the one that is announced and listened on: `opengdsd` listens on the addresses that name resolves to, and does not start if it cannot. The other entries are names and addresses that lead there; they do not open further listen sockets. Every entry goes into the certificate and into the DiscoveryUrls of the GDS's own record. A name is one host name or IP address, without scheme or port; an IPv6 address may stand in brackets. No label of a name is empty or begins or ends with a hyphen; one dot at the end is allowed and dropped. Without `hostname` the machine's host name is used. With `loopback_only = true` the certificate names `localhost` and `127.0.0.1`. When the certificate in `data_dir/own/` does not name all of them, for instance after `hostname` changed, `opengdsd` gets a new one at its next start. A client that pinned the old certificate itself, rather than the CA, has to be given the new one. At that start the DiscoveryUrls of the GDS's own record are set to what `opengds.conf` says.
 
-`opengdsd` renews its certificate itself: when it starts and the certificate is due, it makes a new key and gets a new certificate the same way as on the first start. It is due by the rule for applications (`renew_before_days`, see "When an application renews"): with the default, in the last 30 days. It looks only when it starts, so a process that would run longer than its certificate is valid must be restarted in time, after the certificate has become due.
+### Renewal
+
+`opengdsd` renews its certificate itself, when it starts and while it runs. The certificate is due by the rule for applications (`renew_before_days`, see "When an application renews"): with the default, in the last 30 days. Then `opengdsd` makes a new key, has the CA sign a certificate for it, writes `data_dir/own/key.der` and `cert.der`, and serves the new pair without a restart. The push engine presents it from its next job on. A change of the computer's clock is noticed within an hour.
+
+**What clients see:** the SecureChannels that use the old certificate are closed (OPC 10000-12 §7.10.9), so every client loses its connection for a moment and has to connect again, with the default about once in eleven months. A client that trusts the CA needs nothing else. One that pinned the old certificate itself has to be given the new one.
+
+A renewal is logged as
+
+```
+opengdsd: the GDS's own certificate was renewed; valid until 2027-11-24T10:00:00Z
+```
+
+**If it fails**, the log says at which step and why. What happens then depends on whether the new pair was written.
+
+*Before the new pair is written* (the key, the GDS's record and the signing, or the writing) the old certificate stays in use, and the next try is in an hour:
+
+```
+opengdsd: renewing the GDS's own certificate: signing: access denied; the old certificate stays in use, next try in an hour
+```
+
+See to the step that is named before the certificate expires. For `signing`: the signer runs, and the log says why it refused; a request that is not signed in time is marked Failed and is not signed later. This step also reads the GDS's own record in the store, and writes it when its DiscoveryUrls are not those of the configuration: a failure of the store shows here too. For `writing data_dir/own/`: the disk is not full and the directory is writable by `opengdsd`. A restart tries at once.
+
+*After it is written* the same pair is handed to the server, then to the push engine, again every minute until it is taken. The server may serve the new certificate already, and a restart serves the pair that is on disk:
+
+```
+opengdsd: renewing the GDS's own certificate: the server: remote error; handing the same pair over again in a minute
+opengdsd: renewing the GDS's own certificate: the push engine: out of memory; handing the same pair over again in a minute
+```
+
+Handing over a pair that the server has already changes nothing and closes no SecureChannel. Only a pair that the server refuses as no pair is dropped, and a new one is made after an hour.
+
+**The write.** Both new files (`key.der.new`, `cert.der.new`) are complete before either replaces the old one. If the program is stopped in between, the next start finishes the write: with `cert.der.new` there, the new pair takes the place of the old one; a `key.der.new` alone is removed. If that fails, `opengdsd` does not start and names the file.
+
+At start `opengdsd` also gets a new certificate when the key in `data_dir/own/` is not the certificate's, and when the CA it uses did not sign it, for instance when the data directory came together with another CA directory. If a new certificate is wanted and cannot be had, for instance because the signer refuses to sign, but the present one has not expired, fits its key and was signed by this CA, `opengdsd` starts with it, says so, and tries again after an hour. A certificate that has expired, does not fit its key or is from another CA stops the start then. A signer that does not answer ends the start in any case: the CA certificate cannot be asked for.
 
 The certificate cannot be managed by push (OPC 10000-12 §7.10): `Server.ServerConfiguration` has no push Methods and no CertificateGroups, which §7.10.1 asks for only from a Server that supports PushManagement. The Object itself stays for MulticastDnsEnabled and UserManagement.
 
-An application that embeds OpenGDS gives the GDS its certificate (`ownCert` and `ownKey` in `gds_server.h`) and changes it with a restart. It can configure a list of trusted user certificates (`userPkiDir` in `gds_server.h`). The Object then also has CertificateGroups with DefaultUserTokenGroup alone, ApplyChanges and GetRejectedList: a SecurityAdmin reads and changes that list with them, and GetRejectedList returns the user certificates that were refused.
+An application that embeds OpenGDS gives the GDS its certificate (`ownCert` and `ownKey` in `gds_server.h`) and renews it with `gds_server_set_own_cert`, which closes the SecureChannels in the same way. It can configure a list of trusted user certificates (`userPkiDir` in `gds_server.h`). The Object then also has CertificateGroups with DefaultUserTokenGroup alone, ApplyChanges and GetRejectedList: a SecurityAdmin reads and changes that list with them, and GetRejectedList returns the user certificates that were refused.
 
 ## Clients
 
@@ -184,11 +217,14 @@ authorization_service = true
 ```
 
 - **Who may ask:** a client whose SecureChannel certificate this GDS CA issued and has not revoked (the AccessTokenRequestor privilege, §9.2), over an encrypted SecureChannel. Tokens issued before the revocation are not recalled: they end when they expire.
-- **For what:** the ResourceId is the ApplicationUri of a registered Server (any type except Client). Tokens are JWTs (OPC 10000-6 §6.5.2): `iss` is the ServiceUri, `aud` the ResourceId, `sub` the user or the client application, `roles` the user's roles from the users file, and `cnf` binds the token to the client certificate.
-- **UserTokenPolicies:** `opengds-session` (Anonymous: the Session's own user, or the client application when the Session has none), `opengds-username` (a user and password from the users file, sent inside the encrypted channel) and, when the users file has X.509 users, `opengds-x509`. Failed checks of a user name or user certificate count towards the lock-out under "Failed sign-ins"; `opengds-session` has no credentials and neither counts nor clears.
+- **For what:** the ResourceId is the ApplicationUri of a registered Server (any type except Client). Tokens are JWTs (OPC 10000-6 §6.5.2): `iss` is the ServiceUri, `aud` the ResourceId, `sub` the user or the client application, `roles` the Roles described below, and `cnf` binds the token to the client certificate.
+- **UserTokenPolicies:** `opengds-session` (Anonymous: the Session's own user, or the client application when the Session has none), `opengds-username` (a user of the users file or one made in the Manager, with the password, sent inside the encrypted channel) and, only in a program that embeds the server with a user certificate trust list (opengdsd has none), `opengds-x509`. Failed checks of a user name or user certificate count towards the lock-out under "Failed sign-ins"; `opengds-session` has no credentials and neither counts nor clears.
+- **Roles:** those that a Session of the same identity would have with this client application on this Endpoint: from the users file and from the identity mapping rules (OPC 10000-18 §4), with the Applications and Endpoints lists of each Role applied. A token for no user carries what Application and TrustedApplication rules give the client application, often nothing. `SupportedRoles` lists every Role there is, also those an embedding program adds.
 - **Signing key:** an RSA 2048 key that lives in opengds-signer next to the CA keys (`ca_dir/token/`, encrypted under the CA passphrase). Its certificate is issued by the RSA CA for the ServiceUri and renewed automatically 30 days before it expires; ServiceCertificate is that certificate followed by the CA certificate. opengdsd only sends the signer the token to sign, and the signer signs nothing that is not an RS256 JWT.
-- **In memory only:** open requests (5 minutes, bound to their Session) and RefreshTokens. A restart or a switchover forgets them, and clients start again with StartRequestToken. Each RefreshToken works once and reads the user's roles again, so a removed user gets no new token. The standby refuses all token methods.
-- **Audit:** AccessTokenRequestedAuditEventType for each FinishRequestToken and AccessTokenIssuedAuditEventType for each token, visible to SecurityAdmin and AuthorizationServiceAdmin. Passwords, tokens and signatures never appear in the events.
+- **A ServiceCertificate that is no good** (§9.6.4) gets no token signed: before each one the GDS checks that the certificate, the rest of its chain and the CA of the GDS that issued it are inside their validity periods, and that the certificate is not revoked. A certificate that a CA of the GDS issued is checked against the store's mark and that CA's revocation list; it counts as no good when the mark cannot be asked or the list cannot be had (a store without the mark function leaves the list alone to decide). A certificate from another CA is checked against the mark only. One renewal is tried, at most one an hour. Then FinishRequestToken and RefreshToken answer Bad_InternalError, a RefreshToken stays usable, and the log has one line that says why. The renewal does not replace a revoked certificate: the CA hands the same one back while it is for this ServiceUri and more than 30 days from its end. To get a new one, delete `ca_dir/token/token.der` and restart `opengds-signer` and `opengdsd`. No Method and no `gdsadm` command revokes this certificate; only a program that embeds the server can (`gds_server_revoke_serial`).
+- **In memory only:** open requests (5 minutes, bound to their Session) and RefreshTokens. A restart or a switchover forgets them, and clients start again with StartRequestToken. Only the client application itself and users of the users file get a RefreshToken; for a user made in the Manager, or a user certificate that only a rule names, it is empty. The standby refuses all token methods.
+- **RefreshToken:** it works once, for the client certificate and ResourceId it was issued for, until its own end (`refresh_token_lifetime`), and decides the Roles again, never more than the first token had. No new token comes from it once that client certificate is revoked or expired, the user is no longer in the users file, the user's certificate has ended, or the ResourceId is no longer a registered Server; and of more than 1024 RefreshTokens the one closest to its end is dropped. Roles taken away do not end it: the new token has fewer. A changed password of a users-file user does not end it either, and nor does a user certificate that is revoked or taken out of the trust list. opengdsd reads the users file at start only, and a restart forgets every RefreshToken, so there a changed users file ends them all.
+- **Audit:** AccessTokenRequestedAuditEventType for each FinishRequestToken that names a live request, with the outcome as its Status, and AccessTokenIssuedAuditEventType for each token. A call that is refused for its arguments before the request is looked at (for instance more than 64 RequestedRoles) raises none and leaves the request usable. ClientUserId is null for a Session without a user, and the message names the application. Both are visible to SecurityAdmin and AuthorizationServiceAdmin. Passwords, tokens and signatures never appear in the events.
 
 ## Revoking certificates
 
@@ -430,7 +466,7 @@ The archive of a GDS that runs without a signer (neither `signer` nor `signer_so
 
 ### Restoring
 
-Stop `opengdsd` and the signer. `gdsctl restore` never replaces anything, so move the old state away first, all of it: SQLite would apply an old `opengds.db-wal` to the restored store, and `opengdsd` would go on using a certificate it finds in `own/`, even one from another CA. As root:
+Stop `opengdsd` and the signer. `gdsctl restore` never replaces anything, so move the old state away first, all of it: SQLite would apply an old `opengds.db-wal` to the restored store, and `opengdsd` would go on using a certificate it finds in `own/` if the restored CA signed it. As root:
 
 ```sh
 systemctl stop opengds.service opengds-signer.socket     # the signer ends with its connection
