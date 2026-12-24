@@ -6,6 +6,14 @@
 #                        SRV-UPD-03 fails, the right certificate is put back
 #   queued-uri           no transactions, no CancelChanges, and a wrong URI
 #                        queued: SRV-UPD-03 fails, and it is never applied
+#   no-audit-event       no TrustListUpdated event, and idle sessions are
+#                        closed after 6 s, before the settle timeout: still a
+#                        Fail of SRV-AUD-01
+#   queued-key           a wrong key accepted, and no CancelChanges: the
+#                        certificate queued by SRV-TXN-10 is never applied
+#   accepted-key         a wrong key accepted and applied at once: the server
+#                        says so, as queued-key requires that it does not (its
+#                        library cannot install the key, so no restore)
 #   kept-crl-session     a revoked certificate's session stays, and idle
 #                        sessions are closed after 6 s: still a Fail
 #   delete-noop          an Object that never showed its credential: not a
@@ -121,6 +129,32 @@ if { [ -z "$ONLY" ] || [ "$ONLY" = queued-uri ]; } &&
 fi
 fault kept-crl-session 0 "$CHANGE,SRV-WIRE-08" "--settle-timeout 15" \
     --break wire-crl-no-reeval --session-timeout 6000
+# the positive control of queued-uri: the same fault, applied at once
+if { [ -z "$ONLY" ] || [ "$ONLY" = accepted-uri ]; } &&
+    ! grep -q "put in use a certificate with another ApplicationUri" "$W/server-accepted-uri.log"; then
+    echo "FAILED: accepted-uri: the server does not say that it applied the wrong certificate"
+    RC=1
+fi
+
+# the ports from 6281 again: those runs are over, and this file has no other
+# free one
+PORT=6280
+fault no-audit-event 0 "SRV-AUD-01" "--settle-timeout 15" \
+    --break audit-no-trustlist-event --session-timeout 6000
+fault queued-key 0 "SRV-TL-02,SRV-UPD-01,SRV-TXN-03,SRV-TXN-10,SRV-TXN-12,SRV-RESTORE" \
+    "--settle-timeout 20" --break update-no-key-check --break transactions-no-cancel
+if { [ -z "$ONLY" ] || [ "$ONLY" = queued-key ]; } &&
+    grep -q "put in use a certificate whose key" "$W/server-queued-key.log"; then
+    echo "FAILED: queued-key: the wrong certificate was applied"
+    RC=1
+fi
+fault accepted-key 1 "SRV-TL-02,SRV-UPD-01,SRV-UPD-02" "--settle-timeout 10" \
+    --variant apply-at-once --break update-no-key-check
+if { [ -z "$ONLY" ] || [ "$ONLY" = accepted-key ]; } &&
+    ! grep -q "put in use a certificate whose key" "$W/server-accepted-key.log"; then
+    echo "FAILED: accepted-key: the server does not say that it was asked to apply a wrong key"
+    RC=1
+fi
 
 [ $RC -eq 0 ] && echo "the pinned verdicts"
 exit $RC

@@ -5,7 +5,8 @@
 # snapshot back.
 #   apply-at-once    no transactions: a change is applied before the response,
 #                    ApplyChangesRequired FALSE, ApplyChanges has nothing to do
-#   no-transactions  ApplyChangesRequired TRUE without SupportsTransactions
+#   no-transactions  ApplyChangesRequired TRUE without SupportsTransactions,
+#                    and no CancelChanges
 #   restarts         a new certificate shuts the server down, announced, and it
 #                    is back some seconds later
 #   empty-slot       a CertificateType without a certificate
@@ -107,6 +108,12 @@ variant audit-late "$CHANGE,SRV-AUD-01,SRV-AUD-02"
 variant kc-other-profile "SRV-KC-01,SRV-KC-02"
 variant expired-time-invalid "SRV-REJ-02" --break rejected-records-expired
 variant expired-at-once "SRV-TL-02,SRV-UPD-01,SRV-UPD-08,SRV-TXN-03,SRV-RESTORE"
+# without this the way back from an expired certificate would not be walked
+if { [ -z "$ONLY" ] || [ "$ONLY" = expired-at-once ]; } &&
+    ! grep -q "UpdateCertificate accepted t-expired" "$W/expired-at-once.tap"; then
+    echo "FAILED: expired-at-once: t-expired was not accepted"
+    RC=1
+fi
 
 [ $RC -eq 0 ] && echo "allowed behaviour: no Fail, the pinned verdicts"
 exit $RC

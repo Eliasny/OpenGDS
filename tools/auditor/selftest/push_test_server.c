@@ -17,8 +17,9 @@
  *     (an admin user, or the GDS's application certificate per Annex G.3)
  *   - an Annex F.1 directory PKI, so pushed state survives a restart
  *   - --break <mutant>: one deliberate fault, named in the Auditor's server
- *     catalogue (docs/auditor/server-profile.md, Mutant column). With a
- *     mutant active the server listens on 127.0.0.1 only.
+ *     catalogue (docs/auditor/server-profile.md, Mutant column); a second
+ *     --break adds another. With a mutant active the server listens on
+ *     127.0.0.1 only.
  *
  * Usage:
  *   push_test_server --port 4841 --pki ./pki-push \
@@ -650,7 +651,10 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "unknown mutant '%s' (see --list-mutants)\n", v);
                 return 2;
             }
-            mutant = v;
+            if(mutant)
+                pm_also_break(v); /* two faults at once */
+            else
+                mutant = v;
         } else if(!strcmp(a, "--variant")) {
             if(!pm_variant_set(v))
                 return usage(argv[0]);

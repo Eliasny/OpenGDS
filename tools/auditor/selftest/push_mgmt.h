@@ -37,6 +37,9 @@ void pm_accept_keys(bool on);
 /* --slow-csr: CreateSigningRequest takes this long before it answers, like a
  * device that makes a key pair slowly. */
 void pm_slow_csr(unsigned seconds);
+/* A second mutant next to pm_install's; call it before pm_install. */
+void pm_also_break(const char *name);
+
 /* True if mutant `name` is active (push_test_server's own mutants). */
 bool pm_breaking(const char *name);
 /* A Session ended: its transaction and file handles are discarded (§7.10.2). */

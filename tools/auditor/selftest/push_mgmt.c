@@ -248,6 +248,7 @@ static struct {
 } P;
 
 static bool acceptKeys; /* set before pm_install */
+static const char *alsoBroken; /* a second --break */
 static unsigned slowCsr;
 static void (*onListInstalled)(void);
 static void (*onApplied)(void);
@@ -310,8 +311,12 @@ const UA_ByteString *pm_own_key(void) {
     return &P.ownKey;
 }
 
+void pm_also_break(const char *name) {
+    alsoBroken = name;
+}
+
 bool pm_breaking(const char *name) {
-    return P.brk && strcmp(P.brk, name) == 0;
+    return (P.brk && strcmp(P.brk, name) == 0) || (alsoBroken && strcmp(alsoBroken, name) == 0);
 }
 
 /* ---------------- Restart state (SRV-PER-01 to -04) ----------------
@@ -1371,8 +1376,6 @@ static UA_StatusCode install_cert_quiet(void) {
     return UA_STATUSCODE_GOOD;
 }
 
-/* closeNow: UA_Server_updateCertificate, which closes the SecureChannels of
- * the CertificateType right away; else install_cert_quiet. */
 /* update-no-uri-check: says that a certificate with a wrong URI was put in
  * use, which run_faults.sh looks for */
 static void note_uri(const UA_ByteString *cert) {
@@ -1387,6 +1390,26 @@ static void note_uri(const UA_ByteString *cert) {
                        "put in use a certificate with another ApplicationUri");
 }
 
+/* update-no-key-check: says that the queued certificate, whose key is not
+ * held, is about to be put in use, which run_faults.sh looks for */
+static void note_key(void) {
+    if(!breaking("update-no-key-check"))
+        return;
+    gds_buf c = {P.cert.data, P.cert.length};
+    const UA_ByteString *key = P.certKey.length ? &P.certKey : &P.ownKey;
+    gds_buf k = {key->data, key->length};
+    X509 *x = x509_parse_cert(&c);
+    EVP_PKEY *held = x509_parse_key(&k);
+    if(!x || !held || EVP_PKEY_eq(held, X509_get0_pubkey(x)) != 1)
+        UA_LOG_WARNING(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND,
+                       "asked to put in use a certificate whose key it does not hold");
+    EVP_PKEY_free(held);
+    X509_free(x);
+    ERR_clear_error();
+}
+
+/* closeNow: UA_Server_updateCertificate, which closes the SecureChannels of
+ * the CertificateType right away; else install_cert_quiet. */
 static UA_StatusCode apply(bool closeNow) {
     UA_StatusCode r = UA_STATUSCODE_GOOD;
     if(P.hasList) {
@@ -1397,6 +1420,7 @@ static UA_StatusCode apply(bool closeNow) {
     if(P.hasCert && P.hasList && breaking("apply-partial") && !chains_to_queued())
         return UA_STATUSCODE_BADCERTIFICATEINVALID; /* the list is already in use */
     if(P.hasCert) {
+        note_key();
         UA_SecurityPolicy *sp = breaking("wire-old-cert") ? stale_policy() : NULL;
         UA_ByteString old = UA_BYTESTRING_NULL;
         if(sp && UA_ByteString_copy(&sp->localCertificate, &old) != UA_STATUSCODE_GOOD)
