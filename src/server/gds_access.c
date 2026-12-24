@@ -920,15 +920,14 @@ static UA_StatusCode activate_token(UA_Server *server, UA_AccessControl *ac,
  * Bad_UserAccessDenied and counts, though nothing was judged: accepted, it
  * takes a process without memory, and the count ends after five minutes.
  * Anonymous is how a locked-out application still renews its
- * certificate. open62541 refuses some requests before it asks the plugin,
- * so they are neither counted nor limited here: a wrong client signature,
- * an unknown PolicyId, a password that does not decrypt, a wrong user token
- * signature, a user certificate its trust list refuses and a change of the
- * identity of an activated session. */
+ * certificate. What open62541 refuses itself never comes here
+ * (on_service). */
 static UA_StatusCode activate(UA_Server *server, UA_AccessControl *ac,
                               const UA_EndpointDescription *ep, const UA_ByteString *cert,
                               const UA_NodeId *sessionId, const UA_ExtensionObject *token,
                               void **sessionContext) {
+    gds_server *s = UA_Server_getConfig(server)->context;
+    s->signinAsked = true;
     const UA_DataType *type =
         token->encoding >= UA_EXTENSIONOBJECT_DECODED ? token->content.decoded.type : NULL;
     gds_id_kind kind;
@@ -942,7 +941,6 @@ static UA_StatusCode activate(UA_Server *server, UA_AccessControl *ac,
     } else {
         return activate_token(server, ac, ep, cert, sessionId, token, sessionContext);
     }
-    gds_server *s = UA_Server_getConfig(server)->context;
     if(gds_signin_refused(s, cert))
         return UA_STATUSCODE_BADUSERACCESSDENIED; /* as a wrong password */
     UA_StatusCode r = activate_token(server, ac, ep, cert, sessionId, token, sessionContext);
@@ -952,6 +950,59 @@ static UA_StatusCode activate(UA_Server *server, UA_AccessControl *ac,
             r == UA_STATUSCODE_BADIDENTITYTOKENINVALID)
         gds_signin_failed(s, cert, kind, id);
     return r;
+}
+
+/* ---- what open62541 refuses before it asks activate() ----
+ * OPC 10000-4 §7.40.2.1 counts these failures too: a password that does not
+ * decrypt, a user certificate token with a wrong signature and a user
+ * certificate that the user trust list refuses. The library adds each to
+ * securityRejectedSessionCount and tells nobody why, so an ActivateSession
+ * that adds to it without asking activate() counts as one failure. That is
+ * also so for a wrong client signature and for an attempt to change the user
+ * of an activated Session (Bad_IdentityChangeNotSupported): a client that
+ * keeps trying to change it is locked out after five tries in five minutes.
+ * Both callbacks run on the server's thread. */
+
+/* Runs before and after every request of every client: any but
+ * ActivateSession costs one look-up in the payload and one comparison. */
+static void on_service(UA_Server *server, UA_ApplicationNotificationType type,
+                       const UA_KeyValueMap payload) {
+    const UA_NodeId *service = UA_KeyValueMap_getScalar(
+        &payload, UA_QUALIFIEDNAME(0, "service-type"), &UA_TYPES[UA_TYPES_NODEID]);
+    if(!service ||
+       !UA_NodeId_equal(service, &UA_TYPES[UA_TYPES_ACTIVATESESSIONREQUEST].typeId))
+        return;
+    gds_server *s = UA_Server_getConfig(server)->context;
+    size_t rejections = UA_Server_getStatistics(server).ss.securityRejectedSessionCount;
+    if(type == UA_APPLICATIONNOTIFICATIONTYPE_SERVICE_BEGIN) {
+        s->signinAsked = false;
+        s->signinRejections = rejections;
+        return;
+    }
+    if(s->signinAsked || rejections == s->signinRejections)
+        return;
+    const UA_UInt32 *id = UA_KeyValueMap_getScalar(
+        &payload, UA_QUALIFIEDNAME(0, "securechannel-id"), &UA_TYPES[UA_TYPES_UINT32]);
+    const UA_ByteString *cert = id ? gds_lockout_channel_cert(s->lockout, *id) : NULL;
+    if(cert)
+        gds_signin_failed(s, cert, GDS_ID_NONE, &UA_BYTESTRING_NULL);
+}
+
+static void on_channel(UA_Server *server, UA_ApplicationNotificationType type,
+                       const UA_KeyValueMap payload) {
+    gds_server *s = UA_Server_getConfig(server)->context;
+    const UA_UInt32 *id = UA_KeyValueMap_getScalar(
+        &payload, UA_QUALIFIEDNAME(0, "securechannel-id"), &UA_TYPES[UA_TYPES_UINT32]);
+    if(!id)
+        return;
+    if(type == UA_APPLICATIONNOTIFICATIONTYPE_SECURECHANNEL_CLOSED) {
+        gds_lockout_channel_closed(s->lockout, *id);
+        return;
+    }
+    const UA_ByteString *cert = UA_KeyValueMap_getScalar(
+        &payload, UA_QUALIFIEDNAME(0, "remote-certificate"), &UA_TYPES[UA_TYPES_BYTESTRING]);
+    if(type == UA_APPLICATIONNOTIFICATIONTYPE_SECURECHANNEL_OPENED && cert)
+        gds_lockout_channel_opened(s->lockout, *id, cert);
 }
 
 static void close_session(UA_Server *server, UA_AccessControl *ac, const UA_NodeId *sessionId,
@@ -1189,6 +1240,8 @@ gds_status gds_access_install(UA_ServerConfig *config, const gds_users *users,
     installedUsers = users;
     defaultActivate = config->accessControl.activateSession;
     config->accessControl.activateSession = activate;
+    config->serviceNotificationCallback = on_service;
+    config->secureChannelNotificationCallback = on_channel;
     config->accessControl.closeSession = close_session;
     config->accessControl.allowAddNode = deny_add_node;
     config->accessControl.allowAddReference = deny_add_ref;
