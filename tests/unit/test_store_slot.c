@@ -40,6 +40,8 @@ typedef struct {
     bool refuseIssue; /* the signing worker's writes only */
     bool refuseDelivery; /* the commit that marks a request delivered */
     bool stopAtIssue;    /* from the worker's commit on, every write */
+    bool keepFromWorker; /* the worker finds nothing to sign */
+    bool inserted;       /* a request was stored */
     int refused, closed;
 } refusing;
 
@@ -89,13 +91,19 @@ static gds_status rf_app_scan(void *ctx, int64_t from, gds_store_scan_cb cb, voi
     return gds_store_app_scan(R(ctx)->inner, from, cb, cbCtx);
 }
 static gds_status rf_req_insert(void *ctx, const gds_request *q) {
-    return flag(&R(ctx)->refuse) ? no(R(ctx)) : gds_store_req_insert(R(ctx)->inner, q);
+    if(flag(&R(ctx)->refuse))
+        return no(R(ctx));
+    gds_status st = gds_store_req_insert(R(ctx)->inner, q);
+    if(st == GDS_OK)
+        set_flag(&R(ctx)->inserted, true);
+    return st;
 }
 static gds_status rf_req_get(void *ctx, const UA_Guid *id, gds_request *out) {
     return gds_store_req_get(R(ctx)->inner, id, out);
 }
 static gds_status rf_req_next(void *ctx, gds_request *out) {
-    return gds_store_req_next_received(R(ctx)->inner, out);
+    return flag(&R(ctx)->keepFromWorker) ? GDS_ENOTFOUND
+                                         : gds_store_req_next_received(R(ctx)->inner, out);
 }
 /* The store stops taking writes when the signing worker comes to commit. */
 static void stop_if_issuing(refusing *r) {
@@ -655,6 +663,59 @@ static void audit_requests(gds_server *s, refusing *rf, const UA_NodeId *appId) 
     gds_buf_free(&csr);
 }
 
+typedef struct {
+    gds_server *s;
+    refusing *rf;
+    const UA_NodeId *appId;
+} hold_job;
+
+/* Holds the application's issuance once its request is stored, before the
+ * worker sees it. */
+static void *hold_stored(void *arg) {
+    hold_job *j = arg;
+    for(int i = 0; i < 1000 && !flag(&j->rf->inserted); i++)
+        usleep(10000);
+    CHECK(gds_server_set_issuance_allowed(j->s, j->appId, false) == GDS_OK);
+    set_flag(&j->rf->keepFromWorker, false);
+    return NULL;
+}
+
+/* A hold refuses a request: before the call, and between the call and the
+ * signing. StartSigningRequest records such a refusal too (§7.9.12). */
+static void audit_held_request(gds_server *s, refusing *rf, const UA_NodeId *appId,
+                               const gds_buf *csr) {
+    UA_ByteString req = {csr->len, csr->data}, cert = UA_BYTESTRING_NULL, *issuers = NULL;
+    size_t n = 0;
+    CHECK(gds_server_set_issuance_allowed(s, appId, false) == GDS_OK);
+    int rows = audit_log(rf).rows;
+    set_flag(&rf->inserted, false);
+    CHECK_EQ_INT(gds_server_sign_request(s, ACTOR, appId, NULL, NULL, &req, 30000, &cert,
+                                         &issuers, &n),
+                 GDS_EDENIED);
+    audit_tail t = audit_log(rf);
+    CHECK_EQ_INT(t.rows, rows + 1);
+    CHECK(t.type == UA_GDSID_CERTIFICATEREQUESTEDAUDITEVENTTYPE && !t.status);
+    CHECK(!flag(&rf->inserted));
+    CHECK(gds_server_set_issuance_allowed(s, appId, true) == GDS_OK);
+
+    hold_job j = {s, rf, appId};
+    pthread_t th;
+    rows = t.rows;
+    set_flag(&rf->keepFromWorker, true);
+    if(!CHECK(pthread_create(&th, NULL, hold_stored, &j) == 0))
+        return;
+    CHECK_EQ_INT(gds_server_sign_request(s, ACTOR, appId, NULL, NULL, &req, 30000, &cert,
+                                         &issuers, &n),
+                 GDS_EDENIED);
+    CHECK(pthread_join(th, NULL) == 0);
+    t = audit_log(rf);
+    CHECK_EQ_INT(t.rows, rows + 2);
+    CHECK(t.prevType == UA_GDSID_CERTIFICATEREQUESTEDAUDITEVENTTYPE && t.prevStatus);
+    CHECK(t.type == UA_GDSID_CERTIFICATEREQUESTEDAUDITEVENTTYPE && !t.status);
+    CHECK(cert.length == 0 && !issuers);
+    CHECK(gds_server_set_issuance_allowed(s, appId, true) == GDS_OK);
+}
+
 /* gds_server_sign_request: CertificateRequested when the request is
  * accepted, a second one when it is refused afterwards, and
  * CertificateDelivered only for a certificate that went out. */
@@ -662,6 +723,7 @@ static void audit_sign_request(gds_server *s, refusing *rf, const UA_NodeId *app
     gds_buf csr = {0}, weak = {0};
     if(!CHECK(make_csr(&csr) == GDS_OK) || !CHECK(make_csr_bits(&weak, 1024) == GDS_OK))
         return;
+    audit_held_request(s, rf, appId, &csr);
     UA_ByteString cert = UA_BYTESTRING_NULL, *issuers = NULL;
     size_t n = 0;
     const struct {

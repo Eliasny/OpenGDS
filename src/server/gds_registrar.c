@@ -255,6 +255,7 @@ typedef struct {
     UA_Guid app;
     UA_UInt32 type;
     const UA_ByteString *csr;
+    bool held; /* refused because issuance to the application is held */
 } sign_input;
 
 static gds_status sign_checks(gds_server *s, const char *actor, const UA_NodeId *appId,
@@ -273,8 +274,10 @@ static gds_status sign_checks(gds_server *s, const char *actor, const UA_NodeId 
     st = gds_store_app_get(s->store, &in->app, &rec);
     gds_unlock(s);
     UA_ApplicationRecordDataType_clear(&rec);
-    if(st == GDS_OK && gds_issuance_held(s, &in->app))
+    if(st == GDS_OK && gds_issuance_held(s, &in->app)) {
+        in->held = true;
         st = GDS_EDENIED;
+    }
     return st;
 }
 
@@ -320,9 +323,9 @@ gds_status gds_server_sign_request(gds_server *s, const char *actor, const UA_No
     *cert = UA_BYTESTRING_NULL;
     *issuers = NULL;
     *nIssuers = 0;
-    sign_input in;
+    sign_input in = {.held = false};
     gds_status st = sign_checks(s, actor, appId, groupId, typeId, csr, &in);
-    if(st != GDS_OK)
+    if(st != GDS_OK && !in.held)
         return st;
     gds_request q;
     memset(&q, 0, sizeof(q));
@@ -334,15 +337,19 @@ gds_status gds_server_sign_request(gds_server *s, const char *actor, const UA_No
     q.state = GDS_REQ_RECEIVED; /* approved: the embedder is the approver */
     q.csr.data = csr->data;     /* borrowed for the insert */
     q.csr.len = csr->length;
-    gds_lock(s);
-    st = gds_store_req_insert(s->store, &q);
-    gds_unlock(s);
     UA_Variant args[4];
     UA_NodeId group = UA_NODEID_NUMERIC(s->ns, q.groupId), type = UA_NODEID_NUMERIC(0, q.certType);
     UA_Variant_setScalar(&args[0], (void *)(uintptr_t)appId, &UA_TYPES[UA_TYPES_NODEID]);
     UA_Variant_setScalar(&args[1], &group, &UA_TYPES[UA_TYPES_NODEID]);
     UA_Variant_setScalar(&args[2], &type, &UA_TYPES[UA_TYPES_NODEID]);
     UA_Variant_setScalar(&args[3], (void *)(uintptr_t)csr, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    if(in.held) { /* rejected (§7.9.12), as StartSigningRequest records it */
+        audit_requested(s, actor, q.certType, args, false);
+        return st;
+    }
+    gds_lock(s);
+    st = gds_store_req_insert(s->store, &q);
+    gds_unlock(s);
     if(st != GDS_OK) {
         if(st != GDS_ENOTLEADER) /* a refused commit leaves no record */
             audit_requested(s, actor, q.certType, args, false);
