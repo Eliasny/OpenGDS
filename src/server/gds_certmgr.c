@@ -474,6 +474,33 @@ static GDS_METHOD(start_new_key_pair_request) {
     return r;
 }
 
+/* CertificateRequestedAuditEventType with Status FALSE: "a new certificate
+ * request has been accepted or rejected" (§7.9.12). The Method call that
+ * accepted this one has its event; this one says that it was rejected
+ * since. A key pair request has no CSR, and its password is never audited. */
+void gds_audit_rejected(gds_server *s, const char *actor, const gds_request *q,
+                        const char *reason) {
+    bool keyPair = q->csr.len == 0;
+    char msg[128];
+    int n = snprintf(msg, sizeof(msg), "rejected: %s", reason);
+    if(n < 0 || (size_t)n >= sizeof(msg))
+        msg[0] = '\0';
+    UA_NodeId app = UA_NODEID_GUID(s->ns, q->appId);
+    UA_NodeId group = UA_NODEID_NUMERIC(s->ns, q->groupId), type = UA_NODEID_NUMERIC(0, q->certType);
+    UA_ByteString csr = {q->csr.len, q->csr.data};
+    UA_Variant args[4];
+    UA_Variant_setScalar(&args[0], &app, &UA_TYPES[UA_TYPES_NODEID]);
+    UA_Variant_setScalar(&args[1], &group, &UA_TYPES[UA_TYPES_NODEID]);
+    UA_Variant_setScalar(&args[2], &type, &UA_TYPES[UA_TYPES_NODEID]);
+    UA_Variant_setScalar(&args[3], &csr, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    gds_status a = gds_cert_audit(
+        s, actor, UA_GDSID_CERTIFICATEREQUESTEDAUDITEVENTTYPE,
+        keyPair ? UA_GDSID_DIRECTORY_STARTNEWKEYPAIRREQUEST : UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST,
+        q->certType, args, keyPair ? 3 : 4, false, msg);
+    if(a != GDS_OK && a != GDS_EUNSUPPORTED)
+        fprintf(stderr, "opengds: audit of a rejected request: %s\n", gds_status_name(a));
+}
+
 /* ---- FinishRequest ---- */
 
 /* Issued -> Delivered. A key pair request hands its key over exactly once;
@@ -520,6 +547,7 @@ static bool same_caller(const void *sessionContext, const gds_request *q) {
  * client starts a new one (§7.9.5). */
 static UA_StatusCode take_result(gds_server *s, const void *sessionContext, const UA_Guid *appId,
                                  const UA_Guid *reqId, gds_request *q, gds_buf *key) {
+    bool lost = false; /* the key of a signed key pair request is gone */
     gds_lock(s);
     gds_status st = gds_store_req_get(s->store, reqId, q);
     if(st == GDS_OK && !UA_Guid_equal(&q->appId, appId))
@@ -528,9 +556,13 @@ static UA_StatusCode take_result(gds_server *s, const void *sessionContext, cons
         st = GDS_EDENIED;
     if(st == GDS_OK && q->state == GDS_REQ_DELIVERED && q->csr.len == 0)
         st = GDS_ENOTFOUND;
-    if(st == GDS_OK && q->state == GDS_REQ_ISSUED)
+    if(st == GDS_OK && q->state == GDS_REQ_ISSUED) {
         st = deliver(s, q, key);
+        lost = st == GDS_OK && q->state == GDS_REQ_FAILED;
+    }
     gds_unlock(s);
+    if(lost)
+        gds_audit_rejected(s, NULL, q, "the private key was lost after signing");
     if(st == GDS_ENOTFOUND)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     if(st != GDS_OK)
@@ -538,7 +570,7 @@ static UA_StatusCode take_result(gds_server *s, const void *sessionContext, cons
     if(q->state == GDS_REQ_RECEIVED || q->state == GDS_REQ_PENDING)
         return UA_STATUSCODE_BADNOTHINGTODO; /* not approved or not signed yet: poll again */
     if(q->state == GDS_REQ_FAILED)
-        return UA_STATUSCODE_BADREQUESTNOTALLOWED; /* the administrator or the signer refused it */
+        return UA_STATUSCODE_BADREQUESTNOTALLOWED; /* refused, or its generated key is lost */
     return UA_STATUSCODE_GOOD;
 }
 
@@ -977,37 +1009,6 @@ static bool awaited(const gds_server *s, const UA_Guid *id) {
     return false;
 }
 
-/* CertificateRequestedAuditEventType with Status FALSE: "a new certificate
- * request has been accepted or rejected" (§7.9.12). The Method call that
- * accepted this one has its event; the signer, an issuance hold or a lost
- * key password rejected it now, so there is no user to name. A key pair
- * request has no CSR, and its password is never audited. */
-static void audit_rejected(gds_server *s, const gds_request *q, bool held, gds_status why) {
-    bool keyPair = q->csr.len == 0;
-    char msg[128];
-    int n = snprintf(msg, sizeof(msg), "rejected: %s",
-                     held ? "certificates for this application are held back"
-                     : keyPair && why == GDS_ENOTFOUND
-                         ? "the key format and password were lost in a restart"
-                         : gds_status_name(why));
-    if(n < 0 || (size_t)n >= sizeof(msg))
-        msg[0] = '\0';
-    UA_NodeId app = UA_NODEID_GUID(s->ns, q->appId);
-    UA_NodeId group = UA_NODEID_NUMERIC(s->ns, q->groupId), type = UA_NODEID_NUMERIC(0, q->certType);
-    UA_ByteString csr = {q->csr.len, q->csr.data};
-    UA_Variant args[4];
-    UA_Variant_setScalar(&args[0], &app, &UA_TYPES[UA_TYPES_NODEID]);
-    UA_Variant_setScalar(&args[1], &group, &UA_TYPES[UA_TYPES_NODEID]);
-    UA_Variant_setScalar(&args[2], &type, &UA_TYPES[UA_TYPES_NODEID]);
-    UA_Variant_setScalar(&args[3], &csr, &UA_TYPES[UA_TYPES_BYTESTRING]);
-    gds_status a = gds_cert_audit(
-        s, NULL, UA_GDSID_CERTIFICATEREQUESTEDAUDITEVENTTYPE,
-        keyPair ? UA_GDSID_DIRECTORY_STARTNEWKEYPAIRREQUEST : UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST,
-        q->certType, args, keyPair ? 3 : 4, false, msg);
-    if(a != GDS_OK)
-        fprintf(stderr, "opengds: audit of a rejected request: %s\n", gds_status_name(a));
-}
-
 /* Sign the oldest Received request. Returns true if there may be more. */
 static bool process_one(gds_server *s) {
     gds_request q;
@@ -1045,7 +1046,11 @@ static bool process_one(gds_server *s) {
     }
     gds_unlock(s);
     if(rejected)
-        audit_rejected(s, &q, held, r);
+        gds_audit_rejected(s, NULL, &q,
+                           held ? "certificates for this application are held back"
+                           : q.csr.len == 0 && r == GDS_ENOTFOUND
+                               ? "the key format and password were lost in a restart"
+                               : gds_status_name(r));
     gds_buf_free_secret(&key);
     gds_ca_issued_clear(&issued);
     UA_ApplicationRecordDataType_clear(&rec);

@@ -10,8 +10,8 @@
  * GetCertificateStatus (§7.9.10): TRUE for a group the application is not
  * in and when the newest certificate is revoked. GetCertificateGroups
  * (§7.9.7): not for a DiscoveryAdmin. A request the signer refuses, a
- * revocation that fails and a call with oversized arguments leave the
- * record they should. A certificate stored while its application is being
+ * revocation that fails, a key lost after signing and a call with oversized
+ * arguments leave the record they should. A certificate stored while its application is being
  * unregistered is revoked too (§6.5.8).
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/plugin/create_certificate.h>
@@ -486,6 +486,18 @@ static int count_records(gds_server *s, int64_t seq, UA_UInt32 type, bool ok, re
 #define DELIVERED UA_GDSID_CERTIFICATEDELIVEREDAUDITEVENTTYPE
 #define REVOKED UA_GDSID_CERTIFICATEREVOKEDAUDITEVENTTYPE
 
+/* The event of a rejected request follows the stored state at once: 5 s at
+ * most, and none is a failed CHECK. */
+static void wait_rejected(gds_server *s, int64_t seq) {
+    int n = 0;
+    for(int k = 0; k < 250 && n == 0; k++) {
+        n = count_records(s, seq, REQUESTED, false, NULL);
+        if(n == 0)
+            usleep(20000);
+    }
+    CHECK(n > 0);
+}
+
 /* ---- StartSigningRequest ---- */
 
 /* Refused with `want`: nothing stored, one record that says so. */
@@ -648,9 +660,7 @@ static void test_signer_refuses(gds_server *s, const UA_NodeId *app) {
         CHECK_EQ_INT(finish_wait(s, &admin, app, &req, NULL, NULL),
                      UA_STATUSCODE_BADREQUESTNOTALLOWED);
         set_gate(GDS_OK, false);
-        /* the event follows the stored state; wait for it, not for a time */
-        for(int k = 0; k < 1000 && count_records(s, seq, REQUESTED, false, NULL) == 0; k++)
-            usleep(20000);
+        wait_rejected(s, seq);
         record r;
         memset(&r, 0, sizeof(r));
         CHECK_EQ_INT(count_records(s, seq, REQUESTED, true, NULL), 1);
@@ -685,8 +695,7 @@ static void test_signer_refuses_in_process(gds_server *s, const UA_NodeId *app) 
                                              c[i].timeoutMs, &cert, &issuers, &n),
                      c[i].want);
         set_gate(GDS_EINVAL, false);
-        for(int k = 0; k < 1000 && count_records(s, seq, REQUESTED, false, NULL) == 0; k++)
-            usleep(20000);
+        wait_rejected(s, seq);
         usleep(200000); /* a second event would have been written by now */
         record r;
         memset(&r, 0, sizeof(r));
@@ -715,8 +724,7 @@ static void test_rejected_later(gds_server *s, const UA_NodeId *app) {
     gds_worker_kick(s);
     UA_NodeId req = UA_NODEID_GUID(s->ns, q.id);
     CHECK_EQ_INT(finish_wait(s, &admin, app, &req, NULL, NULL), UA_STATUSCODE_BADREQUESTNOTALLOWED);
-    for(int k = 0; k < 1000 && count_records(s, seq, REQUESTED, false, NULL) == 0; k++)
-        usleep(20000);
+    wait_rejected(s, seq);
     record r;
     memset(&r, 0, sizeof(r));
     CHECK_EQ_INT(count_records(s, seq, REQUESTED, false, &r), 1);
@@ -732,8 +740,7 @@ static void test_rejected_later(gds_server *s, const UA_NodeId *app) {
     set_gate(GDS_OK, false);
     CHECK_EQ_INT(finish_wait(s, &admin, app, &second, NULL, NULL),
                  UA_STATUSCODE_BADREQUESTNOTALLOWED);
-    for(int k = 0; k < 1000 && count_records(s, seq, REQUESTED, false, NULL) == 0; k++)
-        usleep(20000);
+    wait_rejected(s, seq);
     CHECK_EQ_INT(count_records(s, seq, REQUESTED, false, &r), 1);
     CHECK(strstr(r.message, "held back") != NULL);
     CHECK(gds_server_set_issuance_allowed(s, app, true) == GDS_OK);
@@ -754,6 +761,28 @@ static void test_key_pair_once(gds_server *s, const UA_NodeId *app) {
     CHECK_EQ_INT(finish(s, &admin, app, &req, NULL, NULL), UA_STATUSCODE_BADINVALIDARGUMENT);
     CHECK_EQ_INT(count_records(s, seq, DELIVERED, true, NULL), 1);
     UA_ByteString_clear(&cert);
+}
+
+/* A signed key pair whose private key is not there any more when it is
+ * fetched (a restart, a switchover): rejected then, one event */
+static void test_key_lost(gds_server *s, const UA_NodeId *app) {
+    UA_NodeId req;
+    int64_t seq = newest_record(s);
+    if(!CHECK_EQ_INT(start_key_pair(s, &admin, app, NULL, 0, &req), UA_STATUSCODE_GOOD) ||
+       !CHECK(wait_state(s, &req.identifier.guid, GDS_REQ_ISSUED)))
+        return;
+    gds_lock(s);
+    gds_kp_drop(s, &req.identifier.guid);
+    gds_unlock(s);
+    CHECK_EQ_INT(finish(s, &admin, app, &req, NULL, NULL), UA_STATUSCODE_BADREQUESTNOTALLOWED);
+    record r;
+    memset(&r, 0, sizeof(r));
+    CHECK_EQ_INT(count_records(s, seq, REQUESTED, false, &r), 1);
+    CHECK(r.user[0] == '\0' && r.method == UA_GDSID_DIRECTORY_STARTNEWKEYPAIRREQUEST &&
+          strcmp(r.message, "rejected: the private key was lost after signing") == 0);
+    CHECK_EQ_INT(finish(s, &admin, app, &req, NULL, NULL), UA_STATUSCODE_BADREQUESTNOTALLOWED);
+    CHECK_EQ_INT(count_records(s, seq, REQUESTED, false, NULL), 1);
+    CHECK_EQ_INT(count_records(s, seq, DELIVERED, true, NULL), 0);
 }
 
 /* §7.9.5: "the Client Certificate shall be the same as the one used to call
@@ -1068,6 +1097,7 @@ static void run(gds_server *s, const char *dir) {
     test_signer_refuses_in_process(s, &app);
     test_rejected_later(s, &app);
     test_key_pair_once(s, &app);
+    test_key_lost(s, &app);
     test_same_certificate(s, &app);
     test_other_groups(s, &app, dir);
     test_newest_revoked(s);

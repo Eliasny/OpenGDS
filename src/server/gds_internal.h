@@ -362,6 +362,11 @@ GDS_MUST_CHECK gds_status gds_cert_audit(gds_server *s, const char *actor, UA_UI
                                          UA_UInt32 method, UA_UInt32 certType,
                                          const UA_Variant *args, size_t nArgs, bool ok,
                                          const char *msg);
+/* CertificateRequested with Status FALSE for a request that was accepted
+ * and ends without a certificate (gds_certmgr.c): the Message is
+ * "rejected: <reason>", actor the ClientUserId or NULL. Not under storeLock. */
+void gds_audit_rejected(gds_server *s, const char *actor, const gds_request *q,
+                        const char *reason);
 /* A core method that runs part of its work on a plugin worker (A19):
  * run(ctx, caller, inputs) on a worker, then done(s, ctx, run's status,
  * output) on the server thread, whose status completes the call (also

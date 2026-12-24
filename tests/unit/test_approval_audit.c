@@ -631,7 +631,7 @@ static void check_no_nodes(void) {
 /* ---- the audit log ---- */
 
 typedef struct {
-    size_t n, good;
+    size_t n, good, rejected;
     char comments[2048];
     char responses[64]; /* the SelectedResponse of each row, "7;0;" */
 } log_rows;
@@ -661,6 +661,16 @@ static bool count_row(void *ctx, const gds_audit_row *row) {
               UA_STATUSCODE_GOOD))
         return false;
     const UA_Variant *item = v.data;
+    /* the rejected certificate request (§7.9.12), with the administrator */
+    if(v.arrayLength == 9 &&
+       UA_Variant_hasScalarType(&item[0], &UA_TYPES[UA_TYPES_EXPANDEDNODEID]) &&
+       ((const UA_ExpandedNodeId *)item[0].data)->nodeId.identifier.numeric ==
+           UA_GDSID_CERTIFICATEREQUESTEDAUDITEVENTTYPE &&
+       bool_is(&item[4], false)) {
+        l->rejected++;
+        CHECK(str_is(&item[6], "ra"));
+        CHECK(str_is(&item[3], "rejected: an administrator rejected the request"));
+    }
     if(v.arrayLength == 9 &&
        UA_Variant_hasScalarType(&item[0], &UA_TYPES[UA_TYPES_EXPANDEDNODEID]) &&
        ((const UA_ExpandedNodeId *)item[0].data)->nodeId.identifier.numeric == RESPOND_TYPE) {
@@ -700,6 +710,7 @@ static void check_log(gds_server *s) {
     /* three refused answers and three decisions */
     CHECK_EQ_INT(l.n, 6);
     CHECK_EQ_INT(l.good, 3);
+    CHECK_EQ_INT(l.rejected, 1);
     char want[sizeof(l.comments)];
     (void)snprintf(want, sizeof(want), "seven;long locale;%s;known device;unknown device;",
                    cutComment);
