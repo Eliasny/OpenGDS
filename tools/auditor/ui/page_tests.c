@@ -205,7 +205,8 @@ static void show_plan_props(Aud *a) {
     if(crls) {
         ogui_props_group(props, "CRLs from the plan");
         for(; *crls; crls++)
-            ogui_props_row(props, "CRL", *crls, OGUI_PROP_MONO | OGUI_PROP_WRAP);
+            ogui_props_row(props, "CRL", *crls,
+                           OGUI_PROP_MONO | OGUI_PROP_WRAP); // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange)
     }
     if(a->planFile) {
         ogui_props_group(props, "Plan file");
