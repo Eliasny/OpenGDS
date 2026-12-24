@@ -38,11 +38,11 @@ Ctrl+Q quits (`docs/ui-base.md`, "Keyboard shortcuts").
 Each button follows the method it calls: the program reads the
 UserExecutable attribute of that method (OPC 10000-3 §5.7.1) after signing
 in and again on Refresh, and greys out a button whose method the session may
-not call. A form stays open until the server has accepted it, so a refused
-entry can be corrected, and it closes when the connection ends.
-
-A Role given or taken away while the window is open therefore
+not call. A Role given or taken away while the window is open therefore
 shows after a Refresh.
+
+A form stays open until the server has accepted it, so a refused entry can
+be corrected, and it closes when the connection ends.
 
 In brackets after the user name stand only the administrator Roles that
 these answers prove, such as `dana (DiscoveryAdmin, SecurityAdmin)`:
