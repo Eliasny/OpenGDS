@@ -144,7 +144,7 @@ otherwise), and `--slow` for tests that take more than a minute.
 `--settle-timeout S` (default 300) is how long the Auditor waits for the
 target to put a change in use (after ApplyChanges a target may close
 channels or restart), to re-key channels and to close sessions; past 30 s it
-warns, past S it fails.
+warns, past S it fails. The time counts from the response of the change.
 `--request-timeout S` (default 30, 1 to 600) is how long the Auditor waits
 for the answer to one request. The target learns the limit: it is the
 request's timeoutHint (OPC 10000-4 v1.05.07 §7.32), and the target may cancel
@@ -299,6 +299,7 @@ gives the same verdicts, with these differences:
 | --- | --- |
 | Most tests Not tested with `setup: admin session -> BadSecurityChecksFailed` | The target does not trust `<work>/admin/own/cert.der` |
 | Most tests Not tested with `setup: admin session -> BadUserAccessDenied` | The target trusts `<work>/admin/own/cert.der` but does not map it to SecurityAdmin |
+| `# N test(s) Not tested because the connection was lost or a call was not answered: ...` at the end of the report | The calls it names got no answer. Look in the target's log, then repeat the run. A target that loses the connection on the same call in every run has a fault that the Auditor reports this way and cannot name |
 | Tests Not tested with `(no answer: the Auditor's own session was lost or the call timed out)` | The target closed the connection or the session, or did not answer in time. Look in its log for a crash or a restart, then repeat the run |
 | Every session fails with Bad_CertificateChainIncomplete | The target's certificate is CA-issued: add `--target-trust` and `--target-crl` |
 | Exit code 2, `the Auditor's certificate ... expired on` | Its own identities live a year and are not renewed by themselves: delete the folder the message names, run `gdsaudit` again and trust the new certificate on the target. From 30 days before, a `#` line in the run gives the date |
