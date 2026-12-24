@@ -371,7 +371,8 @@ apply at once to every open session.
   RemoveApplication, AddEndpoint, RemoveEndpoint on each Role under
   `Server.ServerCapabilities.RoleSet`. Users-file grants are listed as fixed
   rules and cannot be removed. Applications and Endpoints are include lists:
-  once a Role has entries, it is granted only to those clients or Endpoints.
+  once a Role has entries, it is granted only to those clients, or to Sessions
+  on a listed Endpoint (see "Endpoints lists").
   The Anonymous, AuthenticatedUser and TrustedApplication Roles cannot be
   changed (§4.3). Anonymous rules are refused on every Role, and
   AuthenticatedUser and TrustedApplication rules on the administrator Roles.
@@ -388,6 +389,61 @@ apply at once to every open session.
   installation.
 - Every change raises an audit event (RoleMappingRuleChangedAuditEventType,
   or AuditUpdateMethodEventType for users; passwords are blanked).
+
+### Endpoints lists
+
+A Role with Endpoints entries is granted only to the Sessions whose Endpoint
+one of them matches, also for users of the users file. An Access Token carries
+the Roles of a Session of the same identity on the same Endpoint.
+
+- **A Session's Endpoint** is the one that its SecureChannel uses (OPC 10000-18
+  §4.4.1): the URL the client named in the Hello that opened the channel
+  (OPC 10000-6 §7.1.2.3), and the SecurityMode, SecurityPolicy and transport
+  profile of the channel's Endpoint. A Session that moves to another
+  SecureChannel has the Endpoint of that one.
+- **URLs are compared by their parts**: the scheme `opc.tcp`; the host, a name
+  without regard to case and one trailing dot, an address by its value; and the
+  port, 4840 when there is none. Nothing is resolved: `localhost` and
+  `127.0.0.1` are two Endpoints, and a GDS that is reached by several names
+  needs an entry for each. The path is not compared.
+- A SecurityMode, SecurityPolicy URI or transport profile URI that an entry
+  leaves at its default (Invalid, empty) is not compared (§4.4.2).
+- AddEndpoint answers Bad_InvalidArgument for a URL that is not
+  `opc.tcp://host[:port]`; a final `/` is allowed, a path is not.
+- **SecurityAdmin keeps its own Endpoint**: AddEndpoint and RemoveEndpoint on
+  that Role answer Bad_RequestNotAllowed when the list would not admit the
+  Session that calls (§4.4.9).
+- **The URL is what the client says.** Whoever holds a password, or a device
+  with its certificate, and reaches the GDS's port can name any URL. A list
+  keeps honest clients to the address that is meant for a task; it ties no Role
+  to a network and replaces no firewall. SecurityMode and SecurityPolicy are
+  facts of the channel and hold.
+- `opengdsd` has Sessions on SignAndEncrypt only (see "Clients"), so an entry
+  with the mode None or Sign admits nobody there. An entry with a POLICY_URI
+  grants its Role only to Sessions on that SecurityPolicy; `gdsadm` and the
+  Manager always choose the strongest one the GDS offers, so an entry with
+  another policy never matches them.
+
+At start the log names each Role that has a list, with the number of its
+entries and of those that are no `opc.tcp://host[:port]`, which match nothing.
+**After an update**, entries that a store already holds count: a Role whose
+list was granted to nobody is granted again to the Sessions on a listed
+Endpoint, without anybody doing anything. Read the start lines, and remove what
+should not be there (`gdsadm roles list`, `remove-endpoint`).
+
+**The way back** when SecurityAdmin's list admits nobody who connects (after a
+change of `port` or `hostname`, a restore on another host, or with entries made
+before an update): connect as an entry says, with its URL. For a host name, add
+it as an alias of the GDS in the administrator's hosts file. For an address,
+make the GDS reachable at it again for the repair. Set `port` back if it
+changed, and add `--suppress-hostname-invalid` if the certificate does not name
+that host. Then `gdsadm roles list` and `remove-endpoint`. An entry that names
+a SecurityPolicy other than the strongest one cannot be met with `gdsadm`; an
+OPC UA client that lets one choose the policy is needed. If no entry can admit
+a Session (none is an `opc.tcp://host[:port]` with a mode, policy and transport
+profile that `opengdsd` offers), nobody has had the Role since the entries were
+made: only a restore of a backup made before them leads out (see "Backup and
+restore").
 
 ### What UserExecutable answers
 
@@ -424,12 +480,21 @@ gdsadm roles add-identity DiscoveryAdmin UserName alice CONNECTION
 gdsadm roles remove-identity DiscoveryAdmin UserName alice CONNECTION
 gdsadm roles add-app Observer urn:example:hmi CONNECTION
 gdsadm roles remove-app Observer urn:example:hmi CONNECTION
+gdsadm roles add-endpoint DiscoveryAdmin opc.tcp://gds.example.com:4840 CONNECTION
+gdsadm roles remove-endpoint DiscoveryAdmin 1 CONNECTION
 ```
 
 CONNECTION is the same as for `gdsadm apps register`; `--user` must be a
 SecurityAdmin. Identity types: UserName, Thumbprint (SHA-256 of the user
 certificate, upper-case hex), X509Subject, Application, AuthenticatedUser,
 TrustedApplication.
+
+`add-endpoint ROLE URL [MODE [POLICY_URI]]` takes the mode `any` (the default:
+not compared), `None`, `Sign` or `SignAndEncrypt`. `remove-endpoint ROLE
+NUMBER` removes the entry that `roles list` shows as `endpoint NUMBER`, and
+prints it. The number is the entry's place in the list as it is when the
+command runs: when somebody else may be changing the same list, run `gdsadm
+roles list` again right before.
 
 ## Inspecting a running GDS
 
