@@ -67,12 +67,14 @@
  *     the only issuer of a certificate on the way
  *     is no CA certificate           Bad_CertificateIssuerUseNotAllowed
  *     or is not valid now            Bad_CertificateIssuerTimeInvalid
- *     else no IssuerCertificate signed ours
- *                                    Bad_CertificateChainIncomplete
- *     else                           Bad_CertificateUntrusted
+ *     else a chain that ends at a self-signed certificate which the TrustList
+ *     does not hold: Bad_CertificateUntrusted; a chain with an issuer missing,
+ *     also when no IssuerCertificates came: Bad_CertificateChainIncomplete.
  * The IssuerCertificates may come in any order, and what the path does not
- * need is ignored (§7.9.5 asks for no order); the state keeps the path. The
- * TrustList is that of the run, or the stored one when it cannot be read.
+ * need is ignored (§7.9.5 asks for no order); there may be at most 8 of at
+ * most 16 KiB each, and an answer above that is refused as a whole. The state
+ * keeps the path. The TrustList is that of the run, or the stored one when it
+ * cannot be read.
  *
  * A certificate that fails is not installed: the certificate and key stay, the
  * request is dropped and the step is GDSC_PULL_STEP_SIGN. A later run asks

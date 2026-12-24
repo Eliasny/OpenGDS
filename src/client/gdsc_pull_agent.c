@@ -341,6 +341,7 @@ typedef struct {
      * the place here of the one it issued */
     size_t sent[GDS_MAX_CHAIN_LEN + 1], from[GDS_MAX_CHAIN_LEN + 1];
     size_t reached;
+    bool rooted; /* one of the reached is self-signed */
 } path_search;
 
 /* Adds the sent issuers of x, the one at `head`, that were not reached yet.
@@ -362,7 +363,9 @@ static bool add_issuers(path_search *p, size_t head, X509 *x, bool *hasIssuer,
         bool there = false;
         for(size_t k = 1; k < p->reached && !there; k++)
             there = p->sent[k] == i;
-        if(there)
+        /* each is taken once, and the arrays do not hang on that */
+        const size_t room = GDS_ARRAY_SIZE(p->sent);
+        if(there || p->reached == room)
             continue;
         p->sent[p->reached] = i;
         p->from[p->reached] = head;
@@ -375,15 +378,17 @@ static bool add_issuers(path_search *p, size_t head, X509 *x, bool *hasIssuer,
 
 /* §7.9.5 gives the IssuerCertificates no order, so they are a set: breadth
  * first from the certificate, each one taken once, so that a re-issued or
- * cross-signed CA certificate neither hides another path nor leads round. One
- * of them that the TrustList has ends the path; else the furthest one whose
- * issuer the TrustList has. *end is its place, 0 the certificate itself. */
+ * cross-signed CA certificate neither hides another path nor leads round. The
+ * path ends at the nearest one that the TrustList vouches for: it has that one,
+ * or an issuer of it. *end is its place, 0 the certificate itself. Without one,
+ * a chain that ends in a self-signed certificate is complete and not trusted,
+ * else an issuer is missing (10000-4 §6.1.3 Table 100). */
 static UA_StatusCode find_path(path_search *p, X509 *leaf, size_t *end) {
-    bool anchored = false;
     UA_StatusCode why = UA_STATUSCODE_GOOD;
     p->reached = 1;
     for(size_t head = 0; head < p->reached; head++) {
         X509 *x = head == 0 ? leaf : p->ca[p->sent[head]];
+        p->rooted = p->rooted || X509_self_signed(x, 1) == 1;
         UA_StatusCode unusable = UA_STATUSCODE_GOOD;
         bool hasIssuer = false;
         if(add_issuers(p, head, x, &hasIssuer, &unusable)) {
@@ -392,20 +397,17 @@ static UA_StatusCode find_path(path_search *p, X509 *leaf, size_t *end) {
         }
         X509 *anchor = issuer_in_trust(x, p->t, &unusable);
         if(anchor) {
+            X509_free(anchor);
             *end = head;
-            anchored = true;
-            hasIssuer = true;
+            return UA_STATUSCODE_GOOD;
         }
-        X509_free(anchor);
         if(!hasIssuer && why == UA_STATUSCODE_GOOD)
             why = unusable;
     }
-    if(anchored)
-        return UA_STATUSCODE_GOOD;
     if(why != UA_STATUSCODE_GOOD)
         return why;
-    return p->n > 0 && p->reached == 1 ? UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE
-                                       : UA_STATUSCODE_BADCERTIFICATEUNTRUSTED;
+    return p->rooted ? UA_STATUSCODE_BADCERTIFICATEUNTRUSTED
+                     : UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE;
 }
 
 /* The certificate has a path to a CA of the TrustList. issuers, the
@@ -415,7 +417,8 @@ static UA_StatusCode find_path(path_search *p, X509 *leaf, size_t *end) {
 static UA_StatusCode check_chain(const gds_buf *cert, const UA_TrustListDataType *t,
                                  gds_buf *issuers, size_t *issuersN) {
     path_search p = {.t = t, .der = issuers};
-    p.n = *issuersN < GDS_MAX_CHAIN_LEN ? *issuersN : GDS_MAX_CHAIN_LEN;
+    const size_t came = *issuersN; /* all of them are freed or kept */
+    p.n = came < GDS_MAX_CHAIN_LEN ? came : GDS_MAX_CHAIN_LEN;
     X509 *leaf = parse_cert(cert->data, cert->len);
     for(size_t i = 0; i < p.n; i++)
         p.ca[i] = parse_cert(issuers[i].data, issuers[i].len);
@@ -434,7 +437,7 @@ static UA_StatusCode check_chain(const gds_buf *cert, const UA_TrustListDataType
         path[--at] = issuers[p.sent[k]];
         memset(&issuers[p.sent[k]], 0, sizeof(issuers[0]));
     }
-    for(size_t i = 0; i < p.n; i++)
+    for(size_t i = 0; i < came; i++)
         gds_buf_free(&issuers[i]);
     for(size_t i = 0; i < len; i++)
         issuers[i] = path[i];

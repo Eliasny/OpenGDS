@@ -652,7 +652,7 @@ static void case_long_name(void) {
 
 /* A certificate without a chain. FinishRequest without IssuerCertificates: the
  * chain comes from the TrustList. A recovered one for which the TrustList has
- * no issuer is not taken, and the next run asks for a new one. */
+ * no issuer is not taken (its chain is incomplete), and the next run asks for a new one. */
 static void case_no_chain(void) {
     printf("certificates without their issuer\n");
     app a;
@@ -668,7 +668,7 @@ static void case_no_chain(void) {
     gds_buf own = {0};
     CHECK(copy_buf(&a.disk.cert, &own));
     fault_gds_set((gds_faults){.forgetFinished = true, .emptyList = true});
-    CHECK_EQ_INT(run(&a, &res), UA_STATUSCODE_BADCERTIFICATEUNTRUSTED);
+    CHECK_EQ_INT(run(&a, &res), UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE);
     CHECK(!res.certificateIssued && has_no_request(&a) && same(&a.disk.cert, &own));
     if(good_run(&a, (gds_faults){0}, &res)) {
         CHECK(res.certificateIssued && has_issued_certificate(&a));
@@ -1031,6 +1031,9 @@ typedef enum {
     FORGE_IN_10_MINUTES,
     FORGE_IN_2_MINUTES, /* a clock that is a little behind */
     FORGE_UNNEEDED_ONLY, /* only an unrelated CA is sent with it */
+    FORGE_REISSUED_CA,   /* sent: the GDS's CA issued again, self-signed */
+    FORGE_NINE_ISSUERS,  /* the GDS's CA and eight that nothing needs */
+    FORGE_SELF_SIGNED,   /* signed with the request's own key */
     /* from here on another CA than the GDS's issues */
     FORGE_OTHER_CA,     /* a CA that no list holds, sent as the issuer */
     FORGE_INTERMEDIATE, /* issued by a CA under the GDS's; both are sent */
@@ -1046,10 +1049,15 @@ typedef enum {
     FORGE_NO_ISSUER,  /* what is sent did not sign the certificate */
     FORGE_OTHER_ROOT, /* an intermediate under a CA that no list holds */
     FORGE_LOOP,       /* two CAs that signed each other */
+    FORGE_ISSUER_MISSING, /* two CAs under the GDS's; the upper is not sent */
+    FORGE_GARBAGE,        /* as INTERMEDIATE, and bytes that are no certificate */
+    FORGE_THREE_TIMES,    /* the intermediate three times */
     FORGE_LISTED_INTERMEDIATE /* as INTERMEDIATE_ONLY, the CA kept */
 } forgery;
 
 static forgery forging; /* set before the run */
+/* The request's key, for FORGE_SELF_SIGNED */
+static const gds_buf *requestKey;
 /* The intermediate CA of FORGE_LISTED_INTERMEDIATE: the same in every answer */
 static EVP_PKEY *keptKey;
 static X509 *keptCa;
@@ -1128,6 +1136,19 @@ static EVP_PKEY *load_ca_key(void) {
     return key;
 }
 
+/* The certificate as its own issuer, signed with the request's key */
+static bool self_sign(X509 *x) {
+    const unsigned char *p = requestKey->data;
+    EVP_PKEY *pk = d2i_AutoPrivateKey(NULL, &p, (long)requestKey->len);
+    drop_ext(x, NID_authority_key_identifier);
+    drop_ext(x, NID_key_usage);
+    const bool ok = pk && X509_set_issuer_name(x, X509_get_subject_name(x)) == 1 &&
+                    add_ext(x, NID_key_usage, "critical,digitalSignature,keyCertSign") &&
+                    X509_sign(x, pk, EVP_sha256()) > 0;
+    EVP_PKEY_free(pk);
+    return ok;
+}
+
 /* One thing wrong with the certificate itself (or nearly so) */
 static bool forge_field(X509 *x, EVP_PKEY *otherKey) {
     switch(forging) {
@@ -1147,6 +1168,9 @@ static bool forge_field(X509 *x, EVP_PKEY *otherKey) {
     case FORGE_IN_2_MINUTES:
         return X509_gmtime_adj(X509_getm_notBefore(x), 120) != NULL;
     case FORGE_UNNEEDED_ONLY:
+    case FORGE_REISSUED_CA:
+    case FORGE_NINE_ISSUERS:
+    case FORGE_SELF_SIGNED: /* self_sign does it */
         return true;
     case FORGE_OTHER_CA:
     case FORGE_INTERMEDIATE:
@@ -1162,6 +1186,9 @@ static bool forge_field(X509 *x, EVP_PKEY *otherKey) {
     case FORGE_NO_ISSUER:
     case FORGE_OTHER_ROOT:
     case FORGE_LOOP:
+    case FORGE_ISSUER_MISSING:
+    case FORGE_GARBAGE:
+    case FORGE_THREE_TIMES:
     case FORGE_LISTED_INTERMEDIATE:
     default:
         return false;
@@ -1186,8 +1213,20 @@ static X509 *forge_ca(X509 *ca, EVP_PKEY *caKey, EVP_PKEY **key) {
         return *key && X509_up_ref(keptCa) == 1 ? keptCa : NULL;
     }
     const bool beside = forging == FORGE_OTHER_CA;
-    X509 *x = make_ca(BELOW, *key, beside ? NULL : ca, beside ? *key : caKey,
-                      forging != FORGE_NOT_A_CA);
+    X509 *above = NULL;
+    EVP_PKEY *aboveKey = NULL;
+    if(forging == FORGE_ISSUER_MISSING) {
+        aboveKey = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)2048);
+        above = aboveKey ? make_ca("Test missing CA", aboveKey, ca, caKey, true) : NULL;
+        if(!above) {
+            EVP_PKEY_free(aboveKey);
+            return NULL;
+        }
+    }
+    X509 *x = make_ca(BELOW, *key, beside ? NULL : above ? above : ca,
+                      beside ? *key : above ? aboveKey : caKey, forging != FORGE_NOT_A_CA);
+    X509_free(above);
+    EVP_PKEY_free(aboveKey);
     bool ok = x != NULL;
     if(ok && forging == FORGE_ISSUER_IN_2_MINUTES)
         ok = revalidate(x, 120, 86400, caKey);
@@ -1206,8 +1245,31 @@ static X509 *forge_ca(X509 *ca, EVP_PKEY *caKey, EVP_PKEY **key) {
     return x;
 }
 
+/* One more IssuerCertificate at the end of the answer's */
+static UA_StatusCode add_issuer(UA_Variant *output, X509 *x) {
+    UA_ByteString der = UA_BYTESTRING_NULL;
+    UA_StatusCode r = der_of(x, &der);
+    if(r == UA_STATUSCODE_GOOD)
+        r = UA_Array_appendCopy(&output[2].data, &output[2].arrayLength, &der,
+                                &UA_TYPES[UA_TYPES_BYTESTRING]);
+    UA_ByteString_clear(&der);
+    return r;
+}
+
+/* The GDS's CA with the same name and key, issued again by itself */
+static X509 *reissued(X509 *ca, EVP_PKEY *caKey) {
+    X509 *x = X509_dup(ca);
+    if(x && !(ASN1_INTEGER_set(X509_get_serialNumber(x), 8) == 1 &&
+              X509_sign(x, caKey, EVP_sha256()) > 0)) {
+        X509_free(x);
+        x = NULL;
+    }
+    return x;
+}
+
 /* What goes with a certificate of that CA, `other` with its key */
-static UA_StatusCode forge_issuers(UA_Variant *output, X509 *other, EVP_PKEY *key, X509 *ca) {
+static UA_StatusCode forge_issuers(UA_Variant *output, X509 *other, EVP_PKEY *key, X509 *ca,
+                                   EVP_PKEY *caKey) {
     EVP_PKEY *k = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)2048);
     X509 *a = NULL, *b = NULL;
     UA_StatusCode r = UA_STATUSCODE_BADINTERNALERROR;
@@ -1218,6 +1280,29 @@ static UA_StatusCode forge_issuers(UA_Variant *output, X509 *other, EVP_PKEY *ke
     case FORGE_ISSUER_EXPIRED:
     case FORGE_NOT_A_CA:
         r = set_issuers(output, other, ca, NULL);
+        break;
+    case FORGE_REISSUED_CA:
+        a = reissued(ca, caKey);
+        if(a)
+            r = set_issuers(output, a, NULL, NULL);
+        break;
+    case FORGE_NINE_ISSUERS:
+        a = make_ca("Test unrelated CA", k, NULL, k, true);
+        if(a)
+            r = set_issuers(output, ca, a, NULL);
+        for(size_t i = 2; r == UA_STATUSCODE_GOOD && i < GDS_MAX_CHAIN_LEN + 1; i++)
+            r = add_issuer(output, a);
+        break;
+    case FORGE_GARBAGE:
+        r = set_issuers(output, ca, other, ca);
+        if(r == UA_STATUSCODE_GOOD) { /* the first one is no certificate */
+            UA_ByteString *l = output[2].data;
+            UA_ByteString_clear(&l[0]);
+            l[0] = UA_BYTESTRING_ALLOC("not a certificate");
+        }
+        break;
+    case FORGE_THREE_TIMES:
+        r = set_issuers(output, other, other, other);
         break;
     case FORGE_WRONG_ORDER:
         r = set_issuers(output, ca, other, NULL);
@@ -1290,15 +1375,16 @@ static UA_StatusCode forge(UA_Variant *output) {
     } else if(ok) {
         ok = forge_field(x, key);
     }
-    ok = ok && X509_sign(x, by, EVP_sha256()) > 0;
+    ok = ok && (forging == FORGE_SELF_SIGNED ? self_sign(x) : X509_sign(x, by, EVP_sha256()) > 0);
     UA_ByteString cert = UA_BYTESTRING_NULL;
     UA_StatusCode r = ok ? der_of(x, &cert) : UA_STATUSCODE_BADINTERNALERROR;
     if(r == UA_STATUSCODE_GOOD) {
         UA_Variant_clear(&output[0]);
         r = UA_Variant_setScalarCopy(&output[0], &cert, &UA_TYPES[UA_TYPES_BYTESTRING]);
     }
-    if(r == UA_STATUSCODE_GOOD && (other || forging == FORGE_UNNEEDED_ONLY))
-        r = forge_issuers(output, other, key, ca);
+    if(r == UA_STATUSCODE_GOOD && (other || forging == FORGE_UNNEEDED_ONLY ||
+                                   forging == FORGE_REISSUED_CA || forging == FORGE_NINE_ISSUERS))
+        r = forge_issuers(output, other, key, ca, caKey);
     UA_ByteString_clear(&cert);
     X509_free(other);
     X509_free(x);
@@ -1324,7 +1410,13 @@ static void case_unusable(void) {
         {FORGE_IN_10_MINUTES, UA_STATUSCODE_BADCERTIFICATETIMEINVALID, "urn:opengds:test:ten"},
         {FORGE_OTHER_CA, UA_STATUSCODE_BADCERTIFICATEUNTRUSTED, "urn:opengds:test:other-ca"},
         {FORGE_OTHER_ROOT, UA_STATUSCODE_BADCERTIFICATEUNTRUSTED, "urn:opengds:test:other-root"},
-        {FORGE_LOOP, UA_STATUSCODE_BADCERTIFICATEUNTRUSTED, "urn:opengds:test:loop"},
+        /* no certificate of the loop is self-signed: an issuer is missing */
+        {FORGE_LOOP, UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE, "urn:opengds:test:loop"},
+        {FORGE_ISSUER_MISSING, UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE,
+         "urn:opengds:test:issuer-missing"},
+        /* more than GDS_MAX_CHAIN_LEN: gdsc_finish_request refuses the whole
+         * answer (gdsc_gds.c), with Bad_UnexpectedError */
+        {FORGE_NINE_ISSUERS, UA_STATUSCODE_BADUNEXPECTEDERROR, "urn:opengds:test:nine"},
         {FORGE_NO_ISSUER, UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE,
          "urn:opengds:test:no-issuer"},
         {FORGE_ISSUER_TOMORROW, UA_STATUSCODE_BADCERTIFICATEISSUERTIMEINVALID,
@@ -1357,6 +1449,28 @@ static void case_unusable(void) {
     }
 }
 
+/* A self-signed certificate is a complete chain, and no list holds it. The
+ * request waits first, so that its key is in the state. */
+static void case_self_signed(void) {
+    printf("a new certificate that is self-signed\n");
+    app a;
+    gdsc_pull_result res;
+    if(!app_new(&a, "urn:opengds:test:self-signed", UA_APPLICATIONTYPE_CLIENT))
+        return;
+    fault_gds_set((gds_faults){.finish = UA_STATUSCODE_BADNOTHINGTODO});
+    CHECK(run(&a, &res) == UA_STATUSCODE_GOOD && res.pending);
+    gds_buf own = {0}, key = {0};
+    CHECK(copy_buf(&a.disk.cert, &own) && copy_buf(&a.disk.pendingKey, &key));
+    forging = FORGE_SELF_SIGNED;
+    requestKey = &key;
+    fault_gds_set((gds_faults){.answer = forge});
+    CHECK_EQ_INT(run(&a, &res), UA_STATUSCODE_BADCERTIFICATEUNTRUSTED);
+    CHECK(!res.certificateIssued && has_no_request(&a) && same(&a.disk.cert, &own));
+    gds_buf_free(&own);
+    gds_buf_free_secret(&key);
+    gdsc_pull_state_clear(&a.disk);
+}
+
 /* The issuers on disk are a path: each one signed the one before */
 static bool stored_path(const app *a) {
     const unsigned char *p = a->disk.cert.data;
@@ -1375,7 +1489,8 @@ static bool stored_path(const app *a) {
 
 /* What is usable is taken: a notBefore a little ahead of our clock, and a
  * chain over an intermediate CA, with or without the CA of the TrustList, in
- * any order and with certificates that it does not need */
+ * any order and with certificates that it does not need, among them a copy of
+ * that CA, bytes that are no certificate and the same one three times */
 static void case_usable(void) {
     static const struct {
         forgery how;
@@ -1389,7 +1504,10 @@ static void case_usable(void) {
              {FORGE_EXTRA_NOT_CA, 1, "urn:opengds:test:extra-not-ca"},
              {FORGE_CROSS, 1, "urn:opengds:test:cross"},
              {FORGE_UNNEEDED_ONLY, 1, "urn:opengds:test:unneeded-only"},
-             {FORGE_ISSUER_IN_2_MINUTES, 2, "urn:opengds:test:issuer-two"}};
+             {FORGE_ISSUER_IN_2_MINUTES, 2, "urn:opengds:test:issuer-two"},
+             {FORGE_REISSUED_CA, 1, "urn:opengds:test:reissued-ca"},
+             {FORGE_GARBAGE, 2, "urn:opengds:test:garbage"},
+             {FORGE_THREE_TIMES, 1, "urn:opengds:test:three-times"}};
     for(size_t i = 0; i < GDS_ARRAY_SIZE(t); i++) {
         printf("a usable certificate: %s\n", t[i].uri);
         app a;
@@ -1402,6 +1520,8 @@ static void case_usable(void) {
             CHECK_EQ_INT(a.disk.issuersN, t[i].issuers);
             CHECK(stored_path(&a));
             CHECK(t[i].issuers < 2 || same(&a.disk.issuers[1], fault_gds_ca()));
+            /* the CA of the TrustList, not the sent copy */
+            CHECK(t[i].how != FORGE_REISSUED_CA || same(&a.disk.issuers[0], fault_gds_ca()));
         }
         gdsc_pull_state_clear(&a.disk);
     }
@@ -1541,6 +1661,7 @@ int main(int argc, char **argv) {
         case_update_required();
         case_unusable();
         case_usable();
+        case_self_signed();
         case_list_unread();
         case_listed_intermediate();
         case_record_differs();
