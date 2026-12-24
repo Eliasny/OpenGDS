@@ -24,6 +24,8 @@
 #define TLM(x) UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_##x
 #define SETTLE_MS 1500  /* events of a change arrive within this */
 #define APPLY_WAIT_MS 10000
+/* events of earlier changes that a server raises late are let pass first */
+#define EARLIER_MS 5000
 
 static UA_NodeId ns0(UA_UInt32 id) {
     return UA_NODEID_NUMERIC(0, id);
@@ -491,7 +493,7 @@ static void t_aud_trustlist(ga_ctx *ctx, void *p) {
         ga_not_tested(ctx, "setup: snapshot and event subscription -> %s", UA_StatusCode_name(r));
         return;
     }
-    pump(&w, 300);
+    pump(&w, EARLIER_MS);
     counts_reset(&w);
     size_t write = 0, add = 0, rem = 0;
     bool lost = false;
@@ -580,7 +582,7 @@ static void t_aud_cert(ga_ctx *ctx, void *p) {
         ga_not_tested(ctx, "setup: event subscription -> %s", UA_StatusCode_name(r));
         return;
     }
-    pump(&w, 300);
+    pump(&w, EARLIER_MS);
     counts_reset(&w);
     /* 1. a failing call: a certificate for a key the target does not hold */
     gds_buf good = {0}, csr = {0};
