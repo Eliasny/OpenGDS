@@ -217,11 +217,14 @@ authorization_service = true
 ```
 
 - **Who may ask:** a client whose SecureChannel certificate this GDS CA issued and has not revoked (the AccessTokenRequestor privilege, §9.2), over an encrypted SecureChannel. Tokens issued before the revocation are not recalled: they end when they expire.
-- **For what:** the ResourceId is the ApplicationUri of a registered Server (any type except Client). Tokens are JWTs (OPC 10000-6 §6.5.2): `iss` is the ServiceUri, `aud` the ResourceId, `sub` the user or the client application, `roles` the user's roles from the users file, and `cnf` binds the token to the client certificate.
-- **UserTokenPolicies:** `opengds-session` (Anonymous: the Session's own user, or the client application when the Session has none), `opengds-username` (a user and password from the users file, sent inside the encrypted channel) and, when the users file has X.509 users, `opengds-x509`. Failed checks of a user name or user certificate count towards the lock-out under "Failed sign-ins"; `opengds-session` has no credentials and neither counts nor clears.
+- **For what:** the ResourceId is the ApplicationUri of a registered Server (any type except Client). Tokens are JWTs (OPC 10000-6 §6.5.2): `iss` is the ServiceUri, `aud` the ResourceId, `sub` the user or the client application, `roles` the Roles described below, and `cnf` binds the token to the client certificate.
+- **UserTokenPolicies:** `opengds-session` (Anonymous: the Session's own user, or the client application when the Session has none), `opengds-username` (a user of the users file or one made in the Manager, with the password, sent inside the encrypted channel) and, only in a program that embeds the server with a user certificate trust list (opengdsd has none), `opengds-x509`. Failed checks of a user name or user certificate count towards the lock-out under "Failed sign-ins"; `opengds-session` has no credentials and neither counts nor clears.
+- **Roles:** those that a Session of the same identity would have with this client application on this Endpoint: from the users file and from the identity mapping rules (OPC 10000-18 §4), with the Applications and Endpoints lists of each Role applied. A token for no user carries what Application and TrustedApplication rules give the client application, often nothing. `SupportedRoles` lists every Role there is, also those an embedding program adds.
 - **Signing key:** an RSA 2048 key that lives in opengds-signer next to the CA keys (`ca_dir/token/`, encrypted under the CA passphrase). Its certificate is issued by the RSA CA for the ServiceUri and renewed automatically 30 days before it expires; ServiceCertificate is that certificate followed by the CA certificate. opengdsd only sends the signer the token to sign, and the signer signs nothing that is not an RS256 JWT.
-- **In memory only:** open requests (5 minutes, bound to their Session) and RefreshTokens. A restart or a switchover forgets them, and clients start again with StartRequestToken. Each RefreshToken works once and reads the user's roles again, so a removed user gets no new token. The standby refuses all token methods.
-- **Audit:** AccessTokenRequestedAuditEventType for each FinishRequestToken and AccessTokenIssuedAuditEventType for each token, visible to SecurityAdmin and AuthorizationServiceAdmin. Passwords, tokens and signatures never appear in the events.
+- **A ServiceCertificate that is no good** (§9.6.4) gets no token signed: before each one the GDS checks that the certificate, the rest of its chain and the CA of the GDS that issued it are inside their validity periods, and that the certificate is not revoked. A certificate that a CA of the GDS issued is checked against the store's mark and that CA's revocation list; it counts as no good when the mark cannot be asked or the list cannot be had (a store without the mark function leaves the list alone to decide). A certificate from another CA is checked against the mark only. One renewal is tried, at most one an hour. Then FinishRequestToken and RefreshToken answer Bad_InternalError, a RefreshToken stays usable, and the log has one line that says why. The renewal does not replace a revoked certificate: the CA hands the same one back while it is for this ServiceUri and more than 30 days from its end. To get a new one, delete `ca_dir/token/token.der` and restart `opengds-signer` and `opengdsd`. No Method and no `gdsadm` command revokes this certificate; only a program that embeds the server can (`gds_server_revoke_serial`).
+- **In memory only:** open requests (5 minutes, bound to their Session) and RefreshTokens. A restart or a switchover forgets them, and clients start again with StartRequestToken. Only the client application itself and users of the users file get a RefreshToken; for a user made in the Manager, or a user certificate that only a rule names, it is empty. The standby refuses all token methods.
+- **RefreshToken:** it works once, for the client certificate and ResourceId it was issued for, until its own end (`refresh_token_lifetime`), and decides the Roles again, never more than the first token had. No new token comes from it once that client certificate is revoked or expired, the user is no longer in the users file, the user's certificate has ended, or the ResourceId is no longer a registered Server; and of more than 1024 RefreshTokens the one closest to its end is dropped. Roles taken away do not end it: the new token has fewer. A changed password of a users-file user does not end it either, and nor does a user certificate that is revoked or taken out of the trust list. opengdsd reads the users file at start only, and a restart forgets every RefreshToken, so there a changed users file ends them all.
+- **Audit:** AccessTokenRequestedAuditEventType for each FinishRequestToken that names a live request, with the outcome as its Status, and AccessTokenIssuedAuditEventType for each token. A call that is refused for its arguments before the request is looked at (for instance more than 64 RequestedRoles) raises none and leaves the request usable. ClientUserId is null for a Session without a user, and the message names the application. Both are visible to SecurityAdmin and AuthorizationServiceAdmin. Passwords, tokens and signatures never appear in the events.
 
 ## Revoking certificates
 
@@ -423,6 +426,23 @@ Each text line holds the UTC time, the severity, the EventType, the source and t
 
 If ConditionRefresh fails, `gdsadm watch` says so on stderr and shows new events only.
 
+## Checking the audit trail
+
+`gdsctl verify-audit` checks the hash chains of the store's audit log and of the signer's issuance journal, and that the certificates in the store and in the journal are the same ones. As root on the GDS host:
+
+```sh
+gdsctl verify-audit --store /var/lib/opengds/opengds.db \
+    --journal /var/lib/opengds-signer/ca/issuance.journal
+```
+
+With several signers for one store, give `--journal` once for each of them.
+
+A certificate in a journal that is not in the store is a finding, "signed, not committed": the signer answered, and the store does not know the certificate. UnregisterApplication also removes certificates from the store, after it has revoked them (OPC 10000-12 §6.5.8). `verify-audit` recognises those by the CA's CRLs: it takes `ca.crl` and `ca.der` from the directory of each journal and from its `nistP256/` and `nistP384/`. A certificate that is on a CRL and no longer in the store is counted as "revoked, record removed" and is no finding. The age of a CRL does not matter for this.
+
+For a journal that was copied without them, give the CRLs with `--crl FILE` (DER, once per file). A CRL counts only when a CA certificate verifies it: the `ca.der` beside a journal, or one given with `--ca-cert FILE`. It has to be a CA certificate that may sign CRLs. `verify-audit` believes these certificates as they are, since nothing ties them to the store: keep a copied journal in a directory that only the administrator can write, or somebody else could put a CRL and a CA certificate of their own beside it and hide a finding. Without any CRL, `verify-audit` says so, and reports removed certificates as "signed, not committed".
+
+Exit code 0: everything verifies. 1: findings. 2: it could not check, for example because a CRL cannot be read or no CA certificate verifies it.
+
 ## Backup and restore
 
 `gdsctl backup` writes the store and the CA directory into one encrypted archive. `opengdsd` and the signer can keep running. As root on the GDS host:
@@ -475,7 +495,7 @@ install -d -m 0700 -o opengds-ca -g opengds-ca /var/lib/opengds-signer
 
 The CRLs in the archive are as old as the backup. With them, every certificate revoked since then is valid again. That is why the newest CRLs are copied over them before the start. If the old CA directory is lost, take the CRLs from an application that has updated its trust list since the last revocation. `openssl crl -inform DER -in FILE -noout -issuer -crlnumber` shows the CA of a CRL and its number; the highest number is the newest. The signer does not start with a CRL that its CA did not sign.
 
-Before it puts anything in place, `gdsctl restore` authenticates the archive and checks it as `gdsctl verify-audit` does. A certificate that is in no journal stops the restore; if other nodes signed for the same store, give their journals with `--journal FILE`. "signed, not committed" does not stop it: the signer had signed that certificate, but the store did not have it yet when the backup was made.
+Before it puts anything in place, `gdsctl restore` authenticates the archive and checks it as `gdsctl verify-audit` does. A certificate that is in no journal stops the restore; if other nodes signed for the same store, give their journals with `--journal FILE`. "signed, not committed" does not stop it: the signer had signed that certificate, but the store did not have it yet when the backup was made. Certificates that were revoked and removed before the backup are found on the CRLs in the archive and in the directories of the `--journal` files, and counted separately. A CRL there that cannot be verified does not stop the restore: it warns, and uses no CRL.
 
 | Exit code | `gdsctl backup` | `gdsctl restore` |
 |---|---|---|

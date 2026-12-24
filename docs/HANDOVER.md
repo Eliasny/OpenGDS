@@ -77,7 +77,8 @@ The last merges are #170 (GetCertificateRequest, dialog Time), #171 (HistoryRead
   - Resources are registered servers.
   - Lifetimes: 1 h for access tokens, 24 h for refresh tokens (refresh tokens are kept in memory).
   - Clients must have certificates from this GDS CA.
-  - Roles come from the users file.
+  - A token carries exactly the Roles that a Session of the same identity has: those of the users file and of the identity mapping rules, for a user made in the Manager too. Without a user these are the Roles that Application and TrustedApplication rules give the client application. One function in `gds_access.c` decides them for ActivateSession and the token service (Elias, 23 Dec 2026).
+  - Only the client application itself and users of the users file get a RefreshToken.
   - The signing key lives in the signer.
   - The service is off by default.
 - **Scheduled push targets (O1)**: managed with `gdsctl` on the host; there are no OPC UA methods for them.

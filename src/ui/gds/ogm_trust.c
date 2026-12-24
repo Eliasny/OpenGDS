@@ -567,29 +567,13 @@ static void on_view(GSimpleAction *a, GVariant *v, gpointer data) {
         ogui_cert_dialog(ogm_window(p->m), "Certificate", e->der);
 }
 
-static void on_saved(GObject *src, GAsyncResult *res, gpointer data) {
-    GBytes *der = data;
-    GFile *f = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(src), res, NULL);
-    if(f) {
-        gsize len = 0;
-        const void *d = g_bytes_get_data(der, &len);
-        (void)g_file_replace_contents(f, d, len, NULL, FALSE, G_FILE_CREATE_NONE, NULL, NULL, NULL);
-        g_object_unref(f);
-    }
-    g_bytes_unref(der);
-}
-
 static void on_export(GSimpleAction *a, GVariant *v, gpointer data) {
     (void)a, (void)v;
     OgmPage *p = data;
     tl_entry *e = selected(p);
     if(!e)
         return;
-    GtkFileDialog *d = gtk_file_dialog_new();
-    gtk_file_dialog_set_title(d, "Export certificate");
-    gtk_file_dialog_set_initial_name(d, "certificate.der");
-    gtk_file_dialog_save(d, ogm_window(p->m), NULL, on_saved, g_bytes_ref(e->der));
-    g_object_unref(d);
+    ogm_save_as(p->m, "Export certificate", "certificate.der", g_bytes_ref(e->der));
 }
 
 /* ---- page ---- */
