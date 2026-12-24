@@ -145,7 +145,7 @@ gdsadm push setup --server-url opc.tcp://press7.example:4840 \
 6. Connects a third time with `gdsadm`'s certificate alone (Annex G.3) and
    checks that the device left the setup state.
 
-The device's certificate is built from its record in the GDS, and steps 5 and 6 dial the host of `--server-url` again. If the certificate the GDS issued does not name that host, step 4 fails with Bad_CertificateHostNameInvalid before anything is written, and the device stays in setup as it was. The record stays in the GDS. Use a URL whose host the record has, or have the record name the address (`gdsadm apps unregister`, then `apps register` with that `--discovery-url`). With `--suppress-device-hostname-invalid` the setup goes on and warns.
+The device's certificate is built from its record in the GDS, and steps 5 and 6 dial the host of `--server-url` again. If the certificate the GDS issued does not name that host, step 4 fails with Bad_CertificateHostNameInvalid before anything is written, and the device stays in setup as it was. The record stays in the GDS. So does the issued certificate: it is for the device's own key and was never sent, and it is the application's latest certificate until a later setup issues another; unregistering the application revokes it. Use a URL whose host the record has, or have the record name the address (`gdsadm apps unregister`, then `apps register` with that `--discovery-url`). With `--suppress-device-hostname-invalid` the setup goes on and warns.
 
 After that, `gdsadm push now` needs no device credentials. Without
 `--setup-user`, the device must give SecurityAdmin to `gdsadm`'s
