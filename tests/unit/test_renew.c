@@ -165,7 +165,7 @@ static void start_without_signer(const char *dir, gds_store *st, bool ends, gds_
         sv[1] = -1;
     }
     gdsd_own_params p = {data, "urn:opengds:test:renew", "OpenGDS renew test",
-                         "urn:opengds:test", "localhost", 4840, 0};
+                         "urn:opengds:test", "localhost", 4840, 0, NULL, 0, false};
     gds_buf cert = {0}, key = {0};
     char path[1100];
     CHECK(gds_path(path, sizeof(path), "%s/own/cert.der", data) == GDS_OK);
