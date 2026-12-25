@@ -166,7 +166,7 @@ static void fill(OgmPage *p) {
         ogm_audit_record *a = g_ptr_array_index(ap->records, i);
         if(!shown(ap, a, ev, user, from, to))
             continue;
-        char *t = ogm_time_text(a->time, FALSE), *k = event_short(a->eventType ? a->eventType : "");
+        char *t = ogm_time_text(a->time, TRUE), *k = event_short(a->eventType ? a->eventType : "");
         const char *texts[A_N] = {t, k, a->sourceName, a->message, a->clientUserId,
                                   !a->statusKnown ? "" : a->status ? "Success" : "Refused"};
         char id[48];
@@ -414,8 +414,8 @@ static GtkWidget *filter_label(const char *t) {
 
 OgmPage *ogm_audit_page_new(OgmManager *m) {
     static const ogui_column cols[] = {
-        {"Time", 100, OGUI_COL_TEXT, A_TIME},     {"Event", 210, OGUI_COL_TEXT, A_EVENT},
-        {"Object", 110, OGUI_COL_MONO, A_OBJECT}, {"Detail", 200, OGUI_COL_TEXT, A_DETAIL},
+        {"Time", 150, OGUI_COL_TEXT, A_TIME},     {"Event", 210, OGUI_COL_TEXT, A_EVENT},
+        {"Object", 110, OGUI_COL_MONO, A_OBJECT}, {"Detail", 0, OGUI_COL_TEXT, A_DETAIL},
         {"User", 130, OGUI_COL_TEXT, A_USER},     {"Result", 100, OGUI_COL_TEXT, A_RESULT},
     };
     OgmPage *p = g_new0(OgmPage, 1);
