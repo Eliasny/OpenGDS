@@ -106,19 +106,51 @@ gds_status gds_store_req_insert(gds_store *s, const gds_request *r) {
     return s->be.req_insert(s->ctx, r);
 }
 
+/* A backend before minor 10 was built with a gds_request that has no
+ * hasCaller and caller: what it left there is no caller. */
+static void drop_unknown_caller(const gds_store *s, gds_request *q) {
+    if(s->be.abi_minor >= 10)
+        return;
+    q->hasCaller = false;
+    memset(q->caller, 0, sizeof(q->caller));
+}
+
 gds_status gds_store_req_get(gds_store *s, const UA_Guid *id, gds_request *out) {
-    return s->be.req_get(s->ctx, id, out);
+    memset(out, 0, sizeof(*out));
+    gds_status r = s->be.req_get(s->ctx, id, out);
+    drop_unknown_caller(s, out);
+    return r;
 }
 
 gds_status gds_store_req_next_received(gds_store *s, gds_request *out) {
-    return s->be.req_next_received(s->ctx, out);
+    memset(out, 0, sizeof(*out));
+    gds_status r = s->be.req_next_received(s->ctx, out);
+    drop_unknown_caller(s, out);
+    return r;
+}
+
+typedef struct {
+    gds_store_req_cb cb;
+    void *ctx;
+} old_scan;
+
+/* The shorter request of a backend before minor 10: its fields only */
+static bool old_scan_row(void *ctx, const gds_request *r) {
+    const old_scan *o = ctx;
+    gds_request q;
+    memset(&q, 0, sizeof(q));
+    memcpy(&q, r, offsetof(gds_request, hasCaller));
+    return o->cb(o->ctx, &q);
 }
 
 gds_status gds_store_req_scan(gds_store *s, gds_req_state state, gds_store_req_cb cb,
                               void *ctx) {
     if(!s->be.req_scan)
         return GDS_EUNSUPPORTED; /* a backend before minor 2 */
-    return s->be.req_scan(s->ctx, state, cb, ctx);
+    if(s->be.abi_minor >= 10)
+        return s->be.req_scan(s->ctx, state, cb, ctx);
+    old_scan o = {cb, ctx};
+    return s->be.req_scan(s->ctx, state, old_scan_row, &o);
 }
 
 gds_status gds_store_req_set_state(gds_store *s, const UA_Guid *id, gds_req_state state,
@@ -159,6 +191,18 @@ gds_status gds_store_cert_issue(gds_store *s, const UA_Guid *reqId, const UA_Gui
 gds_status gds_store_cert_latest(gds_store *s, const UA_Guid *appId, uint32_t groupId,
                                  uint32_t certType, gds_buf *der, int64_t *notAfter) {
     return s->be.cert_latest(s->ctx, appId, groupId, certType, der, notAfter);
+}
+
+gds_status gds_store_cert_newest(gds_store *s, const UA_Guid *appId, uint32_t groupId,
+                                 uint32_t certType, int64_t *notAfter, bool *revoked) {
+    *notAfter = 0;
+    *revoked = false;
+    if(s->be.cert_newest)
+        return s->be.cert_newest(s->ctx, appId, groupId, certType, notAfter, revoked);
+    gds_buf der = {0}; /* a backend before minor 10 */
+    gds_status r = s->be.cert_latest(s->ctx, appId, groupId, certType, &der, notAfter);
+    gds_buf_free(&der);
+    return r;
 }
 
 bool gds_store_has_audit(const gds_store *s) {

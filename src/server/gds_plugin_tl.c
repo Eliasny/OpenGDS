@@ -127,6 +127,13 @@ static gds_ptl *find_group(gds_server *s, const UA_NodeId *group) {
     return NULL;
 }
 
+bool gds_ptl_is_group(gds_server *s, const UA_NodeId *groupId) {
+    pthread_mutex_lock(&s->ptlLock);
+    bool r = find_group(s, groupId) != NULL;
+    pthread_mutex_unlock(&s->ptlLock);
+    return r;
+}
+
 bool gds_ptl_is_list(gds_server *s, const UA_NodeId *objectId, const UA_NodeId *methodId) {
     pthread_mutex_lock(&s->ptlLock);
     const gds_ptl *p = find_tl(s, objectId);

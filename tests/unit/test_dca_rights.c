@@ -33,6 +33,7 @@
 #include "client/gdsc_pull_agent.h"
 #include "client_timeout.h"
 #include "common/buf.h"
+#include "csr.h"
 #include "gds_internal.h"
 #include "gds_plugin.h"
 #include "gds_server.h"
@@ -184,21 +185,12 @@ static UA_StatusCode app_call(UA_Client *c, UA_UInt16 ns, UA_UInt32 method, cons
     return r;
 }
 
+/* The device's request; out is freed with UA_ByteString_clear. */
 static gds_status make_csr(UA_ByteString *out) {
-    EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)2048);
-    X509_REQ *req = X509_REQ_new();
-    gds_status r = GDS_ECRYPTO;
-    *out = UA_BYTESTRING_NULL;
-    if(key && req && X509_REQ_set_pubkey(req, key) == 1 &&
-       X509_REQ_sign(req, key, EVP_sha256()) > 0) {
-        int len = i2d_X509_REQ(req, NULL);
-        if(len > 0 && UA_ByteString_allocBuffer(out, (size_t)len) == UA_STATUSCODE_GOOD) {
-            unsigned char *p = out->data;
-            r = i2d_X509_REQ(req, &p) == len ? GDS_OK : GDS_ECRYPTO;
-        }
-    }
-    X509_REQ_free(req);
-    EVP_PKEY_free(key);
+    gds_buf b = {0};
+    gds_status r = csr_rsa(DEVICE_URI, &b);
+    out->data = b.data;
+    out->length = b.len;
     return r;
 }
 
@@ -260,6 +252,41 @@ static int pending_requests(gds_server *s) {
     return st == GDS_OK ? n : -1;
 }
 
+/* CertificateRequested records (§7.9.12) with Status TRUE, and those whose
+ * message names the approval hook */
+typedef struct {
+    int accepted, byHook;
+} requested;
+
+static bool requested_cb(void *ctx, const gds_audit_row *row) {
+    requested *n = ctx;
+    UA_Variant v;
+    UA_ByteString b = {row->body.len, row->body.data};
+    if(UA_decodeBinary(&b, &v, &UA_TYPES[UA_TYPES_VARIANT], NULL) != UA_STATUSCODE_GOOD)
+        return true;
+    const UA_Variant *it = v.data; /* see gds_audit.c: type, message, status */
+    static const char hook[] = "approved by the embedder's approval hook";
+    const UA_String *msg = it[3].data;
+    if(((const UA_ExpandedNodeId *)it[0].data)->nodeId.identifier.numeric ==
+           UA_GDSID_CERTIFICATEREQUESTEDAUDITEVENTTYPE &&
+       *(const UA_Boolean *)it[4].data) {
+        n->accepted++;
+        for(size_t i = 0; i + sizeof(hook) - 1 <= msg->length; i++)
+            n->byHook += memcmp(msg->data + i, hook, sizeof(hook) - 1) == 0;
+    }
+    UA_Variant_clear(&v);
+    return true;
+}
+
+static requested requested_records(gds_server *s) {
+    requested n = {0, 0};
+    gds_lock(s);
+    gds_status st = gds_store_audit_scan(s->store, 0, requested_cb, &n);
+    gds_unlock(s);
+    CHECK(st == GDS_OK);
+    return n;
+}
+
 /* ---- the tests ---- */
 
 static void test_device(gds_server *s, const char *url) {
@@ -278,11 +305,18 @@ static void test_device(gds_server *s, const char *url) {
     CHECK_EQ_INT(sign_flow(c, ns, &deviceApp, false), UA_STATUSCODE_GOOD);
     CHECK_EQ_INT(__atomic_load_n(&approveCalls, __ATOMIC_SEQ_CST), 1);
     CHECK(__atomic_load_n(&sawCert, __ATOMIC_SEQ_CST) == 1);
+    /* one event for the call, and it says who approved */
+    requested n = requested_records(s);
+    CHECK_EQ_INT(n.accepted, 1);
+    CHECK_EQ_INT(n.byHook, 1);
     /* the hook says no: the request waits for an administrator */
     __atomic_store_n(&approveAnswer, false, __ATOMIC_SEQ_CST);
     CHECK_EQ_INT(sign_flow(c, ns, &deviceApp, true), UA_STATUSCODE_BADNOTHINGTODO);
     CHECK_EQ_INT(__atomic_load_n(&approveCalls, __ATOMIC_SEQ_CST), 2);
     CHECK_EQ_INT(pending_requests(s), 1);
+    n = requested_records(s);
+    CHECK_EQ_INT(n.accepted, 2);
+    CHECK_EQ_INT(n.byHook, 1);
     /* another application: refused */
     CHECK_EQ_INT(status_of(c, ns, &otherApp), UA_STATUSCODE_BADUSERACCESSDENIED);
     CHECK_EQ_INT(app_call(c, ns, UA_GDSID_DIRECTORY_GETTRUSTLIST, &otherApp, 1),
@@ -389,17 +423,24 @@ static int update_required(UA_Client *c, UA_UInt16 ns, const UA_NodeId *app) {
 }
 
 /* What UpdateRequired says while der, valid as given, is the application's
- * newest certificate. It is revoked again, so the next case stands alone. */
+ * newest certificate. The record is made anew afterwards, without the
+ * certificate, so the next case stands alone. */
 static int status_with_der(gds_server *s, UA_Client *c, const UA_ByteString *der, long from,
                            long to) {
     if(!store_cert(s, &renewApp, der, from, to))
         return -1;
     int r = update_required(c, s->ns, &renewApp);
-    gds_buf d = {der->data, der->length}, serial = {0};
+    UA_ApplicationRecordDataType rec;
+    UA_ApplicationRecordDataType_init(&rec);
+    const UA_Guid *id = &renewApp.identifier.guid;
     gds_lock(s);
-    gds_status st = gds_store_cert_revoke(s->store, &renewApp.identifier.guid, &d, &serial);
+    gds_status st = gds_store_app_get(s->store, id, &rec);
+    if(st == GDS_OK)
+        st = gds_store_app_delete(s->store, id); /* and its certificates */
+    if(st == GDS_OK)
+        st = gds_store_app_insert(s->store, id, &rec);
     gds_unlock(s);
-    gds_buf_free(&serial);
+    UA_ApplicationRecordDataType_clear(&rec);
     return CHECK(st == GDS_OK) ? r : -1;
 }
 

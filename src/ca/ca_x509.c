@@ -345,6 +345,81 @@ gds_status cax_names_in_record(const UA_ApplicationRecordDataType *rec,
     return r;
 }
 
+/* ---- the CSR ---- */
+
+bool cax_key_fits(EVP_PKEY *k, gds_ca_issuer issuer) {
+    if(issuer == GDS_CA_ISSUER_RSA)
+        return EVP_PKEY_is_a(k, "RSA");
+    char group[32] = {0};
+    size_t len = 0;
+    if(!EVP_PKEY_is_a(k, "EC") ||
+       EVP_PKEY_get_group_name(k, group, sizeof(group), &len) != 1)
+        return false;
+    return strcmp(group, issuer == GDS_CA_ISSUER_P256 ? "prime256v1" : "secp384r1") == 0;
+}
+
+/* RSA with 2048, 3072 or 4096 bits for the RSA types (OPC 10000-12
+ * §7.8.4.9), the curve for the ECC types (§7.8.4.11, §7.8.4.12) */
+static bool csr_key_fits(EVP_PKEY *pk, gds_ca_issuer issuer) {
+    int bits = EVP_PKEY_get_bits(pk);
+    return cax_key_fits(pk, issuer) &&
+           (issuer != GDS_CA_ISSUER_RSA || bits == 2048 || bits == 3072 || bits == 4096);
+}
+
+/* For a key that does not decode: is it a damaged RSA, P-256 or P-384 key,
+ * or one of another algorithm? */
+static bool key_algorithm_known(X509_REQ *req) {
+    X509_ALGOR *a = NULL;
+    const ASN1_OBJECT *alg = NULL;
+    const void *param = NULL;
+    int ptype = V_ASN1_UNDEF;
+    if(X509_PUBKEY_get0_param(NULL, NULL, NULL, &a, X509_REQ_get_X509_PUBKEY(req)) != 1 || !a)
+        return false;
+    X509_ALGOR_get0(&alg, &ptype, &param, a);
+    int nid = OBJ_obj2nid(alg);
+    if(nid != NID_X9_62_id_ecPublicKey || ptype != V_ASN1_OBJECT)
+        return nid == NID_rsaEncryption;
+    int curve = OBJ_obj2nid(param);
+    return curve == NID_X9_62_prime256v1 || curve == NID_secp384r1;
+}
+
+static bool signature_algorithm_known(const X509_REQ *req) {
+    int md = NID_undef, key = NID_undef;
+    return OBJ_find_sigid_algs(X509_REQ_get_signature_nid(req), &md, &key) == 1;
+}
+
+gds_status cax_check_csr(const gds_buf *der, gds_ca_issuer issuer, X509_REQ **reqOut,
+                         EVP_PKEY **pkOut) {
+    *reqOut = NULL;
+    *pkOut = NULL;
+    if(der->len == 0 || der->len > GDS_MAX_CSR_SIZE)
+        return der->len ? GDS_ETOOBIG : GDS_EINVAL;
+    const unsigned char *p = der->data;
+    X509_REQ *req = d2i_X509_REQ(NULL, &p, (long)der->len);
+    if(!req)
+        return GDS_EINVAL;
+    gds_status r = GDS_EINVAL;
+    EVP_PKEY *pk = NULL;
+    if(p != der->data + der->len)
+        goto done; /* trailing bytes */
+    pk = X509_REQ_get_pubkey(req);
+    if(!pk)
+        r = key_algorithm_known(req) ? GDS_EINVAL : GDS_EUNSUPPORTED;
+    else if(!csr_key_fits(pk, issuer) || !signature_algorithm_known(req))
+        r = GDS_EUNSUPPORTED;
+    else if(X509_REQ_verify(req, pk) == 1)
+        r = GDS_OK;
+done:
+    if(r != GDS_OK) {
+        EVP_PKEY_free(pk);
+        X509_REQ_free(req);
+    } else {
+        *pkOut = pk;
+        *reqOut = req;
+    }
+    return r;
+}
+
 /* The SubjectPublicKeyInfo parameters X509_set_pubkey writes: NULL for
  * rsaEncryption, the curve OID for id-ecPublicKey. */
 /* RSAPublicKey in DER: the generic decoder's own DER encoding of it is

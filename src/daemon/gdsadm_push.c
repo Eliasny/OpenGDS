@@ -590,9 +590,22 @@ static void leave_gds(sign_ctx *sc) {
     sc->gds = NULL;
 }
 
-/* The device's CSR goes to the GDS, which builds the certificate from the
- * registered record (decision G5). This is the last call to the GDS: the
- * device is updated and watched without a session there. */
+/* What a refusal of the device's CSR means (12 §7.9.3); the device made it
+ * in CreateSigningRequest */
+static void explain_csr(UA_StatusCode r) {
+    if(r == UA_STATUSCODE_BADCERTIFICATEURIINVALID)
+        fprintf(stderr, "gdsadm: the device's certificate request does not carry the registered "
+                        "ApplicationUri as the one URI of its subjectAltName (OPC 10000-12 "
+                        "7.10.10); the GDS signs no other request\n");
+    else if(r == UA_STATUSCODE_BADNOTSUPPORTED)
+        fprintf(stderr, "gdsadm: the key in the device's certificate request is not one the GDS "
+                        "signs for this certificate type (RSA with 2048, 3072 or 4096 bits)\n");
+}
+
+/* The device's CSR goes to the GDS, which compares its ApplicationUri and
+ * key and builds the certificate from the registered record (decision G5).
+ * This is the last call to the GDS: the device is updated and watched
+ * without a session there. */
 static gds_status sign_via_gds(void *ctx, const gds_buf *csr, gds_buf *certOut,
                                gds_buf *issuersOut, size_t *issuersN) {
     sign_ctx *sc = ctx;
@@ -602,6 +615,7 @@ static gds_status sign_via_gds(void *ctx, const gds_buf *csr, gds_buf *certOut,
     leave_gds(sc);
     if(r != UA_STATUSCODE_GOOD) {
         report("signing on the GDS (StartSigningRequest/FinishRequest)", r);
+        explain_csr(r);
         return GDS_EREMOTE;
     }
     return GDS_OK;
@@ -655,7 +669,11 @@ static void print_report(const push_report *rep, const char *url) {
            rep->applied ? "done" : "not called");
     if(rep->failedStep != PUSH_STEP_NONE)
         printf("failed at %s: %s%s\n", push_step_name(rep->failedStep),
-               UA_StatusCode_name(rep->failedCode), rep->cancelled ? " (CancelChanges called)" : "");
+               /* Good: the GDS gave none; sign_via_gds has said why */
+               rep->failedStep == PUSH_STEP_SIGN && rep->failedCode == UA_STATUSCODE_GOOD
+                   ? "no certificate from the GDS"
+                   : UA_StatusCode_name(rep->failedCode),
+               rep->cancelled ? " (CancelChanges called)" : "");
     else
         printf("pushed to %s\n", url);
 }

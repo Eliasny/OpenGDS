@@ -157,6 +157,7 @@ Every value from the network is untrusted until checked, even after open62541 ha
 | Single CRL | 1 MiB |
 | String fields (URIs, names) | 4 KiB; ApplicationUri 1 KiB |
 | DiscoveryUrls, ApplicationNames, ServerCapabilities arrays | 32 entries each |
+| DomainNames of StartNewKeyPairRequest | 32 entries of 253 characters |
 | QueryApplications maxRecordsToReturn | 1,000 per call |
 | Open file handles per session (TrustList) | 4 |
 | Pending requests per application | 4 |

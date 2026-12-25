@@ -232,17 +232,7 @@ static UA_StatusCode unregister_impl(gds_server *s, void *sessionContext, size_t
     UA_StatusCode r = gds_in_guid(s, inputSize, input, 0, &id);
     if(!admin && !(r == UA_STATUSCODE_GOOD && own_record(s, sessionContext, &id)))
         return UA_STATUSCODE_BADUSERACCESSDENIED;
-    if(r != UA_STATUSCODE_GOOD)
-        return r;
-    /* §6.5.8: its certificates are revoked first; deleting the record
-     * deletes their rows, after which the signer could not check them */
-    r = gds_revoke_app_certs(s, &id);
-    if(r != UA_STATUSCODE_GOOD)
-        return r;
-    gds_lock(s);
-    gds_status st = gds_store_app_delete(s->store, &id);
-    gds_unlock(s);
-    return gds_status_to_ua(st);
+    return r == UA_STATUSCODE_GOOD ? gds_revoke_and_delete_app(s, &id) : r;
 }
 
 static GDS_METHOD(register_application) {
