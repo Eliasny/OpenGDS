@@ -459,24 +459,92 @@ static void test_renewals(gds_server *s) {
     UA_NodeId_clear(&c);
 }
 
-/* RequestedRoles the server does not use are ignored however many there are
- * (§8.5.5). */
-static void test_many_roles(gds_server *s) {
+/* The KeyCredentialRequested records after `since` */
+typedef struct {
+    UA_UInt16 ns; /* the GDS namespace */
+    int64_t last; /* seq of the newest row */
+    size_t n;
+    bool ok;
+    char uri[sizeof(APP_URI)], roles[64]; /* InputArguments 1 and 4 */
+} requested;
+
+/* The body as gds_audit.c writes it (Variant[9]) */
+static bool find_requested(void *ctx, const gds_audit_row *row) {
+    requested *q = ctx;
+    q->last = row->seq;
+    UA_Variant v;
+    UA_ByteString b = {row->body.len, row->body.data};
+    if(!CHECK(UA_decodeBinary(&b, &v, &UA_TYPES[UA_TYPES_VARIANT], NULL) == UA_STATUSCODE_GOOD))
+        return true;
+    const UA_Variant *it = v.data;
+    const UA_Variant *values = it[8].data; /* MethodId, InputArguments first */
+    if(((const UA_ExpandedNodeId *)it[0].data)->nodeId.identifier.numeric ==
+           UA_GDSID_KEYCREDENTIALREQUESTEDAUDITEVENTTYPE &&
+       CHECK(it[8].arrayLength >= 2) && CHECK_EQ_INT(values[1].arrayLength, 4)) {
+        const UA_Variant *args = values[1].data;
+        q->n++;
+        q->ok = *(const UA_Boolean *)it[4].data;
+        copy_str(&args[0], q->uri, sizeof(q->uri));
+        copy_str(&args[3], q->roles, sizeof(q->roles));
+    }
+    UA_Variant_clear(&v);
+    return true;
+}
+
+static requested requested_since(gds_server *s, int64_t seq) {
+    requested q;
+    memset(&q, 0, sizeof(q));
+    q.last = seq;
+    gds_lock(s);
+    CHECK(gds_store_audit_scan(s->store, seq + 1, find_requested, &q) == GDS_OK);
+    gds_unlock(s);
+    return q;
+}
+
+static void start_with_roles(gds_server *s, UA_NodeId *roles, size_t n) {
     UA_String u = UA_STRING(APP_URI), none = UA_STRING_NULL;
     UA_ByteString key = UA_BYTESTRING_NULL;
-    UA_NodeId roles[100];
-    for(size_t i = 0; i < 100; i++)
-        roles[i] = UA_NODEID_NUMERIC(1, (UA_UInt32)i + 1);
     UA_Variant in[4];
     UA_Variant_setScalar(&in[0], &u, &UA_TYPES[UA_TYPES_STRING]);
     UA_Variant_setScalar(&in[1], &key, &UA_TYPES[UA_TYPES_BYTESTRING]);
     UA_Variant_setScalar(&in[2], &none, &UA_TYPES[UA_TYPES_STRING]);
-    UA_Variant_setArray(&in[3], roles, 100, &UA_TYPES[UA_TYPES_NODEID]);
+    UA_Variant_setArray(&in[3], roles, n, &UA_TYPES[UA_TYPES_NODEID]);
     UA_NodeId m = child(s, "StartRequest");
     UA_CallMethodResult res = call_on(s, &admin, svc_node(s), m, in, 4);
     CHECK_EQ_INT(res.statusCode, UA_STATUSCODE_GOOD);
+    CHECK(res.outputArgumentsSize == 1 &&
+          UA_Variant_hasScalarType(&res.outputArguments[0], &UA_TYPES[UA_TYPES_NODEID]));
     UA_CallMethodResult_clear(&res);
     UA_NodeId_clear(&m);
+}
+
+/* RequestedRoles the server does not use are ignored however many there are
+ * (§8.5.5), and the request is on record, its roles noted where they do not
+ * fit one. */
+static void test_many_roles(gds_server *s) {
+    enum { MANY = 20000, LONG = 32, LEN = 4000 };
+    static UA_NodeId roles[MANY];
+    static char name[LEN + 1];
+    for(size_t i = 0; i < MANY; i++)
+        roles[i] = UA_NODEID_NUMERIC(1, (UA_UInt32)i + 1);
+    start_with_roles(s, roles, 100);
+
+    int64_t seq = requested_since(s, 0).last;
+    start_with_roles(s, roles, MANY);
+    requested q = requested_since(s, seq);
+    CHECK_EQ_INT(q.n, 1);
+    CHECK(q.ok && strcmp(q.uri, APP_URI) == 0);
+    CHECK(strncmp(q.roles, "[shortened: NodeId[20000], ", 27) == 0);
+
+    memset(name, 'r', LEN);
+    for(size_t i = 0; i < LONG; i++)
+        roles[i] = UA_NODEID_STRING(1, name);
+    seq = q.last;
+    start_with_roles(s, roles, LONG);
+    q = requested_since(s, seq);
+    CHECK_EQ_INT(q.n, 1);
+    CHECK(q.ok && strcmp(q.uri, APP_URI) == 0);
+    CHECK(strncmp(q.roles, "[shortened: NodeId[32], ", 24) == 0);
 }
 
 /* Auto: approved on arrival. */
