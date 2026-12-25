@@ -570,12 +570,13 @@ static bool aud_add_remove(srv_target *t, ga_ctx *ctx, watcher *w, size_t *add, 
 static void aud_trustlist_verdict(ga_ctx *ctx, const size_t n[4], bool addDone,
                                   const aud_steps *s, const watcher *w) {
     size_t write = n[0], back = n[1], add = n[2], rem = n[3];
-    bool twice = write > 1 || add > 1 || rem > 1; /* a Fail whatever was lost */
-    bool ok = write == 1 && (!addDone || (add == 1 && rem == 1)) && !(s->noEvent && !s->lost);
+    bool twice = write > 1 || back > 1 || add > 1 || rem > 1; /* a Fail whatever was lost */
+    bool ok = !twice && !s->noEvent && write == 1 && back == 1 &&
+              (!addDone || (add == 1 && rem == 1));
     unsigned missing = w->tlMissing;
     if(w->overflow)
         ga_not_tested(ctx, "more events arrived than the Auditor holds: the counts may be wrong");
-    else if(!ok && !twice && s->lost)
+    else if(!twice && s->lost)
         ga_not_tested(ctx, "no event, but %s: it may be lost", s->lost);
     else if(ok && (missing & 1u << F_TRUSTLIST))
         ga_fail(ctx, "the TrustListUpdatedAuditEventType has no TrustListId (§7.8.2.13)");
