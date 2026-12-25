@@ -460,6 +460,13 @@ static void test_renewals(gds_server *s, gds_store *st, const UA_NodeId *appId) 
     UA_NodeId_clear(&other);
 }
 
+/* Local calls on s are the admin's. No loop runs here, and the signing worker
+ * would come with its first turn. */
+static void use_as_admin(gds_server *s) {
+    UA_Server_setAdminSessionContext(gds_server_ua(s), &admin);
+    CHECK(gds_threads_start(s) == GDS_OK);
+}
+
 int main(int argc, char **argv) {
     if(argc != 2) {
         fprintf(stderr, "usage: %s <dir>\n", argv[0]);
@@ -516,9 +523,7 @@ int main(int argc, char **argv) {
     UA_NodeId appId = UA_NODEID_NULL, pending = UA_NODEID_NULL;
     cfg.approval = GDS_APPROVE_MANUAL;
     if(CHECK(gds_server_new(&cfg, &s) == GDS_OK) && s) {
-        UA_Server_setAdminSessionContext(gds_server_ua(s), &admin);
-        /* no loop here, and the signing worker comes with its first turn */
-        CHECK(gds_threads_start(s) == GDS_OK);
+        use_as_admin(s);
         if(register_app(s, TEST_URI ":app", &appId))
             test_manual(s, &appId, &pending);
         UA_Server_setAdminSessionContext(gds_server_ua(s), NULL);
@@ -528,8 +533,7 @@ int main(int argc, char **argv) {
 
     /* restart on the same store */
     if(CHECK(gds_server_new(&cfg, &s) == GDS_OK) && s) {
-        UA_Server_setAdminSessionContext(gds_server_ua(s), &admin);
-        CHECK(gds_threads_start(s) == GDS_OK);
+        use_as_admin(s);
         test_rebuilt(s, &appId, &pending);
         test_failover(s, st, &appId);
         UA_Server_setAdminSessionContext(gds_server_ua(s), NULL);
@@ -539,8 +543,7 @@ int main(int argc, char **argv) {
 
     cfg.approval = GDS_APPROVE_RENEWALS;
     if(CHECK(gds_server_new(&cfg, &s) == GDS_OK) && s) {
-        UA_Server_setAdminSessionContext(gds_server_ua(s), &admin);
-        CHECK(gds_threads_start(s) == GDS_OK);
+        use_as_admin(s);
         test_renewals(s, st, &appId);
         UA_Server_setAdminSessionContext(gds_server_ua(s), NULL);
     }
