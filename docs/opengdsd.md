@@ -439,11 +439,12 @@ make the GDS reachable at it again for the repair. Set `port` back if it
 changed, and add `--suppress-hostname-invalid` if the certificate does not name
 that host. Then `gdsadm roles list` and `remove-endpoint`. An entry that names
 a SecurityPolicy other than the strongest one cannot be met with `gdsadm`; an
-OPC UA client that lets one choose the policy is needed. If no entry can admit
-a Session (none is an `opc.tcp://host[:port]` with a mode, policy and transport
-profile that `opengdsd` offers), nobody has had the Role since the entries were
-made: only a restore of a backup made before them leads out (see "Backup and
-restore").
+OPC UA client that lets one choose the policy is needed. An entry that names a
+transport profile other than that of UA-TCP, the only one `opengdsd` has, is
+met by no client. If no entry can admit a Session (none is an
+`opc.tcp://host[:port]` with a mode, policy and transport profile that
+`opengdsd` offers), nobody has had the Role since the entries were made: only a
+restore of a backup made before them leads out (see "Backup and restore").
 
 ### What UserExecutable answers
 
