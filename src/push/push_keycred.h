@@ -29,7 +29,8 @@
  *      before anything is asked of the service;
  *   3. StartRequest with the Server's certificate as PublicKey,
  *      FinishRequest;
- *   4. UpdateCredential with the secret, thumbprint and policy as received.
+ *   4. UpdateCredential with the secret, thumbprint and policy as received,
+ *      unless the thumbprint names another certificate than the Server's.
  * Where the certificate is not RSA, or the service answers with a plain
  * secret all the same, steps 3 and 4 of push_keycred_run do the encryption.
  *
@@ -46,6 +47,7 @@
 #include "client/gdsc_keycred.h"
 #include "common/buf.h"
 #include "common/compiler.h"
+#include "common/enc_secret.h"
 #include "common/errors.h"
 
 /* Issues the credential the Server is to hold. credentialId is
@@ -78,7 +80,8 @@ typedef enum {
     PUSH_KC_STEP_UPDATE,
     PUSH_KC_STEP_DELETE,
     PUSH_KC_STEP_POLICY, /* no SecurityPolicy to have the secret encrypted with */
-    PUSH_KC_STEP_ACCESS  /* UpdateCredential is not the user's to call */
+    PUSH_KC_STEP_ACCESS, /* UpdateCredential is not the user's to call */
+    PUSH_KC_STEP_CERTIFICATE /* the secret was encrypted for another certificate */
 } push_kc_step;
 
 typedef struct {
@@ -103,13 +106,16 @@ typedef UA_StatusCode (*push_kc_request_fn)(void *ctx, const gds_buf *publicKey,
 /* job as for push_keycred_run, its issue unused: request gets job->issueCtx,
  * job->serverCert is the channel's (a chain may follow the certificate).
  * policy: what to have the secret encrypted with (gdsc_kc_service_policy),
- * "" if there is none, NULL if the request is already made. *otherCert: the
- * secret was encrypted for another certificate than job->serverCert. */
+ * "" if there is none, NULL if the request is already made. */
 GDS_MUST_CHECK gds_status push_keycred_run_cert(UA_Client *c, const push_kc_job *job,
                                                 const char *policy, push_kc_request_fn request,
-                                                push_kc_report *rep, bool *otherCert);
+                                                push_kc_report *rep);
 GDS_MUST_CHECK gds_status push_keycred_delete(UA_Client *c, const char *resourceUri,
                                               push_kc_report *rep);
 const char *push_kc_step_name(push_kc_step s);
+/* The thumbprint of the Server certificate in what a channel showed (DER, a
+ * chain may follow it). GDS_EINVAL: it starts with none. */
+GDS_MUST_CHECK gds_status push_keycred_thumbprint(const gds_buf *channel,
+                                                  char out[GDS_SHA1_HEX]);
 
 #endif

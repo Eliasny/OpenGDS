@@ -1,8 +1,8 @@
 /* OpenGDS unit test: a KeyCredential pushed with a secret the service encrypts
  * (push_keycred_run_cert, gdsc_keycred.c; OPC 10000-12 v1.05.07 §8.4, §8.5,
  * §8.6). One small server has both ends: KeyCredentialService Objects that
- * differ in their SecurityPolicyUris, one of which can answer "not yet"
- * (§8.5.4 Bad_NothingToDo) or ignore the certificate, and a
+ * differ in their SecurityPolicyUris (one has none), which can answer "not
+ * yet" (§8.5.4 Bad_NothingToDo) or ignore the certificate, and a
  * KeyCredentialConfiguration folder with an Object that has all Methods, one
  * without GetEncryptingKey and one whose UpdateCredential the user may not
  * call.
@@ -47,6 +47,7 @@ static struct {
     unsigned nothingToDo; /* FinishRequest answers Bad_NothingToDo this often */
     bool ignoreKey;       /* a plain secret, whatever certificate was sent */
     bool otherKey;        /* encrypts for caCert instead */
+    bool longId;          /* a CredentialId longer than the client takes */
     unsigned starts, finishes;
     UA_ByteString key;
     UA_String policy;
@@ -117,7 +118,9 @@ METHOD(finish_cb) {
             return UA_STATUSCODE_BADINTERNALERROR;
         }
     }
-    UA_String id = UA_STRING("cred-1");
+    static char tooLong[GDSC_KC_ID_MAX + 2];
+    memset(tooLong, 'x', sizeof(tooLong) - 1);
+    UA_String id = UA_STRING(svc.longId ? tooLong : "cred-1");
     UA_ByteString out = {enc.len ? enc.len : secret.len, enc.len ? enc.data : secret.data};
     UA_String tp = thumb[0] ? UA_STRING(thumb) : UA_STRING_NULL;
     UA_String pol = policy[0] ? UA_STRING(policy) : UA_STRING_NULL;
@@ -262,7 +265,7 @@ static UA_StatusCode request(void *ctx, const gds_buf *publicKey, const char *po
     UA_StatusCode r =
         gdsc_kc_start(q->c, &q->svc, "urn:opengds:test:device", publicKey, policy, &id);
     if(r == UA_STATUSCODE_GOOD)
-        r = gdsc_kc_finish(q->c, &q->svc, &id, q->pollSeconds, out);
+        r = gdsc_kc_finish(q->c, &q->svc, &id, q->pollSeconds, out, NULL);
     UA_NodeId_clear(&id);
     return r;
 }
@@ -289,9 +292,9 @@ static void check_secret(const char *policy) {
     gds_buf_free_secret(&out);
 }
 
-static gds_status push(UA_Client *c, const char *resource, const char *policy,
-                       unsigned pollSeconds, push_kc_report *rep, bool *otherCert) {
-    requester q = {c, service(1000), pollSeconds};
+static gds_status push_from(UA_Client *c, UA_UInt32 from, const char *resource,
+                            const char *policy, unsigned pollSeconds, push_kc_report *rep) {
+    requester q = {c, service(from), pollSeconds};
     push_kc_job job;
     memset(&job, 0, sizeof(job));
     job.name = "mqtt";
@@ -299,42 +302,73 @@ static gds_status push(UA_Client *c, const char *resource, const char *policy,
     job.profileUri = PROFILE;
     job.issueCtx = &q;
     job.serverCert = &chain;
-    return push_keycred_run_cert(c, &job, policy, request, rep, otherCert);
+    return push_keycred_run_cert(c, &job, policy, request, rep);
 }
 
-static UA_StatusCode pick(UA_Client *c, UA_UInt32 id, const char *channel, char *out) {
+static gds_status push(UA_Client *c, const char *resource, const char *policy,
+                       unsigned pollSeconds, push_kc_report *rep) {
+    return push_from(c, 1000, resource, policy, pollSeconds, rep);
+}
+
+/* channel: the policy of the connection to the device; gds: of the Session
+ * with the GDS */
+static UA_StatusCode pick(UA_Client *c, UA_UInt32 id, const char *channel, const char *gds,
+                          char *out) {
     gdsc_kc_service s = service(id);
     UA_String ch = channel ? UA_STRING((char *)(uintptr_t)channel) : UA_STRING_NULL;
-    return gdsc_kc_service_policy(c, &s, channel ? &ch : NULL, out);
+    UA_String g = gds ? UA_STRING((char *)(uintptr_t)gds) : UA_STRING_NULL;
+    return gdsc_kc_service_policy(c, &s, channel ? &ch : NULL, gds ? &g : NULL, out);
 }
 
 static void case_policy(UA_Client *c) {
     printf("the SecurityPolicy\n");
     char p[GDSC_KC_URI_MAX + 1];
-    CHECK_EQ_INT(pick(c, 1000, GDS_POLICY_AES256_RSAPSS, p), UA_STATUSCODE_GOOD);
+    const char *gds = GDS_POLICY_AES128_RSAOAEP;
+    CHECK_EQ_INT(pick(c, 1000, GDS_POLICY_AES256_RSAPSS, gds, p), UA_STATUSCODE_GOOD);
     CHECK(strcmp(p, GDS_POLICY_AES256_RSAPSS) == 0); /* the channel's, listed last */
-    CHECK_EQ_INT(pick(c, 1000, GDS_POLICY_AES128_RSAOAEP, p), UA_STATUSCODE_GOOD);
+    CHECK_EQ_INT(pick(c, 1000, GDS_POLICY_AES128_RSAOAEP, gds, p), UA_STATUSCODE_GOOD);
     CHECK(strcmp(p, GDS_POLICY_BASIC256SHA256) == 0); /* not listed: the first */
-    CHECK_EQ_INT(pick(c, 1000, ECC, p), UA_STATUSCODE_GOOD);
+    CHECK_EQ_INT(pick(c, 1000, ECC, gds, p), UA_STATUSCODE_GOOD);
     CHECK(strcmp(p, GDS_POLICY_BASIC256SHA256) == 0); /* listed, but not supported */
-    CHECK_EQ_INT(pick(c, 1000, NULL, p), UA_STATUSCODE_GOOD);
+    CHECK_EQ_INT(pick(c, 1000, NULL, gds, p), UA_STATUSCODE_GOOD);
     CHECK(strcmp(p, GDS_POLICY_BASIC256SHA256) == 0);
-    CHECK_EQ_INT(pick(c, 1100, GDS_POLICY_BASIC256SHA256, p), UA_STATUSCODE_GOOD);
-    CHECK(strcmp(p, GDS_POLICY_BASIC256SHA256) == 0);
-    CHECK_EQ_INT(pick(c, 1100, ECC, p), UA_STATUSCODE_GOOD);
-    CHECK(strcmp(p, GDS_POLICY_AES256_RSAPSS) == 0);
-    CHECK_EQ_INT(pick(c, 1200, GDS_POLICY_AES256_RSAPSS, p),
+    CHECK_EQ_INT(pick(c, 1200, GDS_POLICY_AES256_RSAPSS, gds, p),
                  UA_STATUSCODE_BADSECURITYPOLICYREJECTED);
+
+    printf("a service without SecurityPolicyUris\n"); /* §8.5.4 */
+    CHECK_EQ_INT(pick(c, 1100, gds, gds, p), UA_STATUSCODE_GOOD);
+    CHECK(strcmp(p, gds) == 0);
+    CHECK_EQ_INT(pick(c, 1100, GDS_POLICY_AES256_RSAPSS, gds, p), UA_STATUSCODE_GOOD);
+    CHECK(strcmp(p, gds) == 0);
+    CHECK_EQ_INT(pick(c, 1100, NULL, gds, p), UA_STATUSCODE_GOOD);
+    CHECK(strcmp(p, gds) == 0);
+    CHECK_EQ_INT(pick(c, 1100, GDS_POLICY_AES256_RSAPSS, ECC, p),
+                 UA_STATUSCODE_BADSECURITYPOLICYREJECTED);
+    CHECK_EQ_INT(pick(c, 1100, GDS_POLICY_AES256_RSAPSS, NULL, p),
+                 UA_STATUSCODE_BADSECURITYPOLICYREJECTED);
+}
+
+/* The GDS is asked for the policy of its Session, not for the device's */
+static void case_no_policy_uris(UA_Client *c) {
+    printf("StartRequest without SecurityPolicyUris\n");
+    reset();
+    char p[GDSC_KC_URI_MAX + 1];
+    CHECK_EQ_INT(pick(c, 1100, GDS_POLICY_AES256_RSAPSS, GDS_POLICY_BASIC256SHA256, p),
+                 UA_STATUSCODE_GOOD);
+    push_kc_report rep;
+    CHECK_EQ_INT(push_from(c, 1100, RES_FULL, p, 0, &rep), GDS_OK);
+    UA_String b = UA_STRING(GDS_POLICY_BASIC256SHA256);
+    CHECK(UA_String_equal(&svc.policy, &b));
+    check_secret(GDS_POLICY_BASIC256SHA256);
 }
 
 static void case_encrypted_by_service(UA_Client *c) {
     printf("the service encrypts for the device\n");
     reset();
     push_kc_report rep;
-    bool other = true;
-    CHECK_EQ_INT(push(c, RES_FULL, GDS_POLICY_AES256_RSAPSS, 0, &rep, &other), GDS_OK);
+    CHECK_EQ_INT(push(c, RES_FULL, GDS_POLICY_AES256_RSAPSS, 0, &rep), GDS_OK);
     CHECK_EQ_INT(rep.failedStep, PUSH_KC_STEP_NONE);
-    CHECK(rep.updated && !other);
+    CHECK(rep.updated);
     CHECK(strcmp(rep.policy, GDS_POLICY_AES256_RSAPSS) == 0);
     /* the certificate alone, without what followed it on the channel */
     CHECK(svc.key.length == leaf.len && memcmp(svc.key.data, leaf.data, leaf.len) == 0);
@@ -344,17 +378,41 @@ static void case_encrypted_by_service(UA_Client *c) {
     printf("encrypted for another certificate\n");
     reset();
     svc.otherKey = true;
-    CHECK_EQ_INT(push(c, RES_FULL, GDS_POLICY_AES256_RSAPSS, 0, &rep, &other), GDS_OK);
-    CHECK(other);
-    CHECK_EQ_INT(dev.updates, 1);
+    CHECK_EQ_INT(push(c, RES_FULL, GDS_POLICY_AES256_RSAPSS, 0, &rep), GDS_EREMOTE);
+    CHECK_EQ_INT(rep.failedStep, PUSH_KC_STEP_CERTIFICATE);
+    CHECK_EQ_INT(dev.updates, 0); /* of no use to the device */
+    CHECK(!rep.updated && strcmp(rep.credentialId, "cred-1") == 0);
 
     printf("UpdateCredential refuses\n");
     reset();
     dev.answer = UA_STATUSCODE_BADCERTIFICATEINVALID;
-    CHECK_EQ_INT(push(c, RES_FULL, GDS_POLICY_AES256_RSAPSS, 0, &rep, &other), GDS_EREMOTE);
+    CHECK_EQ_INT(push(c, RES_FULL, GDS_POLICY_AES256_RSAPSS, 0, &rep), GDS_EREMOTE);
     CHECK_EQ_INT(rep.failedStep, PUSH_KC_STEP_UPDATE);
     CHECK_EQ_INT(rep.failedCode, UA_STATUSCODE_BADCERTIFICATEINVALID);
     CHECK(!rep.updated && strcmp(rep.credentialId, "cred-1") == 0);
+}
+
+/* What gdsadm is told about how FinishRequest came to its status */
+static void case_finish_state(UA_Client *c) {
+    printf("gdsc_kc_finish: an answer it does not take, and a refusal\n");
+    gdsc_kc_service s = service(1000);
+    UA_NodeId id = UA_NODEID_NUMERIC(1, 700);
+    gdsc_kc_credential cred;
+    gdsc_kc_finish_state state;
+    reset();
+    svc.longId = true;
+    CHECK_EQ_INT(gdsc_kc_finish(c, &s, &id, 0, &cred, &state),
+                 UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED);
+    CHECK(state.answered && !state.waited);
+    reset();
+    svc.nothingToDo = 100;
+    CHECK_EQ_INT(gdsc_kc_finish(c, &s, &id, 0, &cred, &state), UA_STATUSCODE_BADNOTHINGTODO);
+    CHECK(!state.answered && !state.waited);
+    reset();
+    svc.nothingToDo = 1;
+    CHECK_EQ_INT(gdsc_kc_finish(c, &s, &id, 5, &cred, &state), UA_STATUSCODE_GOOD);
+    CHECK(state.answered && state.waited);
+    gdsc_kc_credential_clear(&cred);
 }
 
 static gds_status issue(void *ctx, char credentialId[GDSC_KC_ID_MAX + 1], gds_buf *secret) {
@@ -384,15 +442,14 @@ static void case_no_encrypting_key(UA_Client *c) {
     reset();
     svc.ignoreKey = true;
     push_kc_report rep;
-    bool other = false;
-    CHECK_EQ_INT(push(c, RES_NOKEY, GDS_POLICY_BASIC256SHA256, 0, &rep, &other), GDS_OK);
+    CHECK_EQ_INT(push(c, RES_NOKEY, GDS_POLICY_BASIC256SHA256, 0, &rep), GDS_OK);
     CHECK_EQ_INT(dev.updates, 1);
     check_secret(GDS_POLICY_BASIC256SHA256);
 
     printf("a plain secret, GetEncryptingKey there\n");
     reset();
     svc.ignoreKey = true;
-    CHECK_EQ_INT(push(c, RES_FULL, GDS_POLICY_BASIC256SHA256, 0, &rep, &other), GDS_OK);
+    CHECK_EQ_INT(push(c, RES_FULL, GDS_POLICY_BASIC256SHA256, 0, &rep), GDS_OK);
     CHECK_EQ_INT(dev.getKeys, 1);
     check_secret(GDS_POLICY_AES256_RSAPSS);
 }
@@ -401,16 +458,21 @@ static void case_not_allowed(UA_Client *c) {
     printf("the user may not call UpdateCredential\n");
     reset();
     push_kc_report rep;
-    bool other = false;
-    CHECK_EQ_INT(push(c, RES_DENIED, GDS_POLICY_AES256_RSAPSS, 0, &rep, &other), GDS_EREMOTE);
+    CHECK_EQ_INT(push(c, RES_DENIED, GDS_POLICY_AES256_RSAPSS, 0, &rep), GDS_EREMOTE);
     CHECK_EQ_INT(rep.failedStep, PUSH_KC_STEP_ACCESS);
     CHECK_EQ_INT(rep.failedCode, UA_STATUSCODE_BADUSERACCESSDENIED);
     CHECK_EQ_INT(svc.starts, 0);
     CHECK_EQ_INT(dev.updates, 0);
 
+    printf("the same for a request made earlier\n"); /* gdsadm --request-id */
+    reset();
+    CHECK_EQ_INT(push(c, RES_DENIED, NULL, 0, &rep), GDS_EREMOTE);
+    CHECK_EQ_INT(rep.failedStep, PUSH_KC_STEP_ACCESS);
+    CHECK_EQ_INT(svc.finishes, 0); /* not collected */
+
     printf("no usable SecurityPolicy\n");
     reset();
-    CHECK_EQ_INT(push(c, "urn:opengds:test:broker:none", "", 0, &rep, &other), GDS_EREMOTE);
+    CHECK_EQ_INT(push(c, "urn:opengds:test:broker:none", "", 0, &rep), GDS_EREMOTE);
     CHECK_EQ_INT(rep.failedStep, PUSH_KC_STEP_POLICY);
     CHECK(!rep.created);
     CHECK_EQ_INT(svc.starts, 0);
@@ -421,15 +483,14 @@ static void case_not_yet(UA_Client *c) {
     reset();
     svc.nothingToDo = 2;
     push_kc_report rep;
-    bool other = false;
-    CHECK_EQ_INT(push(c, RES_FULL, GDS_POLICY_AES256_RSAPSS, 5, &rep, &other), GDS_OK);
+    CHECK_EQ_INT(push(c, RES_FULL, GDS_POLICY_AES256_RSAPSS, 5, &rep), GDS_OK);
     CHECK_EQ_INT(svc.finishes, 3);
     check_secret(GDS_POLICY_AES256_RSAPSS);
 
     printf("still waiting when the time is over\n");
     reset();
     svc.nothingToDo = 100;
-    CHECK_EQ_INT(push(c, RES_FULL, GDS_POLICY_AES256_RSAPSS, 0, &rep, &other), GDS_EREMOTE);
+    CHECK_EQ_INT(push(c, RES_FULL, GDS_POLICY_AES256_RSAPSS, 0, &rep), GDS_EREMOTE);
     CHECK_EQ_INT(rep.failedStep, PUSH_KC_STEP_ISSUE);
     CHECK(gdsc_kc_not_yet(rep.failedCode));
     CHECK_EQ_INT(dev.updates, 0);
@@ -497,6 +558,8 @@ int main(void) {
         UA_Client_getConfig(c)->timeout = CLIENT_TIMEOUT_MS;
     if(c && CHECK_EQ_INT(UA_Client_connect(c, url), UA_STATUSCODE_GOOD)) {
         case_policy(c);
+        case_no_policy_uris(c);
+        case_finish_state(c);
         case_encrypted_by_service(c);
         case_no_encrypting_key(c);
         case_plain_issue(c);

@@ -336,7 +336,10 @@ plain text: what FinishRequest returns goes to UpdateCredential unchanged.
 The SecurityPolicy is one of the service's SecurityPolicyUris (§8.5.4) that
 `gdsadm` supports (Basic256Sha256, Aes128_Sha256_RsaOaep,
 Aes256_Sha256_RsaPss), the one of the connection to the device if listed.
-When the list has none of these, nothing is requested.
+A service without SecurityPolicyUris is asked for the SecurityPolicy of
+`gdsadm`'s own connection to the GDS, which the GDS has to support (§8.5.4).
+When the list has none of these and the device's certificate is RSA, nothing
+is requested.
 
 Where the device's certificate is not RSA, or the GDS returns a plain secret
 all the same, `gdsadm` calls GetEncryptingKey (§8.6.6) and encrypts the
@@ -348,20 +351,29 @@ plain text, although §8.6.7 would allow that inside the encrypted channel,
 and `gdsadm` writes it nowhere. The GDS keeps only a salted hash of it.
 
 The new credential replaces the device's earlier one in the GDS as soon as it
-is issued. If the device does not take it, `gdsadm` says so; run `push
-keycred` again (without `--request-id`) to issue and deliver another.
+is issued. If the device does not take it, or gets no chance to, `gdsadm`
+says so; run `push keycred` again (without `--request-id`) to issue and
+deliver another. When a call gets no answer, `gdsadm` says that it does not
+know whether the device took the credential, or whether the GDS completed the
+request. A secret that the GDS encrypted for another certificate than the one
+the device presents is not sent to the device.
 
 `--poll-seconds` waits for an approval. When the request is still waiting at
-the end, `gdsadm` prints its RequestId and the command that goes on:
+the end, or the connection to the GDS is lost while it waits, `gdsadm` prints
+its RequestId and the command that goes on:
 
 ```sh
 gdsadm push keycred urn:example:plc7 --service mqtt ... --request-id 'ns=2;g=...'
 ```
 
 With `--request-id` no new request is made: FinishRequest, from the same
-client certificate (§8.5.6), then the same delivery. If the device's
-certificate has changed since, `gdsadm` says that the secret was encrypted for
-another one, and the device decides whether it takes it.
+client certificate (§8.5.6), then the same delivery.
+
+Use `--request-id` with the same device URI and `--service` as the command
+that printed it. `gdsadm` cannot check that a request belongs to the device
+named: FinishRequest does not say for whom it was made. An encrypted secret
+for another certificate than the device's (another device's, or an earlier one
+of this device) is not delivered; a plain secret would be.
 
 `push keycred-delete` reads the Object's CredentialId, calls
 DeleteCredential (§8.6.8) and then Revoke (§8.5.7) on the GDS for that

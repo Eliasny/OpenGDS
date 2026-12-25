@@ -193,7 +193,7 @@ static UA_StatusCode listed_policy(UA_Client *c, const gdsc_kc_service *s,
 }
 
 UA_StatusCode gdsc_kc_service_policy(UA_Client *c, const gdsc_kc_service *svc,
-                                     const UA_String *channelPolicy,
+                                     const UA_String *channelPolicy, const UA_String *gdsPolicy,
                                      char policy[GDSC_KC_URI_MAX + 1]) {
     policy[0] = '\0';
     bool present = false;
@@ -201,15 +201,12 @@ UA_StatusCode gdsc_kc_service_policy(UA_Client *c, const gdsc_kc_service *svc,
     if(present)
         return r;
     /* OPC 10000-12 §8.5.4: "If not present, The Server shall support all of
-     * the SecurityPoliciesUris returned by GetEndpoints". Any of those may be
-     * asked for; the receiver has shown that it knows the channel's. */
-    UA_String own = UA_STRING(GDS_POLICY_AES256_RSAPSS);
-    const UA_String *p =
-        channelPolicy &&
-                gds_enc_secret_policy_ok((const char *)channelPolicy->data, channelPolicy->length)
-            ? channelPolicy
-            : &own;
-    return copy_str(p, policy, GDSC_KC_URI_MAX + 1);
+     * the SecurityPoliciesUris returned by GetEndpoints". The GDS's endpoints:
+     * the policy of the Session with it is certainly among them. */
+    if(!gdsPolicy ||
+       !gds_enc_secret_policy_ok((const char *)gdsPolicy->data, gdsPolicy->length))
+        return UA_STATUSCODE_BADSECURITYPOLICYREJECTED;
+    return copy_str(gdsPolicy, policy, GDSC_KC_URI_MAX + 1);
 }
 
 UA_StatusCode gdsc_kc_start(UA_Client *c, const gdsc_kc_service *svc, const char *applicationUri,
@@ -250,18 +247,22 @@ static UA_StatusCode opt_str(const UA_Variant *v, char *dst, size_t dstLen) {
 }
 
 /* FinishRequest(requestId, FALSE) once. thumb and policy NULL: only
- * CredentialId and a plain secret are read. */
+ * CredentialId and a plain secret are read. *good: the call returned Good,
+ * whatever the checks of its outputs say. */
 static UA_StatusCode kc_finish(UA_Client *c, const gdsc_kc_service *svc,
                                const UA_NodeId *requestId, char *credentialId, gds_buf *secret,
-                               char *thumb, char *policy) {
+                               char *thumb, char *policy, bool *good) {
     UA_Boolean cancel = false;
     UA_Variant in[2];
     UA_Variant_setScalar(&in[0], (void *)(uintptr_t)requestId, &UA_TYPES[UA_TYPES_NODEID]);
     UA_Variant_setScalar(&in[1], &cancel, &UA_TYPES[UA_TYPES_BOOLEAN]);
     UA_Variant *out = NULL;
     size_t outN = 0;
-    UA_StatusCode r =
-        call(c, &svc->node, svc->ns, "FinishRequest", 2, in, policy ? 4 : 2, &out, &outN);
+    /* no minimum here: too few outputs is a check of a Good answer too */
+    UA_StatusCode r = call(c, &svc->node, svc->ns, "FinishRequest", 2, in, 0, &out, &outN);
+    *good = r == UA_STATUSCODE_GOOD;
+    if(r == UA_STATUSCODE_GOOD && outN < (policy ? 4u : 2u))
+        r = UA_STATUSCODE_BADUNEXPECTEDERROR;
     const UA_String *id = NULL;
     const UA_ByteString *sec = NULL;
     if(r == UA_STATUSCODE_GOOD)
@@ -297,13 +298,15 @@ bool gdsc_kc_not_yet(UA_StatusCode r) {
 /* kc_finish until it has an answer or pollSeconds are over */
 static UA_StatusCode kc_poll(UA_Client *c, const gdsc_kc_service *svc,
                              const UA_NodeId *requestId, unsigned pollSeconds,
-                             char *credentialId, gds_buf *secret, char *thumb, char *policy) {
+                             char *credentialId, gds_buf *secret, char *thumb, char *policy,
+                             gdsc_kc_finish_state *state) {
     const struct timespec step = {POLL_STEP_MS / 1000, (POLL_STEP_MS % 1000) * 1000000L};
     UA_StatusCode r;
     for(long waited = 0;; waited += POLL_STEP_MS) {
-        r = kc_finish(c, svc, requestId, credentialId, secret, thumb, policy);
+        r = kc_finish(c, svc, requestId, credentialId, secret, thumb, policy, &state->answered);
         if(!gdsc_kc_not_yet(r) || waited >= (long)pollSeconds * 1000L)
             break;
+        state->waited = true;
         nanosleep(&step, NULL); /* §8.5.6: not complete while waiting for approval */
     }
     return r;
@@ -311,10 +314,14 @@ static UA_StatusCode kc_poll(UA_Client *c, const gdsc_kc_service *svc,
 
 UA_StatusCode gdsc_kc_finish(UA_Client *c, const gdsc_kc_service *svc,
                              const UA_NodeId *requestId, unsigned pollSeconds,
-                             gdsc_kc_credential *out) {
+                             gdsc_kc_credential *out, gdsc_kc_finish_state *state) {
     memset(out, 0, sizeof(*out));
+    gdsc_kc_finish_state own;
+    if(!state)
+        state = &own;
+    memset(state, 0, sizeof(*state));
     UA_StatusCode r = kc_poll(c, svc, requestId, pollSeconds, out->id, &out->secret,
-                              out->thumbprint, out->policy);
+                              out->thumbprint, out->policy, state);
     if(r != UA_STATUSCODE_GOOD)
         gdsc_kc_credential_clear(out);
     return r;
@@ -326,9 +333,10 @@ UA_StatusCode gdsc_kc_request(UA_Client *c, const gdsc_kc_service *svc,
     credentialId[0] = '\0';
     memset(secret, 0, sizeof(*secret));
     UA_NodeId req;
+    gdsc_kc_finish_state state = {0};
     UA_StatusCode r = gdsc_kc_start(c, svc, applicationUri, NULL, NULL, &req);
     if(r == UA_STATUSCODE_GOOD)
-        r = kc_poll(c, svc, &req, pollSeconds, credentialId, secret, NULL, NULL);
+        r = kc_poll(c, svc, &req, pollSeconds, credentialId, secret, NULL, NULL, &state);
     UA_NodeId_clear(&req);
     return r;
 }

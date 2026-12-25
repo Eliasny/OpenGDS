@@ -73,9 +73,12 @@ void gdsc_kc_credential_clear(gdsc_kc_credential *c);
 /* The SecurityPolicy to ask the service to encrypt a secret with: one of its
  * SecurityPolicyUris that gds_enc_secret supports, channelPolicy (the policy
  * of the channel to whoever receives the secret, may be NULL) before the
- * others. Bad_SecurityPolicyRejected: the service lists none. */
+ * others. A service without that Property: gdsPolicy, that of the Session
+ * with the GDS (§8.5.4). Bad_SecurityPolicyRejected: there is no such
+ * policy. */
 GDS_MUST_CHECK UA_StatusCode gdsc_kc_service_policy(UA_Client *c, const gdsc_kc_service *svc,
                                                     const UA_String *channelPolicy,
+                                                    const UA_String *gdsPolicy,
                                                     char policy[GDSC_KC_URI_MAX + 1]);
 
 /* StartRequest (§8.5.5), no roles. publicKey: the DER certificate to encrypt
@@ -84,12 +87,21 @@ GDS_MUST_CHECK UA_StatusCode gdsc_kc_start(UA_Client *c, const gdsc_kc_service *
                                            const char *applicationUri, const gds_buf *publicKey,
                                            const char *policy, UA_NodeId *requestId);
 
+/* How gdsc_kc_finish came to its status */
+typedef struct {
+    bool answered; /* the last call returned Good: a failure is then a check of
+                    * what it returned */
+    bool waited;   /* an earlier call said "not yet" */
+} gdsc_kc_finish_state;
+
 /* FinishRequest (§8.5.6), repeated for up to pollSeconds while the service
  * has no answer yet; 0 calls it once. Same client certificate as
- * gdsc_kc_start. *out is cleared with gdsc_kc_credential_clear. */
+ * gdsc_kc_start. *out is cleared with gdsc_kc_credential_clear; state may be
+ * NULL. */
 GDS_MUST_CHECK UA_StatusCode gdsc_kc_finish(UA_Client *c, const gdsc_kc_service *svc,
                                             const UA_NodeId *requestId, unsigned pollSeconds,
-                                            gdsc_kc_credential *out);
+                                            gdsc_kc_credential *out,
+                                            gdsc_kc_finish_state *state);
 
 /* Is r FinishRequest's "not yet"? §8.5.4 names Bad_NothingToDo, §8.5.6
  * Bad_RequestNotComplete. */

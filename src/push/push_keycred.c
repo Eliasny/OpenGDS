@@ -30,6 +30,7 @@ const char *push_kc_step_name(push_kc_step s) {
     case PUSH_KC_STEP_DELETE: return "DeleteCredential";
     case PUSH_KC_STEP_POLICY: return "choose the SecurityPolicy";
     case PUSH_KC_STEP_ACCESS: return "check the right to call UpdateCredential";
+    case PUSH_KC_STEP_CERTIFICATE: return "compare the certificate";
     default: return "?";
     }
 }
@@ -67,6 +68,11 @@ static gds_buf leaf_of(const gds_buf *der) {
     X509_free(x);
     ERR_clear_error();
     return leaf;
+}
+
+gds_status push_keycred_thumbprint(const gds_buf *channel, char out[GDS_SHA1_HEX]) {
+    gds_buf leaf = leaf_of(channel);
+    return leaf.len ? gds_sha1_hex(&leaf, out) : GDS_EINVAL;
 }
 
 /* Can a secret be encrypted for cert with this policy? */
@@ -182,14 +188,15 @@ static gds_status may_update(UA_Client *c, const UA_NodeId *obj, push_kc_report 
 /* Steps 3 and 4: what the service answered, to the Server */
 static gds_status deliver(UA_Client *c, const push_kc_job *job, const char *policy,
                           const UA_NodeId *obj, const gdsc_kc_credential *cred,
-                          push_kc_report *rep, bool *otherCert) {
+                          push_kc_report *rep) {
     memcpy(rep->credentialId, cred->id, sizeof(rep->credentialId));
     if(cred->policy[0]) { /* encrypted by the service: passed on unchanged */
-        gds_buf channel = leaf_of(job->serverCert);
         char own[GDS_SHA1_HEX] = "";
-        *otherCert = channel.len && cred->thumbprint[0] &&
-                     gds_sha1_hex(&channel, own) == GDS_OK &&
-                     strcasecmp(own, cred->thumbprint) != 0;
+        /* of no use to a Server with another certificate */
+        if(cred->thumbprint[0] &&
+           push_keycred_thumbprint(job->serverCert, own) == GDS_OK &&
+           strcasecmp(own, cred->thumbprint) != 0)
+            return failed(rep, PUSH_KC_STEP_CERTIFICATE, UA_STATUSCODE_BADCERTIFICATEINVALID);
         memcpy(rep->policy, cred->policy, sizeof(rep->policy));
         return update(c, obj, &cred->secret, cred->thumbprint, rep);
     }
@@ -203,12 +210,10 @@ static gds_status deliver(UA_Client *c, const push_kc_job *job, const char *poli
 }
 
 gds_status push_keycred_run_cert(UA_Client *c, const push_kc_job *job, const char *policy,
-                                 push_kc_request_fn request, push_kc_report *rep,
-                                 bool *otherCert) {
-    if(!rep || !otherCert)
+                                 push_kc_request_fn request, push_kc_report *rep) {
+    if(!rep)
         return GDS_EINVAL;
     memset(rep, 0, sizeof(*rep));
-    *otherCert = false;
     if(!c || !job || !job->name || !job->resourceUri || !job->profileUri || !request)
         return GDS_EINVAL;
     gds_buf channel = leaf_of(job->serverCert);
@@ -227,7 +232,7 @@ gds_status push_keycred_run_cert(UA_Client *c, const push_kc_job *job, const cha
         s = r == UA_STATUSCODE_GOOD ? GDS_OK : failed(rep, PUSH_KC_STEP_ISSUE, r);
     }
     if(s == GDS_OK)
-        s = deliver(c, job, policy, &obj, &cred, rep, otherCert);
+        s = deliver(c, job, policy, &obj, &cred, rep);
     gdsc_kc_credential_clear(&cred);
     UA_NodeId_clear(&obj);
     return s;

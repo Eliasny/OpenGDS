@@ -27,8 +27,11 @@
 #       refused without KeyCredentialAdmin, then deleted on the device and
 #       revoked on the GDS (keycred-delete)
 #   7c. approval = manual: the request is still waiting when --poll-seconds
-#       ends; the command gdsadm prints collects it after the approval
-#   7d. a device that refuses UpdateCredential: gdsadm says what the state is
+#       ends; the command gdsadm prints, with an argument that needs quoting,
+#       collects it after the approval
+#   7d. a device that holds a credential refuses the next one: gdsadm says
+#       that the old secret is no longer known to the GDS
+#   7e. a device without one refuses: the same report without that sentence
 #   8-10. certs revoke and apps unregister (the CRL is checked with openssl)
 #   11. gdsadm apps import of a CSV and a JSON file: per-record report,
 #       already registered records left alone, those that differ reported,
@@ -388,9 +391,12 @@ restart_gds() { # restart_gds <approval> <log>
     wait_log "$PID" "$2" opengdsd
 }
 restart_gds manual "$W/gds-manual.log"
-# shellcheck disable=SC2046
+# a file name the printed command has to quote
+ODD="$W/pw file's \$x"
+cp -p "$W/admin.pw" "$ODD"
 if "$GDSADM" push keycred "$DEV_URI" --service mqtt --endpoint-url mqtts://127.0.0.1:1883 \
-    --poll-seconds 1 $(conn admin "$W/admin.pw") > "$W/kc5.txt" 2>&1; then
+    --poll-seconds 1 --gds "$GDS" --cert "$ADM_CERT" --key "$ADM_KEY" --trust "$W/ca/ca.der" \
+    --crl "$W/ca/ca.crl" --user admin --password-file "$ODD" > "$W/kc5.txt" 2>&1; then
     cat "$W/kc5.txt"; fail "a request nobody approved was delivered"
 fi
 cat "$W/kc5.txt"
@@ -414,7 +420,28 @@ ID3=$(sed -n 's/^credential \(opengds-[0-9A-Fa-f]*\) pushed.*/\1/p' "$W/kc7.txt"
 [ "$(kc_requests)" = "$ASKED" ] || fail "--request-id made a new request"
 restart_gds auto "$W/gds-auto.log"
 
-echo "=============== 7d. a device that refuses the credential ==============="
+echo "=============== 7d. a refused credential, on a device that holds one ==============="
+# A second certificate from the GDS: the device's channel takes it, but it is
+# not mapped to SecurityAdmin there, so UpdateCredential refuses it
+ADM2_URI="urn:opengds:push-tracer:gdsadm2"
+"$PULL" --gds "$GDS" --pki "$W/pki-adm2" --trust "$W/ca/ca.der" --crl "$W/ca/ca.crl" \
+    --user admin --password-file "$W/admin.pw" --app-uri "$ADM2_URI" \
+    > "$W/adm2-cert.txt" 2>&1 || { cat "$W/adm2-cert.txt"; fail "a second gdsadm certificate"; }
+# shellcheck disable=SC2046
+if "$GDSADM" push keycred "$DEV_URI" --service mqtt \
+    $(conn admin "$W/admin.pw" "$W/pki-adm2/own/cert.der" "$W/pki-adm2/own/private/key.der") \
+    > "$W/kc8.txt" 2>&1; then
+    cat "$W/kc8.txt"; fail "a credential the device refused was reported as delivered"
+fi
+cat "$W/kc8.txt"
+ID4=$(kc_ids)
+[ -n "$ID4" ] && [ "$ID4" != "$ID3" ] || fail "no new credential in the store"
+expect "The GDS has issued a new credential (id $ID4), but the device did not take it: UpdateCredential failed with BadUserAccessDenied. The device still uses its old secret, which the GDS no longer knows. Run the same command again" "$W/kc8.txt"
+# shellcheck disable=SC2046
+"$GDSADM" apps unregister "$ADM2_URI" $(conn admin "$W/admin.pw") \
+    > "$W/unreg2.txt" 2>&1 || { cat "$W/unreg2.txt"; fail "apps unregister of the second gdsadm"; }
+
+echo "=============== 7e. a refused credential, on a device without one ==============="
 kill "$DPID" && wait "$DPID" 2>/dev/null
 "$DEV" --port "$DEV_PORT" --pki "$W/pki-dev" --trust "$W/ca/ca.der" --crl "$W/ca/ca.crl" \
     --admin-cert "$ADM_CERT" --break kc-update-refuse > "$W/refusing-device.log" 2>&1 &
@@ -422,13 +449,13 @@ DPID=$!
 wait_log "$DPID" "$W/refusing-device.log" "push_test_server --break kc-update-refuse"
 # shellcheck disable=SC2046
 if "$GDSADM" push keycred "$DEV_URI" --service mqtt $(conn admin "$W/admin.pw") \
-    > "$W/kc8.txt" 2>&1; then
-    cat "$W/kc8.txt"; fail "a credential the device refused was reported as delivered"
+    > "$W/kc9.txt" 2>&1; then
+    cat "$W/kc9.txt"; fail "a credential the device refused was reported as delivered"
 fi
-cat "$W/kc8.txt"
-ID4=$(kc_ids)
-[ -n "$ID4" ] && [ "$ID4" != "$ID3" ] || fail "no new credential in the store"
-expect "The GDS has issued a new credential (id $ID4), but the device did not take it: UpdateCredential failed with BadInvalidArgument. Run the same command again" "$W/kc8.txt"
+cat "$W/kc9.txt"
+ID5=$(kc_ids)
+[ -n "$ID5" ] && [ "$ID5" != "$ID4" ] || fail "no new credential in the store"
+expect "The GDS has issued a new credential (id $ID5), but the device did not take it: UpdateCredential failed with BadInvalidArgument. Run the same command again" "$W/kc9.txt"
 
 echo "=============== 8. gdsadm certs revoke (no CertificateAuthorityAdmin: refused) ==============="
 # shellcheck disable=SC2046
