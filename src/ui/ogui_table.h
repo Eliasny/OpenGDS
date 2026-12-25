@@ -5,7 +5,7 @@
  * A row (OguiRow) holds an id, one text per column, an alarm priority for
  * the marker column and a pointer for the program's own record. Columns are
  * declared once with a kind: plain text, an identifier in the mono font
- * (URIs, thumbprints), dimmed text (a normal state such as "Valid") or the
+ * (URIs, thumbprints), a URI in that font cut in the middle, dimmed text (a normal state such as "Valid") or the
  * alarm marker. Update a row with ogui_row_set_text: the view follows.
  * SPDX-License-Identifier: MPL-2.0 */
 #ifndef OPENGDS_UI_OGUI_TABLE_H
@@ -43,7 +43,8 @@ typedef enum {
     OGUI_COL_TEXT = 0,
     OGUI_COL_MONO,   /* identifiers: URIs, thumbprints, addresses */
     OGUI_COL_DIM,    /* normal-state text, greyed */
-    OGUI_COL_MARKER  /* the alarm marker of the row's priority; no text */
+    OGUI_COL_MARKER, /* the alarm marker of the row's priority; no text */
+    OGUI_COL_URI     /* as OGUI_COL_MONO, cut in the middle: URIs end apart */
 } ogui_col_kind;
 
 typedef struct {

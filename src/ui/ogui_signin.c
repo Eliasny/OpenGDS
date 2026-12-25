@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "ogui_certview.h"
+#include "ogui_dialog.h"
 #include "ogui_pki.h"
 #include "ogui_shell.h"
 #include "ogui_style.h"
@@ -586,6 +587,7 @@ void ogui_signin_dialog(GtkWindow *parent, OguiSession *session, const char *pro
     g_object_set_data_full(G_OBJECT(st->win), "ogui-signin", st, signin_free);
     g_signal_connect(st->win, "close-request", G_CALLBACK(on_close_request), st);
     g_signal_connect(st->win, "unrealize", G_CALLBACK(on_unrealize), st);
+    ogui_dialog_escape(st->win);
 
     GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     GtkWidget *grid = gtk_grid_new();
@@ -667,6 +669,8 @@ void ogui_signin_dialog(GtkWindow *parent, OguiSession *session, const char *pro
     st->error = gtk_label_new("");
     gtk_label_set_xalign(GTK_LABEL(st->error), 0);
     gtk_label_set_wrap(GTK_LABEL(st->error), TRUE);
+    /* it shows names from the server's certificate: a long one wraps too */
+    gtk_label_set_wrap_mode(GTK_LABEL(st->error), PANGO_WRAP_WORD_CHAR);
     gtk_label_set_selectable(GTK_LABEL(st->error), TRUE);
     gtk_widget_add_css_class(st->error, "ogui-error");
     gtk_widget_set_visible(st->error, FALSE);

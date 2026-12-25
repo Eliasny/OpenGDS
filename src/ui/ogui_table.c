@@ -142,7 +142,7 @@ static void cell_update(GtkWidget *w, OguiRow *r, const col_info *ci) {
         return;
     }
     gtk_widget_remove_css_class(w, "ogui-strong");
-    if(ci->col.kind == OGUI_COL_MONO)
+    if(ci->col.kind == OGUI_COL_MONO || ci->col.kind == OGUI_COL_URI)
         gtk_widget_add_css_class(w, "ogui-mono");
     gboolean dim = ci->col.kind == OGUI_COL_DIM ||
                    (ci->col.text < 32 && (r->dimmed & (1u << ci->col.text)) != 0);
@@ -168,7 +168,8 @@ static void f_setup(GtkSignalListItemFactory *f, GObject *o, gpointer data) {
     } else {
         w = gtk_label_new("");
         gtk_label_set_xalign(GTK_LABEL(w), 0);
-        gtk_label_set_ellipsize(GTK_LABEL(w), PANGO_ELLIPSIZE_END);
+        gtk_label_set_ellipsize(GTK_LABEL(w), ci->col.kind == OGUI_COL_URI ? PANGO_ELLIPSIZE_MIDDLE
+                                                                           : PANGO_ELLIPSIZE_END);
         gtk_label_set_single_line_mode(GTK_LABEL(w), TRUE);
     }
     g_object_set_data(o, "ogui-col", data);

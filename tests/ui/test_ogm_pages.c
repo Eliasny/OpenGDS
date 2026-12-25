@@ -12,6 +12,8 @@
  *   T8  an export that fails says so: the trust list's, the audit log's and
  *       the certificate viewer's
  *   T9  an empty view says why, a collapsed tree item and the Enable label
+ *   T10 the columns of the applications, the requests and the audit log at
+ *       1360 px
  *   T12 a form that waits for its answer: Cancel, Disconnect, another
  *       sign-in and a lost connection
  *
@@ -52,8 +54,13 @@
 #define T_CRL 4
 #define C_NAME 1
 #define C_STATUS 6
-/* and of the requests' table */
+#define C_URI 3
+/* of the requests' table */
 #define R_APP 1
+#define R_URI 2
+/* and of the audit log's */
+#define A_TIME 0
+#define A_RESULT 5
 
 static struct {
     const char *url, *ca, *crl, *pki;
@@ -391,6 +398,14 @@ static const char *row_id(const char *pageId, guint i) {
     (void)g_strlcpy(id, r ? ogui_row_get_id(r) : "", sizeof(id));
     g_clear_object(&r);
     return id;
+}
+
+/* The row, borrowed, or NULL. */
+static OguiRow *row_at(const char *pageId, guint i) {
+    OguiRow *r = g_list_model_get_item(G_LIST_MODEL(ogui_table_store(table_of(pageId))), i);
+    if(r)
+        g_object_unref(r); /* the store keeps it */
+    return r;
 }
 
 static gboolean has_row(const char *pageId, const char *id) {
@@ -1131,6 +1146,89 @@ static void test_pause(void) {
     CHECK_EQ_INT(count_widgets(win, has_class, "ogui-tool"), before);
 }
 
+/* ---- T10: columns ---- */
+
+static GtkColumnView *view_of(const char *pageId) {
+    return ogui_table_view(table_of(pageId));
+}
+
+/* A label of the table with exactly `text` that the window draws. */
+static GtkLabel *cell_label(const char *pageId, const char *text) {
+    GtkWidget *l = nth_widget(GTK_WIDGET(view_of(pageId)), has_label, text, 0);
+    return l ? GTK_LABEL(l) : NULL;
+}
+
+static void read_whole(const char *pageId, const char *text) {
+    GtkLabel *l = cell_label(pageId, text);
+    if(!CHECK(l && !pango_layout_is_ellipsized(gtk_label_get_layout(l))))
+        printf("%s: \"%s\" is %s\n", pageId, text, l ? "cut" : "not on the screen");
+}
+
+/* Every column is in the window: nothing to scroll to sideways. */
+static void all_columns(const char *pageId) {
+    GtkWidget *sw = table_of(pageId);
+    GtkAdjustment *h = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(sw));
+    double over = gtk_adjustment_get_upper(h) - gtk_adjustment_get_page_size(h);
+    if(!CHECK(over < 1))
+        printf("%s: %.0f px of its columns are off the screen\n", pageId, over);
+}
+
+static void cut_in_the_middle(const char *pageId, const char *text) {
+    GtkLabel *l = cell_label(pageId, text);
+    if(!CHECK(l && gtk_label_get_ellipsize(l) == PANGO_ELLIPSIZE_MIDDLE))
+        printf("%s: \"%s\" %s\n", pageId, text, l ? "is cut at its end" : "is not on the screen");
+}
+
+static void test_columns(void) {
+    printf("=== T10. columns\n");
+    open_page("apps");
+    run_for(300);
+    char text[256];
+    (void)g_strlcpy(text, ogui_row_get_text(row_at("apps", 0), C_URI), sizeof(text));
+    cut_in_the_middle("apps", text);
+    shot(main_window(), "columns-applications");
+
+    open_page("requests");
+    CHECK(ogm_manager_select(T.m, row_id("requests", 0)));
+    run_for(300);
+    all_columns("requests");
+    OguiRow *r = row_at("requests", 0);
+    for(guint c = 0; r && c < 6; c++) {
+        (void)g_strlcpy(text, ogui_row_get_text(r, c), sizeof(text));
+        if(c == R_URI)
+            cut_in_the_middle("requests", text);
+        else if(c != R_APP)
+            read_whole("requests", text);
+    }
+    read_whole("requests", "Waiting");
+    /* the comparison's URI, too */
+    GtkWidget *cmp = nth_widget(page("requests")->widget, has_label, "Device sent", 0);
+    GtkWidget *view = cmp ? gtk_widget_get_ancestor(cmp, GTK_TYPE_COLUMN_VIEW) : NULL;
+    if(CHECK(view != NULL)) {
+        (void)g_strlcpy(text, ogui_row_get_text(r, R_URI), sizeof(text));
+        guint n = 0;
+        for(GtkWidget *l; (l = nth_widget(view, has_label, text, n)) && n < 4; n++)
+            CHECK(gtk_label_get_ellipsize(GTK_LABEL(l)) == PANGO_ELLIPSIZE_MIDDLE);
+        CHECK(n == 2);
+    }
+    shot(main_window(), "columns-requests");
+
+    open_page("audit");
+    run_for(300);
+    r = row_at("audit", 0);
+    if(CHECK(r != NULL)) {
+        (void)g_strlcpy(text, ogui_row_get_text(r, A_TIME), sizeof(text));
+        /* a day and a time */
+        if(!CHECK(g_regex_match_simple("^\\d\\d\\.\\d\\d\\.\\d{4} \\d\\d:\\d\\d:\\d\\d$", text, 0, 0)))
+            printf("the time reads \"%s\"\n", text);
+        read_whole("audit", text);
+        (void)g_strlcpy(text, ogui_row_get_text(r, A_RESULT), sizeof(text));
+        read_whole("audit", text);
+    }
+    all_columns("audit");
+    shot(main_window(), "columns-audit");
+}
+
 /* ---- T5 ---- */
 
 static GtkEditable *comment_entry(void) {
@@ -1791,6 +1889,7 @@ static void on_activate(GtkApplication *app, gpointer data) {
         test_states();
         test_search();
         test_pause();
+        test_columns();
         test_comment();
         test_waiting();
         /* the server is gone */

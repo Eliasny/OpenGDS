@@ -87,6 +87,14 @@ static gboolean on_close_request(GtkWindow *w, gpointer data) {
     return FALSE;
 }
 
+void ogui_dialog_escape(GtkWindow *w) {
+    GtkEventController *c = gtk_shortcut_controller_new();
+    gtk_shortcut_controller_add_shortcut(
+        GTK_SHORTCUT_CONTROLLER(c), gtk_shortcut_new(gtk_keyval_trigger_new(GDK_KEY_Escape, 0),
+                                                     gtk_named_action_new("window.close")));
+    gtk_widget_add_controller(GTK_WIDGET(w), c);
+}
+
 static GtkWindow *dialog_window(GtkWindow *parent, const char *title) {
     ogui_style_init();
     GtkWindow *w = GTK_WINDOW(gtk_window_new());
@@ -99,7 +107,16 @@ static GtkWindow *dialog_window(GtkWindow *parent, const char *title) {
     gtk_widget_add_css_class(GTK_WIDGET(w), "ogui");
     gtk_widget_add_css_class(GTK_WIDGET(w), "ogui-dialog");
     gtk_window_set_default_size(w, 560, -1);
+    ogui_dialog_escape(w);
     return w;
+}
+
+/* A label of a name or a sentence: it wraps, inside a long word too, and
+ * never makes the dialog wider than this. */
+static void wrap(GtkWidget *label) {
+    gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+    gtk_label_set_wrap_mode(GTK_LABEL(label), PANGO_WRAP_WORD_CHAR);
+    gtk_label_set_max_width_chars(GTK_LABEL(label), 60);
 }
 
 static GtkWidget *dialog_body(GtkWidget *lead, const char *heading, const char *markup) {
@@ -113,7 +130,7 @@ static GtkWidget *dialog_body(GtkWidget *lead, const char *heading, const char *
     gtk_widget_set_hexpand(col, TRUE);
     GtkWidget *h = gtk_label_new(heading);
     gtk_label_set_xalign(GTK_LABEL(h), 0);
-    gtk_label_set_wrap(GTK_LABEL(h), TRUE);
+    wrap(h);
     gtk_widget_add_css_class(h, "ogui-heading");
     gtk_box_append(GTK_BOX(col), h);
     if(markup && *markup) {
@@ -121,6 +138,7 @@ static GtkWidget *dialog_body(GtkWidget *lead, const char *heading, const char *
         gtk_label_set_markup(GTK_LABEL(t), markup);
         gtk_label_set_xalign(GTK_LABEL(t), 0);
         gtk_label_set_wrap(GTK_LABEL(t), TRUE);
+        gtk_label_set_wrap_mode(GTK_LABEL(t), PANGO_WRAP_WORD_CHAR);
         gtk_label_set_max_width_chars(GTK_LABEL(t), 70);
         gtk_label_set_selectable(GTK_LABEL(t), TRUE);
         gtk_box_append(GTK_BOX(col), t);
@@ -155,6 +173,7 @@ void ogui_confirm(GtkWindow *parent, const ogui_confirm_spec *spec, OguiConfirmF
         gtk_label_set_markup(GTK_LABEL(l), t);
         g_free(t);
         gtk_label_set_xalign(GTK_LABEL(l), 0);
+        wrap(l);
         gtk_widget_set_margin_top(l, 8);
         gtk_box_append(GTK_BOX(col), l);
         st->typed = gtk_entry_new();

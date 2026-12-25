@@ -130,6 +130,7 @@ static GtkWindow *viewer_window(GtkWindow *parent, const char *title) {
     gtk_widget_add_css_class(GTK_WIDGET(w), "ogui");
     gtk_widget_add_css_class(GTK_WIDGET(w), "ogui-dialog");
     gtk_window_set_default_size(w, 560, 600);
+    ogui_dialog_escape(w);
     return w;
 }
 

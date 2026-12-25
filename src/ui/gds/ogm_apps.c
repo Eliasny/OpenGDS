@@ -387,7 +387,7 @@ void ogm_apps_page_filter(OgmPage *p, int typeFilter) {
 OgmPage *ogm_apps_page_new(OgmManager *m) {
     static const ogui_column cols[] = {
         {"", 34, OGUI_COL_MARKER, C_MARK},     {"Name", 150, OGUI_COL_TEXT, C_NAME},
-        {"Type", 130, OGUI_COL_TEXT, C_TYPE},  {"Application URI", 0, OGUI_COL_MONO, C_URI},
+        {"Type", 130, OGUI_COL_TEXT, C_TYPE},  {"Application URI", 0, OGUI_COL_URI, C_URI},
         {"Key", 90, OGUI_COL_TEXT, C_KEY},     {"Valid to", 100, OGUI_COL_TEXT, C_TO},
         {"Status", 170, OGUI_COL_TEXT, C_STATUS},
     };
