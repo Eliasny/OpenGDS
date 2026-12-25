@@ -1671,7 +1671,8 @@ static int roles_endpoint(UA_Client *c, const char *name, const UA_EndpointType 
     else if(!entry) {
         if((r = read_rules(c, &role, "Endpoints", &have)) != UA_STATUSCODE_GOOD) {
             rc = report("Endpoints", r);
-        } else if(!UA_Variant_hasArrayType(&have, &UA_TYPES[UA_TYPES_ENDPOINTTYPE]) ||
+        } else if(!have.data ||
+                  !UA_Variant_hasArrayType(&have, &UA_TYPES[UA_TYPES_ENDPOINTTYPE]) ||
                   (size_t)number > have.arrayLength) {
             fprintf(stderr, "gdsadm: %s has no Endpoints entry %ld\n", name, number);
             rc = 1;
@@ -1712,6 +1713,48 @@ static bool parse_mode(const char *t, UA_MessageSecurityMode *out) {
     return false;
 }
 
+/* The arguments of add-endpoint and remove-endpoint behind ROLE; *first is
+ * moved past MODE and POLICY_URI */
+static bool endpoint_args(int argc, char **argv, int *first, UA_EndpointType *add,
+                          long *number) {
+    if(!add)
+        return gds_parse_long(argv[4], 1, 65535, number);
+    add->endpointUrl = UA_STRING(argv[4]);
+    /* MODE and POLICY_URI end at the first argument that is an option */
+    if(*first < argc && argv[*first][0] != '-') {
+        if(!parse_mode(argv[*first], &add->securityMode)) {
+            fprintf(stderr, "gdsadm: unknown security mode %s\n", argv[*first]);
+            return false;
+        }
+        (*first)++;
+        if(*first < argc && argv[*first][0] != '-')
+            add->securityPolicyUri = UA_STRING(argv[(*first)++]);
+    }
+    return true;
+}
+
+/* Connects and runs the verb, argv[2]. entry: add-endpoint; number:
+ * remove-endpoint; rule: the identity verbs */
+static int roles_run(adm_args *a, char **argv, UA_IdentityMappingRuleType *rule,
+                     const UA_EndpointType *entry, long number) {
+    adm_files f;
+    memset(&f, 0, sizeof(f));
+    gdsc_session *gds = NULL;
+    UA_UInt16 ns = 0;
+    int rc = open_gds(a, &f, &gds, &ns);
+    UA_Client *c = rc == 0 ? gdsc_session_client(gds) : NULL;
+    if(rc == 0 && strcmp(argv[2], "list") == 0) {
+        rc = roles_list(c);
+    } else if(rc == 0 && (entry || number)) {
+        rc = roles_endpoint(c, argv[3], entry, number);
+    } else if(rc == 0) {
+        rc = roles_change(c, argv[2], argv, rule);
+    }
+    gdsc_session_close(gds);
+    files_clear(&f);
+    return rc;
+}
+
 int gdsadm_roles(int argc, char **argv) {
     /* argv: gdsadm roles VERB ... */
     if(argc < 3)
@@ -1739,38 +1782,11 @@ int gdsadm_roles(int argc, char **argv) {
     UA_EndpointType entry;
     UA_EndpointType_init(&entry);
     long number = 0;
-    if(addEp) {
-        entry.endpointUrl = UA_STRING(argv[4]);
-        /* MODE and POLICY_URI end at the first argument that is an option */
-        if(first < argc && argv[first][0] != '-') {
-            if(!parse_mode(argv[first], &entry.securityMode)) {
-                fprintf(stderr, "gdsadm: unknown security mode %s\n", argv[first]);
-                return roles_usage();
-            }
-            first++;
-            if(first < argc && argv[first][0] != '-')
-                entry.securityPolicyUri = UA_STRING(argv[first++]);
-        }
-    } else if(removeEp && !gds_parse_long(argv[4], 1, 65535, &number)) {
+    if((addEp || removeEp) &&
+       !endpoint_args(argc, argv, &first, addEp ? &entry : NULL, &number))
         return roles_usage();
-    }
     adm_args a;
     if(!parse_args(argc, argv, first, &a, false))
         return roles_usage();
-    adm_files f;
-    memset(&f, 0, sizeof(f));
-    gdsc_session *gds = NULL;
-    UA_UInt16 ns = 0;
-    int rc = open_gds(&a, &f, &gds, &ns);
-    UA_Client *c = rc == 0 ? gdsc_session_client(gds) : NULL;
-    if(rc == 0 && list) {
-        rc = roles_list(c);
-    } else if(rc == 0 && (addEp || removeEp)) {
-        rc = roles_endpoint(c, argv[3], addEp ? &entry : NULL, number);
-    } else if(rc == 0) {
-        rc = roles_change(c, verb, argv, identity ? &rule : NULL);
-    }
-    gdsc_session_close(gds);
-    files_clear(&f);
-    return rc;
+    return roles_run(&a, argv, identity ? &rule : NULL, addEp ? &entry : NULL, number);
 }

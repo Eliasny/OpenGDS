@@ -952,6 +952,15 @@ static bool add_endpoint_rule(fixture *f, const char *role, const char *url) {
     return CHECK(gds_store_rule_add(f->store, &r) == GDS_OK);
 }
 
+/* The entries of a store, for check_stored: nobody has these two Roles */
+static bool add_stored_endpoints(fixture *f) {
+    char spelled[80], withPath[80];
+    (void)snprintf(spelled, sizeof(spelled), "OPC.TCP://127.0.0.1:%u/", (unsigned)test_port());
+    (void)snprintf(withPath, sizeof(withPath), "opc.tcp://127.0.0.1:%u/x", (unsigned)test_port());
+    return add_endpoint_rule(f, "SecurityKeyServerPush", spelled) &&
+           add_endpoint_rule(f, "SecurityKeyServerAccess", withPath);
+}
+
 static bool add_rule(fixture *f, const char *role, UA_IdentityCriteriaType type,
                      const char *criteria) {
     gds_role_rule r;
@@ -1219,7 +1228,7 @@ static void check_moving(fixture *f, UA_Client *user, UA_Client *admin) {
                  UA_STATUSCODE_GOOD);
 }
 
-/* The two entries identities_setup put into the store: another spelling of
+/* The two entries add_stored_endpoints put into the store: another spelling of
  * f->url matches, one with a path (AddEndpoint takes none) does not */
 static void check_stored(fixture *f, UA_Client *admin) {
     static const UA_UInt32 roles[2] = {UA_NS0ID_WELLKNOWNROLE_SECURITYKEYSERVERPUSH,
@@ -1458,15 +1467,9 @@ static bool identities_setup(fixture *f, const char *dir, gds_users *users, char
     UA_Guid rid;
     gds_store_user mara;
     memset(&mara, 0, sizeof(mara));
-    /* entries of a store, for check_stored: nobody has these two Roles */
-    char spelled[80], withPath[80];
-    (void)snprintf(spelled, sizeof(spelled), "OPC.TCP://127.0.0.1:%u/", (unsigned)test_port());
-    (void)snprintf(withPath, sizeof(withPath), "opc.tcp://127.0.0.1:%u/x", (unsigned)test_port());
-    if(!add_endpoint_rule(f, "SecurityKeyServerPush", spelled) ||
-       !add_endpoint_rule(f, "SecurityKeyServerAccess", withPath))
-        return false;
     (void)snprintf(mara.name, sizeof(mara.name), "mara");
-    if(!CHECK(gds_password_hash((const uint8_t *)PASSWORD, strlen(PASSWORD), 10000, hash,
+    if(!add_stored_endpoints(f) ||
+       !CHECK(gds_password_hash((const uint8_t *)PASSWORD, strlen(PASSWORD), 10000, hash,
                                 sizeof(hash)) == GDS_OK) ||
        !CHECK(gds_password_hash((const uint8_t *)PASSWORD, strlen(PASSWORD), 10000,
                                 mara.credential, sizeof(mara.credential)) == GDS_OK) ||

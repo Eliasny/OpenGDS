@@ -716,12 +716,11 @@ static UA_StatusCode add_rule(const role_ref *role, const gds_session *caller, g
         res = UA_STATUSCODE_BADALREADYEXISTS;
     else if(nRules >= GDS_MAX_ROLE_RULES)
         res = UA_STATUSCODE_BADRESOURCEUNAVAILABLE;
-    else if(r->kind == GDS_RULE_IDENTITY && !s->singleAdmin &&
-            ((identity_roles(r) | role->bit) & SOD_ROLES) == SOD_ROLES)
-        res = UA_STATUSCODE_BADREQUESTNOTALLOWED; /* separation of duties */
-    else if(r->kind == GDS_RULE_ENDPOINT && role->bit == GDS_ROLE_SECURITY_ADMIN &&
-            shuts_out(caller, &entry, nRules))
-        res = UA_STATUSCODE_BADREQUESTNOTALLOWED; /* §4.4.9 */
+    else if((r->kind == GDS_RULE_IDENTITY && !s->singleAdmin &&
+             ((identity_roles(r) | role->bit) & SOD_ROLES) == SOD_ROLES) ||
+            (r->kind == GDS_RULE_ENDPOINT && role->bit == GDS_ROLE_SECURITY_ADMIN &&
+             shuts_out(caller, &entry, nRules)))
+        res = UA_STATUSCODE_BADREQUESTNOTALLOWED; /* separation of duties; §4.4.9 */
     pthread_mutex_unlock(&rlock);
     if(res != UA_STATUSCODE_GOOD)
         return res;
