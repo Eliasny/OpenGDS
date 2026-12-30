@@ -243,9 +243,14 @@ static void rerun_gds_method(UA_Server *server, gds_server *s, gds_job *j) {
         j->snap.managedGranted = true;
         j->snap.managedApp = j->app;
     }
-    if(j->allowed || j->approval)
+    if(j->allowed || j->approval) {
         r = j->gdsMethod(server, &j->sessionId, &j->snap, &j->methodId, s, &j->objectId, NULL,
                          j->nIn, j->in, j->outSize, j->output);
+    } else { /* the method does not run: its audit event, if it has one */
+        gds_certmgr_hook_refused(s, j->gdsMethod, &j->sessionId, &j->snap, j->nIn, j->in);
+        gds_keycred_hook_refused(s, j->gdsMethod, &j->sessionId, &j->snap, &j->objectId, j->nIn,
+                                 j->in);
+    }
     /* deferred again (rights, then approval): the new job answers; the
      * session copy's flags keep it from asking twice */
     if(r != UA_STATUSCODE_GOODCOMPLETESASYNCHRONOUSLY)

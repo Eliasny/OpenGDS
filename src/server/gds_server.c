@@ -445,7 +445,8 @@ gds_status gds_server_new(const gds_server_config *cfg, gds_server **out) {
     pthread_mutex_init(&s->tlLock, NULL);
     pthread_cond_init(&s->plugCond, NULL);
     s->lockout = gds_lockout_new();
-    if(!s->lockout) {
+    s->refused = gds_refused_new();
+    if(!s->lockout || !s->refused) {
         gds_server_delete(s);
         return GDS_ENOMEM;
     }
@@ -573,6 +574,7 @@ void gds_server_delete(gds_server *s) {
         return;
     gds_worker_stop(s);
     gds_embed_stop(s);
+    gds_refused_flush(s); /* while the store is open */
     __atomic_store_n(&s->stopping, true, __ATOMIC_RELEASE);
     if(s->ua)
         UA_Server_delete(s->ua); /* closes every session, cancels plugin calls */
@@ -583,6 +585,7 @@ void gds_server_delete(gds_server *s) {
     gds_ptl_free(s);
     gds_authz_free(s);
     gds_lockout_free(s->lockout);
+    gds_refused_free(s->refused);
     gds_access_uninstall();
     gds_buf_free(&s->caCert);
     for(size_t i = 0; i < GDS_CA_ISSUERS; i++)

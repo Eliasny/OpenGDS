@@ -30,6 +30,7 @@
 #   31500, 32000 unit_own_config (500 each)
 #   20100 unit_renew_live_exchange, unit_renew_live_connecting (900)
 #   32500 unit_lockout (250)
+#    4500 unit_refused_audit (100)
 add_executable(test_store test_store.c)
 target_link_libraries(test_store PRIVATE gds_store)
 add_test(NAME unit_store COMMAND test_store "${CMAKE_CURRENT_BINARY_DIR}/store-run")
@@ -174,6 +175,13 @@ target_link_libraries(test_cert_requests PRIVATE gds_server)
 add_test(NAME unit_cert_requests
          COMMAND test_cert_requests "${CMAKE_CURRENT_BINARY_DIR}/cert-requests-run")
 set_tests_properties(unit_cert_requests PROPERTIES TIMEOUT 120)
+
+# the events of refused requests and their limits (src/server/gds_refused.c)
+add_executable(test_refused_audit test_refused_audit.c)
+target_link_libraries(test_refused_audit PRIVATE gds_server)
+add_test(NAME unit_refused_audit
+         COMMAND test_refused_audit "${CMAKE_CURRENT_BINARY_DIR}/refused-audit-run")
+set_tests_properties(unit_refused_audit PROPERTIES TIMEOUT 120)
 
 add_executable(test_audit test_audit.c)
 target_link_libraries(test_audit PRIVATE gds_server)

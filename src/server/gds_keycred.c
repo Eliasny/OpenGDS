@@ -340,14 +340,59 @@ static GDS_METHOD(start_impl) {
     return UA_Variant_setScalarCopy(&output[0], &rid, &UA_TYPES[UA_TYPES_NODEID]);
 }
 
+/* May the caller request a credential for the ApplicationUri it named? */
+static bool may_request(void *sessionContext, size_t inputSize, const UA_Variant *input) {
+    const gds_session *ss = sessionContext;
+    const UA_String *uri = NULL;
+    return gds_session_has(sessionContext, GDS_ROLE_KEY_CREDENTIAL_ADMIN) ||
+           (ss && ss->managedGranted) ||
+           (inputSize > 0 &&
+            gds_arg_string(&input[0], GDS_MAX_APPLICATION_URI, &uri) == UA_STATUSCODE_GOOD &&
+            gds_session_is_app(sessionContext, uri));
+}
+
+/* KeyCredentialRequested (§8.5.9). A refusal, and any failure of a caller
+ * without the right, is recorded within limits (gds_refused.c). */
+static void audit_start(gds_server *s, const UA_NodeId *sessionId, void *sessionContext,
+                        const gds_kc_service *k, size_t inputSize, const UA_Variant *input,
+                        UA_StatusCode r) {
+    bool refused = r == UA_STATUSCODE_BADUSERACCESSDENIED ||
+                   r == UA_STATUSCODE_BADSECURITYMODEINSUFFICIENT;
+    if(!k || (!refused && !gds_audit_result(r)))
+        return;
+    size_t n = inputSize < 4 ? inputSize : 4;
+    if(refused ||
+       (r != UA_STATUSCODE_GOOD && !may_request(sessionContext, inputSize, input))) {
+        UA_String res = UA_STRING(k->resourceUri);
+        gds_event_field f;
+        f.nsIndex = 0;
+        f.name = "ResourceUri";
+        UA_Variant_setScalar(&f.value, &res, &UA_TYPES[UA_TYPES_STRING]);
+        gds_refused_audit(s, sessionId, sessionContext,
+                          UA_GDSID_KEYCREDENTIALREQUESTEDAUDITEVENTTYPE,
+                          UA_GDSID_KEYCREDENTIALSERVICETYPE_STARTREQUEST,
+                          UA_GDSID_WELLKNOWNROLE_KEYCREDENTIALADMIN, &f, 1, input, n, r);
+        return;
+    }
+    audit(s, sessionContext, UA_GDSID_KEYCREDENTIALREQUESTEDAUDITEVENTTYPE,
+          UA_GDSID_KEYCREDENTIALSERVICETYPE_STARTREQUEST, k, input, n, r,
+          "KeyCredential request accepted");
+}
+
 static GDS_METHOD(start_request) {
     UA_StatusCode r = start_impl(server, sessionId, sessionContext, methodId, methodContext,
                                  objectId, objectContext, inputSize, input, outputSize, output);
     gds_server *s = gds_ctx(methodContext);
-    audit(s, sessionContext, UA_GDSID_KEYCREDENTIALREQUESTEDAUDITEVENTTYPE,
-          UA_GDSID_KEYCREDENTIALSERVICETYPE_STARTREQUEST, service_of(s, objectId), input,
-          inputSize < 4 ? inputSize : 4, r, "KeyCredential request accepted");
+    audit_start(s, sessionId, sessionContext, service_of(s, objectId), inputSize, input, r);
     return r;
+}
+
+void gds_keycred_hook_refused(gds_server *s, UA_MethodCallback fn, const UA_NodeId *sessionId,
+                              void *sessionContext, const UA_NodeId *objectId, size_t inputSize,
+                              const UA_Variant *input) {
+    if(fn == start_request)
+        audit_start(s, sessionId, sessionContext, service_of(s, objectId), inputSize, input,
+                    UA_STATUSCODE_BADUSERACCESSDENIED);
 }
 
 /* ---- a KeyCredential source (gds_plugin.h) ---- */
