@@ -59,12 +59,15 @@
 #include "ogm_data.h"
 #include "ogm_internal.h"
 #include "ogui_alarm.h"
+#include "ogui_certview.h"
 #include "ogui_dialog.h"
+#include "ogui_pki.h"
 #include "ogui_props.h"
 #include "ogui_certview.h"
 #include "ogui_shell.h"
 #include "ogui_signin.h"
 #include "ogui_table.h"
+#include "ui_certs.h"
 
 #include "common/banned.h"
 
@@ -779,7 +782,296 @@ static void test_event_scroll(GtkApplication *app) {
     gtk_window_destroy(GTK_WINDOW(win));
 }
 
-/* ---- 12. the dialogs' size ---- */
+/* ---- the server certificates trusted one by one (ogui_pki.h) ---- */
+
+#define APP_URI "urn:opengds:test:ui-shell:server"
+
+static const char *wantedText;
+
+static gboolean label_with_wanted(GtkWidget *w) {
+    return GTK_IS_LABEL(w) && strstr(gtk_label_get_text(GTK_LABEL(w)), wantedText) != NULL;
+}
+
+static gboolean has_fingerprint(GtkWidget *w) {
+    return gtk_widget_has_css_class(w, "ogui-fingerprint");
+}
+
+static void test_split(void) {
+    printf("=== 11. the certificates of a chain, within limits\n");
+    test_cert ca = {0}, big = {0};
+    if(CHECK(test_cert_make(&ca, "CA", NULL, NULL, -60, 0) &&
+             test_cert_make(&big, "Big", NULL, NULL, -60, 17000))) {
+        GBytes *nine = g_bytes_ref(ca.der);
+        for(int i = 1; i < 9; i++) {
+            GBytes *more = test_join(nine, ca.der);
+            g_bytes_unref(nine);
+            nine = more;
+        }
+        GPtrArray *a = ogui_pki_split_chain(nine), *b = ogui_pki_split_chain(big.der);
+        CHECK_EQ_INT(a->len, 8);
+        CHECK(g_bytes_get_size(big.der) > (gsize)16 * 1024);
+        CHECK_EQ_INT(b->len, 0);
+        g_ptr_array_unref(a);
+        g_ptr_array_unref(b);
+        g_bytes_unref(nine);
+    }
+    test_cert_free(&ca);
+    test_cert_free(&big);
+}
+
+/* Two CAs; leaf1, leaf2 (later) of the first and leaf3 (latest) of the second,
+ * all of one application, and a self-made one with the same ApplicationUri */
+static struct {
+    test_cert ca, ca2, leaf1, leaf2, leaf3, self;
+} P;
+
+static gboolean make_pins(void) {
+    return test_cert_make(&P.ca, "CA", NULL, NULL, -600000, 0) &&
+           test_cert_make(&P.ca2, "Other CA", NULL, NULL, -600000, 0) &&
+           test_cert_make(&P.leaf1, "server", &P.ca, APP_URI, -300000, 0) &&
+           test_cert_make(&P.leaf2, "server", &P.ca, APP_URI, -200000, 0) &&
+           test_cert_make(&P.leaf3, "server", &P.ca2, APP_URI, -100000, 0) &&
+           test_cert_make(&P.self, "server", NULL, APP_URI, -60, 0);
+}
+
+static void trust(const test_cert *leaf, const test_cert *ca) {
+    GBytes *chain = test_join(leaf->der, ca ? ca->der : NULL);
+    CHECK(ogui_pki_trust(chain, NULL));
+    g_bytes_unref(chain);
+}
+
+static gboolean trusted(const test_cert *leaf) {
+    return ogui_pki_is_trusted(leaf->der);
+}
+
+static void test_pins(void) {
+    printf("=== 12. what \"Trust this server\" stores and removes\n");
+    if(!CHECK(make_pins()))
+        return;
+    test_pki_empty();
+    trust(&P.leaf1, &P.ca2); /* not above the leaf */
+    CHECK_EQ_INT(test_pki("trusted", FALSE), 1);
+    CHECK_EQ_INT(test_pki("issuers", FALSE), 0);
+    test_pki_empty();
+    trust(&P.leaf1, &P.ca);
+    trust(&P.leaf2, &P.ca); /* the later one retires the earlier pin */
+    CHECK_EQ_INT(test_pki("trusted", FALSE), 1);
+    CHECK(trusted(&P.leaf2) && !trusted(&P.leaf1));
+    CHECK_EQ_INT(test_pki("issuers", FALSE), 1);
+    trust(&P.leaf1, &P.ca); /* an earlier one keeps the later pin */
+    CHECK(trusted(&P.leaf1) && trusted(&P.leaf2));
+    test_pki_empty();
+}
+
+/* The question about leaf followed by ca says `says` */
+static void question_says(const test_cert *leaf, const test_cert *ca, const char *says) {
+    GBytes *chain = test_join(leaf->der, ca ? ca->der : NULL);
+    ogui_cert_trust_dialog(NULL, "opc.tcp://server:4840", chain, NULL, NULL);
+    GListModel *tops = gtk_window_get_toplevels();
+    GtkWindow *w = NULL;
+    for(guint i = 0; i < g_list_model_get_n_items(tops); i++) {
+        GtkWindow *o = g_list_model_get_item(tops, i);
+        if(g_strcmp0(gtk_window_get_title(o), "Trust this server?") == 0)
+            w = o;
+        g_object_unref(o);
+    }
+    if(CHECK(w != NULL)) {
+        wantedText = says;
+        CHECK(first_widget(GTK_WIDGET(w), label_with_wanted) != NULL);
+        /* about the certificate, not the CA's after it */
+        CHECK(first_widget(GTK_WIDGET(w), has_fingerprint) != NULL);
+        gtk_window_destroy(w);
+    }
+    g_bytes_unref(chain);
+}
+
+static void known(const test_cert *leaf, const test_cert *ca, gboolean found,
+                  ogui_same_ca sameCa, gboolean newer, const test_cert *named) {
+    GBytes *chain = test_join(leaf->der, ca ? ca->der : NULL);
+    ogui_cert_info old, want;
+    ogui_same_ca same = OGUI_CA_UNKNOWN;
+    gboolean later = FALSE;
+    CHECK_EQ_INT(ogui_pki_known_application(chain, &old, &same, &later), found);
+    CHECK_EQ_INT(same, sameCa);
+    CHECK_EQ_INT(later, newer);
+    if(named) {
+        gsize len = 0;
+        const unsigned char *d = g_bytes_get_data(named->der, &len);
+        CHECK(ogui_cert_parse(d, len, &want) && strcmp(want.sha1, old.sha1) == 0);
+    }
+    g_bytes_unref(chain);
+}
+
+/* The answer "Trust this server" stores what was asked about */
+static void trust_answered(gboolean yes, gpointer chain) {
+    if(yes)
+        CHECK(ogui_pki_trust(chain, NULL));
+}
+
+static GtkWindow *trust_window(void) {
+    GListModel *tops = gtk_window_get_toplevels();
+    GtkWindow *w = NULL;
+    for(guint i = 0; i < g_list_model_get_n_items(tops); i++) {
+        GtkWindow *o = g_list_model_get_item(tops, i);
+        if(g_strcmp0(gtk_window_get_title(o), "Trust this server?") == 0)
+            w = o;
+        g_object_unref(o);
+    }
+    return w;
+}
+
+static GtkWidget *trust_button(GtkWindow *w) {
+    wantedText = "Trust this server";
+    GtkWidget *l = first_widget(GTK_WIDGET(w), label_with_wanted);
+    return l ? gtk_widget_get_ancestor(l, GTK_TYPE_BUTTON) : NULL;
+}
+
+/* The banner that says `says` warns (the alarm marker) or informs */
+static void question_warns(const test_cert *leaf, const test_cert *ca, const char *says,
+                           gboolean warns) {
+    GBytes *chain = test_join(leaf->der, ca ? ca->der : NULL);
+    ogui_cert_trust_dialog(NULL, "opc.tcp://server:4840", chain, NULL, NULL);
+    GtkWindow *w = trust_window();
+    if(CHECK(w != NULL)) {
+        wantedText = says;
+        GtkWidget *l = first_widget(GTK_WIDGET(w), label_with_wanted);
+        GtkWidget *sign = l ? gtk_widget_get_first_child(gtk_widget_get_parent(l)) : NULL;
+        if(CHECK(sign != NULL))
+            CHECK_EQ_INT(gtk_widget_has_css_class(sign, "ogui-marker"), warns);
+        gtk_window_destroy(w);
+    }
+    g_bytes_unref(chain);
+}
+
+/* Pins of the oldest and the latest; the one between them removes the oldest */
+static void test_removed_count(void) {
+    test_pki_empty();
+    trust(&P.leaf3, &P.ca2);
+    trust(&P.leaf1, &P.ca);
+    GBytes *chain = test_join(P.leaf2.der, P.ca.der);
+    CHECK_EQ_INT(ogui_pki_would_remove(chain), 1);
+    ogui_cert_trust_dialog(NULL, "opc.tcp://server:4840", chain, trust_answered, chain);
+    GtkWindow *w = trust_window();
+    if(CHECK(w != NULL)) {
+        wantedText = "Trusting it removes 1 older trusted certificate of this application.";
+        CHECK(first_widget(GTK_WIDGET(w), label_with_wanted) != NULL);
+        GtkWidget *yes = trust_button(w);
+        if(CHECK(yes != NULL))
+            g_signal_emit_by_name(yes, "clicked");
+    }
+    CHECK(!trusted(&P.leaf1) && trusted(&P.leaf2) && trusted(&P.leaf3));
+    CHECK_EQ_INT(ogui_pki_would_remove(chain), 0);
+    g_bytes_unref(chain);
+    /* two older ones */
+    test_pki_empty();
+    trust(&P.leaf2, &P.ca);
+    trust(&P.leaf1, &P.ca);
+    question_says(&P.leaf3, &P.ca2,
+                  "Trusting it removes 2 older trusted certificates of this application.");
+    test_pki_empty();
+}
+
+static void test_known_application(void) {
+    printf("=== 13. another certificate of a trusted application\n");
+    const char *renewed = "shows a new certificate.",
+               *earlier = "shows another certificate of an application you trust.",
+               *other = "shows a different certificate than the one you trusted.";
+    test_pki_empty();
+    known(&P.leaf1, &P.ca, FALSE, OGUI_CA_UNKNOWN, FALSE, NULL);
+    question_says(&P.leaf1, &P.ca, "Nothing vouches for the server at");
+    trust(&P.leaf1, &P.ca);
+    known(&P.leaf1, &P.ca, FALSE, OGUI_CA_UNKNOWN, FALSE, NULL); /* the pinned one itself */
+    known(&P.leaf2, &P.ca, TRUE, OGUI_CA_SAME, TRUE, &P.leaf1);
+    question_says(&P.leaf2, &P.ca, renewed);
+    known(&P.leaf3, &P.ca2, TRUE, OGUI_CA_OTHER, TRUE, &P.leaf1);
+    question_says(&P.leaf3, &P.ca2, other);
+    question_says(&P.leaf3, &P.ca2,
+                  "Trusting it removes 1 older trusted certificate of this application.");
+    /* a server that sends its certificate alone: nothing to check with */
+    const char *untold = "cannot be told: the server sent no CA certificate that issued either.";
+    known(&P.leaf2, NULL, TRUE, OGUI_CA_UNKNOWN, TRUE, &P.leaf1);
+    question_says(&P.leaf2, NULL, other);
+    question_warns(&P.leaf2, NULL, untold, TRUE);
+    /* made by anybody, with a CA certificate after it that issued neither */
+    known(&P.self, &P.ca2, TRUE, OGUI_CA_UNKNOWN, TRUE, &P.leaf1);
+    question_warns(&P.self, &P.ca2, untold, TRUE);
+    /* a renewal by the same CA informs; another CA warns */
+    question_warns(&P.leaf2, &P.ca, renewed, FALSE);
+    question_warns(&P.leaf3, &P.ca2, other, TRUE);
+    /* made by anybody, with the real CA's certificate after it */
+    known(&P.self, &P.ca, TRUE, OGUI_CA_OTHER, TRUE, &P.leaf1);
+    question_says(&P.self, &P.ca, other);
+    test_pki_empty();
+    trust(&P.leaf2, &P.ca);
+    known(&P.leaf1, &P.ca, TRUE, OGUI_CA_SAME, FALSE, &P.leaf2);
+    question_says(&P.leaf1, &P.ca, earlier);
+    trust(&P.leaf1, &P.ca); /* two pins: the later one is named */
+    known(&P.leaf3, &P.ca2, TRUE, OGUI_CA_OTHER, TRUE, &P.leaf2);
+    test_pki_empty();
+    test_removed_count();
+    test_cert *all[] = {&P.ca, &P.ca2, &P.leaf1, &P.leaf2, &P.leaf3, &P.self};
+    for(size_t i = 0; i < G_N_ELEMENTS(all); i++)
+        test_cert_free(all[i]);
+}
+
+/* The file of pki/trusted as an older version could have written it */
+static gboolean put_in_trusted(GBytes *der, const char *name) {
+    char *dir = g_build_filename(g_get_user_config_dir(), "opengds", "pki", "trusted", NULL);
+    char *file = g_build_filename(dir, name, NULL);
+    gsize len = 0;
+    const char *d = g_bytes_get_data(der, &len);
+    const gboolean ok = g_mkdir_with_parents(dir, 0700) == 0 &&
+                        g_file_set_contents(file, d, (gssize)len, NULL);
+    g_free(file);
+    g_free(dir);
+    return ok;
+}
+
+static void ca_is_refused(const test_cert *ca) {
+    CHECK(ogui_cert_is_ca(ca->der));
+    ogui_cert_trust_dialog(NULL, "opc.tcp://server:4840", ca->der, NULL, NULL);
+    GtkWindow *w = trust_window();
+    if(CHECK(w != NULL)) {
+        GtkWidget *yes = trust_button(w);
+        CHECK(yes != NULL && !gtk_widget_get_sensitive(yes));
+        wantedText = "This is a CA certificate, not a server's certificate.";
+        CHECK(first_widget(GTK_WIDGET(w), label_with_wanted) != NULL);
+        gtk_window_destroy(w);
+    }
+    GError *e = NULL;
+    CHECK(!ogui_pki_trust(ca->der, &e));
+    CHECK(e != NULL);
+    g_clear_error(&e);
+    CHECK_EQ_INT(test_pki("trusted", FALSE), 0);
+}
+
+static void test_ca_as_server(void) {
+    printf("=== 14. a CA certificate is not a server's\n");
+    test_cert ca = {0}, signs = {0};
+    test_pki_empty();
+    if(CHECK(test_cert_make(&ca, "CA", NULL, NULL, -60, 0) &&
+             test_cert_add_usage(&ca, "critical,keyCertSign,cRLSign") &&
+             test_cert_make(&signs, "server", NULL, APP_URI, -60, 0) &&
+             test_cert_add_usage(&signs, "critical,digitalSignature,keyCertSign,cRLSign"))) {
+        ca_is_refused(&ca);
+        /* CA FALSE: a self-signed application certificate, whatever it may
+         * sign */
+        CHECK(!ogui_cert_is_ca(signs.der));
+        CHECK(ogui_pki_trust(signs.der, NULL));
+        CHECK(put_in_trusted(ca.der, "old-ca.der"));
+        GPtrArray *a = ogui_pki_trusted();
+        CHECK_EQ_INT(a->len, 1);
+        CHECK(a->len == 1 && g_bytes_equal(a->pdata[0], signs.der));
+        g_ptr_array_unref(a);
+        CHECK(!ogui_pki_is_trusted(ca.der));
+        CHECK_EQ_INT(test_pki("trusted", FALSE), 2); /* not deleted */
+    }
+    test_pki_empty();
+    test_cert_free(&ca);
+    test_cert_free(&signs);
+}
+
+/* ---- 15. the dialogs' size ---- */
 
 #define DIALOG_WIDTH_MAX 700
 
@@ -836,7 +1128,7 @@ static char *repeated(char c, size_t n) {
 }
 
 static void test_dialog_sizes(GtkApplication *app) {
-    printf("=== 12. the dialogs' size\n");
+    printf("=== 15. the dialogs' size\n");
     GBytes *none = g_bytes_new(NULL, 0);
     OguiSession *session = ogui_session_new(none, none);
     g_bytes_unref(none);
@@ -922,6 +1214,10 @@ static void on_activate(GtkApplication *app, gpointer data) {
     test_save();
     test_event_order();
     test_event_scroll(app);
+    test_split();
+    test_pins();
+    test_known_application();
+    test_ca_as_server();
     test_dialog_sizes(app);
     gtk_window_destroy(ogui_shell_window(second));
     gtk_window_destroy(ogui_shell_window(first));
@@ -1321,6 +1617,12 @@ static void on_activate_keys(GtkApplication *app, gpointer data) {
 
 int main(int argc, char **argv) {
     gboolean keys = argc > 1 && strcmp(argv[1], "--keys") == 0;
+    /* the trusted certificates of this run are removed again and again: a
+     * settings folder of its own, never the user's */
+    char *config = g_dir_make_tmp("ogui-shell-XXXXXX", NULL);
+    if(!config || !g_setenv("XDG_CONFIG_HOME", config, TRUE))
+        return 1;
+    g_free(config);
     GtkApplication *app = gtk_application_new("org.opengds.ui.ShellTest", G_APPLICATION_NON_UNIQUE);
     g_signal_connect(app, "activate", G_CALLBACK(keys ? on_activate_keys : on_activate), NULL);
     int rc = g_application_run(G_APPLICATION(app), 1, argv);

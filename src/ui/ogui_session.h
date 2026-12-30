@@ -79,7 +79,7 @@ void ogui_session_disconnect(OguiSession *s);
  * whoever still holds a reference to the session, and wait at most
  * `timeoutMs` for it. Nothing of the session runs afterwards. FALSE: the
  * worker is still in a call to a server that does not answer, or an
- * ogui_fetch_server_cert is (that one is not waited for). The program must
+ * ogui_fetch_server_cert or ogui_session_fetch_server_cert is (that one is not waited for). The program must
  * then leave with _exit: exit and a return from main take down state,
  * OpenSSL's for one, that the call still uses. */
 gboolean ogui_session_shutdown(OguiSession *s, guint timeoutMs);
@@ -128,10 +128,19 @@ void ogui_session_condition_refresh(OguiSession *s);
 /* Fetch the server's certificate without trusting it (GetEndpoints over a
  * channel without security, which the server always offers for discovery,
  * OPC 10000-4 §5.4.4), for the "Trust this server?" question. `done` gets
- * the DER of the SignAndEncrypt endpoint with the strongest policy, or
- * NULL and the status. */
+ * the server's certificate (DER) of the SignAndEncrypt endpoint with the
+ * strongest policy, without anything that follows it in that field, or NULL
+ * and the status. */
 typedef void (*OguiCertFunc)(GBytes *der, guint32 status, gpointer data);
 void ogui_fetch_server_cert(const char *url, guint timeoutMs, OguiCertFunc done, gpointer data);
+/* As ogui_fetch_server_cert, and then reads the CA certificates the server
+ * sends in its OpenSecureChannel answer, with this session's certificate:
+ * `done` then gets the server's certificate followed by them (DER, one after
+ * the other). A server that sends none, or does not open that channel, gives
+ * the certificate alone: CA certificates are taken from that answer only,
+ * which is signed with the certificate's key. */
+void ogui_session_fetch_server_cert(OguiSession *s, const char *url, guint timeoutMs,
+                                    OguiCertFunc done, gpointer data);
 
 /* Read a TrustList (OPC 10000-12 §7.8.2: Open for reading, Read until the
  * end, Close) on the worker thread. `trustList` is the NodeId of the

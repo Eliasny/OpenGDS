@@ -13,13 +13,18 @@
  *      failed, and no longer once a new reading starts (the failure is set
  *      by hand)
  * In 1 the page must never have said so.
+ * Before them, with nothing trusted yet:
+ *   0. "Trust this server" leads to a connection without a CA file, and the
+ *      same for a certificate trusted before without its CA's
+ *   12. a revocation list that is of no CA of the server: said, and the
+ *      connection once the field is cleared
  *   10. an address the certificate does not name: the dialog refuses it and
  *       says which names the certificate has, the question about an unknown
  *       certificate offers no trust for it, and --connect connects only
  *       with --suppress-hostname-invalid
  *   11. what the dialog says: each missing thing in a sentence of its own, a
- *       wrong password, and a server that is trusted but did not send its
- *       CA's certificate (last: its trust stays in this run's settings)
+ *       wrong password, and a server (in this program) that is trusted but
+ *       did not send its CA's certificate
  * With "close" as the last argument, instead:
  *   5. a form open over the manager's pages goes with their window
  *   6. the window of embedded pages is destroyed while their calls are not
@@ -32,6 +37,9 @@
  * Usage: test_ogui_signin URL CA_DER CRL_DER PASSWORD_FILE SERVER_PID [close]
  * SPDX-License-Identifier: MPL-2.0 */
 #include <gtk/gtk.h>
+#include <open62541/plugin/accesscontrol_default.h>
+#include <open62541/server.h>
+#include <open62541/server_config_default.h>
 
 #include <signal.h>
 #include <stdio.h>
@@ -45,6 +53,8 @@
 #include "ogui_session.h"
 #include "ogui_shell.h"
 #include "ogui_signin.h"
+#include "ui_certs.h"
+#include "ui_plain_server.h"
 
 #include "common/banned.h"
 
@@ -710,30 +720,228 @@ static void check_said(const char *want) {
         printf("the dialog says \"%s\", not \"%s\"\n", said(), want);
 }
 
-static void trust_without_ca(void) {
+/* ---- 0. and 12. trust without a CA file ---- */
+
+#define NO_CRL                                                                            \
+    "A revocation list is missing for a CA of this server's certificate: none of the "    \
+    "lists in the field Revocation list comes from that CA. Choose that CA's revocation " \
+    "list, or clear the field, and connect again."
+
+/* The dialog with the fields Trust and Revocation list as given */
+static gboolean open_with(dialog *d, const char *ca, const char *crl) {
+    if(!open_dialog(d, T.password))
+        return FALSE;
+    GtkWidget *root = GTK_WIDGET(d->win);
+    GtkWidget *byPassword = first_widget(root, has_label, "User name and password");
+    byPassword = byPassword ? gtk_widget_get_ancestor(byPassword, GTK_TYPE_CHECK_BUTTON) : NULL;
+    if(CHECK(byPassword != NULL))
+        gtk_check_button_set_active(GTK_CHECK_BUTTON(byPassword), TRUE);
+    return CHECK(fill(root, "CA certificate of the server (optional)", ca) &&
+                 fill(root, "Its revocation list (optional)", crl));
+}
+
+/* The button with this label in the question about the certificate */
+static GtkWidget *answer(const char *label) {
+    GtkWindow *w = dialog_titled("Trust this server?");
+    GtkWidget *l = w ? first_widget(GTK_WIDGET(w), has_label, label) : NULL;
+    return l ? gtk_widget_get_ancestor(l, GTK_TYPE_BUTTON) : NULL;
+}
+
+/* The thumbprint the question shows, without its spaces; g_free it */
+static char *shown_thumbprint(void) {
+    GtkWindow *w = dialog_titled("Trust this server?");
+    GtkWidget *l = w ? first_widget(GTK_WIDGET(w), has_class, "ogui-fingerprint") : NULL;
+    const char *t = GTK_IS_LABEL(l) ? gtk_label_get_text(GTK_LABEL(l)) : "";
+    char **part = g_strsplit(t, " ", -1);
+    char *joined = g_strjoinv("", part);
+    g_strfreev(part);
+    return joined;
+}
+
+static void trust_the_server(void) {
     dialog d = {0};
-    if(open_dialog(&d, T.password)) {
-        GtkWidget *root = GTK_WIDGET(d.win);
-        GtkWidget *byPassword = first_widget(root, has_label, "User name and password");
-        byPassword = byPassword ? gtk_widget_get_ancestor(byPassword, GTK_TYPE_CHECK_BUTTON) : NULL;
-        if(CHECK(byPassword != NULL))
-            gtk_check_button_set_active(GTK_CHECK_BUTTON(byPassword), TRUE);
-        CHECK(fill(root, "CA certificate of the server (optional)", "") &&
-              fill(root, "Its revocation list (optional)", ""));
+    if(open_with(&d, "", "")) {
         press(d.connect);
-        if(CHECK(wait_for(asked))) {
-            GtkWidget *w = GTK_WIDGET(dialog_titled("Trust this server?"));
-            GtkWidget *label = first_widget(w, has_label, "Trust this server");
-            if(CHECK(label != NULL))
-                press(gtk_widget_get_ancestor(label, GTK_TYPE_BUTTON));
-            /* the first failure after it says what is missing */
-            check_said("The server's certificate is trusted, but the server did not send the "
-                       "certificate of the CA that issued it. Choose that CA certificate in the "
-                       "field Trust and connect again, or ask the server's administrator for it.");
+        GtkWidget *trust = NULL;
+        if(CHECK(wait_for(asked)) && CHECK((trust = answer("Trust this server")) != NULL))
+            press(trust);
+        CHECK(wait_for(no_dialog));
+        CHECK(connected());
+    }
+    g_clear_weak_pointer(&d.win);
+}
+
+static void sign_in_without_question(void) {
+    dialog d = {0};
+    sign_out();
+    if(open_with(&d, "", "")) {
+        press(d.connect);
+        CHECK(wait_for(no_dialog)); /* a question would wait for its answer */
+        CHECK(connected());
+    }
+    g_clear_weak_pointer(&d.win);
+}
+
+static void decline_once(const dialog *d, char **print) {
+    press(d->connect);
+    if(!CHECK(wait_for(asked)))
+        return;
+    GtkWidget *trust = answer("Trust this server"), *cancel = answer("Cancel");
+    CHECK(trust && gtk_widget_get_sensitive(trust));
+    *print = shown_thumbprint();
+    if(CHECK(cancel != NULL))
+        press(cancel);
+    check_said("Not connected: the server's certificate was not trusted.");
+}
+
+/* Declines the question once, then trusts; *print: what the dialog showed */
+static void trust_on_second_try(char **print) {
+    dialog d = {0};
+    if(open_with(&d, "", "")) {
+        decline_once(&d, print);
+        press(d.connect);
+        GtkWidget *trust = NULL;
+        if(CHECK(wait_for(asked)) && CHECK((trust = answer("Trust this server")) != NULL))
+            press(trust);
+        CHECK(wait_for(no_dialog));
+        CHECK(connected());
+    }
+    g_clear_weak_pointer(&d.win);
+}
+
+/* The pin is named by the thumbprint the dialog showed */
+static void check_pin(const char *print) {
+    char *name = g_strdup_printf("%s.der", print ? print : "");
+    char *file = g_build_filename(g_get_user_config_dir(), "opengds", "pki", "trusted", name, NULL);
+    CHECK(g_file_test(file, G_FILE_TEST_EXISTS));
+    g_free(file);
+    g_free(name);
+}
+
+static void test_trust_without_file(void) {
+    printf("=== 0. trust without a CA file\n");
+    test_pki_empty();
+    sign_out();
+    char *print = NULL;
+    trust_on_second_try(&print);
+    CHECK_EQ_INT(test_pki("trusted", FALSE), 1);
+    CHECK_EQ_INT(test_pki("issuers", FALSE), 1);
+    check_pin(print);
+    g_free(print);
+    sign_in_without_question();
+
+    /* as after the click of an older version: the certificate, no CA */
+    (void)test_pki("issuers", TRUE);
+    sign_in_without_question();
+    CHECK_EQ_INT(test_pki("issuers", FALSE), 1);
+    sign_out();
+    test_pki_empty();
+}
+
+/* Files of a CA that is not the server's, with its revocation list */
+static gboolean foreign_files(char **ca, char **crl) {
+    test_cert c = {0};
+    *ca = g_build_filename(g_get_user_config_dir(), "foreign-ca.der", NULL);
+    *crl = g_build_filename(g_get_user_config_dir(), "foreign-ca.crl", NULL);
+    gboolean ok = test_cert_make(&c, "Foreign CA", NULL, NULL, -60, 0);
+    GBytes *list = ok ? test_crl_make(&c) : NULL;
+    gsize cl = 0, ll = 0;
+    const void *cd = c.der ? g_bytes_get_data(c.der, &cl) : NULL;
+    const void *ld = list ? g_bytes_get_data(list, &ll) : NULL;
+    ok = cd && ld && g_file_set_contents(*ca, cd, (gssize)cl, NULL) &&
+         g_file_set_contents(*crl, ld, (gssize)ll, NULL);
+    if(list)
+        g_bytes_unref(list);
+    test_cert_free(&c);
+    return ok;
+}
+
+static void missing_list_then_cleared(const char *ca, const char *crl) {
+    dialog d = {0};
+    sign_out();
+    if(open_with(&d, ca, crl)) {
+        press(d.connect);
+        check_said(NO_CRL);
+        CHECK(!asked());
+        CHECK(fill(GTK_WIDGET(d.win), "Its revocation list (optional)", ""));
+        press(d.connect);
+        CHECK(wait_for(no_dialog));
+        CHECK(connected());
+    }
+    g_clear_weak_pointer(&d.win);
+}
+
+static void test_missing_crl(void) {
+    printf("=== 12. a revocation list of no CA of the server\n");
+    char *ca = NULL, *crl = NULL;
+    if(CHECK(foreign_files(&ca, &crl))) {
+        test_pki_empty();
+        sign_out();
+        trust_the_server();
+        missing_list_then_cleared(ca, crl);
+        test_pki_empty(); /* nothing trusted, the GDS's CA in the field Trust */
+        missing_list_then_cleared(T.ca, crl);
+        sign_out();
+        test_pki_empty();
+    }
+    g_free(ca);
+    g_free(crl);
+}
+
+/* ---- a server that does not send its CA's certificate ---- */
+
+static void trust_without_ca(void) {
+    static const char needsCa[] =
+        "The server's certificate is trusted, but the server did not send all CA certificates "
+        "above it. Choose the missing CA certificate in the field Trust and connect again, or "
+        "ask the server's administrator for it.";
+    test_pki_empty();
+    if(!CHECK(plain_start(FALSE)))
+        return;
+    const char *right = T.url;
+    T.url = PLAIN_URL;
+    dialog d = {0};
+    if(open_with(&d, "", "")) {
+        press(d.connect);
+        GtkWidget *trust = NULL;
+        if(CHECK(wait_for(asked)) && CHECK((trust = answer("Trust this server")) != NULL)) {
+            press(trust);
+            check_said(needsCa); /* the first failure after it says what is missing */
+            /* and Connect again: one more fetch, and no endless round */
+            press(d.connect);
+            check_said(needsCa);
+            CHECK(!asked());
         }
         press(d.cancel);
     }
     g_clear_weak_pointer(&d.win);
+    T.url = right;
+    plain_stop();
+    test_pki_empty();
+}
+
+/* A trusted server whose endpoint has a CA certificate after its own, and
+ * whose SenderCertificate cannot be read: nothing of that field is stored. The
+ * dialog's text is the one for a certificate that was fetched and is trusted */
+static void trusted_with_chain_field(void) {
+    test_pki_empty();
+    if(!CHECK(plain_start(TRUE)))
+        return;
+    CHECK(ogui_pki_trust(plainLeaf, NULL));
+    const char *right = T.url;
+    T.url = PLAIN_URL;
+    dialog d = {0};
+    if(open_with(&d, "", "")) {
+        press(d.connect);
+        check_said("The server's certificate is trusted, but the secure connection still failed. "
+                   "Check the clocks of both computers and the server's log.");
+        press(d.cancel);
+    }
+    g_clear_weak_pointer(&d.win);
+    CHECK_EQ_INT(test_pki("issuers", FALSE), 0);
+    T.url = right;
+    plain_stop();
+    test_pki_empty();
 }
 
 static void test_texts(void) {
@@ -759,8 +967,8 @@ static void test_texts(void) {
     }
     g_clear_weak_pointer(&d.win);
 
-    /* last: "Trust this server" stays in this run's settings */
     trust_without_ca();
+    trusted_with_chain_field();
 }
 
 /* ---- the program ---- */
@@ -800,13 +1008,15 @@ static void on_activate(GtkApplication *app, gpointer data) {
         test_cancelled();
         test_cancelled_question();
     } else {
+        test_trust_without_file();
         test_cancel_and_retry();
         CHECK_EQ_INT(saidFailed, 0);
         test_failed_over_session();
         test_overtaken();
         test_failed_reading();
         test_wrong_host();
-        test_texts(); /* last: its "Trust this server" stays in the settings */
+        test_texts();
+        test_missing_crl();
     }
 
     gtk_window_destroy(ogui_shell_window(T.shell));

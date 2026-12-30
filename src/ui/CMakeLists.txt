@@ -25,11 +25,13 @@ if(NOT OGUI_GTK4_FOUND OR NOT GLIB_COMPILE_RESOURCES OR NOT TARGET OpenSSL::Cryp
     return()
 endif()
 
-# ogui_core: certificate facts, trust list comparison, texts. No GTK.
+# ogui_core: certificate facts, trust list comparison, texts. No GTK; GLib
+# for the GBytes of ogui_cert.h.
+pkg_check_modules(OGUI_GLIB REQUIRED IMPORTED_TARGET glib-2.0)
 add_library(ogui_core STATIC ogui_cert.c ogui_trustdiff.c ogui_text.c)
 target_include_directories(ogui_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/src")
 target_compile_definitions(ogui_core PUBLIC _DEFAULT_SOURCE)
-target_link_libraries(ogui_core PUBLIC OpenSSL::Crypto PRIVATE gds_hardening)
+target_link_libraries(ogui_core PUBLIC OpenSSL::Crypto PkgConfig::OGUI_GLIB PRIVATE gds_hardening)
 if(TARGET gds_common)
     target_link_libraries(ogui_core PRIVATE gds_common)
 else() # the Auditor's GUI-only build
