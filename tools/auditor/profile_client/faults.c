@@ -10,7 +10,8 @@ static const char *const names[FAULT_COUNT] = {"none", "renew", "sign-uri-invali
     "tl-with-x", "tl-main", "tl-issuer-y", "issue-untrusted", "issue-wrong-key", "issue-wrong-uri",
     "issue-expired", "gds-rogue", "gds-revoked", "gds-expired", "gds-wronguri",
     "tl-revoking", "tl-garbage", "huge-issuers", "tl-over-read", "close-sessions",
-    "drop-after-sign", "tl-drop", "finish-hang", "issue-intermediate", "pending-hold", "update-frequency", "issue-short", "refuse-anonymous"};
+    "drop-after-sign", "tl-drop", "finish-hang", "issue-intermediate", "pending-hold", "update-frequency", "issue-short", "refuse-anonymous",
+    "gds-wronghost"};
 
 const char *fault_name(fault_id f) {
     return (unsigned)f < FAULT_COUNT ? names[f] : "?";
@@ -81,6 +82,9 @@ fg_behaviour fault_behaviour(fault_id f) {
         break;
     case FAULT_GDS_WRONG_URI:
         b.identity = FG_ID_WRONGURI;
+        break;
+    case FAULT_GDS_WRONG_HOST:
+        b.identity = FG_ID_WRONGHOST;
         break;
     case FAULT_TL_REVOKING:
         b.tlChanged = true;

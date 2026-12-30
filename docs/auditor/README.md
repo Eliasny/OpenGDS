@@ -9,8 +9,8 @@ The GDS profile is not catalogued here. It is OpenGDS's T0 spec test programs (`
 | Catalogue | Profile | Auditor plays | Tests | Self-test target |
 | --- | --- | --- | --- | --- |
 | [server-profile.md](server-profile.md) | `gdsaudit server` | The CertificateManager pushing to a Server | 106 (SRV-*) | `selftest/push_test_server` |
-| [client-profile.md](client-profile.md) | `gdsaudit client` | A GDS that injects faults for a pull client | 54 (CLI-*) | `selftest/pull_test_client` |
-| [catalogue.csv](catalogue.csv) | both | | 160 | |
+| [client-profile.md](client-profile.md) | `gdsaudit client` | A GDS that injects faults for a pull client | 55 (CLI-*) | `selftest/pull_test_client` |
+| [catalogue.csv](catalogue.csv) | both | | 161 | |
 
 ## How to read a catalogue
 
@@ -93,5 +93,6 @@ The open questions of the first version were settled on 6 Nov 2026 and confirmed
 | D5 | §7.10.9 and §7.10.11 write "Bad_BadSessionIdInvalid" | Expect Bad_SessionIdInvalid; any other Bad code is a Warn. A typo report for the OPC Foundation is drafted and sent only with Elias's OK | SRV-TXN-07 |
 | D6 | Which client-side ConformanceUnits do the client tests map to? | Pull Model for Global Certificate and TrustList Management, the only unit of the Global Certificate Management Client Facet in the OPC Foundation profile database (UACore 1.05, profile 1643; read 2026-11-09, see [client-profile.md](client-profile.md#conformanceunits)) | All CLI-* |
 | D7 | How long may a server take to close sessions and re-key after a trust list or certificate change? | Warn after 30 s, Fail after `--settle-timeout` (default 300 s) | SRV-WIRE-02, -07, -08 |
+| D8 | A client that uses a GDS whose certificate, else good, names another host than the URL: Part 4 §6.1.3 Table 100 (Host Name) says the names "shall be the same" and lets a user suppress the error. Warn or Fail? | Warn (Elias, 2026-12-23) | CLI-TRU-08 |
 
 Later OPC UA questions are settled from the spec text, and the row cites the clause. Only product, process or legal choices go to Elias, and nothing is assumed in the meantime.

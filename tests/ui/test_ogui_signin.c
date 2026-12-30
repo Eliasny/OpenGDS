@@ -595,6 +595,9 @@ static void refused_in_dialog(void) {
         CHECK(strstr(shown, "does not name the host") != NULL);
         CHECK(strstr(shown, "It names: 127.0.0.1.") != NULL);
         CHECK(strstr(shown, "BadCertificateHostNameInvalid") != NULL);
+        /* the names come from the server: a long one must wrap */
+        CHECK(GTK_IS_LABEL(error) &&
+              gtk_label_get_wrap_mode(GTK_LABEL(error)) == PANGO_WRAP_WORD_CHAR);
         CHECK(!connected());
         press(d.cancel);
     }
