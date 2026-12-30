@@ -499,6 +499,27 @@ static gds_status look_at(const gdsd_own_params *p, gds_ca *ca, const gds_buf *c
     return GDS_OK;
 }
 
+/* The GDS's record, and whether the present certificate, which can serve, is
+ * still what the configuration asks for */
+static gds_status serves_configuration(const gdsd_own_params *p, gds_store *st,
+                                       const gds_buf *cert, present *now) {
+    UA_Guid id;
+    gds_status r = own_record(p, st, &id);
+    if(r == GDS_OK && !names_all(cert, p)) {
+        fprintf(stderr, "opengdsd: the GDS's own certificate does not name every host of "
+                        "the configuration\n");
+        now->wanted = true;
+    }
+    if(r == GDS_OK && !names_uri(cert, p->applicationUri)) {
+        fprintf(stderr, "opengdsd: the GDS's own certificate carries another ApplicationUri "
+                        "than the configuration (application_uri): a new one is needed\n");
+        now->wanted = true;
+    }
+    if(r != GDS_OK && !now->wanted)
+        now->usable = false; /* no new one is wanted: the failure ends the start */
+    return r;
+}
+
 gds_status gdsd_own_cert(const gdsd_own_params *p, gds_store *st, gds_ca *ca, gds_buf *cert,
                          gds_buf *key, bool *later) {
     if(later)
@@ -524,22 +545,8 @@ gds_status gdsd_own_cert(const gdsd_own_params *p, gds_store *st, gds_ca *ca, gd
                      gds_file_read(keyPath, GDS_MAX_CERT_SIZE, key) == GDS_OK;
     if(had)
         r = look_at(p, ca, cert, key, &now);
-    if(r == GDS_OK && now.usable) {
-        UA_Guid id;
-        r = own_record(p, st, &id);
-        if(r == GDS_OK && !names_all(cert, p)) {
-            fprintf(stderr, "opengdsd: the GDS's own certificate does not name every host of "
-                            "the configuration\n");
-            now.wanted = true;
-        }
-        if(r == GDS_OK && !names_uri(cert, p->applicationUri)) {
-            fprintf(stderr, "opengdsd: the GDS's own certificate carries another ApplicationUri "
-                            "than the configuration (application_uri): a new one is needed\n");
-            now.wanted = true;
-        }
-        if(r != GDS_OK && !now.wanted)
-            now.usable = false; /* no new one is wanted: the failure ends the start */
-    }
+    if(r == GDS_OK && now.usable)
+        r = serves_configuration(p, st, cert, &now);
     if(r == GDS_OK && !now.wanted)
         return GDS_OK;
     if(r == GDS_OK && had)
