@@ -3,6 +3,7 @@
 #include "gdsc_pull_agent.h"
 
 #include <open62541/client_highlevel.h>
+#include <open62541/plugin/certificategroup.h>
 #include <openssl/evp.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
@@ -21,6 +22,9 @@
 #define DEFAULT_FINISH_REPEAT 2u
 #define DEFAULT_FINISH_DELAY_MS 1000u
 #define CN_MAX 64
+/* A GDS may set notBefore to the moment of signing, and the application's
+ * clock may be behind: as much as OpenGDS's CA puts it back (docs/ca.md) */
+#define CLOCK_BEHIND_SECONDS 300
 
 void gdsc_pull_state_clear(gdsc_pull_state *st) {
     gds_buf_free(&st->cert);
@@ -248,19 +252,53 @@ bool gdsc_pull_pair_fits(const gds_buf *cert, const gds_buf *key) {
     return fits;
 }
 
-/* The CA certificate in the list that signed x and has not expired, or NULL */
-static X509 *issuer_in(X509 *x, const UA_ByteString *list, size_t n) {
+static bool list_has(const UA_ByteString *l, size_t n, const UA_ByteString *v) {
+    bool has = false;
+    for(size_t i = 0; i < n && !has; i++)
+        has = UA_ByteString_equal(&l[i], v);
+    return has;
+}
+
+/* Valid now, for a clock that may be behind */
+static bool valid_now(const X509 *x) {
+    time_t soon = time(NULL) + CLOCK_BEHIND_SECONDS;
+    return X509_cmp_time(X509_get0_notBefore(x), &soon) < 0 &&
+           X509_cmp_current_time(X509_get0_notAfter(x)) > 0;
+}
+
+/* Good: ca signed x and can be its issuer now. Bad_CertificateChainIncomplete:
+ * it did not sign x. Else why it cannot be (10000-4 §6.1.3 Table 100). */
+static UA_StatusCode issues(X509 *ca, X509 *x) {
+    const int e = X509_check_issued(ca, x); /* its key usage, too */
+    if((e != X509_V_OK && e != X509_V_ERR_KEYUSAGE_NO_CERTSIGN) ||
+       X509_verify(x, X509_get0_pubkey(ca)) != 1)
+        return UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE;
+    if(X509_check_ca(ca) <= 0)
+        return UA_STATUSCODE_BADCERTIFICATEISSUERUSENOTALLOWED;
+    return valid_now(ca) ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADCERTIFICATEISSUERTIMEINVALID;
+}
+
+/* The issuer of x in the list, or NULL. *why, while Good, takes the reason of
+ * one that signed x and cannot be its issuer. */
+static X509 *issuer_in(X509 *x, const UA_ByteString *list, size_t n, UA_StatusCode *why) {
     X509 *found = NULL;
     for(size_t i = 0; i < n && !found; i++) {
         X509 *ca = parse_cert(list[i].data, list[i].length);
-        if(ca && X509_check_issued(ca, x) == X509_V_OK &&
-           X509_verify(x, X509_get0_pubkey(ca)) == 1 &&
-           X509_cmp_current_time(X509_get0_notAfter(ca)) > 0)
+        const UA_StatusCode r = ca ? issues(ca, x) : UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE;
+        if(r == UA_STATUSCODE_GOOD) {
             found = ca;
-        else
-            X509_free(ca);
+            continue;
+        }
+        if(r != UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE && *why == UA_STATUSCODE_GOOD)
+            *why = r;
+        X509_free(ca);
     }
     return found;
+}
+
+static X509 *issuer_in_trust(X509 *x, const UA_TrustListDataType *t, UA_StatusCode *why) {
+    X509 *ca = issuer_in(x, t->trustedCertificates, t->trustedCertificatesSize, why);
+    return ca ? ca : issuer_in(x, t->issuerCertificates, t->issuerCertificatesSize, why);
 }
 
 /* "The Certificates required to validate" cert (§7.9.5) as far as the
@@ -271,9 +309,8 @@ static gds_status chain_from_list(const gds_buf *cert, const UA_TrustListDataTyp
     size_t n = 0;
     X509 *x = parse_cert(cert->data, cert->len);
     while(x && s == GDS_OK && n < GDS_MAX_CHAIN_LEN && X509_self_signed(x, 0) != 1) {
-        X509 *ca = issuer_in(x, t->trustedCertificates, t->trustedCertificatesSize);
-        if(!ca)
-            ca = issuer_in(x, t->issuerCertificates, t->issuerCertificatesSize);
+        UA_StatusCode why = UA_STATUSCODE_GOOD; /* find_path has said why */
+        X509 *ca = issuer_in_trust(x, t, &why);
         X509_free(x);
         x = ca;
         if(ca)
@@ -286,6 +323,131 @@ static gds_status chain_from_list(const gds_buf *cert, const UA_TrustListDataTyp
         gds_buf_free(&issuers[--n]);
     *issuersN = n;
     return s;
+}
+
+static bool is_listed(const gds_buf *ca, const UA_TrustListDataType *t) {
+    const UA_ByteString der = {ca->len, ca->data};
+    return list_has(t->trustedCertificates, t->trustedCertificatesSize, &der) ||
+           list_has(t->issuerCertificates, t->issuerCertificatesSize, &der);
+}
+
+/* The search for a path from the certificate to a CA of the TrustList */
+typedef struct {
+    const UA_TrustListDataType *t;
+    const gds_buf *der;           /* the IssuerCertificates that came with it */
+    X509 *ca[GDS_MAX_CHAIN_LEN];  /* the same, parsed */
+    size_t n;
+    /* What was reached, the certificate itself first: its place in der, and
+     * the place here of the one it issued */
+    size_t sent[GDS_MAX_CHAIN_LEN + 1], from[GDS_MAX_CHAIN_LEN + 1];
+    size_t reached;
+    bool rooted; /* one of the reached is self-signed */
+} path_search;
+
+/* Adds the sent issuers of x, the one at `head`, that were not reached yet.
+ * *hasIssuer: one of them can be its issuer. *unusable, while Good, takes the
+ * reason of one that signed x and cannot be. True when an added one is in the
+ * TrustList: it is the last one added. */
+static bool add_issuers(path_search *p, size_t head, X509 *x, bool *hasIssuer,
+                        UA_StatusCode *unusable) {
+    for(size_t i = 0; i < p->n; i++) {
+        const UA_StatusCode r =
+            p->ca[i] ? issues(p->ca[i], x) : UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE;
+        if(r != UA_STATUSCODE_GOOD) {
+            if(r != UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE &&
+               *unusable == UA_STATUSCODE_GOOD)
+                *unusable = r;
+            continue;
+        }
+        *hasIssuer = true;
+        bool there = false;
+        for(size_t k = 1; k < p->reached && !there; k++)
+            there = p->sent[k] == i;
+        /* each is taken once, and the arrays do not hang on that */
+        const size_t room = GDS_ARRAY_SIZE(p->sent);
+        if(there || p->reached == room)
+            continue;
+        p->sent[p->reached] = i;
+        p->from[p->reached] = head;
+        p->reached++;
+        if(is_listed(&p->der[i], p->t))
+            return true;
+    }
+    return false;
+}
+
+/* §7.9.5 gives the IssuerCertificates no order, so they are a set: breadth
+ * first from the certificate, each one taken once, so that a re-issued or
+ * cross-signed CA certificate neither hides another path nor leads round. The
+ * path ends at the nearest one that the TrustList vouches for: it has that one,
+ * or an issuer of it. *end is its place, 0 the certificate itself. Without one,
+ * a chain that ends in a self-signed certificate is complete and not trusted,
+ * else an issuer is missing (10000-4 §6.1.3 Table 100). */
+static UA_StatusCode find_path(path_search *p, X509 *leaf, size_t *end) {
+    UA_StatusCode why = UA_STATUSCODE_GOOD;
+    p->reached = 1;
+    for(size_t head = 0; head < p->reached; head++) {
+        X509 *x = head == 0 ? leaf : p->ca[p->sent[head]];
+        p->rooted = p->rooted || X509_self_signed(x, 1) == 1;
+        UA_StatusCode unusable = UA_STATUSCODE_GOOD;
+        bool hasIssuer = false;
+        if(add_issuers(p, head, x, &hasIssuer, &unusable)) {
+            *end = p->reached - 1;
+            return UA_STATUSCODE_GOOD;
+        }
+        X509 *anchor = issuer_in_trust(x, p->t, &unusable);
+        if(anchor) {
+            X509_free(anchor);
+            *end = head;
+            return UA_STATUSCODE_GOOD;
+        }
+        if(!hasIssuer && why == UA_STATUSCODE_GOOD)
+            why = unusable;
+    }
+    if(why != UA_STATUSCODE_GOOD)
+        return why;
+    return p->rooted ? UA_STATUSCODE_BADCERTIFICATEUNTRUSTED
+                     : UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE;
+}
+
+/* The certificate has a path to a CA of the TrustList. issuers, the
+ * IssuerCertificates that came with it, keeps those of the path, in its order;
+ * the rest is freed. When the path takes none of them, the chain is taken from
+ * the TrustList. */
+static UA_StatusCode check_chain(const gds_buf *cert, const UA_TrustListDataType *t,
+                                 gds_buf *issuers, size_t *issuersN) {
+    path_search p = {.t = t, .der = issuers};
+    const size_t came = *issuersN; /* all of them are freed or kept */
+    p.n = came < GDS_MAX_CHAIN_LEN ? came : GDS_MAX_CHAIN_LEN;
+    X509 *leaf = parse_cert(cert->data, cert->len);
+    for(size_t i = 0; i < p.n; i++)
+        p.ca[i] = parse_cert(issuers[i].data, issuers[i].len);
+    size_t end = 0;
+    const UA_StatusCode r = leaf ? find_path(&p, leaf, &end) : UA_STATUSCODE_BADCERTIFICATEINVALID;
+    X509_free(leaf);
+    for(size_t i = 0; i < p.n; i++)
+        X509_free(p.ca[i]);
+    if(r != UA_STATUSCODE_GOOD)
+        return r;
+    size_t len = 0;
+    for(size_t k = end; k > 0; k = p.from[k])
+        len++;
+    gds_buf path[GDS_MAX_CHAIN_LEN];
+    for(size_t k = end, at = len; k > 0; k = p.from[k]) {
+        path[--at] = issuers[p.sent[k]];
+        memset(&issuers[p.sent[k]], 0, sizeof(issuers[0]));
+    }
+    for(size_t i = 0; i < came; i++)
+        gds_buf_free(&issuers[i]);
+    for(size_t i = 0; i < len; i++)
+        issuers[i] = path[i];
+    *issuersN = len;
+    if(len > 0)
+        return UA_STATUSCODE_GOOD;
+    const gds_status s = chain_from_list(cert, t, issuers, issuersN);
+    if(s != GDS_OK)
+        return gds_status_to_ua(s);
+    return *issuersN > 0 ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADCERTIFICATEUNTRUSTED;
 }
 
 /* ---- one run ---- */
@@ -359,24 +521,25 @@ static void drop_request(run_ctx *x) {
     x->dirty = true;
 }
 
+/* 12 §6.4 Table 3: a record of this ApplicationUri is used. Where it does not
+ * match the one we would register, it "must be verified with a
+ * DiscoveryAdmin": the result says so, and we change nothing in it. */
 static UA_StatusCode find_or_register(run_ctx *x) {
-    char uri[GDS_MAX_APPLICATION_URI];
-    const UA_String *u = &x->cfg->record->applicationUri;
-    memcpy(uri, u->data, u->length);
-    uri[u->length] = '\0';
-    UA_ApplicationRecordDataType *recs = NULL;
-    size_t n = 0;
-    UA_StatusCode r = gdsc_find_applications(x->c, x->ns, uri, &recs, &n);
-    if(r == UA_STATUSCODE_GOOD && n > 1)
+    UA_ApplicationRecordDataType found;
+    UA_StatusCode r = gdsc_find_record(x->c, x->ns, &x->cfg->record->applicationUri, &found);
+    if(r == UA_STATUSCODE_BADTOOMANYMATCHES)
         r = UA_STATUSCODE_BADDUPLICATEREFERENCENOTALLOWED; /* ambiguous */
-    if(r == UA_STATUSCODE_GOOD && n == 1 &&
-       !UA_NodeId_equal(&recs[0].applicationId, &x->st->applicationId)) {
-        UA_NodeId_clear(&x->st->applicationId);
-        r = UA_NodeId_copy(&recs[0].applicationId, &x->st->applicationId);
-        x->dirty = true;
+    const bool there = found.applicationUri.length > 0;
+    if(there) {
+        x->res->recordDiffers = gdsc_record_differs(&found, x->cfg->record);
+        if(!UA_NodeId_equal(&found.applicationId, &x->st->applicationId)) {
+            UA_NodeId_clear(&x->st->applicationId);
+            r = UA_NodeId_copy(&found.applicationId, &x->st->applicationId);
+            x->dirty = true;
+        }
     }
-    UA_Array_delete(recs, n, &UA_TYPES_GDS[UA_TYPES_GDS_APPLICATIONRECORDDATATYPE]);
-    if(r != UA_STATUSCODE_GOOD || n == 1)
+    UA_ApplicationRecordDataType_clear(&found);
+    if(r != UA_STATUSCODE_GOOD || there)
         return r;
     UA_NodeId id;
     r = gdsc_register_application(x->c, x->ns, x->cfg->record, &id);
@@ -410,13 +573,6 @@ static UA_StatusCode read_child(UA_Client *c, const UA_NodeId *tl, const char *n
         r = UA_Client_readValueAttribute(c, n, v);
     UA_NodeId_clear(&n);
     return r;
-}
-
-static bool list_has(const UA_ByteString *l, size_t n, const UA_ByteString *v) {
-    bool has = false;
-    for(size_t i = 0; i < n && !has; i++)
-        has = UA_ByteString_equal(&l[i], v);
-    return has;
 }
 
 /* The same certificates or CRLs, in any order */
@@ -514,23 +670,6 @@ static void take(run_ctx *x, gds_buf *cert, gds_buf *issuers, size_t issuersN) {
     x->dirty = true;
 }
 
-/* A Good answer of FinishRequest. The GDS copies the CSR's Public Key into the
- * Certificate (§7.9.3); one for another key would replace one that works. */
-static UA_StatusCode take_answer(run_ctx *x, gds_buf *cert, gds_buf *issuers, size_t issuersN) {
-    X509 *c = parse_cert(cert->data, cert->len);
-    const bool ok = cert_has_key(c, &x->st->pendingKey);
-    X509_free(c);
-    if(ok) {
-        take(x, cert, issuers, issuersN);
-        return UA_STATUSCODE_GOOD;
-    }
-    gds_buf_free(cert);
-    for(size_t i = 0; i < issuersN; i++)
-        gds_buf_free(&issuers[i]);
-    drop_request(x);
-    return failed(x, GDSC_PULL_STEP_SIGN, UA_STATUSCODE_BADCERTIFICATEINVALID);
-}
-
 /* No answer: the GDS may have issued the certificate all the same. The
  * request and its key stay for the next run, which asks again. This run ends:
  * every further call could wait for the time limit again. */
@@ -538,6 +677,56 @@ static UA_StatusCode keep_request(run_ctx *x, gdsc_pull_step step, UA_StatusCode
     x->res->pending = true;
     x->noAnswer = true;
     return failed(x, step, r);
+}
+
+/* What can be wrong with an issued certificate itself (10000-4 §6.1.3 Table
+ * 100). "Its public key is the CSR's" is the GDS's part of §7.9.3, the
+ * ApplicationUri in the subjectAltName is 10000-6 §6.2.2. */
+static UA_StatusCode check_issued_certificate(const run_ctx *x, const gds_buf *cert) {
+    X509 *c = parse_cert(cert->data, cert->len);
+    const UA_ByteString der = {cert->len, cert->data};
+    UA_StatusCode r = UA_STATUSCODE_GOOD;
+    if(!cert_has_key(c, &x->st->pendingKey))
+        r = UA_STATUSCODE_BADCERTIFICATEINVALID; /* also when it is none */
+    else if(UA_CertificateUtils_verifyApplicationUri(&der, &x->cfg->record->applicationUri) !=
+            UA_STATUSCODE_GOOD)
+        r = UA_STATUSCODE_BADCERTIFICATEURIINVALID;
+    else if(!valid_now(c))
+        r = UA_STATUSCODE_BADCERTIFICATETIMEINVALID;
+    X509_free(c);
+    return r;
+}
+
+/* The certificate for the pending request, from FinishRequest or from
+ * GetCertificates. It replaces ours only when the application can use it: a
+ * bad one ends the request like a refusal. Its chain is checked against the
+ * TrustList of this run, or the one we have when that cannot be read; with
+ * neither vouching for it then, the request stays for the next run. Takes over
+ * cert and issuers. */
+static UA_StatusCode install(run_ctx *x, gds_buf *cert, gds_buf *issuers, size_t issuersN) {
+    UA_StatusCode read = UA_STATUSCODE_GOOD;
+    UA_StatusCode r = check_issued_certificate(x, cert);
+    if(r == UA_STATUSCODE_GOOD) {
+        read = trust_list(x, true);
+        r = check_chain(cert, &x->st->trustList, issuers, &issuersN);
+    }
+    if(r == UA_STATUSCODE_GOOD) {
+        take(x, cert, issuers, issuersN);
+        if(read != UA_STATUSCODE_GOOD) {
+            (void)failed(x, GDSC_PULL_STEP_TRUSTLIST, read);
+            x->listRead = true; /* not a second time in this run */
+        }
+        return UA_STATUSCODE_GOOD;
+    }
+    gds_buf_free(cert);
+    for(size_t i = 0; i < issuersN; i++)
+        gds_buf_free(&issuers[i]);
+    if(read != UA_STATUSCODE_GOOD)
+        return keep_request(x, GDSC_PULL_STEP_TRUSTLIST, read);
+    if(r == UA_STATUSCODE_BADOUTOFMEMORY)
+        return keep_request(x, GDSC_PULL_STEP_SIGN, r);
+    drop_request(x);
+    return failed(x, GDSC_PULL_STEP_SIGN, r);
 }
 
 /* The certificates of our type that the GDS holds for us (§7.9.8), added to
@@ -585,30 +774,16 @@ static UA_StatusCode held_for_request(run_ctx *x, gds_buf *cert, bool *answered)
 /* FinishRequest said Bad_InvalidArgument: the GDS does not know the RequestId
  * (any more). It may have issued the certificate in an answer that never
  * arrived; "it can retrieve the Certificate by calling GetCertificates"
- * (§7.9.5). The certificate for our pending key is taken like an answer of
- * FinishRequest, with the chain from the TrustList of this run. Without a
- * chain it is not taken: issuersN 0 says that the GDS did not issue it. */
+ * (§7.9.5). The certificate for our pending key is installed like an answer of
+ * FinishRequest, with the chain from the TrustList. */
 static UA_StatusCode recover(run_ctx *x) {
     gds_buf cert, issuers[GDS_MAX_CHAIN_LEN];
-    size_t issuersN = 0;
     bool answered = false;
     UA_StatusCode r = held_for_request(x, &cert, &answered);
     if(!answered)
         return keep_request(x, GDSC_PULL_STEP_SIGN, r);
-    if(cert.data) {
-        r = trust_list(x, true);
-        if(r == UA_STATUSCODE_GOOD)
-            r = gds_status_to_ua(chain_from_list(&cert, &x->st->trustList, issuers, &issuersN));
-        if(r != UA_STATUSCODE_GOOD) {
-            gds_buf_free(&cert);
-            return keep_request(x, GDSC_PULL_STEP_TRUSTLIST, r);
-        }
-    }
-    if(issuersN > 0) {
-        take(x, &cert, issuers, issuersN);
-        return UA_STATUSCODE_GOOD;
-    }
-    gds_buf_free(&cert);
+    if(cert.data)
+        return install(x, &cert, issuers, 0);
     drop_request(x);
     return failed(x, GDSC_PULL_STEP_SIGN, UA_STATUSCODE_BADINVALIDARGUMENT);
 }
@@ -625,7 +800,7 @@ static UA_StatusCode finish(run_ctx *x, unsigned repeat) {
                                                      &x->st->pendingRequest, &cert, issuers,
                                                      &issuersN, &answered);
         if(r == UA_STATUSCODE_GOOD)
-            return take_answer(x, &cert, issuers, issuersN);
+            return install(x, &cert, issuers, issuersN);
         if(!answered)
             return keep_request(x, GDSC_PULL_STEP_SIGN, r);
         if(r == UA_STATUSCODE_BADINVALIDARGUMENT)
@@ -713,18 +888,16 @@ static UA_StatusCode certificate_missing(run_ctx *x, bool *missing) {
     return r;
 }
 
-/* The trust list, and for a certificate that came without IssuerCertificates
- * the chain from it: issuersN 0 would say that the GDS did not issue it. Only
- * for one that the GDS did issue, in this run or as GetCertificates shows: the
+/* The trust list, and the chain of a certificate that was stored without one
+ * (an earlier version did that): issuersN 0 would say that the GDS did not
+ * issue it. Only for one that the GDS did issue, as GetCertificates shows: the
  * list may hold the CA of a certificate from elsewhere too, and with a chain
  * connect() would sign in with that certificate in place of the user
  * credentials (Annex G.1), which the GDS does not know. */
 static UA_StatusCode trust_list_and_chain(run_ctx *x) {
-    /* A new certificate goes with the trust list it was issued against */
-    UA_StatusCode r = trust_list(x, x->res->certificateIssued);
+    UA_StatusCode r = trust_list(x, false); /* read already after a new certificate */
     gdsc_pull_state *st = x->st;
-    if(r == UA_STATUSCODE_GOOD && st->issuersN == 0 &&
-       (x->res->certificateIssued || x->ours)) {
+    if(r == UA_STATUSCODE_GOOD && st->issuersN == 0 && x->ours) {
         r = gds_status_to_ua(
             chain_from_list(&st->cert, &st->trustList, st->issuers, &st->issuersN));
         x->dirty = x->dirty || st->issuersN > 0;

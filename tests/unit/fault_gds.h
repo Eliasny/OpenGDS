@@ -44,6 +44,11 @@ typedef struct {
     bool badFind;         /* FindApplications: Good, with a String for the records */
     bool otherUri;        /* FindApplications: the ApplicationUri in another letter case */
     UA_StatusCode findBits; /* FindApplications: the records, with this status, not Bad */
+    /* FinishRequest: Good; this may change its outputs (§7.9.5): certificate,
+     * privateKey, issuerCertificates */
+    UA_StatusCode (*answer)(UA_Variant *output);
+    /* TrustList Read: this encoded TrustListDataType */
+    const UA_ByteString *list;
 } gds_faults;
 
 /* The calls since the last fault_gds_set */
@@ -62,6 +67,9 @@ void fault_gds_stop(void);
 const char *fault_gds_url(void);
 const gds_buf *fault_gds_cert(void);
 const gds_buf *fault_gds_ca(void);
+/* The CA's private key file (PEM) and its passphrase, to issue what the GDS
+ * itself would not */
+const char *fault_gds_ca_key(const char **passphrase);
 /* The DefaultApplicationGroup's TrustList */
 UA_NodeId fault_gds_trust_list(void);
 

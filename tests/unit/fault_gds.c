@@ -46,7 +46,7 @@ static struct {
     gds_users users;
     gds_server *server;
     UA_UInt16 ns, port;
-    char url[64];
+    char url[64], caKey[GDS_MAX_PATH];
     gds_buf cert, key, caCert;
     pthread_t loop, relay;
     bool loopUp, relayUp;
@@ -143,6 +143,8 @@ static UA_StatusCode finish(METHOD_PARAMS) {
     }
     if(f.otherCert)
         r = replace_output(&output[0], &G.cert);
+    if(f.answer)
+        r = f.answer(output);
     if(f.nullKey)
         UA_Variant_clear(&output[1]);
     pthread_mutex_lock(&S.lock);
@@ -265,13 +267,14 @@ static UA_StatusCode tl_read(METHOD_PARAMS) {
     }
     if(f.readTooMuch)
         return zeros((size_t)len + 1, output);
-    if(f.emptyList) {
+    if(f.emptyList || f.list) {
         pthread_mutex_lock(&S.lock);
         const bool end = S.emptySent;
         S.emptySent = true;
         pthread_mutex_unlock(&S.lock);
         const UA_ByteString none = UA_BYTESTRING_NULL;
-        return UA_Variant_setScalarCopy(output, end ? &none : &G.emptyList,
+        const UA_ByteString *content = f.list ? f.list : &G.emptyList;
+        return UA_Variant_setScalarCopy(output, end ? &none : content,
                                         &UA_TYPES[UA_TYPES_BYTESTRING]);
     }
     if(f.readMax <= 0 || len <= f.readMax)
@@ -434,14 +437,17 @@ static bool make_identity(void) {
     return ok;
 }
 
+#define CA_PASSPHRASE "fault-gds-ca-passphrase"
+
 static bool open_store_and_ca(const char *dir) {
-    static uint8_t pw[] = "fault-gds-ca-passphrase";
+    static uint8_t pw[] = CA_PASSPHRASE;
     static const gds_buf pass = {pw, sizeof(pw) - 1};
     static const uint8_t userPw[] = FAULT_GDS_PASSWORD;
     char db[GDS_MAX_PATH], ca[GDS_MAX_PATH], users[GDS_MAX_PATH], cred[256], line[400];
     if(gds_mkdirs(dir, 0700) != GDS_OK || gds_path(db, sizeof(db), "%s/store.db", dir) != GDS_OK ||
        gds_path(ca, sizeof(ca), "%s/ca", dir) != GDS_OK ||
-       gds_path(users, sizeof(users), "%s/users", dir) != GDS_OK)
+       gds_path(users, sizeof(users), "%s/users", dir) != GDS_OK ||
+       gds_path(G.caKey, sizeof(G.caKey), "%s/ca.key.pem", ca) != GDS_OK)
         return false;
     (void)unlink(db);
     gds_ca_config cc;
@@ -534,6 +540,11 @@ const gds_buf *fault_gds_cert(void) {
 
 const gds_buf *fault_gds_ca(void) {
     return &G.caCert;
+}
+
+const char *fault_gds_ca_key(const char **passphrase) {
+    *passphrase = CA_PASSPHRASE;
+    return G.caKey;
 }
 
 UA_NodeId fault_gds_trust_list(void) {
