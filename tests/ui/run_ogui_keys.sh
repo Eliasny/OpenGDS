@@ -74,6 +74,32 @@ xdotool key F5 ctrl+f ctrl+q
 xdotool type cd
 xdotool key ctrl+a ctrl+c F12
 
+escape() { # escape <step> <title>: the window of that title, then Escape
+    ready "$1"
+    focus "$2"
+    xdotool key Escape
+    sleep 0.3 # the window goes; F12 is for the program's own one
+    focus "Shortcut test"
+    xdotool key F12
+}
+escape 7 "About"
+escape 8 "Remove"
+escape 9 "Viewer"
+escape 10 "Trust this server."
+escape 11 "Register an application"
+escape 12 "Sign in"
+ready 13 # the Register form, the cursor in Discovery URLs
+focus "Register an application"
+xdotool key Tab F12
+ready 14 # three tabs, the third shown; the x of the first
+focus "Shortcut test"
+at=$(sed -n 's/^AT //p' "$LOG" | tail -1)
+[ -n "$at" ] || fail "no place for the pointer"
+# shellcheck disable=SC2086 # two numbers
+xdotool mousemove --window "$(xdotool getwindowfocus)" $at click 1
+sleep 0.5
+xdotool key F12
+
 i=0
 while kill -0 "$PID" 2>/dev/null; do
     i=$((i + 1))
