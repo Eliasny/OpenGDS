@@ -220,10 +220,10 @@ static void *worker_main(void *arg) {
     }
 }
 
+/* Makes the threads that are missing: a start that failed half way is
+ * completed by the next call. */
 static gds_status pool_start(gds_server *s) {
-    if(s->plugWorkers > 0)
-        return GDS_OK;
-    for(size_t i = 0; i < GDS_PLUGIN_WORKERS; i++) {
+    for(size_t i = s->plugWorkers; i < GDS_PLUGIN_WORKERS; i++) {
         if(pthread_create(&s->plugThreads[i], NULL, worker_main, s) != 0)
             return GDS_ENOMEM;
         s->plugWorkers++;

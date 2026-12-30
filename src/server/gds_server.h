@@ -142,13 +142,20 @@ typedef struct gds_server gds_server;
 
 /* OpenSSL asks for no pass phrase at the terminal from this call on
  * (common/no_prompt.h).
- * Makes no thread. The server's own threads (the signing worker, and the pool
- * for a provider's calls) are made by the first turn of its loop: by
- * gds_server_run, or by the first UA_Server_run_iterate of a program that turns
- * the loop itself. A program that confines itself (seccomp, Landlock) does so
- * before that: a thread made earlier would stay outside. Until then no
- * certificate is signed, also not one for gds_server_sign_request or
- * gds_server_sign_own_cert. */
+ * Makes no thread. The signing worker is made by the first turn of the server's
+ * loop: by gds_server_run, or by the first UA_Server_run_iterate of a program
+ * that turns the loop itself. The pool for a provider's calls is made then too
+ * if something wants it by then (a hook, a KeyCredential source, a bound or
+ * added Method, a dialog), else by the call that first wants it, on the thread
+ * that makes that call, and it takes that thread's confinement. So a program
+ * that confines itself (seccomp, Landlock) does so before the loop turns, and
+ * sets its providers before then or confines every thread that may make such a
+ * call.
+ * Before the first turn, a Method call that needs a hook or a KeyCredential
+ * source is refused, and nothing is signed: gds_server_sign_request and
+ * gds_server_sign_own_cert wait their whole timeoutMs, unless the loop starts
+ * to turn meanwhile, and return GDS_EREMOTE. The request of the former stays
+ * and is signed once the loop turns; the latter sets its request to Failed. */
 GDS_MUST_CHECK gds_status gds_server_new(const gds_server_config *cfg, gds_server **out);
 /* Runs until *running is false. */
 GDS_MUST_CHECK gds_status gds_server_run(gds_server *s, volatile UA_Boolean *running);
