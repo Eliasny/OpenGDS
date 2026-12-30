@@ -152,8 +152,8 @@ typedef struct gds_server gds_server;
  * sets its providers before then or confines every thread that may make such a
  * call.
  * Before the first turn, a Method call that needs a hook or a KeyCredential
- * source is refused, and nothing is signed: gds_server_sign_request and
- * gds_server_sign_own_cert wait their whole timeoutMs, unless the loop starts
+ * source is refused, and no certificate request is signed:
+ * gds_server_sign_request and gds_server_sign_own_cert wait their whole timeoutMs, unless the loop starts
  * to turn meanwhile, and return GDS_EREMOTE. The request of the former stays
  * and is signed once the loop turns; the latter sets its request to Failed. */
 GDS_MUST_CHECK gds_status gds_server_new(const gds_server_config *cfg, gds_server **out);
