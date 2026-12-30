@@ -1165,6 +1165,25 @@ static void check_entry(fixture *f, UA_Client *user, UA_Client *app, UA_Client *
                  UA_STATUSCODE_GOOD);
 }
 
+/* Engineer with one Endpoints entry for f->url that names a transport profile:
+ * has the Role, or not */
+static void check_profile(fixture *f, UA_Client *user, UA_Client *app, UA_Client *admin,
+                          const char *profile, bool has) {
+    UA_EndpointType e;
+    UA_EndpointType_init(&e);
+    e.endpointUrl = UA_STRING((char *)(uintptr_t)f->url);
+    e.transportProfileUri = UA_STRING((char *)(uintptr_t)profile);
+    CHECK_EQ_INT(role_call(admin, UA_NS0ID_WELLKNOWNROLE_ENGINEER,
+                           UA_NS0ID_WELLKNOWNROLE_ENGINEER_ADDENDPOINT, &e,
+                           &UA_TYPES[UA_TYPES_ENDPOINTTYPE]),
+                 UA_STATUSCODE_GOOD);
+    check_engineer(f, user, app, has);
+    CHECK_EQ_INT(role_call(admin, UA_NS0ID_WELLKNOWNROLE_ENGINEER,
+                           UA_NS0ID_WELLKNOWNROLE_ENGINEER_REMOVEENDPOINT, &e,
+                           &UA_TYPES[UA_TYPES_ENDPOINTTYPE]),
+                 UA_STATUSCODE_GOOD);
+}
+
 /* A client whose Hello names url while it dials f->url (the library takes the
  * URL of a configured EndpointDescription for the Hello) */
 static UA_Client *connect_naming(fixture *f, const char *url) {
@@ -1308,6 +1327,12 @@ static void test_endpoints(fixture *f, UA_Client *app, UA_Client *admin) {
     check_entry(f, user, app, admin, f->url, any, aes128, false);
     check_entry(f, user, app, admin, f->url, UA_MESSAGESECURITYMODE_SIGNANDENCRYPT, "", true);
     check_entry(f, user, app, admin, f->url, any, B256, true);
+    /* the transport profile of an entry counts too: another one than the
+     * Session's admits nobody on that URL */
+    check_profile(f, user, app, admin,
+                  "http://opcfoundation.org/UA-Profile/Transport/https-uabinary", false);
+    check_profile(f, user, app, admin,
+                  "http://opcfoundation.org/UA-Profile/Transport/uatcp-uasc-uabinary", true);
     const char *refused[] = {"", https, path, zero, bare};
     for(size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++)
         CHECK_EQ_INT(endpoint_call(admin, UA_NS0ID_WELLKNOWNROLE_ENGINEER,
