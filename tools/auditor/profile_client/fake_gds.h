@@ -96,6 +96,7 @@ typedef enum {
     FG_ID_REVOKED,  /* from the GDS CA, revoked in the CRL handed to the client */
     FG_ID_EXPIRED,  /* from the GDS CA, expired */
     FG_ID_WRONGURI, /* from the GDS CA, SAN URI not the GDS ApplicationUri */
+    FG_ID_WRONGHOST, /* from the GDS CA, naming another host than the URL's */
     FG_ID_COUNT
 } fg_identity;
 
