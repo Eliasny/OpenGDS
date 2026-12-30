@@ -4,6 +4,7 @@
 #include "ogui_pki.h"
 
 #include <openssl/bn.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <openssl/rsa.h>
@@ -16,8 +17,7 @@
 
 #include <glib/gstdio.h>
 
-#include "ogui_cert.h"
-
+#include "common/der_first.h"
 #include "common/banned.h"
 
 #define OWN_DAYS 730
@@ -171,7 +171,24 @@ gboolean ogui_pki_own(const char *program, GBytes **cert, GBytes **key, GError *
     return ok;
 }
 
-static GPtrArray *load_dir(const char *sub) {
+/* The certificate of the file path goes into a. A CA certificate is not one
+ * server's: trusted, it would vouch for all it issued. An older version could
+ * store one among the trusted; with noCa it stays where it is, unused */
+static void take_file(GPtrArray *a, const char *path, gboolean noCa, gboolean say) {
+    GBytes *b = ogui_pki_load_der(path, NULL);
+    if(!b)
+        return;
+    if(!noCa || !ogui_cert_is_ca(b)) {
+        g_ptr_array_add(a, b);
+        return;
+    }
+    if(say)
+        g_printerr("%s: not used: a CA certificate in the folder of trusted server "
+                   "certificates\n", path);
+    g_bytes_unref(b);
+}
+
+static GPtrArray *load_dir(const char *sub, gboolean noCa, gboolean say) {
     GPtrArray *a = g_ptr_array_new_with_free_func((GDestroyNotify)g_bytes_unref);
     char *dir = pki_dir(sub);
     GDir *d = g_dir_open(dir, 0, NULL);
@@ -180,9 +197,7 @@ static GPtrArray *load_dir(const char *sub) {
         if(!g_str_has_suffix(n, ".der"))
             continue;
         char *p = g_build_filename(dir, n, NULL);
-        GBytes *b = ogui_pki_load_der(p, NULL);
-        if(b)
-            g_ptr_array_add(a, b);
+        take_file(a, p, noCa, say);
         g_free(p);
     }
     if(d)
@@ -192,27 +207,35 @@ static GPtrArray *load_dir(const char *sub) {
 }
 
 GPtrArray *ogui_pki_trusted(void) {
-    return load_dir("trusted");
+    return load_dir("trusted", TRUE, TRUE);
 }
 
 GPtrArray *ogui_pki_issuers(void) {
-    return load_dir("issuers");
+    return load_dir("issuers", FALSE, FALSE);
 }
 
 GPtrArray *ogui_pki_split_chain(GBytes *chain) {
     GPtrArray *a = g_ptr_array_new_with_free_func((GDestroyNotify)g_bytes_unref);
-    gsize len = 0;
+    gsize len = 0, off = 0;
     const unsigned char *d = g_bytes_get_data(chain, &len);
-    const unsigned char *p = d;
-    while(d && (gsize)(p - d) < len) {
-        const unsigned char *start = p;
-        X509 *x = d2i_X509(NULL, &p, (long)(len - (gsize)(p - d)));
+    while(d && off < len && a->len < GDS_MAX_CHAIN_LEN) {
+        const size_t n = gds_der_first_len(d + off, len - off);
+        const unsigned char *p = d + off;
+        X509 *x = n ? d2i_X509(NULL, &p, (long)n) : NULL;
         if(!x)
             break;
         X509_free(x);
-        g_ptr_array_add(a, g_bytes_new(start, (gsize)(p - start)));
+        g_ptr_array_add(a, g_bytes_new(d + off, n));
+        off += n;
     }
     return a;
+}
+
+/* A certificate of split_chain, or a file of the store */
+static X509 *x509_of(GBytes *der) {
+    gsize len = 0;
+    const unsigned char *p = g_bytes_get_data(der, &len);
+    return p && len <= GDS_MAX_CERT_SIZE ? d2i_X509(NULL, &p, (long)len) : NULL;
 }
 
 static char *thumb_name(GBytes *der) {
@@ -244,20 +267,211 @@ static gboolean store(const char *sub, GBytes *der, GError **error) {
     return ok;
 }
 
+static gboolean signed_by(X509 *x, X509 *ca) {
+    EVP_PKEY *k = X509_get0_pubkey(ca);
+    const gboolean ok = k && X509_verify(x, k) == 1;
+    ERR_clear_error();
+    return ok;
+}
+
+static gboolean holds(const GPtrArray *a, GBytes *b) {
+    for(guint i = 0; i < a->len; i++)
+        if(g_bytes_equal(a->pdata[i], b))
+            return TRUE;
+    return FALSE;
+}
+
+/* The issuers of the chain `a` that are not stored yet */
+static gboolean store_issuers(const GPtrArray *a, guint *stored, GError **error) {
+    GPtrArray *have = ogui_pki_issuers();
+    X509 *below = a->len ? x509_of(a->pdata[0]) : NULL;
+    gboolean ok = TRUE;
+    for(guint i = 1; ok && below && i < a->len; i++) {
+        X509 *ca = x509_of(a->pdata[i]);
+        const gboolean issuer = ca && X509_check_ca(ca) != 0 && signed_by(below, ca);
+        X509_free(below);
+        below = issuer ? ca : NULL;
+        if(!issuer) {
+            X509_free(ca);
+        } else if(!holds(have, a->pdata[i])) {
+            ok = store("issuers", a->pdata[i], error);
+            *stored += ok ? 1u : 0u;
+        }
+    }
+    X509_free(below);
+    g_ptr_array_unref(have);
+    return ok;
+}
+
+guint ogui_pki_add_issuers(GBytes *chain, GError **error) {
+    GPtrArray *a = ogui_pki_split_chain(chain);
+    guint stored = 0;
+    (void)store_issuers(a, &stored, error); /* a failure is in `error` */
+    g_ptr_array_unref(a);
+    return stored;
+}
+
+/* The bytes of the first URI SubjectAltName, or NULL */
+static GBytes *application_uri(X509 *x) {
+    GENERAL_NAMES *names = X509_get_ext_d2i(x, NID_subject_alt_name, NULL, NULL);
+    GBytes *uri = NULL;
+    for(int i = 0; names && !uri && i < sk_GENERAL_NAME_num(names); i++) {
+        const GENERAL_NAME *g = sk_GENERAL_NAME_value(names, i);
+        if(g->type == GEN_URI && ASN1_STRING_length(g->d.uniformResourceIdentifier) > 0)
+            uri = g_bytes_new(ASN1_STRING_get0_data(g->d.uniformResourceIdentifier),
+                              (gsize)ASN1_STRING_length(g->d.uniformResourceIdentifier));
+    }
+    GENERAL_NAMES_free(names);
+    return uri;
+}
+
+/* x has the ApplicationUri uri */
+static gboolean is_of(X509 *x, GBytes *uri) {
+    GBytes *other = x ? application_uri(x) : NULL;
+    const gboolean same = other && g_bytes_equal(other, uri);
+    if(other)
+        g_bytes_unref(other);
+    return same;
+}
+
+/* The file p holds a trusted certificate of uri that is older than x */
+static gboolean is_older(const char *p, GBytes *uri, const X509 *x) {
+    GBytes *b = ogui_pki_load_der(p, NULL);
+    X509 *old = b && !ogui_cert_is_ca(b) ? x509_of(b) : NULL;
+    const gboolean older =
+        is_of(old, uri) && ASN1_TIME_compare(X509_get0_notBefore(old), X509_get0_notBefore(x)) == -1;
+    X509_free(old);
+    if(b)
+        g_bytes_unref(b);
+    return older;
+}
+
+/* The path of the file n in dir when it is one that trusting x removes, else
+ * NULL */
+static char *older_file(const char *dir, const char *n, GBytes *uri, const X509 *x) {
+    if(!g_str_has_suffix(n, ".der"))
+        return NULL;
+    char *p = g_build_filename(dir, n, NULL);
+    if(is_older(p, uri, x))
+        return p;
+    g_free(p);
+    return NULL;
+}
+
+/* The files of the trusted certificates that trusting leaf removes: the other
+ * ones of its application that are older */
+static GPtrArray *retired_by(GBytes *leaf) {
+    GPtrArray *files = g_ptr_array_new_with_free_func(g_free);
+    X509 *x = ogui_cert_is_ca(leaf) ? NULL : x509_of(leaf);
+    GBytes *uri = x ? application_uri(x) : NULL;
+    char *dir = pki_dir("trusted");
+    GDir *d = uri ? g_dir_open(dir, 0, NULL) : NULL;
+    const char *n;
+    while(d && (n = g_dir_read_name(d))) {
+        char *p = older_file(dir, n, uri, x);
+        if(p)
+            g_ptr_array_add(files, p);
+    }
+    if(d)
+        g_dir_close(d);
+    g_free(dir);
+    if(uri)
+        g_bytes_unref(uri);
+    X509_free(x);
+    return files;
+}
+
+static gboolean retire(GBytes *leaf, GError **error) {
+    GPtrArray *files = retired_by(leaf);
+    gboolean ok = TRUE;
+    for(guint i = 0; ok && i < files->len; i++) {
+        const char *p = files->pdata[i];
+        if(g_remove(p) != 0) {
+            g_set_error(error, pki_error(), 3, "cannot remove %s: %s", p, g_strerror(errno));
+            ok = FALSE;
+        }
+    }
+    g_ptr_array_unref(files);
+    return ok;
+}
+
+guint ogui_pki_would_remove(GBytes *chain) {
+    GPtrArray *a = ogui_pki_split_chain(chain);
+    guint n = 0;
+    if(a->len) {
+        GPtrArray *files = retired_by(a->pdata[0]);
+        n = files->len;
+        g_ptr_array_unref(files);
+    }
+    g_ptr_array_unref(a);
+    return n;
+}
+
+/* What the second certificate of the chain a tells about the two */
+static ogui_same_ca who_issued(const GPtrArray *a, X509 *newOne, X509 *old) {
+    X509 *above = a->len > 1 ? x509_of(a->pdata[1]) : NULL;
+    const gboolean isCa = above && X509_check_ca(above) != 0;
+    const gboolean ofNew = isCa && signed_by(newOne, above);
+    const gboolean ofOld = isCa && signed_by(old, above);
+    X509_free(above);
+    if(ofNew && ofOld)
+        return OGUI_CA_SAME;
+    return ofNew || ofOld ? OGUI_CA_OTHER : OGUI_CA_UNKNOWN;
+}
+
+gboolean ogui_pki_known_application(GBytes *chain, ogui_cert_info *old, ogui_same_ca *ca,
+                                    gboolean *newer) {
+    *ca = OGUI_CA_UNKNOWN;
+    *newer = FALSE;
+    GPtrArray *a = ogui_pki_split_chain(chain), *pins = load_dir("trusted", TRUE, FALSE);
+    X509 *leaf = a->len ? x509_of(a->pdata[0]) : NULL, *best = NULL;
+    GBytes *uri = leaf ? application_uri(leaf) : NULL, *bestDer = NULL;
+    for(guint i = 0; uri && i < pins->len; i++) {
+        X509 *x = g_bytes_equal(pins->pdata[i], a->pdata[0]) ? NULL : x509_of(pins->pdata[i]);
+        if(is_of(x, uri) &&
+           (!best || ASN1_TIME_compare(X509_get0_notBefore(x), X509_get0_notBefore(best)) == 1)) {
+            X509_free(best);
+            best = x;
+            bestDer = pins->pdata[i];
+        } else {
+            X509_free(x);
+        }
+    }
+    gsize len = 0;
+    const unsigned char *d = bestDer ? g_bytes_get_data(bestDer, &len) : NULL;
+    const gboolean found = d && ogui_cert_parse(d, len, old);
+    if(found) {
+        *ca = who_issued(a, leaf, best);
+        *newer = ASN1_TIME_compare(X509_get0_notBefore(leaf), X509_get0_notBefore(best)) == 1;
+    }
+    if(uri)
+        g_bytes_unref(uri);
+    X509_free(best);
+    X509_free(leaf);
+    g_ptr_array_unref(a);
+    g_ptr_array_unref(pins);
+    return found;
+}
+
 gboolean ogui_pki_trust(GBytes *chain, GError **error) {
     GPtrArray *a = ogui_pki_split_chain(chain);
     gboolean ok = a->len > 0;
-    if(!ok)
+    guint stored = 0;
+    if(!ok) {
         g_set_error(error, pki_error(), 4, "not a certificate");
-    for(guint i = 0; ok && i < a->len; i++)
-        ok = store(i == 0 ? "trusted" : "issuers", a->pdata[i], error);
+    } else if(ogui_cert_is_ca(a->pdata[0])) {
+        g_set_error(error, pki_error(), 5, "a CA certificate is not trusted as a server's");
+        ok = FALSE;
+    }
+    ok = ok && store("trusted", a->pdata[0], error) && store_issuers(a, &stored, error) &&
+         retire(a->pdata[0], error);
     g_ptr_array_unref(a);
     return ok;
 }
 
 gboolean ogui_pki_is_trusted(GBytes *chain) {
     GPtrArray *leaf = ogui_pki_split_chain(chain);
-    GPtrArray *a = ogui_pki_trusted();
+    GPtrArray *a = load_dir("trusted", TRUE, FALSE);
     gboolean hit = FALSE;
     for(guint i = 0; leaf->len && i < a->len && !hit; i++)
         hit = g_bytes_equal(a->pdata[i], leaf->pdata[0]);

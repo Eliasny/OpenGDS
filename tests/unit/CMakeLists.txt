@@ -30,6 +30,7 @@
 #   31500, 32000 unit_own_config (500 each)
 #   20100 unit_renew_live_exchange, unit_renew_live_connecting (900)
 #   32500 unit_lockout (250)
+#    6300 unit_server_chain (100)
 add_executable(test_store test_store.c)
 target_link_libraries(test_store PRIVATE gds_store)
 add_test(NAME unit_store COMMAND test_store "${CMAKE_CURRENT_BINARY_DIR}/store-run")
@@ -103,6 +104,12 @@ foreach(t exchange connecting)
     # one port block for both
     set_tests_properties(unit_renew_live_${t} PROPERTIES TIMEOUT 120 RESOURCE_LOCK renew_live_port)
 endforeach()
+# the CA certificate after the GDS's own in OpenSecureChannel, and reading it
+add_executable(test_server_chain test_server_chain.c)
+target_link_libraries(test_server_chain PRIVATE gds_server gds_client)
+add_test(NAME unit_server_chain
+         COMMAND test_server_chain "${CMAKE_CURRENT_BINARY_DIR}/server-chain-run")
+set_tests_properties(unit_server_chain PROPERTIES TIMEOUT 120)
 # the records of the Directory and who may change them, over the wire
 add_executable(test_directory_records test_directory_records.c)
 target_link_libraries(test_directory_records PRIVATE gds_server gds_client)

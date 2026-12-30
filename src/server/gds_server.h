@@ -85,7 +85,10 @@ typedef struct {
     const char *applicationUri;
     const char *productUri;
     const char *applicationName;
-    gds_buf ownCert; /* DER application instance certificate */
+    /* DER application instance certificate, optionally followed by the DER
+     * certificates of its CAs, issuer first; the CAs are sent after it in the
+     * OpenSecureChannel answer only (OPC 10000-6 6.7.2.3) */
+    gds_buf ownCert;
     gds_buf ownKey;  /* DER private key */
     /* User certificates (UASM ask A11): the PKI folder of the
      * DefaultUserTokenGroup (OPC 10000-12 §7.8.3.3; layout of Annex F.1,
@@ -215,14 +218,18 @@ GDS_MUST_CHECK gds_status gds_server_add_privilege_provider(gds_server *s,
 
 /* ---- the GDS's own certificate ----
  * Exchanges the application instance certificate and its private key (both
- * DER, the key RSA) while the server runs. Every SecurityPolicy takes the new
+ * DER, the key RSA) while the server runs. cert has the form of
+ * gds_server_config.ownCert: CA certificates may follow the certificate, and
+ * what is sent after the new one is taken from them or else from this GDS's
+ * CA. A certificate of another CA whose certificates do not follow it is sent
+ * alone, with a line on stderr. Every SecurityPolicy takes the new
  * pair, and the SecureChannels that use the old one are closed (OPC 10000-12
  * §7.10.9), so each client has to connect again. The pair is copied.
  * The exchange runs on the server's thread and the caller waits up to 10 s:
  * call this from any thread except that one. A call with the pair that is in
- * place changes nothing and closes no SecureChannel.
- * GDS_EINVAL: not DER, not RSA or the key is not the certificate's (nothing
- * changed); GDS_ESTATE: an embedding program's user list is being changed,
+ * place closes no SecureChannel; the CA certificates are taken all the same.
+ * GDS_EINVAL: not DER, not RSA, the key is not the certificate's or what
+ * follows the certificate is not its CA chain (nothing changed); GDS_ESTATE: an embedding program's user list is being changed,
  * try again; GDS_EREMOTE: the 10 s are over or the server does not run (the
  * exchange may still happen), or an earlier exchange still waits for the
  * server's thread (nothing is queued); GDS_ENOMEM; GDS_EIO: it failed, with

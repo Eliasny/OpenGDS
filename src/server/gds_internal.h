@@ -41,6 +41,22 @@ typedef struct {
 typedef struct gds_ptl gds_ptl;
 typedef struct gds_cert_job gds_cert_job; /* gds_set_cert.c */
 
+/* The SecurityPolicies with a certificate of their own to send, all RSA */
+#define GDS_SECURE_POLICIES 3
+
+/* The GDS's own certificate as configured: the certificate, and the DER
+ * certificates of its CAs that may follow it. Both are views into ownCert.
+ * GDS_EINVAL: it does not begin with a DER certificate. */
+GDS_MUST_CHECK gds_status gds_own_split(const gds_buf *ownCert, gds_buf *leaf, gds_buf *extra);
+/* The CA certificates to send after leaf (OPC 10000-6 §6.7.2.3), DER, issuer
+ * first, from extra or else from cas (empty slots are skipped), within
+ * GDS_MAX_SENT_CHAIN_BYTES; empty for a self-signed leaf. *complete: they
+ * reach a self-signed certificate. Free out with gds_buf_free. GDS_EINVAL:
+ * leaf is no certificate, or extra is not leaf's chain. */
+GDS_MUST_CHECK gds_status gds_own_issuers(const gds_buf *leaf, const gds_buf *extra,
+                                          const gds_buf *cas, size_t nCas, gds_buf *out,
+                                          bool *complete);
+
 /* A KeyCredentialService (gds_keycred.c); fixed before the server runs. */
 typedef struct {
     char name[GDS_MAX_KC_SERVICE + 1];
