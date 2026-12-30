@@ -123,6 +123,7 @@ static void t_wire_new_cert(ga_ctx *ctx, void *p) {
 /* ---------------- SRV-WIRE-02, -03: channels after a new certificate ---------------- */
 
 #define CHAN_WARN_SEC 30
+#define CHAN_READ_SEC 30
 
 /* What the watched client saw: its channel left OPEN (closed by the server,
  * or by the client because a renewal presented another certificate), and
@@ -196,14 +197,28 @@ static UA_StatusCode chan_renew(srv_target *t, UA_Client *c, const char *cn, boo
     return r;
 }
 
+/* The answer of a Read that only keeps a Session in use */
+static void kept_alive(UA_Client *client, void *userdata, UA_UInt32 requestId,
+                       UA_StatusCode status, UA_DataValue *value) {
+    (void)client, (void)userdata, (void)requestId, (void)status, (void)value;
+}
+
 /* Iterate c until its channel left OPEN or the settle timeout; the seconds
- * waited. */
+ * waited. A Read now and then keeps the Session of c from timing out, which
+ * a server might take as a reason to close the channel. */
 static long chan_watch(const srv_target *t, UA_Client *c) {
-    time_t start = time(NULL);
+    time_t start = time(NULL), asked = start;
     long waited = 0;
     while(!W.closed && waited <= t->settleSec) {
         (void)UA_Client_run_iterate(c, 200);
-        waited = (long)(time(NULL) - start);
+        time_t now = time(NULL);
+        waited = (long)(now - start);
+        /* one that cannot be sent is tried again in the next round */
+        if(!W.closed && now - asked >= CHAN_READ_SEC &&
+           UA_Client_readValueAttribute_async(
+               c, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_STATE), kept_alive, NULL,
+               NULL) == UA_STATUSCODE_GOOD)
+            asked = now;
     }
     return waited;
 }
