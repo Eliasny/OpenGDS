@@ -20,6 +20,9 @@ struct _OguiShell {
     GtkWidget *outer, *inner, *center; /* paned: nav | (center | props); center: tabs / bottom */
     GtkWidget *nav, *props, *bottom;   /* region panels or NULL */
     GtkNotebook *tabs;
+    GtkWidget *before;   /* weak: the page shown before the last change of tab */
+    GtkWidget *switched; /* the page that change showed; only compared */
+    gint64 switchedAt;
     GtkWidget *statusLeft, *statusRight;
     int navW, propsW, bottomH; /* first sizes, set once the window has its size */
     gboolean sized;
@@ -28,6 +31,7 @@ struct _OguiShell {
 
 static void shell_free(gpointer p) {
     OguiShell *s = p;
+    g_clear_weak_pointer(&s->before);
     g_clear_object(&s->menu);
     g_clear_object(&s->find);
     g_free(s->product);
@@ -97,6 +101,9 @@ GtkWidget *ogui_banner_new(int priority, const char *markup) {
     GtkWidget *l = gtk_label_new(NULL);
     gtk_label_set_markup(GTK_LABEL(l), markup);
     gtk_label_set_wrap(GTK_LABEL(l), TRUE);
+    /* a banner can show a name from the other side: one long word must not
+     * set the width of the window */
+    gtk_label_set_wrap_mode(GTK_LABEL(l), PANGO_WRAP_WORD_CHAR);
     gtk_label_set_xalign(GTK_LABEL(l), 0);
     gtk_widget_set_hexpand(l, TRUE);
     gtk_box_append(GTK_BOX(b), l);
@@ -338,11 +345,39 @@ GtkNotebook *ogui_shell_tabs(OguiShell *s) {
     return s->tabs;
 }
 
+/* A press this near a change of tab is the press that made it. */
+#define PRESS_SWITCH_USEC (G_USEC_PER_SEC / 10)
+
+static void on_switch_tab(GtkNotebook *nb, GtkWidget *page, guint n, gpointer data) {
+    (void)n;
+    OguiShell *s = data;
+    int i = gtk_notebook_get_current_page(nb); /* still the one before */
+    g_set_weak_pointer(&s->before, i < 0 ? NULL : gtk_notebook_get_nth_page(nb, i));
+    s->switched = page;
+    s->switchedAt = g_get_monotonic_time();
+}
+
+static void on_close_press(GtkGestureClick *g, int n, double x, double y, gpointer pressed) {
+    (void)g, (void)n, (void)x, (void)y;
+    *(gint64 *)pressed = g_get_monotonic_time();
+}
+
+/* The press on a background tab's x shows that tab first: closing it must
+ * not leave the user on its neighbour. */
 static void on_tab_close(GtkButton *b, gpointer page) {
     GtkWidget *nb = gtk_widget_get_ancestor(GTK_WIDGET(page), GTK_TYPE_NOTEBOOK);
-    (void)b;
-    if(nb)
-        gtk_notebook_remove_page(GTK_NOTEBOOK(nb), gtk_notebook_page_num(GTK_NOTEBOOK(nb), page));
+    if(!nb)
+        return;
+    const OguiShell *s = g_object_get_data(G_OBJECT(b), "ogui-shell");
+    gint64 *pressed = g_object_get_data(G_OBJECT(b), "ogui-pressed");
+    GtkWidget *back = NULL;
+    if(*pressed && s->switched == page && ABS(s->switchedAt - *pressed) < PRESS_SWITCH_USEC)
+        back = s->before;
+    *pressed = 0; /* the next click may come from the keyboard */
+    gtk_notebook_remove_page(GTK_NOTEBOOK(nb), gtk_notebook_page_num(GTK_NOTEBOOK(nb), page));
+    int i = back ? gtk_notebook_page_num(GTK_NOTEBOOK(nb), back) : -1;
+    if(i >= 0)
+        gtk_notebook_set_current_page(GTK_NOTEBOOK(nb), i);
 }
 
 int ogui_shell_add_tab(OguiShell *s, const char *icon, const char *title, GtkWidget *page,
@@ -358,6 +393,13 @@ int ogui_shell_add_tab(OguiShell *s, const char *icon, const char *title, GtkWid
         gtk_widget_add_css_class(x, "ogui-tab-close");
         gtk_accessible_update_property(GTK_ACCESSIBLE(x), GTK_ACCESSIBLE_PROPERTY_LABEL,
                                        "Close tab", -1);
+        g_object_set_data(G_OBJECT(x), "ogui-shell", s);
+        gint64 *pressed = g_new0(gint64, 1);
+        g_object_set_data_full(G_OBJECT(x), "ogui-pressed", pressed, g_free);
+        GtkGesture *press = gtk_gesture_click_new();
+        gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(press), GTK_PHASE_CAPTURE);
+        g_signal_connect(press, "pressed", G_CALLBACK(on_close_press), pressed);
+        gtk_widget_add_controller(x, GTK_EVENT_CONTROLLER(press));
         g_signal_connect(x, "clicked", G_CALLBACK(on_tab_close), page);
         gtk_box_append(GTK_BOX(tab), x);
     }
@@ -559,6 +601,7 @@ OguiShell *ogui_shell_new(GtkApplication *app, const char *product) {
     s->tabs = GTK_NOTEBOOK(gtk_notebook_new());
     gtk_notebook_set_scrollable(s->tabs, TRUE);
     gtk_widget_add_css_class(GTK_WIDGET(s->tabs), "ogui-tabs");
+    g_signal_connect(s->tabs, "switch-page", G_CALLBACK(on_switch_tab), s);
     gtk_paned_set_start_child(GTK_PANED(s->center), GTK_WIDGET(s->tabs));
     gtk_widget_set_vexpand(s->outer, TRUE);
     gtk_widget_add_css_class(s->outer, "ogui-body");
