@@ -6,8 +6,9 @@
  * no exception. The key is generated here and never leaves data_dir/own/.
  * A new one is issued at start when it is due (common/renew.h,
  * renew_before_days), when the configuration has a host that it does not name
- * (OPC 10000-4 §5.5.1), when the key is not its own and when this CA did not
- * sign it. While the program runs, own_renew.c renews it.
+ * (OPC 10000-4 §5.5.1) or another application_uri than it carries (§6.1.3
+ * Table 100, "URI"), when the key is not its own and when this CA did not sign
+ * it. While the program runs, own_renew.c renews it.
  * SPDX-License-Identifier: MPL-2.0 */
 #include "own_cert.h"
 
@@ -15,7 +16,7 @@
 #include <open62541/nodeids_gds.h>
 #include <open62541/types_gds_generated.h>
 #include <openssl/evp.h>
-#include <openssl/x509.h>
+#include <openssl/x509v3.h>
 #include <sys/stat.h>
 
 #include <errno.h>
@@ -270,6 +271,73 @@ static bool names_all(const gds_buf *cert, const gdsd_own_params *p) {
     return true;
 }
 
+/* The subjectAltName; NULL: none, or not readable. GENERAL_NAMES_free it. */
+static GENERAL_NAMES *alt_names(const gds_buf *cert) {
+    X509 *x = parse(cert);
+    GENERAL_NAMES *names = x ? X509_get_ext_d2i(x, NID_subject_alt_name, NULL, NULL) : NULL;
+    X509_free(x);
+    return names;
+}
+
+/* The bytes of a URI entry, borrowed; false: another kind of entry */
+static bool uri_of(const GENERAL_NAME *g, UA_String *uri) {
+    if(g->type != GEN_URI)
+        return false;
+    uri->data = (UA_Byte *)(uintptr_t)ASN1_STRING_get0_data(g->d.uniformResourceIdentifier);
+    uri->length = (size_t)ASN1_STRING_length(g->d.uniformResourceIdentifier);
+    return true;
+}
+
+/* Byte for byte, as the CA compares the URI of a request */
+static bool names_uri(const gds_buf *cert, const char *uri) {
+    GENERAL_NAMES *names = alt_names(cert);
+    const UA_String want = UA_STRING((char *)(uintptr_t)uri);
+    bool found = false;
+    for(int i = 0; names && !found && i < sk_GENERAL_NAME_num(names); i++) {
+        UA_String has;
+        found = uri_of(sk_GENERAL_NAME_value(names, i), &has) && UA_String_equal(&has, &want);
+    }
+    GENERAL_NAMES_free(names);
+    return found;
+}
+
+/* Printable ASCII without spaces: fit for the log and for the command in it */
+static bool log_safe(const UA_String *s) {
+    for(size_t i = 0; i < s->length; i++)
+        if(s->data[i] < 0x21 || s->data[i] > 0x7e)
+            return false;
+    return true;
+}
+
+/* A certificate of a former application_uri: says that the record of that
+ * name is still there. Removing it is the administrator's decision. */
+static void tell_former_record(const gdsd_own_params *p, gds_store *st, const gds_buf *cert) {
+    if(names_uri(cert, p->applicationUri))
+        return;
+    GENERAL_NAMES *names = alt_names(cert);
+    UA_String uri = UA_STRING_NULL;
+    bool got = false;
+    for(int i = 0; names && !got && i < sk_GENERAL_NAME_num(names); i++)
+        got = uri_of(sk_GENERAL_NAME_value(names, i), &uri);
+    UA_ApplicationRecordDataType *found = NULL;
+    size_t n = 0;
+    if(got && uri.length > 0 && uri.length < GDSD_MAX_VALUE &&
+       gds_store_app_find_uri(st, &uri, 1, &found, &n) == GDS_OK && n == 1) {
+        if(log_safe(&uri))
+            fprintf(stderr,
+                    "opengdsd: application_uri has changed. The record of the former name, "
+                    "%.*s, stays registered with its certificate. When no client needs it any "
+                    "more, remove it: gdsadm apps unregister %.*s\n",
+                    (int)uri.length, (const char *)uri.data, (int)uri.length,
+                    (const char *)uri.data);
+        else
+            fprintf(stderr, "opengdsd: application_uri has changed. The record of the former "
+                            "name stays registered with its certificate.\n");
+    }
+    UA_Array_delete(found, n, &UA_TYPES_GDS[UA_TYPES_GDS_APPLICATIONRECORDDATATYPE]);
+    GENERAL_NAMES_free(names);
+}
+
 static gds_status issue(const gdsd_own_params *p, gds_store *st, gds_ca *ca, gds_buf *cert,
                         gds_buf *key) {
     gds_request q;
@@ -452,8 +520,9 @@ gds_status gdsd_own_cert(const gdsd_own_params *p, gds_store *st, gds_ca *ca, gd
         return r;
     }
     present now = {false, true};
-    if(gds_file_read(certPath, GDS_MAX_CERT_SIZE, cert) == GDS_OK &&
-       gds_file_read(keyPath, GDS_MAX_CERT_SIZE, key) == GDS_OK)
+    const bool had = gds_file_read(certPath, GDS_MAX_CERT_SIZE, cert) == GDS_OK &&
+                     gds_file_read(keyPath, GDS_MAX_CERT_SIZE, key) == GDS_OK;
+    if(had)
         r = look_at(p, ca, cert, key, &now);
     if(r == GDS_OK && now.usable) {
         UA_Guid id;
@@ -463,11 +532,18 @@ gds_status gdsd_own_cert(const gdsd_own_params *p, gds_store *st, gds_ca *ca, gd
                             "the configuration\n");
             now.wanted = true;
         }
+        if(r == GDS_OK && !names_uri(cert, p->applicationUri)) {
+            fprintf(stderr, "opengdsd: the GDS's own certificate carries another ApplicationUri "
+                            "than the configuration (application_uri): a new one is needed\n");
+            now.wanted = true;
+        }
         if(r != GDS_OK && !now.wanted)
             now.usable = false; /* no new one is wanted: the failure ends the start */
     }
     if(r == GDS_OK && !now.wanted)
         return GDS_OK;
+    if(r == GDS_OK && had)
+        tell_former_record(p, st, cert);
     gds_buf newCert = {0}, newKey = {0};
     if(r == GDS_OK) {
         fprintf(stderr, "opengdsd: issuing the GDS's own certificate\n");
@@ -476,6 +552,9 @@ gds_status gdsd_own_cert(const gdsd_own_params *p, gds_store *st, gds_ca *ca, gd
     if(r == GDS_OK)
         r = gdsd_own_write(p, &newCert, &newKey);
     if(r == GDS_OK) {
+        if(had)
+            fprintf(stderr, "opengdsd: the GDS has a new certificate. A client that trusted the "
+                            "old certificate itself, and not the CA, has to trust the new one.\n");
         gds_buf_free(cert);
         gds_buf_free_secret(key);
         *cert = newCert;
