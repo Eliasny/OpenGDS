@@ -15,6 +15,7 @@
 #include "disc_url.h"
 #include "common/buf.h"
 #include "common/limits.h"
+#include "common/ua_limits.h"
 #include "common/banned.h"
 
 /* The RegisterApplication call of the first cycle that created the record */
@@ -188,6 +189,7 @@ static UA_StatusCode endpoints_uri(const char *url, char *uri, size_t uriLen, si
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }
     cfg.timeout = 5000;
+    gds_ua_limits_client(&cfg);
     UA_Client *c = UA_Client_newWithConfig(&cfg);
     if(!c) {
         UA_ClientConfig_clear(&cfg);

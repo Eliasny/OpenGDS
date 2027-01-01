@@ -45,5 +45,8 @@ add_subdirectory(renew)
 # the Endpoints list of a Role (OPC 10000-18 §4.4.1), gdsadm against opengdsd
 add_subdirectory(roles)
 
+# the Hello of the command line clients
+add_subdirectory(limits)
+
 # every thread of opengdsd is inside its sandbox
 add_subdirectory(sandbox)

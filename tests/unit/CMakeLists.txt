@@ -418,3 +418,6 @@ target_link_libraries(test_msg_limits PRIVATE gds_server)
 add_test(NAME unit_msg_limits
          COMMAND test_msg_limits "${CMAKE_CURRENT_BINARY_DIR}/msg-limits-run")
 set_tests_properties(unit_msg_limits PROPERTIES TIMEOUT 300)
+# every configuration of open62541 in src and tools/auditor gets the limits
+add_test(NAME limits_rule
+         COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/../limits_rule.sh" "${PROJECT_SOURCE_DIR}")

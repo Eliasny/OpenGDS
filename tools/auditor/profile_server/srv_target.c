@@ -29,6 +29,7 @@
 #include <string.h>
 
 #include "common/ua_args.h"
+#include "common/ua_limits.h"
 #include "common/banned.h"
 
 #define SP "http://opcfoundation.org/UA/SecurityPolicy#"
@@ -245,6 +246,7 @@ UA_StatusCode st_endpoints(const srv_target *t, UA_EndpointDescription **eps, si
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }
     cfg.timeout = UAC_CONNECT_TIMEOUT_MS;
+    gds_ua_limits_client(&cfg);
     UA_Client *c = UA_Client_newWithConfig(&cfg);
     if(!c) {
         UA_ClientConfig_clear(&cfg);
