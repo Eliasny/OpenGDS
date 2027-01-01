@@ -905,7 +905,11 @@ static UA_StatusCode activate_token(UA_Server *server, UA_AccessControl *ac,
         UA_String_clear(&s->securityPolicyUri);
         if(UA_String_copy(&ep->securityPolicyUri, &s->securityPolicyUri) != UA_STATUSCODE_GOOD)
             s->securityPolicyUri = UA_STRING_NULL;
-        copy_cstr(s->endpointUrl, sizeof(s->endpointUrl), &ep->endpointUrl);
+        /* ep is the configured Endpoint of the channel's mode and policy and
+         * has no URL: that is the one the channel's Hello named */
+        const gds_server *g = UA_Server_getConfig(server)->context;
+        (void)snprintf(s->endpointUrl, sizeof(s->endpointUrl), "%s",
+                       gds_lockout_channel_url(g->lockout, g->signinChannel));
         copy_cstr(s->transportProfileUri, sizeof(s->transportProfileUri),
                   &ep->transportProfileUri);
     }
@@ -972,7 +976,9 @@ static UA_StatusCode activate(UA_Server *server, UA_AccessControl *ac,
  * Both callbacks run on the server's thread. */
 
 /* Runs before and after every request of every client: any but
- * ActivateSession costs one look-up in the payload and one comparison. */
+ * ActivateSession costs one look-up in the payload and one comparison. It
+ * also notes the SecureChannel of the ActivateSession in work, whose Endpoint
+ * URL the Session gets (activate_token). */
 static void on_service(UA_Server *server, UA_ApplicationNotificationType type,
                        const UA_KeyValueMap payload) {
     const UA_NodeId *service = UA_KeyValueMap_getScalar(
@@ -982,15 +988,16 @@ static void on_service(UA_Server *server, UA_ApplicationNotificationType type,
         return;
     gds_server *s = UA_Server_getConfig(server)->context;
     size_t rejections = UA_Server_getStatistics(server).ss.securityRejectedSessionCount;
+    const UA_UInt32 *id = UA_KeyValueMap_getScalar(
+        &payload, UA_QUALIFIEDNAME(0, "securechannel-id"), &UA_TYPES[UA_TYPES_UINT32]);
     if(type == UA_APPLICATIONNOTIFICATIONTYPE_SERVICE_BEGIN) {
         s->signinAsked = false;
         s->signinRejections = rejections;
+        s->signinChannel = id ? *id : 0;
         return;
     }
     if(s->signinAsked || rejections == s->signinRejections)
         return;
-    const UA_UInt32 *id = UA_KeyValueMap_getScalar(
-        &payload, UA_QUALIFIEDNAME(0, "securechannel-id"), &UA_TYPES[UA_TYPES_UINT32]);
     const UA_ByteString *cert = id ? gds_lockout_channel_cert(s->lockout, *id) : NULL;
     if(cert)
         gds_signin_failed(s, cert, GDS_ID_NONE, &UA_BYTESTRING_NULL);
@@ -1009,8 +1016,17 @@ static void on_channel(UA_Server *server, UA_ApplicationNotificationType type,
     }
     const UA_ByteString *cert = UA_KeyValueMap_getScalar(
         &payload, UA_QUALIFIEDNAME(0, "remote-certificate"), &UA_TYPES[UA_TYPES_BYTESTRING]);
-    if(type == UA_APPLICATIONNOTIFICATIONTYPE_SECURECHANNEL_OPENED && cert)
-        gds_lockout_channel_opened(s->lockout, *id, cert);
+    if(type != UA_APPLICATIONNOTIFICATIONTYPE_SECURECHANNEL_OPENED || !cert)
+        return;
+    /* the Hello's EndpointUrl: what the client says it dialled; a path is
+     * dropped, the GDS having one Endpoint for a host and port */
+    const UA_String *hello = UA_KeyValueMap_getScalar(
+        &payload, UA_QUALIFIEDNAME(0, "endpoint-url"), &UA_TYPES[UA_TYPES_STRING]);
+    char url[GDS_ENDPOINT_URL_LEN];
+    bool path = false;
+    if(!hello || gds_endpoint_url(hello, url, sizeof(url), &path) != GDS_OK)
+        url[0] = '\0';
+    gds_lockout_channel_opened(s->lockout, *id, cert, url);
 }
 
 static void close_session(UA_Server *server, UA_AccessControl *ac, const UA_NodeId *sessionId,

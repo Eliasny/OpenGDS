@@ -39,6 +39,7 @@
 
 #include "common/ids.h"
 #include "common/limits.h"
+#include "common/monotonic.h"
 #include "gds_internal.h"
 #include "gds_tlcheck.h"
 #include "common/banned.h"
@@ -1113,7 +1114,11 @@ gds_status gds_server_trust_certificate(gds_server *s, const char *actor,
     memcpy(j->actor, actor, strlen(actor) + 1);
     j->refs = 2;
     pthread_mutex_init(&j->lock, NULL);
-    pthread_cond_init(&j->cond, NULL);
+    if(gds_cond_init_monotonic(&j->cond) != GDS_OK) {
+        pthread_mutex_destroy(&j->lock);
+        free(j);
+        return GDS_ENOMEM;
+    }
     if(UA_ByteString_copy(cert, &j->cert) != UA_STATUSCODE_GOOD ||
        UA_Server_addTimedCallback(s->ua, trust_cb, j, UA_DateTime_nowMonotonic(), NULL) !=
            UA_STATUSCODE_GOOD) {
@@ -1122,13 +1127,7 @@ gds_status gds_server_trust_certificate(gds_server *s, const char *actor,
         return GDS_ENOMEM;
     }
     struct timespec until;
-    clock_gettime(CLOCK_REALTIME, &until);
-    until.tv_sec += (time_t)(timeoutMs / 1000);
-    until.tv_nsec += (long)(timeoutMs % 1000) * 1000000L;
-    if(until.tv_nsec >= 1000000000L) {
-        until.tv_sec++;
-        until.tv_nsec -= 1000000000L;
-    }
+    gds_deadline_in_ms(timeoutMs, &until);
     pthread_mutex_lock(&j->lock);
     while(!j->done && pthread_cond_timedwait(&j->cond, &j->lock, &until) == 0) {
     }

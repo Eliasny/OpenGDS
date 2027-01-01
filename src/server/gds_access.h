@@ -192,7 +192,9 @@ typedef struct {
     uint8_t certSha256[GDS_X509_THUMBPRINT];
     char subjectCriteria[GDS_MAX_SUBJECT_CRITERIA + 1];
     char issuerCriteria[GDS_MAX_SUBJECT_CRITERIA + 1];
-    /* the Endpoint the session uses (OPC 10000-18 §4.4.2 EndpointType) */
+    /* the Endpoint the session uses (OPC 10000-18 §4.4.2 EndpointType): the URL
+     * that its SecureChannel's Hello named, as gds_endpoint_url spells it (""
+     * for none), and the configured Endpoint's mode, policy and profile */
     char endpointUrl[GDS_MAX_ENDPOINT_URL + 1];
     char transportProfileUri[GDS_MAX_ENDPOINT_URL + 1];
     /* For an X.509 user: the certificate's notAfter. Once it passes, the

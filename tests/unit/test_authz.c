@@ -3,7 +3,7 @@
  * call StartRequestToken, FinishRequestToken and RefreshToken for each
  * UserTokenPolicy; the tokens are decoded and their signature checked with
  * the ServiceCertificate. Then: the Roles of every kind of identity, the
- * Applications lists, a user certificate that ends, the audit
+ * Endpoints and Applications lists, a user certificate that ends, the audit
  * events, the ServiceCertificate check and the type's references.
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/client_config_default.h>
@@ -275,7 +275,8 @@ static bool thumb(const UA_ByteString *der, uint8_t out[32]) {
 
 /* ---- clients ---- */
 
-static UA_Client *connect_as(fixture *f, const pair *app, const char *appUri, bool user) {
+/* A client over SignAndEncrypt, not connected */
+static UA_Client *new_client(fixture *f, const pair *app, const char *appUri) {
     UA_ClientConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.logging = UA_Log_Stdout_new(UA_LOGLEVEL_ERROR);
@@ -292,10 +293,15 @@ static UA_Client *connect_as(fixture *f, const pair *app, const char *appUri, bo
     UA_String_clear(&cfg.clientDescription.applicationUri);
     cfg.clientDescription.applicationUri = UA_STRING_ALLOC(appUri);
     UA_Client *c = UA_Client_newWithConfig(&cfg);
-    if(!c) {
+    if(!c)
         UA_ClientConfig_clear(&cfg);
+    return c;
+}
+
+static UA_Client *connect_as(fixture *f, const pair *app, const char *appUri, bool user) {
+    UA_Client *c = new_client(f, app, appUri);
+    if(!c)
         return NULL;
-    }
     UA_StatusCode r = user ? UA_Client_connectUsername(c, f->url, "pw", PASSWORD)
                            : UA_Client_connect(c, f->url);
     if(r != UA_STATUSCODE_GOOD) {
@@ -937,6 +943,24 @@ static void check_refresh(fixture *f, UA_Client *c, tokens *t, const char *sub,
     }
 }
 
+static bool add_endpoint_rule(fixture *f, const char *role, const char *url) {
+    gds_role_rule r;
+    memset(&r, 0, sizeof(r));
+    (void)snprintf(r.role, sizeof(r.role), "%s", role);
+    r.kind = GDS_RULE_ENDPOINT;
+    (void)snprintf(r.criteria, sizeof(r.criteria), "%s", url);
+    return CHECK(gds_store_rule_add(f->store, &r) == GDS_OK);
+}
+
+/* The entries of a store, for check_stored: nobody has these two Roles */
+static bool add_stored_endpoints(fixture *f) {
+    char spelled[80], withPath[80];
+    (void)snprintf(spelled, sizeof(spelled), "OPC.TCP://127.0.0.1:%u/", (unsigned)test_port());
+    (void)snprintf(withPath, sizeof(withPath), "opc.tcp://127.0.0.1:%u/x", (unsigned)test_port());
+    return add_endpoint_rule(f, "SecurityKeyServerPush", spelled) &&
+           add_endpoint_rule(f, "SecurityKeyServerAccess", withPath);
+}
+
 static bool add_rule(fixture *f, const char *role, UA_IdentityCriteriaType type,
                      const char *criteria) {
     gds_role_rule r;
@@ -1088,10 +1112,241 @@ static void test_roles(fixture *f, UA_Client *app, UA_Client *app2, UA_Client *m
     tokens_clear(&own);
 }
 
+/* AddEndpoint or RemoveEndpoint of the Role, with a mode and a policy */
+static UA_StatusCode endpoint_call(UA_Client *admin, UA_UInt32 role, UA_UInt32 method,
+                                   const char *url, UA_MessageSecurityMode mode,
+                                   const char *policy) {
+    UA_EndpointType e;
+    UA_EndpointType_init(&e);
+    e.endpointUrl = UA_STRING((char *)(uintptr_t)url);
+    e.securityMode = mode;
+    e.securityPolicyUri = UA_STRING((char *)(uintptr_t)policy);
+    return role_call(admin, role, method, &e, &UA_TYPES[UA_TYPES_ENDPOINTTYPE]);
+}
+
+/* How many Sessions hold the Role */
+static size_t sessions_of(unsigned role) {
+    UA_NodeId ids[8];
+    size_t n = gds_access_sessions_with(role, false, false, ids, 8);
+    for(size_t i = 0; i < n; i++)
+        UA_NodeId_clear(&ids[i]);
+    return n;
+}
+
+/* The token of the Session of user (pw) carries Engineer, or not */
+static void check_session_engineer(fixture *f, UA_Client *user, bool has) {
+    tokens t;
+    if(CHECK_EQ_INT(session_token(f, user, &t), UA_STATUSCODE_GOOD))
+        token_ok(f, &t.access, "pw", has ? "\"Operator\",\"Engineer\"" : "\"Operator\"", &f->app);
+    tokens_clear(&t);
+}
+
+/* The Session of user has Engineer, or not: the Server's count, its token and
+ * the token app gets for the same user over the same Endpoint */
+static void check_engineer(fixture *f, UA_Client *user, UA_Client *app, bool has) {
+    CHECK_EQ_INT(sessions_of(GDS_ROLE_ENGINEER), has ? 1 : 0);
+    check_session_engineer(f, user, has);
+    tokens t;
+    if(CHECK_EQ_INT(name_token(f, app, "pw", &t), UA_STATUSCODE_GOOD))
+        token_ok(f, &t.access, "pw", has ? "\"Operator\",\"Engineer\"" : "\"Operator\"", &f->app);
+    tokens_clear(&t);
+}
+
+/* Engineer with one Endpoints entry: has the Role, or not */
+static void check_entry(fixture *f, UA_Client *user, UA_Client *app, UA_Client *admin,
+                        const char *url, UA_MessageSecurityMode mode, const char *policy,
+                        bool has) {
+    CHECK_EQ_INT(endpoint_call(admin, UA_NS0ID_WELLKNOWNROLE_ENGINEER,
+                               UA_NS0ID_WELLKNOWNROLE_ENGINEER_ADDENDPOINT, url, mode, policy),
+                 UA_STATUSCODE_GOOD);
+    check_engineer(f, user, app, has);
+    CHECK_EQ_INT(endpoint_call(admin, UA_NS0ID_WELLKNOWNROLE_ENGINEER,
+                               UA_NS0ID_WELLKNOWNROLE_ENGINEER_REMOVEENDPOINT, url, mode, policy),
+                 UA_STATUSCODE_GOOD);
+}
+
+/* Engineer with one Endpoints entry for f->url that names a transport profile:
+ * has the Role, or not */
+static void check_profile(fixture *f, UA_Client *user, UA_Client *app, UA_Client *admin,
+                          const char *profile, bool has) {
+    UA_EndpointType e;
+    UA_EndpointType_init(&e);
+    e.endpointUrl = UA_STRING((char *)(uintptr_t)f->url);
+    e.transportProfileUri = UA_STRING((char *)(uintptr_t)profile);
+    CHECK_EQ_INT(role_call(admin, UA_NS0ID_WELLKNOWNROLE_ENGINEER,
+                           UA_NS0ID_WELLKNOWNROLE_ENGINEER_ADDENDPOINT, &e,
+                           &UA_TYPES[UA_TYPES_ENDPOINTTYPE]),
+                 UA_STATUSCODE_GOOD);
+    check_engineer(f, user, app, has);
+    CHECK_EQ_INT(role_call(admin, UA_NS0ID_WELLKNOWNROLE_ENGINEER,
+                           UA_NS0ID_WELLKNOWNROLE_ENGINEER_REMOVEENDPOINT, &e,
+                           &UA_TYPES[UA_TYPES_ENDPOINTTYPE]),
+                 UA_STATUSCODE_GOOD);
+}
+
+/* A client whose Hello names url while it dials f->url (the library takes the
+ * URL of a configured EndpointDescription for the Hello) */
+static UA_Client *connect_naming(fixture *f, const char *url) {
+    UA_Client *c = new_client(f, &f->app, CLIENT_URI);
+    if(!c)
+        return NULL;
+    size_t n = 0;
+    UA_EndpointDescription *eps = NULL;
+    UA_StatusCode r = UA_Client_getEndpoints(c, f->url, &n, &eps);
+    UA_ClientConfig *cc = UA_Client_getConfig(c);
+    UA_String b256 = UA_STRING(B256);
+    bool found = false;
+    for(size_t i = 0; r == UA_STATUSCODE_GOOD && !found && i < n; i++) {
+        if(eps[i].securityMode != UA_MESSAGESECURITYMODE_SIGNANDENCRYPT ||
+           !UA_String_equal(&eps[i].securityPolicyUri, &b256))
+            continue;
+        UA_EndpointDescription_clear(&cc->endpoint);
+        r = UA_EndpointDescription_copy(&eps[i], &cc->endpoint);
+        found = r == UA_STATUSCODE_GOOD;
+    }
+    UA_Array_delete(eps, n, &UA_TYPES[UA_TYPES_ENDPOINTDESCRIPTION]);
+    if(found) {
+        UA_String_clear(&cc->endpoint.endpointUrl);
+        cc->endpoint.endpointUrl = UA_STRING_ALLOC(url);
+        r = UA_Client_connectUsername(c, f->url, "pw", PASSWORD);
+    }
+    if(!CHECK(found) || !CHECK_EQ_INT(r, UA_STATUSCODE_GOOD)) {
+        UA_Client_delete(c);
+        return NULL;
+    }
+    return c;
+}
+
+/* The Hello's URL counts, without its path; a Session that moves to another
+ * SecureChannel has that channel's Endpoint */
+static void check_moving(fixture *f, UA_Client *user, UA_Client *admin) {
+    CHECK_EQ_INT(endpoint_call(admin, UA_NS0ID_WELLKNOWNROLE_ENGINEER,
+                               UA_NS0ID_WELLKNOWNROLE_ENGINEER_ADDENDPOINT,
+                               "opc.tcp://gds.example:4840", UA_MESSAGESECURITYMODE_INVALID, ""),
+                 UA_STATUSCODE_GOOD);
+    UA_Client *c = connect_naming(f, "opc.tcp://GDS.Example./x");
+    if(c) {
+        CHECK_EQ_INT(sessions_of(GDS_ROLE_ENGINEER), 1);
+        check_session_engineer(f, c, true);
+        check_session_engineer(f, user, false);
+        UA_ClientConfig *cc = UA_Client_getConfig(c);
+        CHECK_EQ_INT(UA_Client_disconnectSecureChannel(c), UA_STATUSCODE_GOOD);
+        UA_String_clear(&cc->endpoint.endpointUrl);
+        cc->endpoint.endpointUrl = UA_STRING_ALLOC(f->url);
+        cc->noNewSession = true; /* a refused move fails the connect */
+        if(CHECK_EQ_INT(UA_Client_connectUsername(c, f->url, "pw", PASSWORD),
+                        UA_STATUSCODE_GOOD)) {
+            CHECK_EQ_INT(sessions_of(GDS_ROLE_ENGINEER), 0);
+            check_session_engineer(f, c, false);
+        }
+    }
+    drop(c);
+    CHECK_EQ_INT(endpoint_call(admin, UA_NS0ID_WELLKNOWNROLE_ENGINEER,
+                               UA_NS0ID_WELLKNOWNROLE_ENGINEER_REMOVEENDPOINT,
+                               "opc.tcp://gds.example:4840", UA_MESSAGESECURITYMODE_INVALID, ""),
+                 UA_STATUSCODE_GOOD);
+}
+
+/* The two entries add_stored_endpoints put into the store: another spelling of
+ * f->url matches, one with a path (AddEndpoint takes none) does not */
+static void check_stored(fixture *f, UA_Client *admin) {
+    static const UA_UInt32 roles[2] = {UA_NS0ID_WELLKNOWNROLE_SECURITYKEYSERVERPUSH,
+                                       UA_NS0ID_WELLKNOWNROLE_SECURITYKEYSERVERACCESS};
+    static const UA_UInt32 add[2] = {
+        UA_NS0ID_WELLKNOWNROLE_SECURITYKEYSERVERPUSH_ADDIDENTITY,
+        UA_NS0ID_WELLKNOWNROLE_SECURITYKEYSERVERACCESS_ADDIDENTITY};
+    static const UA_UInt32 removeId[2] = {
+        UA_NS0ID_WELLKNOWNROLE_SECURITYKEYSERVERPUSH_REMOVEIDENTITY,
+        UA_NS0ID_WELLKNOWNROLE_SECURITYKEYSERVERACCESS_REMOVEIDENTITY};
+    char push[80], access[80];
+    (void)snprintf(push, sizeof(push), "OPC.TCP://127.0.0.1:%u/", (unsigned)test_port());
+    (void)snprintf(access, sizeof(access), "%s/x", f->url);
+    UA_IdentityMappingRuleType who;
+    UA_IdentityMappingRuleType_init(&who);
+    who.criteriaType = UA_IDENTITYCRITERIATYPE_USERNAME;
+    who.criteria = UA_STRING("pw");
+    for(int i = 0; i < 2; i++)
+        CHECK_EQ_INT(role_call(admin, roles[i], add[i], &who,
+                               &UA_TYPES[UA_TYPES_IDENTITYMAPPINGRULETYPE]), UA_STATUSCODE_GOOD);
+    CHECK_EQ_INT(sessions_of(GDS_ROLE_SKS_PUSH), 1);
+    CHECK_EQ_INT(sessions_of(GDS_ROLE_SKS_ACCESS), 0);
+    CHECK_EQ_INT(endpoint_call(admin, roles[1],
+                               UA_NS0ID_WELLKNOWNROLE_SECURITYKEYSERVERACCESS_REMOVEENDPOINT,
+                               access, UA_MESSAGESECURITYMODE_INVALID, ""), UA_STATUSCODE_GOOD);
+    CHECK_EQ_INT(sessions_of(GDS_ROLE_SKS_ACCESS), 1);
+    CHECK_EQ_INT(endpoint_call(admin, roles[0],
+                               UA_NS0ID_WELLKNOWNROLE_SECURITYKEYSERVERPUSH_REMOVEENDPOINT, push,
+                               UA_MESSAGESECURITYMODE_INVALID, ""), UA_STATUSCODE_GOOD);
+    for(int i = 0; i < 2; i++)
+        CHECK_EQ_INT(role_call(admin, roles[i], removeId[i], &who,
+                               &UA_TYPES[UA_TYPES_IDENTITYMAPPINGRULETYPE]), UA_STATUSCODE_GOOD);
+}
+
+/* SecurityAdmin's list is not changed to one that would not admit the Session
+ * that changes it */
+static void check_guard(fixture *f, UA_Client *admin) {
+    const UA_UInt32 role = UA_NS0ID_WELLKNOWNROLE_SECURITYADMIN,
+                    add = UA_NS0ID_WELLKNOWNROLE_SECURITYADMIN_ADDENDPOINT,
+                    rem = UA_NS0ID_WELLKNOWNROLE_SECURITYADMIN_REMOVEENDPOINT;
+    const UA_MessageSecurityMode any = UA_MESSAGESECURITYMODE_INVALID;
+    char other[64];
+    (void)snprintf(other, sizeof(other), "opc.tcp://127.0.0.1:%u", (unsigned)test_port() + 1);
+    CHECK_EQ_INT(endpoint_call(admin, role, add, other, any, ""),
+                 UA_STATUSCODE_BADREQUESTNOTALLOWED);
+    CHECK_EQ_INT(endpoint_call(admin, role, add, f->url, UA_MESSAGESECURITYMODE_SIGN, ""),
+                 UA_STATUSCODE_BADREQUESTNOTALLOWED);
+    CHECK_EQ_INT(endpoint_call(admin, role, add, f->url, any, ""), UA_STATUSCODE_GOOD);
+    CHECK_EQ_INT(endpoint_call(admin, role, add, other, any, ""), UA_STATUSCODE_GOOD);
+    CHECK_EQ_INT(endpoint_call(admin, role, rem, f->url, any, ""),
+                 UA_STATUSCODE_BADREQUESTNOTALLOWED);
+    CHECK_EQ_INT(endpoint_call(admin, role, rem, other, any, ""), UA_STATUSCODE_GOOD);
+    CHECK_EQ_INT(endpoint_call(admin, role, rem, f->url, any, ""), UA_STATUSCODE_GOOD);
+}
+
+/* The Endpoints list of a Role (OPC 10000-18 §4.4.1) admits the Sessions on a
+ * listed Endpoint, and the token service's identity as it admits a Session */
+static void test_endpoints(fixture *f, UA_Client *app, UA_Client *admin) {
+    const UA_MessageSecurityMode any = UA_MESSAGESECURITYMODE_INVALID;
+    const char *aes128 = "http://opcfoundation.org/UA/SecurityPolicy#Aes128_Sha256_RsaOaep";
+    const unsigned port = test_port();
+    char spelled[80], other[80], name[80], https[80], path[80], zero[80], bare[80];
+    (void)snprintf(spelled, sizeof(spelled), "OPC.TCP://127.0.0.1:%u/", port);
+    (void)snprintf(other, sizeof(other), "opc.tcp://127.0.0.1:%u", port + 1);
+    (void)snprintf(name, sizeof(name), "opc.tcp://localhost:%u", port);
+    (void)snprintf(https, sizeof(https), "opc.https://127.0.0.1:%u", port);
+    (void)snprintf(path, sizeof(path), "%s/x", f->url);
+    (void)snprintf(zero, sizeof(zero), "opc.tcp://127.0.0.1:0");
+    (void)snprintf(bare, sizeof(bare), "127.0.0.1:%u", port);
+    UA_Client *user = connect_named(f, &f->app, CLIENT_URI, "pw");
+    if(!CHECK(user != NULL))
+        return;
+    check_entry(f, user, app, admin, spelled, any, "", true);
+    check_entry(f, user, app, admin, other, any, "", false);
+    check_entry(f, user, app, admin, name, any, "", false);
+    check_entry(f, user, app, admin, f->url, UA_MESSAGESECURITYMODE_SIGN, "", false);
+    check_entry(f, user, app, admin, f->url, any, aes128, false);
+    check_entry(f, user, app, admin, f->url, UA_MESSAGESECURITYMODE_SIGNANDENCRYPT, "", true);
+    check_entry(f, user, app, admin, f->url, any, B256, true);
+    /* the transport profile of an entry counts too: another one than the
+     * Session's admits nobody on that URL */
+    check_profile(f, user, app, admin,
+                  "http://opcfoundation.org/UA-Profile/Transport/https-uabinary", false);
+    check_profile(f, user, app, admin,
+                  "http://opcfoundation.org/UA-Profile/Transport/uatcp-uasc-uabinary", true);
+    const char *refused[] = {"", https, path, zero, bare};
+    for(size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++)
+        CHECK_EQ_INT(endpoint_call(admin, UA_NS0ID_WELLKNOWNROLE_ENGINEER,
+                                   UA_NS0ID_WELLKNOWNROLE_ENGINEER_ADDENDPOINT, refused[i], any,
+                                   ""), UA_STATUSCODE_BADINVALIDARGUMENT);
+    check_moving(f, user, admin);
+    check_stored(f, admin);
+    check_guard(f, admin);
+    drop(user);
+}
+
 /* The Applications list of a Role (OPC 10000-18 §4.4.1) admits the token
  * service's identity as it admits a Session: Operator's lists the caller,
- * which needs its signed channel too, Engineer's another client. No
- * Endpoints list here: opengdsd's Sessions have no EndpointUrl to match. */
+ * which needs its signed channel too, Engineer's another client. */
 static void test_lists(fixture *f, UA_Client *app, UA_Client *admin) {
     UA_String caller = UA_STRING(CLIENT_URI), other = UA_STRING(CLIENT2_URI);
     CHECK_EQ_INT(role_call(admin, UA_NS0ID_WELLKNOWNROLE_OPERATOR,
@@ -1238,7 +1493,8 @@ static bool identities_setup(fixture *f, const char *dir, gds_users *users, char
     gds_store_user mara;
     memset(&mara, 0, sizeof(mara));
     (void)snprintf(mara.name, sizeof(mara.name), "mara");
-    if(!CHECK(gds_password_hash((const uint8_t *)PASSWORD, strlen(PASSWORD), 10000, hash,
+    if(!add_stored_endpoints(f) ||
+       !CHECK(gds_password_hash((const uint8_t *)PASSWORD, strlen(PASSWORD), 10000, hash,
                                 sizeof(hash)) == GDS_OK) ||
        !CHECK(gds_password_hash((const uint8_t *)PASSWORD, strlen(PASSWORD), 10000,
                                 mara.credential, sizeof(mara.credential)) == GDS_OK) ||
@@ -1312,6 +1568,7 @@ static void test_identities(fixture *f, const char *dir) {
             test_generates_event(f, app);
             test_events(f, app, managed, &sign);
             test_roles(f, app, app2, managed, admin);
+            test_endpoints(f, app, admin);
             test_lists(f, app, admin);
             while(time(NULL) <= briefEnd + 1)
                 (void)sleep(1);
