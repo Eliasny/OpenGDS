@@ -419,7 +419,7 @@ set_tests_properties(unit_library_patches PROPERTIES TIMEOUT 120)
 
 # the limits on a message, and the answers the GDS cuts to fit into one
 add_executable(test_msg_limits test_msg_limits.c)
-target_link_libraries(test_msg_limits PRIVATE gds_server)
+target_link_libraries(test_msg_limits PRIVATE gds_server gds_client)
 add_test(NAME unit_msg_limits
          COMMAND test_msg_limits "${CMAKE_CURRENT_BINARY_DIR}/msg-limits-run")
 set_tests_properties(unit_msg_limits PROPERTIES TIMEOUT 300)

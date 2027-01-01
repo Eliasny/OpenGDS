@@ -28,6 +28,7 @@
 
 #include "ca.h"
 #include "check.h"
+#include "client/gdsc_session.h"
 #include "client_timeout.h"
 #include "common/buf.h"
 #include "common/limits.h"
@@ -527,6 +528,10 @@ static void test_query_servers(UA_Client *reg) {
     /* every entry at once is more than a page: said, not cut */
     CHECK(directory(reg, UA_GDSID_DIRECTORY_QUERYSERVERS, in, n, &out, &outN) ==
           UA_STATUSCODE_BADRESPONSETOOLARGE);
+    /* OpenGDS's own refusal: one of the library would close the channel */
+    UA_SecureChannelState channel = UA_SECURECHANNELSTATE_CLOSED;
+    UA_Client_getState(reg, &channel, NULL, NULL);
+    CHECK(channel == UA_SECURECHANNELSTATE_OPEN);
     UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
     size_t entries = 0, calls = 0;
     max = 100; /* entries that fit whatever the records are like */
@@ -708,7 +713,7 @@ static void update_apps(UA_Client *reg) {
 
 static void test_publish(const char *url, UA_Client *reg) {
     UA_Client *sec = signed_in(url, "sec", true);
-    if(!sec)
+    if(!CHECK(sec != NULL))
         return;
     UA_CreateSubscriptionRequest sr = UA_CreateSubscriptionRequest_default();
     sr.requestedPublishingInterval = 2000;
@@ -790,7 +795,7 @@ static void test_largest_record(UA_Client *reg) {
 /* ---- the GDS's TrustList and rejected list ---- */
 
 #define TL_NODE(m) UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST##m
-#define LARGE_CERTS 15
+#define LARGE_CERTS 80
 #define REJECTED 100
 
 static UA_StatusCode tl_call(UA_Client *c, UA_UInt32 method, UA_Variant *in, size_t n,
@@ -799,7 +804,7 @@ static UA_StatusCode tl_call(UA_Client *c, UA_UInt32 method, UA_Variant *in, siz
                           UA_NODEID_NUMERIC(0, method), n, in, outN, out);
 }
 
-/* Certificates of about 14 KiB, so that the TrustList is above 200 KiB */
+/* Certificates of about 14 KiB, so that the TrustList is above 1 MiB */
 static void fill_trust_list(UA_Client *sec) {
     for(unsigned i = 0; i < LARGE_CERTS; i++) {
         UA_ByteString cert = UA_BYTESTRING_NULL, key = UA_BYTESTRING_NULL;
@@ -822,9 +827,9 @@ static void fill_trust_list(UA_Client *sec) {
 }
 
 /* Reads the TrustList asking for `ask` bytes each time: the largest answer,
- * and the bytes of all */
+ * the bytes of all, and in whole (if given) the file itself */
 static void read_blocks(UA_Client *c, UA_Int32 ask, size_t *largest, size_t *total,
-                        size_t *first) {
+                        size_t *first, UA_ByteString *whole) {
     *largest = *total = *first = 0;
     UA_UInt32 handle = 0;
     UA_Byte mode = 1;
@@ -846,6 +851,14 @@ static void read_blocks(UA_Client *c, UA_Int32 ask, size_t *largest, size_t *tot
                   outN == 1))
             break;
         const size_t n = ((const UA_ByteString *)out[0].data)->length;
+        if(whole && n) {
+            uint8_t *more = UA_realloc(whole->data, whole->length + n);
+            if(CHECK(more != NULL)) {
+                memcpy(more + whole->length, ((const UA_ByteString *)out[0].data)->data, n);
+                whole->data = more;
+                whole->length += n;
+            }
+        }
         UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
         if(i == 0)
             *first = n;
@@ -951,7 +964,7 @@ static void serve_main(const fixture *f, UA_UInt16 port) {
     test_large_request(url);
     UA_Client *reg = signed_in(url, "reg", false);
     UA_Client *sec = signed_in(url, "sec", false);
-    if(reg && sec) {
+    if(CHECK(reg && sec)) {
         register_apps(reg);
         test_query_applications(reg);
         test_query_servers(reg);
@@ -961,8 +974,16 @@ static void serve_main(const fixture *f, UA_UInt16 port) {
         test_largest_record(reg);
         fill_trust_list(sec);
         size_t largest = 0, total = 0, first = 0;
-        read_blocks(sec, INT32_MAX, &largest, &total, &first);
-        CHECK(total > 200000 && largest <= GDS_MAX_PAGE_BYTES);
+        UA_ByteString cut = UA_BYTESTRING_NULL, parts = UA_BYTESTRING_NULL;
+        read_blocks(sec, INT32_MAX, &largest, &total, &first, &cut);
+        CHECK_EQ_INT(first, GDS_MAX_PAGE_BYTES);
+        CHECK_EQ_INT(largest, GDS_MAX_PAGE_BYTES);
+        CHECK(total > GDS_MAX_PAGE_BYTES && cut.length == total);
+        /* the same file in blocks that nothing cuts */
+        read_blocks(sec, 65536, &largest, &total, &first, &parts);
+        CHECK(UA_ByteString_equal(&cut, &parts));
+        UA_ByteString_clear(&cut);
+        UA_ByteString_clear(&parts);
         test_rejected(s, sec);
     }
     drop(reg);
@@ -982,9 +1003,9 @@ static void serve_smaller(const fixture *f, UA_UInt16 port) {
     (void)url_of(url, sizeof(url), port);
     if(start(gds_server_ua(s), &loop)) {
         UA_Client *sec = signed_in(url, "sec", false);
-        if(sec) {
+        if(CHECK(sec != NULL)) {
             size_t largest = 0, total = 0, first = 0;
-            read_blocks(sec, 1048576, &largest, &total, &first);
+            read_blocks(sec, 1048576, &largest, &total, &first, NULL);
             CHECK_EQ_INT(first, 104856);
             CHECK_EQ_INT(largest, 104856);
             CHECK(total > 200000);
@@ -1022,6 +1043,84 @@ static UA_StatusCode read_bytes(UA_Client *c, const char *name) {
     return r;
 }
 
+/* A folder with n variables */
+static bool add_folder(UA_Server *ua, UA_UInt32 id, char *name, UA_UInt32 n) {
+    UA_ObjectAttributes o = UA_ObjectAttributes_default;
+    const UA_NodeId folder = UA_NODEID_NUMERIC(1, id);
+    if(UA_Server_addObjectNode(ua, folder, UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+                               UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES), UA_QUALIFIEDNAME(1, name),
+                               UA_NODEID_NUMERIC(0, UA_NS0ID_FOLDERTYPE), o, NULL,
+                               NULL) != UA_STATUSCODE_GOOD)
+        return false;
+    for(UA_UInt32 i = 0; i < n; i++) {
+        UA_VariableAttributes a = UA_VariableAttributes_default;
+        char child[16];
+        (void)snprintf(child, sizeof(child), "v%u", (unsigned)i);
+        if(UA_Server_addVariableNode(ua, UA_NODEID_NUMERIC(1, 0), folder,
+                                     UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT),
+                                     UA_QUALIFIEDNAME(1, child),
+                                     UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE), a, NULL,
+                                     NULL) != UA_STATUSCODE_GOOD)
+            return false;
+    }
+    return true;
+}
+
+static UA_BrowseDescription folder_of(UA_UInt32 id) {
+    UA_BrowseDescription d;
+    UA_BrowseDescription_init(&d);
+    d.nodeId = UA_NODEID_NUMERIC(1, id);
+    d.browseDirection = UA_BROWSEDIRECTION_FORWARD;
+    d.referenceTypeId = UA_NODEID_NUMERIC(0, UA_NS0ID_HASCOMPONENT);
+    d.resultMask = UA_BROWSERESULTMASK_BROWSENAME;
+    return d;
+}
+
+static UA_StatusCode browse_folder(UA_Client *c, UA_UInt32 id, size_t *n) {
+    const UA_BrowseDescription d = folder_of(id);
+    UA_BrowseResult out;
+    const UA_StatusCode r = gdsc_browse_all(c, &d, &out);
+    *n = out.referencesSize;
+    UA_BrowseResult_clear(&out);
+    return r;
+}
+
+/* gdsc_browse_all: all parts, and no continuation point left behind when there
+ * are more references than it takes */
+static void test_browse_all(UA_Client *c) {
+    size_t n = 0;
+    CHECK(browse_folder(c, 5001, &n) == UA_STATUSCODE_GOOD);
+    CHECK_EQ_INT(n, 1200);
+    /* a continuation point of the caller's own, held over what follows: a
+     * full Session of the library gives up its oldest one for a new one */
+    UA_BrowseDescription d = folder_of(5001);
+    UA_BrowseRequest req;
+    UA_BrowseRequest_init(&req);
+    req.requestedMaxReferencesPerNode = 100;
+    req.nodesToBrowse = &d;
+    req.nodesToBrowseSize = 1;
+    UA_BrowseResponse held = UA_Client_Service_browse(c, req);
+    if(!CHECK(held.resultsSize == 1 && held.results[0].continuationPoint.length > 0)) {
+        UA_BrowseResponse_clear(&held);
+        return;
+    }
+    /* more often than a Session holds continuation points (32 in the library,
+     * UA_MAXCONTINUATIONPOINTS) */
+    UA_StatusCode r = UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
+    for(int i = 0; i < 40 && r == UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED; i++)
+        r = browse_folder(c, 5002, &n);
+    CHECK_EQ_INT(r, UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED);
+    CHECK(browse_folder(c, 5001, &n) == UA_STATUSCODE_GOOD);
+    UA_BrowseNextRequest next;
+    UA_BrowseNextRequest_init(&next);
+    next.continuationPoints = &held.results[0].continuationPoint;
+    next.continuationPointsSize = 1;
+    UA_BrowseNextResponse more = UA_Client_Service_browseNext(c, next);
+    CHECK(more.resultsSize == 1 && more.results[0].statusCode == UA_STATUSCODE_GOOD);
+    UA_BrowseNextResponse_clear(&more);
+    UA_BrowseResponse_clear(&held);
+}
+
 static void test_client_limit(UA_UInt16 port) {
     UA_ServerConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -1031,7 +1130,9 @@ static void test_client_limit(UA_UInt16 port) {
     UA_Server *ua = UA_Server_newWithConfig(&cfg);
     pthread_t loop;
     if(!CHECK(ua != NULL) || !CHECK(add_bytes(ua, "one", 1u << 20)) ||
-       !CHECK(add_bytes(ua, "two", 2u << 20)) || !start(ua, &loop)) {
+       !CHECK(add_bytes(ua, "two", 2u << 20)) ||
+       !CHECK(add_folder(ua, 5001, "parts", 1200)) ||
+       !CHECK(add_folder(ua, 5002, "many", 12000)) || !start(ua, &loop)) {
         UA_Server_delete(ua);
         return;
     }
@@ -1042,6 +1143,7 @@ static void test_client_limit(UA_UInt16 port) {
         CHECK(read_bytes(c, "one") == UA_STATUSCODE_GOOD);
         CHECK(read_bytes(c, "two") == UA_STATUSCODE_BADSECURECHANNELCLOSED);
         CHECK(read_bytes(c, "one") == UA_STATUSCODE_GOOD);
+        test_browse_all(c);
     }
     drop(c);
     stop(ua, loop);

@@ -930,9 +930,13 @@ UA_StatusCode gdsc_wait_presents(const char *endpointUrl, const UA_NodeId *certT
 #define BROWSE_PAGE 1000u
 #define BROWSE_MOST 10000u
 
-/* Moves the references of r behind those of out, and takes its continuation
- * point */
+/* Takes the continuation point of r and moves its references behind those of
+ * out */
 static UA_StatusCode browse_take(UA_BrowseResult *r, UA_BrowseResult *out) {
+    /* the point first: whatever fails below, out names what the Server holds */
+    UA_ByteString_clear(&out->continuationPoint);
+    out->continuationPoint = r->continuationPoint;
+    UA_ByteString_init(&r->continuationPoint);
     const size_t n = out->referencesSize + r->referencesSize;
     if(n > BROWSE_MOST)
         return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
@@ -948,10 +952,19 @@ static UA_StatusCode browse_take(UA_BrowseResult *r, UA_BrowseResult *out) {
         r->references = NULL;
         r->referencesSize = 0;
     }
-    UA_ByteString_clear(&out->continuationPoint);
-    out->continuationPoint = r->continuationPoint;
-    UA_ByteString_init(&r->continuationPoint);
     return r->statusCode;
+}
+
+/* A Session holds few continuation points: one that is not followed to the end
+ * is given back (OPC 10000-4 §5.9.3) */
+static void browse_release(UA_Client *c, UA_ByteString *cp) {
+    UA_BrowseNextRequest req;
+    UA_BrowseNextRequest_init(&req);
+    req.releaseContinuationPoints = true;
+    req.continuationPoints = cp;
+    req.continuationPointsSize = 1;
+    UA_BrowseNextResponse res = UA_Client_Service_browseNext(c, req);
+    UA_BrowseNextResponse_clear(&res); /* nothing to do if it failed */
 }
 
 UA_StatusCode gdsc_browse_all(UA_Client *c, const UA_BrowseDescription *d,
@@ -970,8 +983,10 @@ UA_StatusCode gdsc_browse_all(UA_Client *c, const UA_BrowseDescription *d,
         r = browse_take(&first.results[0], out);
     UA_BrowseResponse_clear(&first);
     for(unsigned i = 0; r == UA_STATUSCODE_GOOD && out->continuationPoint.length; i++) {
-        if(i == BROWSE_MOST) /* a Server that goes on giving nothing */
-            return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
+        if(i == BROWSE_MOST) { /* a Server that goes on giving nothing */
+            r = UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
+            break;
+        }
         UA_BrowseNextRequest next;
         UA_BrowseNextRequest_init(&next);
         next.continuationPoints = &out->continuationPoint;
@@ -984,5 +999,7 @@ UA_StatusCode gdsc_browse_all(UA_Client *c, const UA_BrowseDescription *d,
             r = browse_take(&more.results[0], out);
         UA_BrowseNextResponse_clear(&more);
     }
+    if(r != UA_STATUSCODE_GOOD && out->continuationPoint.length)
+        browse_release(c, &out->continuationPoint);
     return r;
 }
