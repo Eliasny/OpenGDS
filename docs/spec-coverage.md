@@ -189,6 +189,7 @@ A Server and a Client that share no code with OpenGDS, against `opengdsd` and `g
 | `integration_sdk_pull` | registration, signing request, approval, renewal, a key from the GDS, revocation, trust list | §6.4, §7.6, §7.9.3 to §7.9.10 |
 | `integration_sdk_push` | push to the library's ServerConfiguration: first push, removal of a CA, renewal, restart, a Client that may not push | §7.7.2 to §7.7.4 |
 | `integration_sdk_pair` | the two trust each other through the GDS; a revoked certificate is refused on both sides; RegisterServer2 leaves no record | §6.4, §7.6, §7.7.2 to §7.7.4, §7.9.6 |
+| `integration_sdk_auditor` | `gdsaudit` against a server that lists no endpoint without security: discovery, the server profile's snapshot, CLI-REG-03 | §6.5.5, §7.10 |
 
 ## UASM (Part 14 SKS, Part 21 onboarding, Part 100)
 
