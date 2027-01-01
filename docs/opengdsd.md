@@ -136,6 +136,8 @@ Clients of other libraries were tried against opengdsd before and after it began
 
 Sessions run only over SignAndEncrypt. SecurityPolicy None is open only for FindServers and GetEndpoints.
 
+`opengdsd` takes RegisterServer and RegisterServer2 from any server whose channel certificate names its ServerUri. The entry is kept in memory, is listed by FindServers, is dropped an hour after the last registration and is announced by mDNS when `mdns = true`; nothing of it reaches the Directory or the audit log.
+
 `opengdsd` holds up to `max_sessions` Sessions at once (default 500, at most 1000), and a tenth more SecureChannels. When a table is full, the oldest SecureChannel without an activated Session, or the oldest Session that has not been activated, is closed to make room. A client that has not authenticated cannot hold a slot that an authenticated client needs. When every Session is activated, a new client gets Bad_TooManySessions.
 
 ## Announcing the GDS on the network (mDNS)
