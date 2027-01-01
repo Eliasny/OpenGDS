@@ -9,10 +9,10 @@
  *   gdsctl push-targets add|remove|list --store <store.db> ... (push_targets.c)
  *   gdsctl --help | --version   the usage, or "gdsctl <version>"
  *
- * verify-audit takes ca.crl and ca.der from each journal's directory and its
- * nistP256/ and nistP384/: a certificate that is revoked and no longer in the
- * store is counted, not a finding. --crl and --ca-cert (DER) are for a journal
- * copied without them.
+ * verify-audit takes ca.crl and ca.der from each journal's directory and the
+ * directories of the other issuers in it: a certificate that is revoked and no
+ * longer in the store is counted, not a finding. --crl and --ca-cert (DER) are
+ * for a journal copied without them.
  *
  * verify-audit exit status: 0 everything verifies, 1 findings (listed on
  * stdout), 2 usage, a store, journal, CRL or CA certificate that cannot be

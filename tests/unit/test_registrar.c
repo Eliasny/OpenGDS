@@ -45,6 +45,7 @@ static struct {
     gds_ca *real;
     bool hold;
     bool refuse; /* the next signature, once */
+    gds_ca *other; /* signs in real's place when set */
 } front;
 
 static gds_status front_sign(void *ctx, const gds_ca_subject *subj, const gds_buf *csr,
@@ -54,7 +55,7 @@ static gds_status front_sign(void *ctx, const gds_ca_subject *subj, const gds_bu
         (void)usleep(10000);
     if(__atomic_exchange_n(&front.refuse, false, __ATOMIC_ACQ_REL))
         return GDS_EINVAL;
-    return gds_ca_sign_csr(front.real, subj, csr, out);
+    return gds_ca_sign_csr(front.other ? front.other : front.real, subj, csr, out);
 }
 
 static gds_status front_cert(void *ctx, gds_buf *out) {
@@ -200,14 +201,14 @@ static void test_trust_list(gds_server *s) {
     UA_TrustListDataType tl;
     if(CHECK(gds_server_get_trust_list(s, NULL, &tl) == GDS_OK)) {
         CHECK_EQ_INT(tl.specifiedLists, UA_TRUSTLISTMASKS_ALL);
-        CHECK(tl.trustedCertificatesSize == GDS_CA_ISSUERS &&
+        CHECK(tl.trustedCertificatesSize == GDS_CA_ISSUERS_BASE &&
               tl.trustedCertificates[0].length == s->caCert.len &&
               memcmp(tl.trustedCertificates[0].data, s->caCert.data, s->caCert.len) == 0);
-        for(size_t i = 0; i < tl.trustedCertificatesSize && i < GDS_CA_ISSUERS; i++)
+        for(size_t i = 0; i < tl.trustedCertificatesSize && i < GDS_CA_ISSUERS_BASE; i++)
             CHECK(tl.trustedCertificates[i].length == s->issuerCert[i].len &&
                   memcmp(tl.trustedCertificates[i].data, s->issuerCert[i].data,
                          s->issuerCert[i].len) == 0);
-        CHECK_EQ_INT(tl.trustedCrlsSize, GDS_CA_ISSUERS);
+        CHECK_EQ_INT(tl.trustedCrlsSize, GDS_CA_ISSUERS_BASE);
     }
     /* DefaultApplicationGroup.CertificateTypes: RSA first, then the curves */
     UA_Variant v;
@@ -640,6 +641,31 @@ static void test_own_cert(gds_server *s, const UA_NodeId *device) {
     CHECK(gds_server_set_role(s, GDS_NODE_STANDALONE, 255, 0) == GDS_OK);
 }
 
+/* The signature comes from a CA of the same name that this server does not
+ * have, as from a signer whose ca_dir was made anew: no issuer is named. */
+static void test_other_ca(gds_server *s, const UA_NodeId *appId, const gds_ca_config *cc,
+                          const char *dir) {
+    char otherDir[1100];
+    gds_ca_config other = *cc;
+    if(!CHECK(gds_path(otherDir, sizeof(otherDir), "%s/other-ca", dir) == GDS_OK))
+        return;
+    other.dir = otherDir;
+    UA_ByteString csr = UA_BYTESTRING_NULL, cert = UA_BYTESTRING_NULL, *issuers = NULL;
+    size_t n = 0;
+    if(CHECK(gds_ca_openssl_open(&other, &front.other) == GDS_OK) &&
+       CHECK(make_csr(&csr) == GDS_OK)) {
+        CHECK_EQ_INT(gds_server_sign_request(s, ACTOR, appId, NULL, NULL, &csr, TIMEOUT_MS, &cert,
+                                             &issuers, &n),
+                     GDS_EREMOTE);
+        CHECK(cert.length == 0 && !issuers && n == 0);
+    }
+    gds_ca_close(front.other);
+    front.other = NULL;
+    UA_ByteString_clear(&csr);
+    UA_ByteString_clear(&cert);
+    UA_Array_delete(issuers, n, &UA_TYPES[UA_TYPES_BYTESTRING]);
+}
+
 int main(int argc, char **argv) {
     if(argc != 2) {
         fprintf(stderr, "usage: %s <dir>\n", argv[0]);
@@ -699,6 +725,7 @@ int main(int argc, char **argv) {
             test_sign(s, &appId);
             test_standby(s, &appId);
             test_own_cert(s, &appId);
+            test_other_ca(s, &appId, &cc, argv[1]);
         }
         UA_NodeId_clear(&appId);
         UA_Server_setAdminSessionContext(gds_server_ua(s), NULL);

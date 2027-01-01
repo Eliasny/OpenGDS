@@ -347,27 +347,91 @@ gds_status cax_names_in_record(const UA_ApplicationRecordDataType *rec,
 
 /* ---- the CSR ---- */
 
-bool cax_key_fits(EVP_PKEY *k, gds_ca_issuer issuer) {
+/* The OpenSSL key type of the issuer's keys and, for "EC", the group as
+ * EVP_PKEY_get_group_name names it; NULL for a value outside the enum. */
+static const char *key_type(gds_ca_issuer issuer, const char **group) {
+    *group = NULL;
+    switch(issuer) {
+    case GDS_CA_ISSUER_RSA:
+        return "RSA";
+    case GDS_CA_ISSUER_P256:
+        *group = "prime256v1";
+        return "EC";
+    case GDS_CA_ISSUER_P384:
+        *group = "secp384r1";
+        return "EC";
+    case GDS_CA_ISSUER_BP256:
+        *group = "brainpoolP256r1";
+        return "EC";
+    case GDS_CA_ISSUER_BP384:
+        *group = "brainpoolP384r1";
+        return "EC";
+    case GDS_CA_ISSUER_ED25519:
+        return "ED25519";
+    case GDS_CA_ISSUER_ED448:
+        return "ED448";
+    }
+    return NULL;
+}
+
+gds_status cax_new_key(gds_ca_issuer issuer, unsigned rsaBits, EVP_PKEY **out) {
+    *out = NULL;
+    const char *group = NULL;
+    const char *type = key_type(issuer, &group);
+    if(!type)
+        return GDS_EINVAL;
     if(issuer == GDS_CA_ISSUER_RSA)
-        return EVP_PKEY_is_a(k, "RSA");
-    char group[32] = {0};
-    size_t len = 0;
-    if(!EVP_PKEY_is_a(k, "EC") ||
-       EVP_PKEY_get_group_name(k, group, sizeof(group), &len) != 1)
+        *out = EVP_PKEY_Q_keygen(NULL, NULL, type, (size_t)rsaBits);
+    else if(group)
+        *out = EVP_PKEY_Q_keygen(NULL, NULL, type, group);
+    else
+        *out = EVP_PKEY_Q_keygen(NULL, NULL, type);
+    return *out ? GDS_OK : GDS_ECRYPTO;
+}
+
+const EVP_MD *cax_issuer_md(gds_ca_issuer issuer) {
+    switch(issuer) {
+    case GDS_CA_ISSUER_P384:
+    case GDS_CA_ISSUER_BP384:
+        return EVP_sha384();
+    case GDS_CA_ISSUER_ED25519:
+    case GDS_CA_ISSUER_ED448:
+        return NULL;
+    case GDS_CA_ISSUER_RSA:
+    case GDS_CA_ISSUER_P256:
+    case GDS_CA_ISSUER_BP256:
+        break;
+    }
+    return EVP_sha256();
+}
+
+const EVP_MD *cax_req_md(EVP_PKEY *key) {
+    return EVP_PKEY_is_a(key, "ED25519") || EVP_PKEY_is_a(key, "ED448") ? NULL : EVP_sha256();
+}
+
+bool cax_key_fits(EVP_PKEY *k, gds_ca_issuer issuer) {
+    const char *group = NULL;
+    const char *type = key_type(issuer, &group);
+    if(!type || !EVP_PKEY_is_a(k, type))
         return false;
-    return strcmp(group, issuer == GDS_CA_ISSUER_P256 ? "prime256v1" : "secp384r1") == 0;
+    if(!group)
+        return true;
+    char got[32] = {0};
+    size_t len = 0;
+    return EVP_PKEY_get_group_name(k, got, sizeof(got), &len) == 1 && strcmp(got, group) == 0;
 }
 
 /* RSA with 2048, 3072 or 4096 bits for the RSA types (OPC 10000-12
- * §7.8.4.9), the curve for the ECC types (§7.8.4.11, §7.8.4.12) */
+ * §7.8.4.9), the curve for the ECC types (§7.8.4.11 to §7.8.4.16); for
+ * Curve25519 and Curve448 that is the signing key, Ed25519 or Ed448 */
 static bool csr_key_fits(EVP_PKEY *pk, gds_ca_issuer issuer) {
     int bits = EVP_PKEY_get_bits(pk);
     return cax_key_fits(pk, issuer) &&
            (issuer != GDS_CA_ISSUER_RSA || bits == 2048 || bits == 3072 || bits == 4096);
 }
 
-/* For a key that does not decode: is it a damaged RSA, P-256 or P-384 key,
- * or one of another algorithm? */
+/* For a key that does not decode: is it a damaged key of an algorithm the CA
+ * takes, or one of another? */
 static bool key_algorithm_known(X509_REQ *req) {
     X509_ALGOR *a = NULL;
     const ASN1_OBJECT *alg = NULL;
@@ -378,9 +442,10 @@ static bool key_algorithm_known(X509_REQ *req) {
     X509_ALGOR_get0(&alg, &ptype, &param, a);
     int nid = OBJ_obj2nid(alg);
     if(nid != NID_X9_62_id_ecPublicKey || ptype != V_ASN1_OBJECT)
-        return nid == NID_rsaEncryption;
+        return nid == NID_rsaEncryption || nid == NID_ED25519 || nid == NID_ED448;
     int curve = OBJ_obj2nid(param);
-    return curve == NID_X9_62_prime256v1 || curve == NID_secp384r1;
+    return curve == NID_X9_62_prime256v1 || curve == NID_secp384r1 ||
+           curve == NID_brainpoolP256r1 || curve == NID_brainpoolP384r1;
 }
 
 static bool signature_algorithm_known(const X509_REQ *req) {

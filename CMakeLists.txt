@@ -89,7 +89,8 @@ add_library(gds_common STATIC
     src/common/renew.c
     src/common/ua_args.c
     src/common/enc_secret.c
-    src/common/no_prompt.c)
+    src/common/no_prompt.c
+    src/common/ua_limits.c)
 if(NOT WIN32)
     # Windows builds the Auditor alone, which uses none of them
     target_sources(gds_common PRIVATE src/common/sandbox.c src/common/url_host.c

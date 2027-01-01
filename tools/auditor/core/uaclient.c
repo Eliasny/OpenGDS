@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "common/limits.h"
+#include "common/ua_limits.h"
 #include "common/banned.h"
 
 /* Single-threaded tools: one step counter per process is enough. */
@@ -106,6 +107,7 @@ UA_Client *uac_new_secure_mode(const gds_buf *cert, const gds_buf *key, const gd
         UA_ClientConfig_clear(&cfg);
         return NULL;
     }
+    gds_ua_limits_client(&cfg);
     UA_Client *c = UA_Client_newWithConfig(&cfg);
     if(!c)
         UA_ClientConfig_clear(&cfg);
@@ -158,6 +160,7 @@ static UA_StatusCode get_endpoints(const char *url, size_t *n, UA_EndpointDescri
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }
     cfg.timeout = UAC_CONNECT_TIMEOUT_MS;
+    gds_ua_limits_client(&cfg);
     UA_Client *c = UA_Client_newWithConfig(&cfg);
     if(!c) {
         UA_ClientConfig_clear(&cfg);

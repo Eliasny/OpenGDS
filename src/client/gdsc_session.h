@@ -186,6 +186,14 @@ GDS_MUST_CHECK UA_StatusCode gdsc_session_server_description(gdsc_session *s,
                                                              UA_ApplicationDescription *out);
 void gdsc_session_close(gdsc_session *s);
 
+/* Every reference that d asks for, in parts of at most 1,000 so that an
+ * answer stays within our message limit (common/limits.h): Browse, then
+ * BrowseNext with the continuation point (OPC 10000-4 §5.9). More than 10,000
+ * is Bad_EncodingLimitsExceeded; a continuation point that is not followed to
+ * the end is released. The caller clears *out. */
+GDS_MUST_CHECK UA_StatusCode gdsc_browse_all(UA_Client *c, const UA_BrowseDescription *d,
+                                             UA_BrowseResult *out);
+
 /* After ApplyChanges: the Server's SignAndEncrypt endpoints whose
  * SecurityPolicy uses `certType` present `cert` as their leaf certificate.
  * UpdateCertificate replaces only that CertificateType's certificate

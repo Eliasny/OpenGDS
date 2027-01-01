@@ -3,8 +3,8 @@
  *
  * Backup takes an online snapshot of the SQLite store (sqlite3_backup), then
  * the files of the CA directory (docs/ca.md): the passphrase-protected key,
- * the certificate and the CRL of each issuing CA (RSA at the top, the others
- * in nistP256/ and nistP384/), the AccessToken key and its certificate in
+ * the certificate and the CRL of each issuing CA (RSA at the top, each other
+ * one in a directory of its own), the AccessToken key and its certificate in
  * token/, and the signer's issuance journal. The store goes first, so the
  * journal copy can only be ahead of it ("signed, not committed"), never
  * behind. The journal is copied up to its last complete line.

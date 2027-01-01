@@ -79,6 +79,8 @@ A device in the application setup state gets nothing from the engine, because a 
 
 GetRejectedList returns the certificates a device refused. For each client certificate that the trust list does not already vouch for (as above: a CA that is only an IssuerCertificate does not count), the engine opens a DialogCondition (OPC 10000-9 §5.6) named `Rejected_<hash>` on the object `Push` (namespace `urn:opengds:push`) with the options "Register and trust" and "Ignore". A user with DiscoveryAdmin answers it with Respond or Respond2. "Register and trust" registers the application as a Client from the certificate's application URI and adds the certificate to the DefaultApplicationGroup trusted list, which the engine then pushes to every target. At most 64 dialogs are open at a time.
 
+A message from a device has a limit (docs/opengdsd.md, Clients): 1,310,720 bytes. A device that answers with more loses the connection and the call fails. A rejected list that is larger than that is left out for the period, the log says so, and the push of the same period is made over a new connection. Trust lists are read and written in blocks of at most 64 KiB.
+
 A certificate with the application URI of a push target, enabled or not, gets no dialog. If the target was added while the dialog was open, "Register and trust" is refused with Bad_RequestNotAllowed, and the log says why. The engine would take whoever holds the key of such a certificate for the device and have the GDS CA sign a certificate for it, but requesting certificates is a right of CertificateAuthorityAdmin, not of DiscoveryAdmin (§7.2 Table 18). A target gets its certificate from `gdsadm push setup` or `gdsadm push now`.
 
 A certificate that was trusted here before its application became a push target does count: the engine takes whoever holds its key for the device. Check that before you add such a target.
@@ -225,6 +227,11 @@ issued and are never stored.
   application does not have. Only when the trust list cannot be read and the
   stored one does not vouch for the certificate does the request stay pending.
   Revocation lists are not looked at here.
+- **Certificate types.** `certificateType` may be an RSA type, EccNistP256 or
+  EccNistP384. For EccBrainpoolP256r1, EccBrainpoolP384r1, EccCurve25519 and
+  EccCurve448 a run ends with Bad_NotSupported at the connect step, before it
+  connects: no connection to the GDS can use such a certificate yet.
+  (`gdsc_make_csr` makes their keys and requests.)
 - **Names in the CSR.** The CSR of a Server names the hosts of its
   DiscoveryUrls (§7.9.3), that of a Client only the ApplicationUri.
 - **An answer that gets lost.** When FinishRequest fails without an answer

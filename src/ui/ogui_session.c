@@ -24,6 +24,7 @@
 #include "common/der_first.h"
 #include "common/no_prompt.h"
 #include "common/url_host.h"
+#include "common/ua_limits.h"
 #include "common/banned.h"
 
 #define DEFAULT_TIMEOUT_MS 10000u
@@ -907,6 +908,7 @@ static void fetch_thread(GTask *t, gpointer src, gpointer data, GCancellable *ca
     UA_Client *c = NULL;
     if(r == UA_STATUSCODE_GOOD) {
         cfg.timeout = j->timeoutMs ? j->timeoutMs : DEFAULT_TIMEOUT_MS;
+        gds_ua_limits_client(&cfg);
         c = UA_Client_newWithConfig(&cfg);
         if(!c)
             r = UA_STATUSCODE_BADOUTOFMEMORY;

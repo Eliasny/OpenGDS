@@ -67,6 +67,14 @@ static EVP_PKEY *new_key(const UA_NodeId *t) {
         return EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
     case UA_NS0ID_ECCNISTP384APPLICATIONCERTIFICATETYPE:
         return EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-384");
+    case UA_NS0ID_ECCBRAINPOOLP256R1APPLICATIONCERTIFICATETYPE:
+        return EVP_PKEY_Q_keygen(NULL, NULL, "EC", "brainpoolP256r1");
+    case UA_NS0ID_ECCBRAINPOOLP384R1APPLICATIONCERTIFICATETYPE:
+        return EVP_PKEY_Q_keygen(NULL, NULL, "EC", "brainpoolP384r1");
+    case UA_NS0ID_ECCCURVE25519APPLICATIONCERTIFICATETYPE:
+        return EVP_PKEY_Q_keygen(NULL, NULL, "ED25519");
+    case UA_NS0ID_ECCCURVE448APPLICATIONCERTIFICATETYPE:
+        return EVP_PKEY_Q_keygen(NULL, NULL, "ED448");
     default:
         return NULL;
     }
@@ -161,6 +169,9 @@ static gds_status sign_req(EVP_PKEY *pk, const char *commonName, GENERAL_NAMES *
     STACK_OF(X509_EXTENSION) *exts = sk_X509_EXTENSION_new_null();
     X509_EXTENSION *ext = X509V3_EXT_i2d(NID_subject_alt_name, 0, gens);
     gds_status s = GDS_ECRYPTO;
+    /* EdDSA signs the request itself, without a digest (RFC 8410) */
+    const EVP_MD *md =
+        EVP_PKEY_is_a(pk, "ED25519") || EVP_PKEY_is_a(pk, "ED448") ? NULL : EVP_sha256();
     if(req && name && exts && ext && sk_X509_EXTENSION_push(exts, ext) > 0) {
         ext = NULL; /* exts owns it */
         if(X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_UTF8,
@@ -168,7 +179,7 @@ static gds_status sign_req(EVP_PKEY *pk, const char *commonName, GENERAL_NAMES *
            X509_REQ_set_version(req, X509_REQ_VERSION_1) == 1 &&
            X509_REQ_set_subject_name(req, name) == 1 && X509_REQ_set_pubkey(req, pk) == 1 &&
            X509_REQ_add_extensions(req, exts) == 1 &&
-           X509_REQ_sign(req, pk, EVP_sha256()) > 0) {
+           X509_REQ_sign(req, pk, md) > 0) {
             /* i2d first: the order in which a call's arguments are evaluated
              * is unspecified (C11 6.5.2.2p10), and clang reads d before i2d
              * sets it */
@@ -947,6 +958,16 @@ static UA_StatusCode run_steps(run_ctx *x) {
     return x->res->failedCode;
 }
 
+/* A type whose certificate the agent cannot open a channel with yet */
+static bool no_channel_type(const UA_NodeId *t) {
+    if(t->namespaceIndex != 0 || t->identifierType != UA_NODEIDTYPE_NUMERIC)
+        return false;
+    return t->identifier.numeric == UA_NS0ID_ECCBRAINPOOLP256R1APPLICATIONCERTIFICATETYPE ||
+           t->identifier.numeric == UA_NS0ID_ECCBRAINPOOLP384R1APPLICATIONCERTIFICATETYPE ||
+           t->identifier.numeric == UA_NS0ID_ECCCURVE25519APPLICATIONCERTIFICATETYPE ||
+           t->identifier.numeric == UA_NS0ID_ECCCURVE448APPLICATIONCERTIFICATETYPE;
+}
+
 UA_StatusCode gdsc_pull_agent_run(const gdsc_pull_cfg *cfg, gdsc_pull_state *st,
                                   gdsc_pull_result *res) {
     memset(res, 0, sizeof(*res));
@@ -960,6 +981,8 @@ UA_StatusCode gdsc_pull_agent_run(const gdsc_pull_cfg *cfg, gdsc_pull_state *st,
     x.type = UA_NodeId_isNull(&cfg->certificateType)
                  ? UA_NODEID_NUMERIC(0, UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE)
                  : cfg->certificateType;
+    if(no_channel_type(&x.type))
+        return failed(&x, GDSC_PULL_STEP_CONNECT, UA_STATUSCODE_BADNOTSUPPORTED);
     gdsc_session *s = NULL;
     UA_StatusCode r = connect(cfg, st, &s);
     if(r != UA_STATUSCODE_GOOD)

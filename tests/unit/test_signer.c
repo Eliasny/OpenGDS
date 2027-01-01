@@ -19,6 +19,8 @@
 #include "ca_ipc.h"
 #include "ca_seal.h"
 #include "check.h"
+#include "csr.h"
+#include "ca_x509.h"
 #include "common/buf.h"
 #include "common/ids.h"
 #include "common/limits.h"
@@ -386,7 +388,7 @@ static void test_ipc_get(gds_ca *ipc, gds_ca *direct) {
     CHECK(gds_ca_get_crl(ipc, &a) == GDS_OK && a.len > 0);
     gds_buf_free(&a);
     /* each ECC issuer over IPC is the signer's own, and differs from RSA */
-    for(unsigned i = GDS_CA_ISSUER_P256; i < GDS_CA_ISSUERS; i++) {
+    for(unsigned i = GDS_CA_ISSUER_P256; i < GDS_CA_ISSUERS_BASE; i++) {
         gds_buf rsa = {0};
         CHECK(gds_ca_get_issuer_cert(ipc, (gds_ca_issuer)i, &a) == GDS_OK);
         CHECK(gds_ca_get_issuer_cert(direct, (gds_ca_issuer)i, &b) == GDS_OK);
@@ -421,7 +423,7 @@ static void test_ipc_export(gds_ca *ipc, gds_signer *s) {
     gds_seal_contents o;
     memset(&o, 0, sizeof(o));
     CHECK(blob.data && gds_seal_open(blob.data, blob.len, priv, &o) == GDS_OK);
-    CHECK_EQ_INT(o.n, GDS_CA_ISSUERS);
+    CHECK_EQ_INT(o.n, GDS_CA_ISSUERS_BASE);
     gds_buf want = {0};
     CHECK(gds_ca_get_ca_cert(s->ca, &want) == GDS_OK);
     CHECK(o.n > 0 && o.items[0].issuer == GDS_CA_ISSUER_RSA && want.len == o.items[0].cert.len &&
@@ -445,6 +447,13 @@ static void test_issuer_proto(void) {
     msg.data[msg.len - 1] = (uint8_t)GDS_CA_ISSUERS;
     CHECK(gds_sigp_decode(msg.data, msg.len, &m) == GDS_EINVAL);
     gds_buf_free(&msg);
+    for(unsigned i = GDS_CA_ISSUERS_BASE; i < GDS_CA_ISSUERS; i++) {
+        CHECK(gds_sigp_encode_issuer_request(GDS_SIGP_GET_CHAIN, (gds_ca_issuer)i, &msg) ==
+              GDS_OK);
+        CHECK(gds_sigp_decode(msg.data, msg.len, &m) == GDS_OK && (unsigned)m.issuer == i);
+        gds_sigp_request_clear(&m);
+        gds_buf_free(&msg);
+    }
     CHECK(gds_sigp_encode_issuer_request(GDS_SIGP_SIGN_CSR, GDS_CA_ISSUER_P256, &msg) == GDS_EINVAL);
     uint8_t one = 1;
     gds_buf serial = {&one, 1};
@@ -693,6 +702,132 @@ static void test_late_reply(void) {
     close(sv[1]);
 }
 
+/* A signer from before an issuer answers a request that names it as one it
+ * cannot decode: a SIGN_CSR reply of GDS_EINVAL. Here the test is that
+ * signer. */
+static void test_older_signer(void) {
+    int sv[2];
+    if(!CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0))
+        return;
+    gds_ca *ipc = NULL;
+    gds_buf got = {0}, msg = {0};
+    CHECK(gds_sigp_encode_reply(GDS_SIGP_SIGN_CSR, GDS_EINVAL, NULL, NULL, &msg) == GDS_OK);
+    if(CHECK(gds_ca_ipc_open(sv[0], 2000, &ipc) == GDS_OK)) {
+        static const struct {
+            gds_ca_issuer issuer;
+            gds_status want;
+        } asked[] = {{GDS_CA_ISSUER_BP256, GDS_ENOTFOUND}, {GDS_CA_ISSUER_P256, GDS_EREMOTE}};
+        for(size_t i = 0; i < 2; i++) {
+            CHECK(send(sv[1], msg.data, msg.len, MSG_NOSIGNAL) == (ssize_t)msg.len);
+            CHECK_EQ_INT(gds_ca_get_issuer_cert(ipc, asked[i].issuer, &got), asked[i].want);
+            CHECK_EQ_INT(requests(sv[1]), 1);
+        }
+    }
+    gds_buf_free(&msg);
+    gds_buf_free(&got);
+    gds_ca_close(ipc);
+    close(sv[1]);
+}
+
+static const UA_UInt32 NEW_TYPES[] = {UA_NS0ID_ECCBRAINPOOLP256R1APPLICATIONCERTIFICATETYPE,
+                                      UA_NS0ID_ECCBRAINPOOLP384R1APPLICATIONCERTIFICATETYPE,
+                                      UA_NS0ID_ECCCURVE25519APPLICATIONCERTIFICATETYPE,
+                                      UA_NS0ID_ECCCURVE448APPLICATIONCERTIFICATETYPE};
+
+/* A Received request of the type: with the CSR of a new key, or for a key pair. */
+static void add_typed(gds_store *w, const UA_Guid *appId, UA_UInt32 type, bool withCsr,
+                      UA_Guid *reqId) {
+    gds_request q;
+    memset(&q, 0, sizeof(q));
+    CHECK(gds_guid_random(reqId) == GDS_OK);
+    q.id = *reqId;
+    q.appId = *appId;
+    q.groupId = 615;
+    q.certType = type;
+    q.state = GDS_REQ_RECEIVED;
+    if(withCsr) {
+        gds_ca_issuer issuer = GDS_CA_ISSUER_RSA;
+        CHECK(gds_ca_issuer_of(type, &issuer));
+        EVP_PKEY *k = NULL;
+        CHECK(cax_new_key(issuer, 2048, &k) == GDS_OK && csr_make(k, NULL, &q.csr) == GDS_OK);
+        EVP_PKEY_free(k);
+    }
+    CHECK(gds_store_req_insert(w, &q) == GDS_OK);
+    gds_buf_free(&q.csr);
+}
+
+/* What the ipc answers for the issuer is what the signer's own CA has. */
+static void check_same_chain(gds_ca *ipc, gds_ca *direct, gds_ca_issuer issuer) {
+    gds_buf a = {0}, b = {0};
+    CHECK(gds_ca_get_issuer_cert(ipc, issuer, &a) == GDS_OK &&
+          gds_ca_get_issuer_cert(direct, issuer, &b) == GDS_OK);
+    CHECK(a.data && b.data && a.len == b.len && memcmp(a.data, b.data, a.len) == 0);
+    gds_buf_free(&a);
+    gds_buf_free(&b);
+    CHECK(gds_ca_get_issuer_crl(ipc, issuer, &a) == GDS_OK &&
+          gds_ca_get_issuer_crl(direct, issuer, &b) == GDS_OK);
+    CHECK(a.data && b.data && a.len == b.len && memcmp(a.data, b.data, a.len) == 0);
+    gds_buf_free(&a);
+    gds_buf_free(&b);
+}
+
+static void check_typed(gds_ca *ipc, gds_store *w, const UA_Guid *appId, UA_UInt32 type) {
+    UA_ApplicationRecordDataType lie;
+    UA_ApplicationRecordDataType_init(&lie);
+    UA_Guid id;
+    gds_ca_subject subj = {&id, &lie, 1, 1};
+    gds_ca_issued out;
+    memset(&out, 0, sizeof(out));
+    gds_buf none = {(uint8_t *)(uintptr_t)"x", 1}, key = {0};
+    add_typed(w, appId, type, true, &id);
+    subj.certificateType = type;
+    CHECK_EQ_INT(gds_ca_sign_csr(ipc, &subj, &none, &out), GDS_OK);
+    CHECK(out.der.len > 0 && cert_has_uri(&out.der, STORED_URI));
+    gds_ca_issued_clear(&out);
+    add_typed(w, appId, type, false, &id);
+    gds_ca_keyreq kr = {GDS_CA_KEY_PEM, NULL};
+    CHECK_EQ_INT(gds_ca_new_key_pair(ipc, &subj, &kr, &out, &key), GDS_OK);
+    CHECK(out.der.len > 0 && key.len > 0);
+    gds_ca_issued_clear(&out);
+    gds_buf_free_secret(&key);
+}
+
+/* A signer whose CA directory has the four directories. */
+static void test_new_issuers(gds_store *w, const char *db, const char *base,
+                             const UA_Guid *appId) {
+    char caDir[1100], jpath[1200];
+    CHECK(gds_path(caDir, sizeof(caDir), "%s/ca-more", base) == GDS_OK);
+    for(unsigned i = GDS_CA_ISSUERS_BASE; i < GDS_CA_ISSUERS; i++) {
+        char sub[1200];
+        CHECK(gds_path(sub, sizeof(sub), "%s/%s", caDir,
+                       gds_ca_issuer_dir((gds_ca_issuer)i)) == GDS_OK);
+        CHECK(gds_mkdirs(sub, 0700) == GDS_OK);
+    }
+    CHECK(gds_path(jpath, sizeof(jpath), "%s/" GDS_JOURNAL_FILE, caDir) == GDS_OK);
+    (void)unlink(jpath);
+    gds_signer s = {NULL, open_direct_ca(caDir), NULL, false, NULL, 0};
+    CHECK(gds_store_open_readonly(db, &s.store) == GDS_OK);
+    CHECK(gds_journal_open(jpath, &s.journal) == GDS_OK);
+    int sv[2];
+    if(!CHECK(s.store && s.ca && socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0))
+        return;
+    serve_arg arg = {&s, sv[1], GDS_EIO};
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, serve_thread, &arg) == 0);
+    gds_ca *ipc = NULL;
+    CHECK(gds_ca_ipc_open(sv[0], 10000, &ipc) == GDS_OK);
+    for(unsigned i = GDS_CA_ISSUERS_BASE; ipc && i < GDS_CA_ISSUERS; i++) {
+        check_same_chain(ipc, s.ca, (gds_ca_issuer)i);
+        check_typed(ipc, w, appId, NEW_TYPES[i - GDS_CA_ISSUERS_BASE]);
+    }
+    gds_ca_close(ipc);
+    CHECK(pthread_join(th, NULL) == 0);
+    close(sv[1]);
+    gds_journal_close(s.journal);
+    gds_ca_close(s.ca);
+    gds_store_close(s.store);
+}
+
 int main(int argc, char **argv) {
     if(argc < 2) {
         fprintf(stderr, "usage: %s <dir>\n", argv[0]);
@@ -734,6 +869,8 @@ int main(int argc, char **argv) {
         memset(&issued, 0, sizeof(issued));
         test_ipc_sign(ipc, w, &reqId, &issued);
         test_ipc_get(ipc, s.ca);
+        gds_buf absent = {0};
+        CHECK_EQ_INT(gds_ca_get_issuer_cert(ipc, GDS_CA_ISSUER_ED448, &absent), GDS_ENOTFOUND);
         if(issued.der.data)
             test_ipc_revoke(ipc, w, &appId, &issued);
         gds_ca_issued_clear(&issued);
@@ -754,6 +891,8 @@ int main(int argc, char **argv) {
     test_jws_input();
     test_token_proto();
     test_late_reply();
+    test_older_signer();
+    test_new_issuers(w, db, argv[1], &appId);
     gds_journal_close(s.journal);
     gds_ca_close(s.ca);
     gds_store_close(s.store);

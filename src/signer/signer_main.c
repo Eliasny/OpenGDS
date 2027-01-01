@@ -159,6 +159,22 @@ static bool is_seqpacket(int fd) {
     return getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) == 0 && type == SOCK_SEQPACKET;
 }
 
+/* Which CAs there are: the ones after P-384 are there only where someone
+ * made their directory. */
+static void print_issuers(gds_ca *ca) {
+    fputs("opengds-signer: issuing CAs:", stderr);
+    const char *sep = " ";
+    for(unsigned i = 0; i < GDS_CA_ISSUERS; i++) {
+        gds_buf der = {0};
+        if(gds_ca_get_issuer_cert(ca, (gds_ca_issuer)i, &der) == GDS_OK) {
+            fprintf(stderr, "%s%s", sep, gds_ca_issuer_name((gds_ca_issuer)i));
+            sep = ", ";
+        }
+        gds_buf_free(&der);
+    }
+    fputc('\n', stderr);
+}
+
 static gds_status open_ca(const options *o, gds_ca **ca) {
     gds_buf pass = {0};
     gds_status r = read_passphrase(o->passFile, &pass);
@@ -176,6 +192,8 @@ static gds_status open_ca(const options *o, gds_ca **ca) {
     gds_buf_free_secret(&pass);
     if(r != GDS_OK)
         fprintf(stderr, "opengds-signer: CA in %s: %s\n", o->caDir, gds_status_name(r));
+    else
+        print_issuers(*ca);
     return r;
 }
 

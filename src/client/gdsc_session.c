@@ -17,6 +17,7 @@
 #include "common/no_prompt.h"
 #include "common/url_host.h"
 #include "gdsc_log.h"
+#include "common/ua_limits.h"
 #include "common/banned.h"
 
 #define DEFAULT_TIMEOUT_MS 10000u
@@ -388,6 +389,7 @@ static UA_Client *client_new(const gdsc_session_cfg *pc, cert_tap **tap) {
         UA_ClientConfig_clear(&cfg);
         return NULL;
     }
+    gds_ua_limits_client(&cfg);
     UA_Client *c = UA_Client_newWithConfig(&cfg);
     if(!c)
         UA_ClientConfig_clear(&cfg);
@@ -879,6 +881,7 @@ static UA_StatusCode endpoints_present(const char *url, const UA_NodeId *certTyp
         UA_ClientConfig_clear(&cfg);
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }
+    gds_ua_limits_client(&cfg);
     UA_Client *c =
         gdsc_discovery_config(&cfg) == UA_STATUSCODE_GOOD ? UA_Client_newWithConfig(&cfg) : NULL;
     if(!c) {
@@ -922,4 +925,81 @@ UA_StatusCode gdsc_wait_presents(const char *endpointUrl, const UA_NodeId *certT
         nanosleep(&step, NULL);
         waited += 200;
     }
+}
+
+#define BROWSE_PAGE 1000u
+#define BROWSE_MOST 10000u
+
+/* Takes the continuation point of r and moves its references behind those of
+ * out */
+static UA_StatusCode browse_take(UA_BrowseResult *r, UA_BrowseResult *out) {
+    /* the point first: whatever fails below, out names what the Server holds */
+    UA_ByteString_clear(&out->continuationPoint);
+    out->continuationPoint = r->continuationPoint;
+    UA_ByteString_init(&r->continuationPoint);
+    const size_t n = out->referencesSize + r->referencesSize;
+    if(n > BROWSE_MOST)
+        return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
+    if(r->referencesSize) {
+        UA_ReferenceDescription *a =
+            UA_realloc(out->referencesSize ? out->references : NULL, n * sizeof(*a));
+        if(!a)
+            return UA_STATUSCODE_BADOUTOFMEMORY;
+        memcpy(a + out->referencesSize, r->references, r->referencesSize * sizeof(*a));
+        out->references = a;
+        out->referencesSize = n;
+        UA_free(r->references); /* its entries are out's now */
+        r->references = NULL;
+        r->referencesSize = 0;
+    }
+    return r->statusCode;
+}
+
+/* A Session holds few continuation points: one that is not followed to the end
+ * is given back (OPC 10000-4 §5.9.3) */
+static void browse_release(UA_Client *c, UA_ByteString *cp) {
+    UA_BrowseNextRequest req;
+    UA_BrowseNextRequest_init(&req);
+    req.releaseContinuationPoints = true;
+    req.continuationPoints = cp;
+    req.continuationPointsSize = 1;
+    UA_BrowseNextResponse res = UA_Client_Service_browseNext(c, req);
+    UA_BrowseNextResponse_clear(&res); /* nothing to do if it failed */
+}
+
+UA_StatusCode gdsc_browse_all(UA_Client *c, const UA_BrowseDescription *d,
+                              UA_BrowseResult *out) {
+    UA_BrowseResult_init(out);
+    UA_BrowseRequest req;
+    UA_BrowseRequest_init(&req);
+    req.requestedMaxReferencesPerNode = BROWSE_PAGE;
+    req.nodesToBrowse = (UA_BrowseDescription *)(uintptr_t)d;
+    req.nodesToBrowseSize = 1;
+    UA_BrowseResponse first = UA_Client_Service_browse(c, req);
+    UA_StatusCode r = first.responseHeader.serviceResult;
+    if(r == UA_STATUSCODE_GOOD && first.resultsSize != 1)
+        r = UA_STATUSCODE_BADUNEXPECTEDERROR;
+    if(r == UA_STATUSCODE_GOOD)
+        r = browse_take(&first.results[0], out);
+    UA_BrowseResponse_clear(&first);
+    for(unsigned i = 0; r == UA_STATUSCODE_GOOD && out->continuationPoint.length; i++) {
+        if(i == BROWSE_MOST) { /* a Server that goes on giving nothing */
+            r = UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
+            break;
+        }
+        UA_BrowseNextRequest next;
+        UA_BrowseNextRequest_init(&next);
+        next.continuationPoints = &out->continuationPoint;
+        next.continuationPointsSize = 1;
+        UA_BrowseNextResponse more = UA_Client_Service_browseNext(c, next);
+        r = more.responseHeader.serviceResult;
+        if(r == UA_STATUSCODE_GOOD && more.resultsSize != 1)
+            r = UA_STATUSCODE_BADUNEXPECTEDERROR;
+        if(r == UA_STATUSCODE_GOOD)
+            r = browse_take(&more.results[0], out);
+        UA_BrowseNextResponse_clear(&more);
+    }
+    if(r != UA_STATUSCODE_GOOD && out->continuationPoint.length)
+        browse_release(c, &out->continuationPoint);
+    return r;
 }

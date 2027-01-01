@@ -46,6 +46,7 @@ typedef struct {
     int persisted; /* calls of the persist callback in the last run */
     unsigned repeat;
     UA_UInt32 timeoutMs; /* 0 = CLIENT_TIMEOUT_MS */
+    UA_UInt32 certType;  /* 0 = the configuration names none */
 } app;
 
 static bool copy_buf(const gds_buf *from, gds_buf *to) {
@@ -121,6 +122,8 @@ static UA_StatusCode run(app *a, gdsc_pull_result *res) {
     c.hostCheck = GDSC_HOST_ENFORCE;
     c.persist = persist;
     c.persistCtx = a;
+    if(a->certType)
+        c.certificateType = UA_NODEID_NUMERIC(0, a->certType);
     a->persisted = 0;
     memset(res, 0, sizeof(*res));
     gdsc_pull_state st;
@@ -717,6 +720,50 @@ static void case_pair_fits(void) {
     CHECK(!gdsc_pull_pair_fits(&a.disk.cert, &junk) && !gdsc_pull_pair_fits(&junk, &a.disk.key));
     gds_buf_free_secret(&key);
     gds_buf_free(&csr);
+    gdsc_pull_state_clear(&a.disk);
+}
+
+/* Brainpool, Ed25519 and Ed448: a key and a request of the type, and no run
+ * with it yet: nothing could connect with its certificate (§7.8.4.13 to
+ * §7.8.4.16) */
+static void case_curve_types(void) {
+    printf("the Brainpool, Ed25519 and Ed448 types\n");
+    static const struct {
+        UA_UInt32 type;
+        const char *key, *curve;
+    } k[] = {
+        {UA_NS0ID_ECCBRAINPOOLP256R1APPLICATIONCERTIFICATETYPE, "EC", "brainpoolP256r1"},
+        {UA_NS0ID_ECCBRAINPOOLP384R1APPLICATIONCERTIFICATETYPE, "EC", "brainpoolP384r1"},
+        {UA_NS0ID_ECCCURVE25519APPLICATIONCERTIFICATETYPE, "ED25519", NULL},
+        {UA_NS0ID_ECCCURVE448APPLICATIONCERTIFICATETYPE, "ED448", NULL},
+    };
+    app a;
+    if(!app_new(&a, "urn:opengds:test:curves", UA_APPLICATIONTYPE_CLIENT))
+        return;
+    for(size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
+        const UA_NodeId type = UA_NODEID_NUMERIC(0, k[i].type);
+        gds_buf key = {0}, csr = {0};
+        if(CHECK_EQ_INT(gdsc_make_csr(&type, a.uri, "Curve", &key, &csr), GDS_OK)) {
+            const unsigned char *p = csr.data;
+            X509_REQ *req = d2i_X509_REQ(NULL, &p, (long)csr.len);
+            EVP_PKEY *pk = req ? X509_REQ_get0_pubkey(req) : NULL;
+            CHECK(pk && EVP_PKEY_is_a(pk, k[i].key) && X509_REQ_verify(req, pk) == 1);
+            char group[64] = "";
+            if(pk && k[i].curve)
+                CHECK(EVP_PKEY_get_group_name(pk, group, sizeof(group), NULL) == 1 &&
+                      strcmp(group, k[i].curve) == 0);
+            X509_REQ_free(req);
+        }
+        gds_buf_free_secret(&key);
+        gds_buf_free(&csr);
+        a.certType = k[i].type;
+        fault_gds_set((gds_faults){0});
+        gdsc_pull_result res;
+        CHECK_EQ_INT(run(&a, &res), UA_STATUSCODE_BADNOTSUPPORTED);
+        CHECK_EQ_INT(res.failedStep, GDSC_PULL_STEP_CONNECT);
+        CHECK_EQ_INT(fault_gds_calls().find, 0);
+        CHECK_EQ_INT(fault_gds_calls().reg, 0);
+    }
     gdsc_pull_state_clear(&a.disk);
 }
 
@@ -1658,6 +1705,7 @@ int main(int argc, char **argv) {
         case_other_key();
         case_list_time();
         case_pair_fits();
+        case_curve_types();
         case_reads();
         case_csr();
         case_refused_new_request();

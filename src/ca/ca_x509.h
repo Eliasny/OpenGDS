@@ -59,6 +59,17 @@ UA_String cax_forward_url(const UA_String *url);
  * (common/url_host.h), which libgdsclient uses as well. */
 GDS_MUST_CHECK gds_status cax_url_host(const UA_String *url, char *host, size_t hostLen,
                                        bool *isIp);
+/* A new key of the issuer's kind: RSA of rsaBits, or the curve. GDS_ECRYPTO
+ * when OpenSSL cannot, GDS_EINVAL for a value outside the enum. */
+GDS_MUST_CHECK gds_status cax_new_key(gds_ca_issuer issuer, unsigned rsaBits, EVP_PKEY **out);
+/* What the issuer signs certificates and CRLs with: SHA-256 (RSA, P-256,
+ * Brainpool P-256), SHA-384 (P-384, Brainpool P-384), NULL (Ed25519, Ed448:
+ * EdDSA takes no digest). A value outside the enum: SHA-256; no caller has
+ * one. */
+const EVP_MD *cax_issuer_md(gds_ca_issuer issuer);
+/* What a request for this key is signed with: NULL for an Ed25519 or Ed448
+ * key, else SHA-256. */
+const EVP_MD *cax_req_md(EVP_PKEY *key);
 /* Does the key have the issuer's algorithm: RSA, or the issuer's curve? */
 bool cax_key_fits(EVP_PKEY *k, gds_ca_issuer issuer);
 /* The one judgement of a CSR for a certificate of this issuer: the CA makes

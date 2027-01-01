@@ -8,6 +8,7 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -16,7 +17,8 @@
 /* A request signed by key. san: its subjectAltName as OpenSSL writes it
  * ("URI:urn:a,DNS:b"); NULL: a request without extensions. */
 static inline gds_status csr_make(EVP_PKEY *key, const char *san, gds_buf *out) {
-    const EVP_MD *md = key && EVP_PKEY_is_a(key, "ED25519") ? NULL : EVP_sha256();
+    bool eddsa = key && (EVP_PKEY_is_a(key, "ED25519") || EVP_PKEY_is_a(key, "ED448"));
+    const EVP_MD *md = eddsa ? NULL : EVP_sha256(); /* EdDSA takes no digest */
     X509_REQ *req = X509_REQ_new();
     X509_EXTENSION *ext = san ? X509V3_EXT_conf_nid(NULL, NULL, NID_subject_alt_name, san) : NULL;
     STACK_OF(X509_EXTENSION) *exts = NULL;
