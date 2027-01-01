@@ -8,6 +8,8 @@
  * SPDX-License-Identifier: MPL-2.0 */
 #include "push_engine.h"
 
+#include <open62541/client_highlevel.h>
+#include <open62541/nodeids.h>
 #include <open62541/types_gds_generated.h>
 #include <openssl/evp.h>
 #include <openssl/x509.h>
@@ -228,7 +230,8 @@ static bool channel_open(UA_Client *c) {
     return state == UA_SECURECHANNELSTATE_OPEN;
 }
 
-static void harvest(push_engine *e, UA_Client *c, const job_in *in,
+/* False when the harvest is given up with the connection closed */
+static bool harvest(push_engine *e, UA_Client *c, const job_in *in,
                     const UA_TrustListDataType *tl, job_out *out) {
     UA_ByteString *certs = NULL;
     size_t n = 0;
@@ -240,18 +243,31 @@ static void harvest(push_engine *e, UA_Client *c, const job_in *in,
         fprintf(stderr, "opengds: push: %s: GetRejectedList: %s and the connection is closed, as "
                         "by an answer of more than %u bytes: its rejected list is left out this "
                         "time\n", in->uri, UA_StatusCode_name(r), (unsigned)GDS_MSG_MAX_SIZE);
-        return;
+        return false;
     }
     if(r != UA_STATUSCODE_GOOD) {
         fprintf(stderr, "opengds: push: %s: GetRejectedList: %s\n", in->uri,
                 UA_StatusCode_name(r));
-        return;
+        return true;
     }
     size_t opened = push_rejected_offer(e->rejected, in->uri, certs, n, tl);
     if(opened)
         fprintf(stderr, "opengds: push: %s refused %zu unknown client(s): dialogs opened\n",
                 in->uri, opened);
     UA_Array_delete(certs, n, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    return true;
+}
+
+/* A lost connection leaves the Session unactivated, and closing it then sends
+ * no CloseSession: the Server would hold it until its timeout. The library
+ * dials again and activates the same Session for one small call */
+static void activate_again(UA_Client *c) {
+    UA_Variant v;
+    UA_Variant_init(&v);
+    /* whatever it says, nothing else is to be done */
+    (void)UA_Client_readValueAttribute(
+        c, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_STATE), &v);
+    UA_Variant_clear(&v);
 }
 
 static void run_push(push_engine *e, UA_Client *c, const job_in *in, UA_TrustListDataType *tl,
@@ -532,10 +548,13 @@ static void run_job(push_engine *e, const job_in *in, job_out *out) {
             UA_TrustListDataType_clear(&dev_tl);
         }
     }
+    bool cut = false;
     if(e->rejected && (in->reasons & (GDS_PUSH_REJECTED | GDS_PUSH_CHECK)))
-        harvest(e, cl, in, &tl, out);
+        cut = !harvest(e, cl, in, &tl, out);
     if(needTl || needCert)
         run_push(e, cl, in, &tl, cur, needTl, needCert, out);
+    else if(cut)
+        activate_again(cl);
     gdsc_session_close(dev);
     UA_TrustListDataType_clear(&tl);
 }
