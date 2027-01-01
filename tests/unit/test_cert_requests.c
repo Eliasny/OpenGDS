@@ -12,13 +12,15 @@
  * (§7.9.7): not for a DiscoveryAdmin. A request the signer refuses, a
  * revocation that fails, a key lost after signing and a call with oversized
  * arguments leave the record they should. A certificate stored while its application is being
- * unregistered is revoked too (§6.5.8).
+ * unregistered is revoked too (§6.5.8). Each request that still waits when
+ * its application is unregistered has its "rejected" event (§7.9.12).
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/plugin/create_certificate.h>
 #include <open62541/plugin/log_stdout.h>
 #include <openssl/evp.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
+#include <sqlite3.h>
 
 #include <pthread.h>
 #include <stdlib.h>
@@ -43,7 +45,7 @@
 #define RSA_TYPE UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE
 #define P256_TYPE UA_NS0ID_ECCNISTP256APPLICATIONCERTIFICATETYPE
 
-static gds_session admin, discovery;
+static gds_session admin, discovery, approver;
 
 /* ---- a CA that can refuse, wait and count ---- */
 
@@ -396,13 +398,16 @@ static int stored_requests(gds_server *s) {
     return n;
 }
 
-#define MAX_RECORDS 8
+#define MAX_RECORDS 72
 
 typedef struct {
     UA_UInt32 type;   /* the event type's numeric id (namespace 0 or GDS) */
     UA_UInt32 method; /* MethodId */
     bool ok;
     char user[64], message[160], note[320]; /* note: of the shortened argument */
+    UA_Guid app;                           /* InputArguments 1 to 3, if NodeIds */
+    UA_UInt32 group, certType;
+    size_t nArgs;
 } record;
 
 typedef struct {
@@ -430,6 +435,23 @@ static void find_note(const UA_Variant *args, record *o) {
     }
 }
 
+/* ApplicationId, CertificateGroupId and CertificateTypeId */
+static void request_args(const UA_Variant *args, record *o) {
+    const UA_Variant *a = args->data;
+    o->nArgs = args->arrayLength;
+    for(size_t i = 0; i < args->arrayLength && i < 3; i++) {
+        if(!UA_Variant_hasScalarType(&a[i], &UA_TYPES[UA_TYPES_NODEID]))
+            return;
+        const UA_NodeId *n = a[i].data;
+        if(i == 0 && n->identifierType == UA_NODEIDTYPE_GUID)
+            o->app = n->identifier.guid;
+        else if(i == 1)
+            o->group = n->identifier.numeric;
+        else if(i == 2)
+            o->certType = n->identifier.numeric;
+    }
+}
+
 /* The body as gds_audit.c writes it (Variant[9]) */
 static bool collect(void *ctx, const gds_audit_row *row) {
     records *l = ctx;
@@ -450,6 +472,7 @@ static bool collect(void *ctx, const gds_audit_row *row) {
     if(it[8].arrayLength >= 2 && UA_Variant_hasScalarType(&values[0], &UA_TYPES[UA_TYPES_NODEID])) {
         o->method = ((const UA_NodeId *)values[0].data)->identifier.numeric;
         find_note(&values[1], o);
+        request_args(&values[1], o);
     }
     UA_Variant_clear(&v);
     return true;
@@ -1084,6 +1107,121 @@ static void test_unregister_race(gds_server *s) {
     CHECK_EQ_INT(unregister(s, &app), UA_STATUSCODE_BADNOTFOUND);
 }
 
+/* One of the events for the requests that waited */
+static void check_unregistered(const record *r, const UA_NodeId *app, UA_UInt32 method,
+                               size_t nArgs) {
+    CHECK_EQ_INT(r->type, REQUESTED);
+    CHECK(!r->ok);
+    CHECK(strcmp(r->message, "rejected: the application was unregistered") == 0);
+    CHECK(strcmp(r->user, "directory") == 0);
+    CHECK_EQ_INT(r->method, method);
+    CHECK_EQ_INT(r->nArgs, nArgs);
+    CHECK(UA_Guid_equal(&r->app, &app->identifier.guid));
+    CHECK_EQ_INT(r->group, UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
+    CHECK_EQ_INT(r->certType, RSA_TYPE);
+}
+
+static UA_StatusCode unregister_as(gds_server *s, gds_session *as, const UA_NodeId *appId) {
+    UA_Variant in;
+    UA_Variant_setScalar(&in, (void *)(uintptr_t)appId, &UA_TYPES[UA_TYPES_NODEID]);
+    return call_status(s, as, UA_GDSID_DIRECTORY_UNREGISTERAPPLICATION, &in, 1);
+}
+
+/* The answer to the dialog of a Pending request */
+static UA_StatusCode approve(gds_server *s, const UA_NodeId *reqId) {
+    UA_Int32 resp = 0;
+    UA_Variant in;
+    UA_Variant_setScalar(&in, &resp, &UA_TYPES[UA_TYPES_INT32]);
+    UA_Server_setAdminSessionContext(gds_server_ua(s), &approver);
+    UA_CallMethodRequest req;
+    UA_CallMethodRequest_init(&req);
+    req.objectId = UA_NODEID_GUID(1, reqId->identifier.guid);
+    req.methodId = UA_NS0ID(DIALOGCONDITIONTYPE_RESPOND);
+    req.inputArguments = &in;
+    req.inputArgumentsSize = 1;
+    UA_CallMethodResult res = UA_Server_call(gds_server_ua(s), &req);
+    UA_Server_setAdminSessionContext(gds_server_ua(s), &admin);
+    UA_StatusCode r = res.statusCode;
+    UA_CallMethodResult_clear(&res);
+    return r;
+}
+
+/* The store refuses to delete a record while this trigger is there. */
+static bool keep_records(const char *dir, bool keep) {
+    char path[1024];
+    sqlite3 *db = NULL;
+    bool ok = gds_path(path, sizeof(path), "%s/store.db", dir) == GDS_OK &&
+              sqlite3_open(path, &db) == SQLITE_OK &&
+              sqlite3_exec(db,
+                           keep ? "CREATE TRIGGER test_keep BEFORE DELETE ON applications "
+                                  "BEGIN SELECT RAISE(ABORT, 'kept by the test'); END"
+                                : "DROP TRIGGER test_keep",
+                           NULL, NULL, NULL) == SQLITE_OK;
+    sqlite3_close(db);
+    return ok;
+}
+
+/* A key pair request waits for an administrator and a signing request for
+ * the signer: unregistering the application says how both ended, before it
+ * says that the application is gone. */
+static void test_unregister_waiting(gds_server *s, const char *dir) {
+    UA_NodeId app, other, pending, held, theirs;
+    if(!register_app(s, TEST_URI ":waiting", &app) ||
+       !register_app(s, TEST_URI ":staying", &other))
+        return;
+    s->approval = GDS_APPROVE_MANUAL;
+    CHECK_EQ_INT(start_key_pair(s, &admin, &app, NULL, 0, &pending), UA_STATUSCODE_GOOD);
+    CHECK_EQ_INT(start(s, &admin, &other, TEST_URI ":staying", &theirs), UA_STATUSCODE_GOOD);
+    s->approval = GDS_APPROVE_ALL;
+    set_gate(GDS_OK, true);
+    CHECK_EQ_INT(start(s, &admin, &app, TEST_URI ":waiting", &held), UA_STATUSCODE_GOOD);
+    CHECK(wait_held());
+
+    /* the record is not deleted: its requests wait on */
+    int64_t seq = newest_record(s);
+    CHECK(keep_records(dir, true));
+    CHECK(unregister_as(s, &discovery, &app) != UA_STATUSCODE_GOOD);
+    CHECK_EQ_INT(count_records(s, seq, REQUESTED, false, NULL), 0);
+    CHECK(keep_records(dir, false));
+
+    seq = newest_record(s);
+    CHECK_EQ_INT(unregister_as(s, &discovery, &app), UA_STATUSCODE_GOOD);
+    records l = records_since(s, seq);
+    if(CHECK_EQ_INT(l.n, 3)) {
+        check_unregistered(&l.r[0], &app, UA_GDSID_DIRECTORY_STARTNEWKEYPAIRREQUEST, 3);
+        check_unregistered(&l.r[1], &app, UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST, 4);
+        CHECK_EQ_INT(l.r[2].type, UA_GDSID_APPLICATIONREGISTRATIONCHANGEDAUDITEVENTTYPE);
+        CHECK_EQ_INT(l.r[2].method, UA_GDSID_DIRECTORY_UNREGISTERAPPLICATION);
+        CHECK(l.r[2].ok);
+    }
+    CHECK_EQ_INT(finish(s, &admin, &app, &held, NULL, NULL), UA_STATUSCODE_BADNOTFOUND);
+    CHECK_EQ_INT(finish(s, &admin, &other, &held, NULL, NULL), UA_STATUSCODE_BADINVALIDARGUMENT);
+
+    /* the other application's request is as it was; the signer comes to it
+     * after the deleted one, which gets no second event */
+    CHECK_EQ_INT(approve(s, &theirs), UA_STATUSCODE_GOOD);
+    set_gate(GDS_OK, false);
+    CHECK_EQ_INT(finish_wait(s, &admin, &other, &theirs, NULL, NULL), UA_STATUSCODE_GOOD);
+    CHECK_EQ_INT(count_records(s, seq, REQUESTED, false, NULL), 2);
+}
+
+/* 64 events at most; the rest are counted on stderr. */
+static void test_unregister_many(gds_server *s) {
+    UA_NodeId app, req;
+    gds_buf csr = {0};
+    if(!register_app(s, TEST_URI ":many", &app) ||
+       !CHECK(csr_rsa(TEST_URI ":many", &csr) == GDS_OK))
+        return;
+    s->approval = GDS_APPROVE_MANUAL;
+    for(int i = 0; i < 65; i++)
+        CHECK_EQ_INT(start_raw(s, &admin, &app, RSA_TYPE, &csr, &req), UA_STATUSCODE_GOOD);
+    s->approval = GDS_APPROVE_ALL;
+    int64_t seq = newest_record(s);
+    CHECK_EQ_INT(unregister(s, &app), UA_STATUSCODE_GOOD);
+    CHECK_EQ_INT(count_records(s, seq, REQUESTED, false, NULL), 64);
+    gds_buf_free(&csr);
+}
+
 /* ---- main ---- */
 
 static void run(gds_server *s, const char *dir) {
@@ -1107,6 +1245,8 @@ static void run(gds_server *s, const char *dir) {
     test_raise(s);
     test_failed_revoke(s, &app);
     test_unregister_race(s);
+    test_unregister_waiting(s, dir);
+    test_unregister_many(s);
 }
 
 int main(int argc, char **argv) {
@@ -1144,6 +1284,9 @@ int main(int argc, char **argv) {
     discovery.roles = GDS_ROLE_DISCOVERY_ADMIN;
     discovery.securityMode = UA_MESSAGESECURITYMODE_SIGNANDENCRYPT;
     memcpy(discovery.user, "directory", sizeof("directory"));
+    approver.roles = GDS_ROLE_REGISTRATION_AUTHORITY_ADMIN;
+    approver.securityMode = UA_MESSAGESECURITYMODE_SIGNANDENCRYPT;
+    memcpy(approver.user, "approver", sizeof("approver"));
 
     static gds_users users;
     gds_server_config cfg = {0};

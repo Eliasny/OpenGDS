@@ -11,7 +11,8 @@
  * has still been done and the caller is told so; the log says what is left,
  * and the next revocation, start or promotion makes up for it.
  * UnregisterApplication deletes the record last, and only when no
- * certificate was stored while the CA worked.
+ * certificate was stored while the CA worked. The requests that still wait
+ * are deleted with it; each gets a "rejected" audit event (§7.9.12).
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/server.h>
 #include <openssl/x509.h>
@@ -28,6 +29,8 @@
 /* UnregisterApplication: how often certificates that the signing worker
  * stores in the meantime are looked for again */
 #define UNREGISTER_ROUNDS 32
+/* and how many waiting requests get an audit event */
+#define UNREGISTER_EVENTS 64
 
 typedef struct {
     gds_buf *serials;
@@ -176,13 +179,75 @@ static bool count_serial(void *ctx, const gds_buf *serial) {
     return true;
 }
 
+/* The application's requests that wait when its record is deleted, as far
+ * as their audit events need them. */
+typedef struct {
+    UA_Guid app;
+    gds_request cert[UNREGISTER_EVENTS];
+    size_t nCert, missed; /* missed: waiting, but not copied */
+} waiting;
+
+static bool collect_request(void *ctx, const gds_request *r) {
+    waiting *w = ctx;
+    if(!UA_Guid_equal(&r->appId, &w->app))
+        return true;
+    if(w->nCert == UNREGISTER_EVENTS || r->csr.len > GDS_MAX_CSR_SIZE) {
+        w->missed++;
+        return true;
+    }
+    gds_request *c = &w->cert[w->nCert];
+    *c = *r;
+    c->csr = (gds_buf){0}; /* stays empty for a key pair request */
+    c->cert = (gds_buf){0};
+    if(r->csr.len > 0 && gds_buf_dup(r->csr.data, r->csr.len, &c->csr) != GDS_OK)
+        w->missed++;
+    else
+        w->nCert++;
+    return true;
+}
+
+static void drop_requests(waiting *w) {
+    for(size_t i = 0; i < w->nCert; i++)
+        gds_request_clear(&w->cert[i]);
+    w->nCert = 0;
+}
+
+static void scan_failed(const char *what, gds_status st) {
+    if(st != GDS_EUNSUPPORTED) /* a store backend without the scan: no events */
+        fprintf(stderr, "opengds: UnregisterApplication: no audit events for waiting %s: %s\n",
+                what, gds_status_name(st));
+}
+
+/* Under storeLock, before the record is deleted. A certificate request waits
+ * for an administrator or for the signer. */
+static void collect_waiting(gds_server *s, waiting *w) {
+    gds_status st = gds_store_req_scan(s->store, GDS_REQ_PENDING, collect_request, w);
+    if(st == GDS_OK)
+        st = gds_store_req_scan(s->store, GDS_REQ_RECEIVED, collect_request, w);
+    if(st != GDS_OK) {
+        scan_failed("certificate requests", st);
+        drop_requests(w);
+        w->missed = 0;
+    }
+}
+
+/* Not under storeLock. */
+static void audit_waiting(gds_server *s, const char *actor, const waiting *w) {
+    static const char reason[] = "the application was unregistered";
+    for(size_t i = 0; i < w->nCert; i++)
+        gds_audit_rejected(s, actor, &w->cert[i], reason);
+    if(w->missed > 0)
+        fprintf(stderr, "opengds: UnregisterApplication: %zu waiting requests got no audit event\n",
+                w->missed);
+}
+
 /* §6.5.8: the application's certificates "shall be revoked". Deleting the
  * record deletes their rows, after which the signer could not check them,
  * so it goes last. The signing worker may store one more while the CA
  * revokes (storeLock is not held then): the record is deleted under the
  * same lock that finds no new one, and a request without its application
  * cannot be issued any more (gds_store_cert_issue). */
-UA_StatusCode gds_revoke_and_delete_app(gds_server *s, const UA_Guid *appId) {
+static UA_StatusCode revoke_and_delete(gds_server *s, const UA_Guid *appId, waiting *w) {
     for(unsigned i = 0; i < UNREGISTER_ROUNDS; i++) {
         size_t revoked = 0, stored = 0;
         UA_StatusCode r = revoke_app_certs(s, appId, &revoked);
@@ -191,14 +256,34 @@ UA_StatusCode gds_revoke_and_delete_app(gds_server *s, const UA_Guid *appId) {
         gds_lock(s);
         gds_status st = gds_store_cert_revoke_app(s->store, appId, count_serial, &stored);
         bool all = stored == revoked;
-        if(st == GDS_OK && all)
+        if(st == GDS_OK && all) {
+            if(w)
+                collect_waiting(s, w);
             st = gds_store_app_delete(s->store, appId);
+        }
         gds_unlock(s);
         if(st != GDS_OK || all)
             return gds_status_to_ua(st);
     }
     fprintf(stderr, "opengds: UnregisterApplication: certificates are still being issued\n");
     return UA_STATUSCODE_BADINTERNALERROR;
+}
+
+UA_StatusCode gds_revoke_and_delete_app(gds_server *s, const UA_Guid *appId, const char *actor) {
+    waiting *w = calloc(1, sizeof(*w));
+    if(w)
+        w->app = *appId;
+    else
+        fprintf(stderr, "opengds: UnregisterApplication: no memory for the audit events of "
+                        "waiting requests\n");
+    UA_StatusCode r = revoke_and_delete(s, appId, w);
+    if(w) {
+        if(r == UA_STATUSCODE_GOOD)
+            audit_waiting(s, actor, w);
+        drop_requests(w);
+        free(w);
+    }
+    return r;
 }
 
 /* RevokeCertificate(ApplicationId, Certificate): CertificateAuthorityAdmin

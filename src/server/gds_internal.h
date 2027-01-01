@@ -624,9 +624,11 @@ GDS_MUST_CHECK gds_status gds_audit_raise(gds_server *s, const char *user,
 GDS_MUST_CHECK UA_StatusCode gds_revoke_install(gds_server *s);
 /* UnregisterApplication: revoke every certificate of appId (store first,
  * then the CA's CRL), then delete its record. If the CA fails, the
- * application stays registered. Server thread; takes storeLock for the
- * store parts only. */
-GDS_MUST_CHECK UA_StatusCode gds_revoke_and_delete_app(gds_server *s, const UA_Guid *appId);
+ * application stays registered. Once it is deleted, each request that
+ * waited gets its "rejected" event; actor: the ClientUserId, or NULL.
+ * Server thread; takes storeLock for the store parts only. */
+GDS_MUST_CHECK UA_StatusCode gds_revoke_and_delete_app(gds_server *s, const UA_Guid *appId,
+                                                       const char *actor);
 /* KeyCredentials (gds_keycred.c, OPC 10000-12 §8.5). copy: the services
  * of the config (GDS_EINVAL for a bad one); install: their Objects and
  * methods, before the server runs; free: after UA_Server_delete. */
