@@ -83,6 +83,11 @@ set_tests_properties(unit_user_executable PROPERTIES TIMEOUT 120)
 add_executable(test_server test_server.c)
 target_link_libraries(test_server PRIVATE gds_server)
 add_test(NAME unit_server COMMAND test_server "${CMAKE_CURRENT_BINARY_DIR}/server-run")
+# which threads the server has, and from when
+add_executable(test_threads test_threads.c)
+target_link_libraries(test_threads PRIVATE gds_server)
+add_test(NAME unit_threads COMMAND test_threads "${CMAKE_CURRENT_BINARY_DIR}/threads-run")
+set_tests_properties(unit_threads PROPERTIES SKIP_RETURN_CODE 77)
 add_executable(test_directory_query test_directory_query.c)
 target_link_libraries(test_directory_query PRIVATE gds_server)
 add_test(NAME unit_directory_query COMMAND test_directory_query

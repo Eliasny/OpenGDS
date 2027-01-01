@@ -22,6 +22,7 @@
 #include "client/gdsc_push.h"
 #include "client/gdsc_session.h"
 #include "common/limits.h"
+#include "common/monotonic.h"
 #include "common/url_host.h"
 #include "gds_internal.h" /* gds_load_app */
 #include "gds_plugin.h"
@@ -823,13 +824,7 @@ static void *tick_main(void *p) {
     for(;;) {
         tick(e);
         struct timespec until;
-        clock_gettime(CLOCK_REALTIME, &until);
-        until.tv_sec += (time_t)(e->cfg.tickMs / 1000);
-        until.tv_nsec += (long)(e->cfg.tickMs % 1000) * 1000000L;
-        if(until.tv_nsec >= 1000000000L) {
-            until.tv_sec++;
-            until.tv_nsec -= 1000000000L;
-        }
+        gds_deadline_in_ms(e->cfg.tickMs, &until);
         pthread_mutex_lock(&e->lock);
         while(!e->stop && !e->kick &&
               pthread_cond_timedwait(&e->tickCond, &e->lock, &until) == 0) {
@@ -991,10 +986,9 @@ gds_status push_engine_start(const push_engine_cfg *cfg, push_engine **out) {
         e->sched.next_jobs = gds_push_next_jobs_default;
     }
     pthread_mutex_init(&e->lock, NULL);
-    pthread_cond_init(&e->tickCond, NULL);
     pthread_cond_init(&e->workCond, NULL);
-    gds_status st = GDS_OK;
-    if(e->cfg.rejectedS) {
+    gds_status st = gds_cond_init_monotonic(&e->tickCond);
+    if(st == GDS_OK && e->cfg.rejectedS) {
         push_rejected_cfg rc = {.server = cfg->server, .isTarget = is_target, .ctx = e};
         st = push_rejected_new(&rc, &e->rejected);
     }

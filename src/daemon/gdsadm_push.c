@@ -1728,8 +1728,10 @@ int gdsadm_certs_revoke(int argc, char **argv) {
  * gdsadm roles list CONNECTION
  * gdsadm roles add-identity|remove-identity ROLE TYPE CRITERIA CONNECTION
  * gdsadm roles add-app|remove-app ROLE APPLICATION_URI CONNECTION
+ * gdsadm roles add-endpoint ROLE URL [MODE [POLICY_URI]] CONNECTION
+ * gdsadm roles remove-endpoint ROLE NUMBER CONNECTION
  * The Roles are the Objects under Server.ServerCapabilities.RoleSet, found
- * by BrowseName; the methods are those of the RoleType (§4.4.5 - §4.4.8),
+ * by BrowseName; the methods are those of the RoleType (§4.4.5 - §4.4.10),
  * which the GDS lets only a SecurityAdmin over SignAndEncrypt call. */
 
 static const char *const criteriaNames[] = {
@@ -1784,16 +1786,35 @@ static void print_text(const UA_String *s) {
     printf("%.*s", (int)s->length, s->data ? (const char *)s->data : "");
 }
 
-static UA_StatusCode print_rules(UA_Client *c, const UA_NodeId *role, const char *prop) {
+/* The line of the Role's Endpoints entry n, from 1 */
+static void print_endpoint(size_t n, const UA_EndpointType *e) {
+    printf("  endpoint %zu: ", n);
+    print_text(&e->endpointUrl);
+    printf(" %d ", (int)e->securityMode);
+    print_text(&e->securityPolicyUri);
+    printf(" ");
+    print_text(&e->transportProfileUri);
+    printf("\n");
+}
+
+/* The value of the Role's Property prop; empty if the Role does not have it
+ * (Applications and Endpoints are Optional) */
+static UA_StatusCode read_rules(UA_Client *c, const UA_NodeId *role, const char *prop,
+                                UA_Variant *v) {
     UA_NodeId id = UA_NODEID_NULL;
+    UA_Variant_init(v);
     UA_StatusCode r = child_by_name(c, role, prop, &id);
     if(r == UA_STATUSCODE_BADNOTFOUND)
-        return UA_STATUSCODE_GOOD; /* Applications and Endpoints are Optional */
-    UA_Variant v;
-    UA_Variant_init(&v);
+        return UA_STATUSCODE_GOOD;
     if(r == UA_STATUSCODE_GOOD)
-        r = UA_Client_readValueAttribute(c, id, &v);
+        r = UA_Client_readValueAttribute(c, id, v);
     UA_NodeId_clear(&id);
+    return r;
+}
+
+static UA_StatusCode print_rules(UA_Client *c, const UA_NodeId *role, const char *prop) {
+    UA_Variant v;
+    UA_StatusCode r = read_rules(c, role, prop, &v);
     if(r != UA_STATUSCODE_GOOD)
         return r;
     if(UA_Variant_hasArrayType(&v, &UA_TYPES[UA_TYPES_IDENTITYMAPPINGRULETYPE])) {
@@ -1814,15 +1835,8 @@ static UA_StatusCode print_rules(UA_Client *c, const UA_NodeId *role, const char
         }
     } else if(UA_Variant_hasArrayType(&v, &UA_TYPES[UA_TYPES_ENDPOINTTYPE])) {
         const UA_EndpointType *a = v.data;
-        for(size_t i = 0; i < v.arrayLength; i++) {
-            printf("  endpoint ");
-            print_text(&a[i].endpointUrl);
-            printf(" %d ", (int)a[i].securityMode);
-            print_text(&a[i].securityPolicyUri);
-            printf(" ");
-            print_text(&a[i].transportProfileUri);
-            printf("\n");
-        }
+        for(size_t i = 0; i < v.arrayLength; i++)
+            print_endpoint(i + 1, &a[i]);
     }
     UA_Variant_clear(&v);
     return UA_STATUSCODE_GOOD;
@@ -1875,8 +1889,13 @@ static int roles_usage(void) {
                     "       gdsadm roles add-identity|remove-identity ROLE TYPE CRITERIA "
                     "CONNECTION\n"
                     "       gdsadm roles add-app|remove-app ROLE APPLICATION_URI CONNECTION\n"
+                    "       gdsadm roles add-endpoint ROLE URL [MODE [POLICY_URI]] CONNECTION\n"
+                    "       gdsadm roles remove-endpoint ROLE NUMBER CONNECTION\n"
                     "  TYPE: UserName Thumbprint Role GroupId Anonymous AuthenticatedUser\n"
-                    "        Application X509Subject TrustedApplication\n");
+                    "        Application X509Subject TrustedApplication\n"
+                    "  MODE: any (default) None Sign SignAndEncrypt\n"
+                    "  NUMBER: the entry's place in `gdsadm roles list` as the list is now; run it\n"
+                    "          again right before if somebody else may be changing the list\n");
     return 2;
 }
 
@@ -1920,6 +1939,120 @@ static int roles_change(UA_Client *c, const char *verb, char **argv,
     return rc;
 }
 
+/* The one line that says what to do about a refused Endpoints change */
+static void endpoint_hint(const char *role, const char *method, UA_StatusCode r) {
+    if(r == UA_STATUSCODE_BADINVALIDARGUMENT && strcmp(method, "AddEndpoint") == 0)
+        fprintf(stderr, "gdsadm: the server refused the entry (BadInvalidArgument). The URL has "
+                        "to be opc.tcp://HOST[:PORT], without a path; a policy URI has at most "
+                        "256 bytes.\n");
+    else if(r == UA_STATUSCODE_BADREQUESTNOTALLOWED && strcmp(role, "SecurityAdmin") == 0)
+        fprintf(stderr, "gdsadm: the Endpoints list of SecurityAdmin has to keep the Endpoint of "
+                        "this connection (--gds)\n");
+}
+
+/* gdsadm roles add-endpoint ROLE: entry is what to add, NULL to remove the
+ * Role's entry number */
+static int roles_endpoint(UA_Client *c, const char *name, const UA_EndpointType *entry,
+                          long number) {
+    const UA_NodeId roleSet =
+        UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERCAPABILITIES_ROLESET);
+    const char *method = entry ? "AddEndpoint" : "RemoveEndpoint";
+    UA_NodeId role = UA_NODEID_NULL, m = UA_NODEID_NULL;
+    UA_Variant have;
+    UA_Variant_init(&have);
+    int rc = 0;
+    UA_StatusCode r = child_by_name(c, &roleSet, name, &role);
+    if(r != UA_STATUSCODE_GOOD)
+        rc = report(name, r);
+    else if((r = child_by_name(c, &role, method, &m)) != UA_STATUSCODE_GOOD)
+        rc = report(method, r);
+    else if(!entry) {
+        if((r = read_rules(c, &role, "Endpoints", &have)) != UA_STATUSCODE_GOOD) {
+            rc = report("Endpoints", r);
+        } else if(!have.data ||
+                  !UA_Variant_hasArrayType(&have, &UA_TYPES[UA_TYPES_ENDPOINTTYPE]) ||
+                  (size_t)number > have.arrayLength) {
+            fprintf(stderr, "gdsadm: %s has no Endpoints entry %ld\n", name, number);
+            rc = 1;
+        } else {
+            entry = &((const UA_EndpointType *)have.data)[number - 1];
+            print_endpoint((size_t)number, entry);
+        }
+    }
+    if(rc == 0) {
+        UA_Variant in;
+        UA_Variant_setScalar(&in, (void *)(uintptr_t)entry, &UA_TYPES[UA_TYPES_ENDPOINTTYPE]);
+        size_t outN = 0;
+        UA_Variant *out = NULL;
+        r = UA_Client_call(c, role, m, 1, &in, &outN, &out);
+        UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
+        if(r == UA_STATUSCODE_GOOD) {
+            printf("%s %s: done\n", name, method);
+        } else {
+            rc = report(method, r);
+            endpoint_hint(name, method, r);
+        }
+    }
+    UA_Variant_clear(&have);
+    UA_NodeId_clear(&role);
+    UA_NodeId_clear(&m);
+    return rc;
+}
+
+/* MODE of add-endpoint; "any" is the default value, which is not compared */
+static bool parse_mode(const char *t, UA_MessageSecurityMode *out) {
+    static const char *const names[] = {"any", "None", "Sign", "SignAndEncrypt"};
+    for(size_t i = 0; i < GDS_ARRAY_SIZE(names); i++) {
+        if(strcmp(t, names[i]) == 0) {
+            *out = (UA_MessageSecurityMode)i; /* Invalid, None, Sign, SignAndEncrypt */
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The arguments of add-endpoint and remove-endpoint behind ROLE; *first is
+ * moved past MODE and POLICY_URI */
+static bool endpoint_args(int argc, char **argv, int *first, UA_EndpointType *add,
+                          long *number) {
+    if(!add)
+        return gds_parse_long(argv[4], 1, 65535, number);
+    add->endpointUrl = UA_STRING(argv[4]);
+    /* MODE and POLICY_URI end at the first argument that is an option */
+    if(*first < argc && argv[*first][0] != '-') {
+        if(!parse_mode(argv[*first], &add->securityMode)) {
+            fprintf(stderr, "gdsadm: unknown security mode %s\n", argv[*first]);
+            return false;
+        }
+        (*first)++;
+        if(*first < argc && argv[*first][0] != '-')
+            add->securityPolicyUri = UA_STRING(argv[(*first)++]);
+    }
+    return true;
+}
+
+/* Connects and runs the verb, argv[2]. entry: add-endpoint; number:
+ * remove-endpoint; rule: the identity verbs */
+static int roles_run(adm_args *a, char **argv, UA_IdentityMappingRuleType *rule,
+                     const UA_EndpointType *entry, long number) {
+    adm_files f;
+    memset(&f, 0, sizeof(f));
+    gdsc_session *gds = NULL;
+    UA_UInt16 ns = 0;
+    int rc = open_gds(a, &f, &gds, &ns);
+    UA_Client *c = rc == 0 ? gdsc_session_client(gds) : NULL;
+    if(rc == 0 && strcmp(argv[2], "list") == 0) {
+        rc = roles_list(c);
+    } else if(rc == 0 && (entry || number)) {
+        rc = roles_endpoint(c, argv[3], entry, number);
+    } else if(rc == 0) {
+        rc = roles_change(c, argv[2], argv, rule);
+    }
+    gdsc_session_close(gds);
+    files_clear(&f);
+    return rc;
+}
+
 int gdsadm_roles(int argc, char **argv) {
     /* argv: gdsadm roles VERB ... */
     if(argc < 3)
@@ -1928,7 +2061,8 @@ int gdsadm_roles(int argc, char **argv) {
     bool identity = strcmp(verb, "add-identity") == 0 || strcmp(verb, "remove-identity") == 0;
     bool app = strcmp(verb, "add-app") == 0 || strcmp(verb, "remove-app") == 0;
     bool list = strcmp(verb, "list") == 0;
-    int first = list ? 3 : identity ? 6 : app ? 5 : -1;
+    bool addEp = strcmp(verb, "add-endpoint") == 0, removeEp = strcmp(verb, "remove-endpoint") == 0;
+    int first = list ? 3 : identity ? 6 : app || addEp || removeEp ? 5 : -1;
     if(first < 0 || argc < first)
         return roles_usage();
     for(int i = 3; i < first; i++)
@@ -1943,21 +2077,14 @@ int gdsadm_roles(int argc, char **argv) {
         }
         rule.criteria = UA_STRING(argv[5]);
     }
+    UA_EndpointType entry;
+    UA_EndpointType_init(&entry);
+    long number = 0;
+    if((addEp || removeEp) &&
+       !endpoint_args(argc, argv, &first, addEp ? &entry : NULL, &number))
+        return roles_usage();
     adm_args a;
     if(!parse_args(argc, argv, first, &a, false))
         return roles_usage();
-    adm_files f;
-    memset(&f, 0, sizeof(f));
-    gdsc_session *gds = NULL;
-    UA_UInt16 ns = 0;
-    int rc = open_gds(&a, &f, &gds, &ns);
-    UA_Client *c = rc == 0 ? gdsc_session_client(gds) : NULL;
-    if(rc == 0 && list) {
-        rc = roles_list(c);
-    } else if(rc == 0) {
-        rc = roles_change(c, verb, argv, identity ? &rule : NULL);
-    }
-    gdsc_session_close(gds);
-    files_clear(&f);
-    return rc;
+    return roles_run(&a, argv, identity ? &rule : NULL, addEp ? &entry : NULL, number);
 }

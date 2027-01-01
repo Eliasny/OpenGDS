@@ -17,6 +17,11 @@
  * (nothing excluded) and FALSE once it has entries (§4.4.1 defaults), and
  * they are not writable.
  *
+ * A Session's Endpoint is the one its SecureChannel named (§4.4.1): URLs are
+ * compared by their parts (gds_endpoint_url), and AddEndpoint takes only
+ * "opc.tcp://host[:port]". A stored entry that is none matches nothing. The
+ * URL is what the client says, so a list only ever takes a Role away.
+ *
  * Server-imposed restrictions (§4.4.5 Bad_RequestNotAllowed):
  *   - the Anonymous, AuthenticatedUser and TrustedApplication Roles never
  *     change (§4.3);
@@ -26,7 +31,9 @@
  *   - separation of duties (docs/architecture.md): one identity never
  *     holds SecurityAdmin, CertificateAuthorityAdmin and
  *     RegistrationAuthorityAdmin together unless `single_admin = true`;
- *   - users-file rules are not removed over OPC UA.
+ *   - users-file rules are not removed over OPC UA;
+ *   - SecurityAdmin's Endpoints list is not changed to one that would not
+ *     admit the Session that changes it (§4.4.9).
  * Role and GroupId rules need Access Tokens, which OpenGDS does not accept
  * yet: Bad_NotSupported.
  *
@@ -60,6 +67,9 @@ typedef struct {
     gds_role_rule r;
     unsigned bit;
     bool fixed; /* from the users file */
+    /* an Endpoint rule's URL as gds_endpoint_url spells it; "" if it names no
+     * Endpoint and so matches nothing */
+    char epUrl[GDS_ENDPOINT_URL_LEN];
 } rule_ent;
 
 /* What a bound Property node reads */
@@ -72,6 +82,7 @@ typedef struct {
 static pthread_mutex_t rlock = PTHREAD_MUTEX_INITIALIZER;
 static rule_ent *rules;
 static size_t nRules, capRules;
+static unsigned listsSaid; /* Roles whose Endpoints list the log has named */
 /* bound method and secret Property nodes, fixed before the server runs */
 static UA_NodeId bound[MAX_BOUND];
 static size_t nBound;
@@ -136,6 +147,7 @@ void gds_roles_reset(void) {
     free(rules);
     rules = NULL;
     nRules = capRules = 0;
+    listsSaid = 0;
     pthread_mutex_unlock(&rlock);
     for(size_t i = 0; i < nBound; i++)
         UA_NodeId_clear(&bound[i]);
@@ -239,9 +251,18 @@ static bool identity_matches(const gds_role_rule *r, const gds_session *s,
     }
 }
 
-static bool endpoint_matches(const gds_role_rule *r, const gds_session *s) {
+/* Sets epUrl of an Endpoint rule */
+static void entry_url(rule_ent *e) {
+    UA_String url = UA_STRING(e->r.criteria);
+    bool path = false;
+    if(gds_endpoint_url(&url, e->epUrl, sizeof(e->epUrl), &path) != GDS_OK || path)
+        e->epUrl[0] = '\0';
+}
+
+static bool endpoint_matches(const rule_ent *e, const gds_session *s) {
+    const gds_role_rule *r = &e->r;
     /* §4.4.2: fields with their default value are not compared */
-    return strcmp(r->criteria, s->endpointUrl) == 0 &&
+    return e->epUrl[0] && strcmp(e->epUrl, s->endpointUrl) == 0 &&
            (r->securityMode == 0 || r->securityMode == (int32_t)s->securityMode) &&
            (!r->securityPolicyUri[0] || cstr_eq(r->securityPolicyUri, &s->securityPolicyUri)) &&
            (!r->transportProfileUri[0] ||
@@ -268,7 +289,7 @@ unsigned gds_roles_evaluate(const gds_session *s, unsigned fileRoles, const UA_S
             break;
         case GDS_RULE_ENDPOINT:
             hasEps |= e->bit;
-            if(endpoint_matches(&e->r, s))
+            if(endpoint_matches(e, s))
                 epOk |= e->bit;
             break;
         default:
@@ -311,6 +332,9 @@ static gds_status cache_add(const gds_role_rule *r, bool fixed) {
     rules[nRules].r = *r;
     rules[nRules].bit = bit;
     rules[nRules].fixed = fixed;
+    rules[nRules].epUrl[0] = '\0';
+    if(r->kind == GDS_RULE_ENDPOINT)
+        entry_url(&rules[nRules]);
     nRules++;
     return GDS_OK;
 }
@@ -367,6 +391,31 @@ static gds_status add_file_rules(const gds_users *users) {
 
 static const gds_users *fileUsers;
 
+/* rlock held: the log names, once, each Role that only Sessions on a listed
+ * Endpoint get; the entries themselves are not printed */
+static void say_lists(void) {
+    for(size_t k = 0; k < gds_role_count(); k++) {
+        UA_NodeId id;
+        unsigned bit = 0;
+        const char *name = NULL;
+        gds_role_at(k, 0, &id, &bit, &name);
+        size_t n = 0, none = 0;
+        for(size_t i = 0; i < nRules; i++) {
+            if(rules[i].bit != bit || rules[i].r.kind != GDS_RULE_ENDPOINT)
+                continue;
+            n++;
+            if(!rules[i].epUrl[0])
+                none++;
+        }
+        if(n == 0 || (listsSaid & bit))
+            continue;
+        listsSaid |= bit;
+        fprintf(stderr, "opengds: Role %s has an Endpoints list (entries: %zu, no "
+                        "opc.tcp://host[:port]: %zu): it is granted only to Sessions on a listed "
+                        "Endpoint\n", name, n, none);
+    }
+}
+
 void gds_roles_reload(gds_server *s) {
     pthread_mutex_lock(&rlock);
     nRules = 0;
@@ -378,6 +427,7 @@ void gds_roles_reload(gds_server *s) {
         if(sc != GDS_OK && sc != GDS_EUNSUPPORTED)
             fprintf(stderr, "opengds: reading the role rules failed: %s\n", gds_status_name(sc));
     }
+    say_lists();
     pthread_mutex_unlock(&rlock);
     if(st != GDS_OK)
         fprintf(stderr, "opengds: role rules: %s\n", gds_status_name(st));
@@ -619,9 +669,25 @@ static UA_StatusCode decode_rule(gds_rule_kind kind, size_t n, const UA_Variant 
     }
 }
 
+/* rlock held: would SecurityAdmin's Endpoints list, without the rule at skip
+ * and with add, keep the Role from the caller's Session? Then a mistyped entry
+ * would end Role management over OPC UA. */
+static bool shuts_out(const gds_session *caller, const rule_ent *add, size_t skip) {
+    bool any = add != NULL, admits = add && endpoint_matches(add, caller);
+    for(size_t i = 0; i < nRules && !admits; i++) {
+        if(i == skip || rules[i].r.kind != GDS_RULE_ENDPOINT ||
+           rules[i].bit != GDS_ROLE_SECURITY_ADMIN)
+            continue;
+        any = true;
+        admits = endpoint_matches(&rules[i], caller);
+    }
+    return any && !admits;
+}
+
 /* *refused is set when the store refused the commit, which leaves no audit
  * record. */
-static UA_StatusCode add_rule(const role_ref *role, gds_role_rule *r, bool *refused) {
+static UA_StatusCode add_rule(const role_ref *role, const gds_session *caller, gds_role_rule *r,
+                              bool *refused) {
     gds_server *s = role->s;
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     if(r->kind == GDS_RULE_IDENTITY) {
@@ -636,6 +702,12 @@ static UA_StatusCode add_rule(const role_ref *role, gds_role_rule *r, bool *refu
     } else if(!r->criteria[0]) {
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     }
+    rule_ent entry = {.r = *r, .bit = role->bit};
+    if(r->kind == GDS_RULE_ENDPOINT) {
+        entry_url(&entry);
+        if(!entry.epUrl[0])
+            return UA_STATUSCODE_BADINVALIDARGUMENT; /* §4.4.9 */
+    }
     pthread_mutex_lock(&rlock);
     bool dup = false;
     for(size_t i = 0; i < nRules && !dup; i++)
@@ -644,9 +716,11 @@ static UA_StatusCode add_rule(const role_ref *role, gds_role_rule *r, bool *refu
         res = UA_STATUSCODE_BADALREADYEXISTS;
     else if(nRules >= GDS_MAX_ROLE_RULES)
         res = UA_STATUSCODE_BADRESOURCEUNAVAILABLE;
-    else if(r->kind == GDS_RULE_IDENTITY && !s->singleAdmin &&
-            ((identity_roles(r) | role->bit) & SOD_ROLES) == SOD_ROLES)
-        res = UA_STATUSCODE_BADREQUESTNOTALLOWED; /* separation of duties */
+    else if((r->kind == GDS_RULE_IDENTITY && !s->singleAdmin &&
+             ((identity_roles(r) | role->bit) & SOD_ROLES) == SOD_ROLES) ||
+            (r->kind == GDS_RULE_ENDPOINT && role->bit == GDS_ROLE_SECURITY_ADMIN &&
+             shuts_out(caller, &entry, nRules)))
+        res = UA_STATUSCODE_BADREQUESTNOTALLOWED; /* separation of duties; §4.4.9 */
     pthread_mutex_unlock(&rlock);
     if(res != UA_STATUSCODE_GOOD)
         return res;
@@ -664,19 +738,25 @@ static UA_StatusCode add_rule(const role_ref *role, gds_role_rule *r, bool *refu
     return UA_STATUSCODE_GOOD;
 }
 
-static UA_StatusCode remove_rule(const role_ref *role, const gds_role_rule *r, bool *refused) {
+static UA_StatusCode remove_rule(const role_ref *role, const gds_session *caller,
+                                 const gds_role_rule *r, bool *refused) {
     gds_server *s = role->s;
     pthread_mutex_lock(&rlock);
     size_t at = nRules;
     for(size_t i = 0; i < nRules && at == nRules; i++)
         if(rule_eq(&rules[i].r, r))
             at = i;
-    bool fixed = at < nRules && rules[at].fixed;
+    bool found = at < nRules;
+    bool fixed = found && rules[at].fixed;
+    bool locksOut = found && r->kind == GDS_RULE_ENDPOINT && role->bit == GDS_ROLE_SECURITY_ADMIN &&
+                    shuts_out(caller, NULL, at);
     pthread_mutex_unlock(&rlock);
-    if(at == nRules)
+    if(!found)
         return UA_STATUSCODE_BADNOTFOUND;
     if(fixed)
         return UA_STATUSCODE_BADREQUESTNOTALLOWED; /* change the users file */
+    if(locksOut)
+        return UA_STATUSCODE_BADREQUESTNOTALLOWED; /* §4.4.9, as AddEndpoint */
     gds_lock(s);
     gds_status st = gds_store_rule_remove(s->store, r);
     gds_unlock(s);
@@ -713,7 +793,8 @@ static UA_StatusCode rule_method(UA_Server *server, const UA_NodeId *sessionId,
         res = UA_STATUSCODE_BADREQUESTNOTALLOWED; /* §4.3 */
     bool refused = false;
     if(res == UA_STATUSCODE_GOOD)
-        res = add ? add_rule(&role, &r, &refused) : remove_rule(&role, &r, &refused);
+        res = add ? add_rule(&role, sessionContext, &r, &refused)
+                  : remove_rule(&role, sessionContext, &r, &refused);
     if(res == UA_STATUSCODE_GOOD)
         gds_access_reevaluate();
     /* every call that reached a Role, refused or not, is in the log; not one
