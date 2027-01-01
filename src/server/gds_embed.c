@@ -231,6 +231,14 @@ static gds_status pool_start(gds_server *s) {
     return GDS_OK;
 }
 
+/* The may_manage hook refused and the method does not run: its audit event,
+ * if it has one. Uses the job's copies only. */
+static void audit_hook_refused(gds_server *s, gds_job *j) {
+    gds_certmgr_hook_refused(s, j->gdsMethod, &j->sessionId, &j->snap, j->nIn, j->in);
+    gds_keycred_hook_refused(s, j->gdsMethod, &j->sessionId, &j->snap, &j->objectId, j->nIn,
+                             j->in);
+}
+
 /* A14/A22: the GDS method itself, on the server thread, with the hook's
  * answer on the job's copy of the session. */
 static void rerun_gds_method(UA_Server *server, gds_server *s, gds_job *j) {
@@ -246,10 +254,8 @@ static void rerun_gds_method(UA_Server *server, gds_server *s, gds_job *j) {
     if(j->allowed || j->approval) {
         r = j->gdsMethod(server, &j->sessionId, &j->snap, &j->methodId, s, &j->objectId, NULL,
                          j->nIn, j->in, j->outSize, j->output);
-    } else { /* the method does not run: its audit event, if it has one */
-        gds_certmgr_hook_refused(s, j->gdsMethod, &j->sessionId, &j->snap, j->nIn, j->in);
-        gds_keycred_hook_refused(s, j->gdsMethod, &j->sessionId, &j->snap, &j->objectId, j->nIn,
-                                 j->in);
+    } else {
+        audit_hook_refused(s, j);
     }
     /* deferred again (rights, then approval): the new job answers; the
      * session copy's flags keep it from asking twice */
@@ -275,6 +281,8 @@ static void drain(UA_Server *server, void *data) {
                 (void)UA_Server_setAsyncCallMethodResult(server, j->output, r);
         } else if(j->output && j->gdsMethod) {
             rerun_gds_method(server, s, j);
+        } else if(j->gdsMethod && !j->approval && !j->allowed) {
+            audit_hook_refused(s, j); /* cancelled or timed out, and refused */
         } else if(j->output) {
             for(size_t i = 0; i < j->nOut; i++) {
                 j->output[i] = j->out[i]; /* moved */

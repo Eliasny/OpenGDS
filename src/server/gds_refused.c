@@ -78,6 +78,10 @@ struct gds_refused *gds_refused_new(void) {
 void gds_refused_free(struct gds_refused *r) {
     if(!r)
         return;
+    /* at the server's end: a STANDBY, or a failed write, left a count */
+    if(r->leftOut > 0)
+        fprintf(stderr, "opengds: refused requests that are not in the audit log: %llu\n",
+                r->leftOut);
     for(size_t i = 0; i < GDS_MAX_SESSIONS; i++)
         UA_NodeId_clear(&r->sessions[i].session);
     pthread_mutex_destroy(&r->lock);
@@ -194,7 +198,9 @@ void gds_refused_audit(gds_server *s, const UA_NodeId *sessionId, const void *se
 }
 
 /* The count as a record of its own, for SecurityAdmin. It stands for calls of
- * any of the three Methods, so it is a plain AuditEventType. */
+ * any of the three Methods, so it is a plain AuditEventType. The NodeSet marks
+ * that type abstract, as it does AuditUpdateMethodEventType, which OpenGDS
+ * raises for a failed revocation; no clause of OPC 10000-12 forbids it. */
 void gds_refused_flush(gds_server *s) {
     struct gds_refused *r = s->refused;
     if(!r || gds_server_role(s) == GDS_NODE_STANDBY)
