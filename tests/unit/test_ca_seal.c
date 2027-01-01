@@ -49,7 +49,7 @@ static void test_altered(gds_buf *blob, const uint8_t priv[32]);
 
 static void check_opens(const gds_buf *blob, const uint8_t priv[32], int64_t created) {
     gds_seal_contents o;
-    CHECK(blob->len > 6 && blob->data[4] == 0 && blob->data[5] == 1); /* the version */
+    CHECK(blob->data && blob->len > 6 && blob->data[4] == 0 && blob->data[5] == 1); /* the version */
     CHECK(gds_seal_open(blob->data, blob->len, priv, &o) == GDS_OK);
     CHECK(o.created == created && o.n == 2);
     CHECK(o.items[0].issuer == GDS_CA_ISSUER_RSA && o.items[1].issuer == GDS_CA_ISSUER_P384);
@@ -195,6 +195,16 @@ static void test_read(const char *dir) {
     CHECK(gds_seal_recipients_read("/nonexistent/recipients", k, 4, &n) != GDS_OK);
 }
 
+/* The directories of the CAs beyond the first three, up to `issuers` */
+static void make_ca_dirs(const char *caDir, unsigned issuers) {
+    for(unsigned i = GDS_CA_ISSUERS_BASE; i < issuers; i++) {
+        char sub[1200];
+        CHECK(gds_path(sub, sizeof(sub), "%s/%s", caDir,
+                       gds_ca_issuer_dir((gds_ca_issuer)i)) == GDS_OK);
+        CHECK(gds_mkdirs(sub, 0700) == GDS_OK);
+    }
+}
+
 /* The OpenSSL CA's export: each issuer's key matches its certificate.
  * issuers: how many CAs there are, and the version the export has then. */
 static void test_openssl_export(const char *dir, const char *name, unsigned issuers,
@@ -203,12 +213,7 @@ static void test_openssl_export(const char *dir, const char *name, unsigned issu
     static gds_buf pass = {pw, sizeof(pw) - 1};
     char caDir[1100];
     CHECK(gds_path(caDir, sizeof(caDir), "%s/%s", dir, name) == GDS_OK);
-    for(unsigned i = GDS_CA_ISSUERS_BASE; i < issuers; i++) {
-        char sub[1200];
-        CHECK(gds_path(sub, sizeof(sub), "%s/%s", caDir,
-                       gds_ca_issuer_dir((gds_ca_issuer)i)) == GDS_OK);
-        CHECK(gds_mkdirs(sub, 0700) == GDS_OK);
-    }
+    make_ca_dirs(caDir, issuers);
     gds_ca_config cfg;
     gds_ca_config_init(&cfg);
     cfg.dir = caDir;
