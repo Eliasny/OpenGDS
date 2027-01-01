@@ -872,7 +872,13 @@ static UA_StatusCode endpoints_present(const char *url, const UA_NodeId *certTyp
         UA_ClientConfig_clear(&cfg);
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }
-    UA_Client *c = UA_Client_newWithConfig(&cfg);
+    /* A Server need not list an endpoint without security. The library's
+     * client would then choose none and give up before it returns the list,
+     * so the discovery channel is named here. */
+    cfg.endpoint.securityMode = UA_MESSAGESECURITYMODE_NONE;
+    cfg.endpoint.securityPolicyUri =
+        UA_STRING_ALLOC("http://opcfoundation.org/UA/SecurityPolicy#None");
+    UA_Client *c = cfg.endpoint.securityPolicyUri.data ? UA_Client_newWithConfig(&cfg) : NULL;
     if(!c) {
         UA_ClientConfig_clear(&cfg);
         return UA_STATUSCODE_BADOUTOFMEMORY;

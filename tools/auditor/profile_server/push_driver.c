@@ -30,6 +30,7 @@
 #include "uaclient.h"
 #include "common/banned.h"
 
+#define APPLY_TRIES 300 /* seconds */
 #define DRIVER_URI "urn:opengds:test:pushdriver"
 
 static int fail(const char *what, UA_StatusCode r) {
@@ -214,6 +215,7 @@ int main(int argc, char **argv) {
         return fail("TrustList.CloseAndUpdate", r);
     const UA_Boolean *acr = uac_out_scalar(out, outN, 0, &UA_TYPES[UA_TYPES_BOOLEAN]);
     uac_info("applyChangesRequired = %s", acr ? (*acr ? "true" : "false") : "<missing>");
+    bool applyNeeded = !acr || *acr;
     freeOut(&out, &outN);
     UA_ByteString_clear(&file);
 
@@ -264,28 +266,38 @@ int main(int argc, char **argv) {
         return fail("UpdateCertificate", r);
     acr = uac_out_scalar(out, outN, 0, &UA_TYPES[UA_TYPES_BOOLEAN]);
     uac_info("applyChangesRequired = %s", acr ? (*acr ? "true" : "false") : "<missing>");
+    applyNeeded = applyNeeded || !acr || *acr;
     freeOut(&out, &outN);
 
-    uac_step("ApplyChanges");
-    r = uac_call(client, "ApplyChanges", sc0, ns0(UA_NS0ID_SERVERCONFIGURATION_APPLYCHANGES), 0,
-                 NULL, 0, &outN, &out);
-    if(r != UA_STATUSCODE_GOOD)
-        return fail("ApplyChanges", r);
-    freeOut(&out, &outN);
+    if(applyNeeded) {
+        uac_step("ApplyChanges");
+        r = uac_call(client, "ApplyChanges", sc0, ns0(UA_NS0ID_SERVERCONFIGURATION_APPLYCHANGES),
+                     0, NULL, 0, &outN, &out);
+        if(r != UA_STATUSCODE_GOOD)
+            return fail("ApplyChanges", r);
+        freeOut(&out, &outN);
+    }
     UA_Client_disconnect(client);
     UA_Client_delete(client);
     client = NULL;
 
     uac_step("Verify: reconnect trusting ONLY the CA (no more trust on first use)");
-    sleep(1);
 #define now R.now
-    r = uac_fetch_server_cert(url, &now);
+    /* The server may take a while, or restart: ask until it presents the new certificate. */
+    char nowTp[X509_THUMBPRINT_LEN] = "";
+    for(int i = 0; i < APPLY_TRIES && strcmp(nowTp, newTp) != 0; i++) {
+        if(i)
+            (void)sleep(1);
+        UA_ByteString_clear(&now);
+        r = uac_fetch_server_cert(url, &now);
+        if(r != UA_STATUSCODE_GOOD)
+            continue;
+        gds_buf nowB = {now.data, now.length};
+        if((gs = x509_thumbprint(&nowB, nowTp)) != GDS_OK)
+            return failg("server certificate after ApplyChanges", gs);
+    }
     if(r != UA_STATUSCODE_GOOD)
         return fail("GetEndpoints after ApplyChanges", r);
-    gds_buf nowB = {now.data, now.length};
-    char nowTp[X509_THUMBPRINT_LEN];
-    if((gs = x509_thumbprint(&nowB, nowTp)) != GDS_OK)
-        return failg("server certificate after ApplyChanges", gs);
     uac_info("server now presents %s", nowTp);
     if(strcmp(nowTp, newTp) != 0) {
         fprintf(stderr, "\nFAILED: server does not present the issued certificate\n");

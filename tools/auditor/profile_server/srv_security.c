@@ -53,11 +53,11 @@ static void add(probes *ps, const char *name, UA_StatusCode r) {
     }
 }
 
-static UA_StatusCode call(UA_Client *c, UA_UInt32 obj, UA_UInt32 method, size_t inN,
-                          const UA_Variant *in, UA_Variant **out, size_t *outN) {
+static UA_StatusCode call(UA_Client *c, const char *name, UA_UInt32 obj, UA_UInt32 method,
+                          size_t inN, const UA_Variant *in, UA_Variant **out, size_t *outN) {
     *out = NULL;
     *outN = 0;
-    return UA_Client_call(c, ns0(obj), ns0(method), inN, in, outN, out);
+    return st_seen(c, UA_Client_call(c, ns0(obj), ns0(method), inN, in, outN, out), name);
 }
 
 static void free_out(UA_Variant *out, size_t n) {
@@ -69,10 +69,11 @@ static void free_out(UA_Variant *out, size_t n) {
 #define TLM(x) UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_##x
 
 /* An Open that returned a handle by mistake is closed again. */
-static UA_StatusCode open_probe(UA_Client *c, UA_UInt32 method, const UA_Variant *arg) {
+static UA_StatusCode open_probe(UA_Client *c, const char *name, UA_UInt32 method,
+                                const UA_Variant *arg) {
     UA_Variant *out;
     size_t outN;
-    UA_StatusCode r = call(c, TLOBJ, method, 1, arg, &out, &outN);
+    UA_StatusCode r = call(c, name, TLOBJ, method, 1, arg, &out, &outN);
     const UA_UInt32 *h = uac_out_scalar(out, outN, 0, &UA_TYPES[UA_TYPES_UINT32]);
     if(r == UA_STATUSCODE_GOOD && h) {
         UA_UInt32 hv = *h;
@@ -80,7 +81,7 @@ static UA_StatusCode open_probe(UA_Client *c, UA_UInt32 method, const UA_Variant
         UA_Variant_setScalar(&cin, &hv, &UA_TYPES[UA_TYPES_UINT32]);
         UA_Variant *co;
         size_t coN;
-        (void)call(c, TLOBJ, TLM(CLOSE), 1, &cin, &co, &coN);
+        (void)call(c, "Close", TLOBJ, TLM(CLOSE), 1, &cin, &co, &coN);
         free_out(co, coN);
     }
     free_out(out, outN);
@@ -89,7 +90,7 @@ static UA_StatusCode open_probe(UA_Client *c, UA_UInt32 method, const UA_Variant
 
 static bool has_cancel(UA_Client *c) {
     UA_NodeId m;
-    bool ok = uac_find_child(c, ns0(UA_NS0ID_SERVERCONFIGURATION), "CancelChanges", &m) ==
+    bool ok = st_seen(c, uac_find_child(c, ns0(UA_NS0ID_SERVERCONFIGURATION), "CancelChanges", &m), "Browse for CancelChanges") ==
               UA_STATUSCODE_GOOD;
     UA_NodeId_clear(&m);
     return ok;
@@ -103,31 +104,31 @@ static void run_probes(const srv_target *t, UA_Client *c, unsigned which, probes
     UA_Variant in[6];
     if(which & P_APPLY) {
         add(ps, "ApplyChanges",
-            call(c, UA_NS0ID_SERVERCONFIGURATION, UA_NS0ID_SERVERCONFIGURATION_APPLYCHANGES, 0,
+            call(c, "ApplyChanges", UA_NS0ID_SERVERCONFIGURATION, UA_NS0ID_SERVERCONFIGURATION_APPLYCHANGES, 0,
                  NULL, &out, &outN));
         free_out(out, outN);
     }
     if((which & P_CANCEL) && has_cancel(c)) {
         add(ps, "CancelChanges",
-            call(c, UA_NS0ID_SERVERCONFIGURATION, UA_NS0ID_SERVERCONFIGURATION_CANCELCHANGES, 0,
+            call(c, "CancelChanges", UA_NS0ID_SERVERCONFIGURATION, UA_NS0ID_SERVERCONFIGURATION_CANCELCHANGES, 0,
                  NULL, &out, &outN));
         free_out(out, outN);
     }
     if(which & P_REJECTED) {
         add(ps, "GetRejectedList",
-            call(c, UA_NS0ID_SERVERCONFIGURATION, UA_NS0ID_SERVERCONFIGURATION_GETREJECTEDLIST, 0,
+            call(c, "GetRejectedList", UA_NS0ID_SERVERCONFIGURATION, UA_NS0ID_SERVERCONFIGURATION_GETREJECTEDLIST, 0,
                  NULL, &out, &outN));
         free_out(out, outN);
     }
     if(which & P_OPENMASKS) {
         UA_UInt32 masks = ST_MASK_ALL;
         UA_Variant_setScalar(&in[0], &masks, &UA_TYPES[UA_TYPES_UINT32]);
-        add(ps, "OpenWithMasks", open_probe(c, TLM(OPENWITHMASKS), in));
+        add(ps, "OpenWithMasks", open_probe(c, "OpenWithMasks", TLM(OPENWITHMASKS), in));
     }
     if(which & P_OPENWRITE) {
         UA_Byte mode = ST_OPEN_WRITE_ERASE;
         UA_Variant_setScalar(&in[0], &mode, &UA_TYPES[UA_TYPES_BYTE]);
-        add(ps, "Open(Write|EraseExisting)", open_probe(c, TLM(OPEN), in));
+        add(ps, "Open(Write|EraseExisting)", open_probe(c, "Open", TLM(OPEN), in));
     }
     UA_NodeId group = ns0(UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
     UA_NodeId type = UA_NodeId_isNull(&t->certType)
@@ -143,7 +144,7 @@ static void run_probes(const srv_target *t, UA_Client *c, unsigned which, probes
         UA_Variant_setScalar(&in[3], &regen, &UA_TYPES[UA_TYPES_BOOLEAN]);
         UA_Variant_setScalar(&in[4], &nonce, &UA_TYPES[UA_TYPES_BYTESTRING]);
         add(ps, "CreateSigningRequest",
-            call(c, UA_NS0ID_SERVERCONFIGURATION,
+            call(c, "CreateSigningRequest", UA_NS0ID_SERVERCONFIGURATION,
                  UA_NS0ID_SERVERCONFIGURATION_CREATESIGNINGREQUEST, 5, in, &out, &outN));
         free_out(out, outN);
     }
@@ -159,7 +160,7 @@ static void run_probes(const srv_target *t, UA_Client *c, unsigned which, probes
         UA_Variant_setScalar(&in[4], &fmt, &UA_TYPES[UA_TYPES_STRING]);
         UA_Variant_setScalar(&in[5], &key, &UA_TYPES[UA_TYPES_BYTESTRING]);
         add(ps, "UpdateCertificate",
-            call(c, UA_NS0ID_SERVERCONFIGURATION, UA_NS0ID_SERVERCONFIGURATION_UPDATECERTIFICATE,
+            call(c, "UpdateCertificate", UA_NS0ID_SERVERCONFIGURATION, UA_NS0ID_SERVERCONFIGURATION_UPDATECERTIFICATE,
                  6, in, &out, &outN));
         free_out(out, outN);
     }
@@ -300,7 +301,7 @@ static size_t diag_readable(ga_ctx *ctx, UA_Client *c, UA_NodeId diag, const cha
     size_t readable = 0;
     for(size_t i = 0; i < GDS_ARRAY_SIZE(diagChildren); i++) {
         UA_NodeId v;
-        UA_StatusCode r = uac_find_child(c, diag, diagChildren[i], &v);
+        UA_StatusCode r = st_seen(c, uac_find_child(c, diag, diagChildren[i], &v), "Browse for a member");
         if(st_no_answer(c, r)) {
             ga_note(ctx, "%s: %s -> %s", who, diagChildren[i], UA_StatusCode_name(r));
             (*lost)++;
@@ -312,7 +313,7 @@ static size_t diag_readable(ga_ctx *ctx, UA_Client *c, UA_NodeId diag, const cha
         }
         UA_Variant val;
         UA_Variant_init(&val);
-        r = UA_Client_readValueAttribute(c, v, &val);
+        r = st_seen(c, UA_Client_readValueAttribute(c, v, &val), "Read TransactionDiagnostics");
         UA_Variant_clear(&val);
         UA_NodeId_clear(&v);
         ga_note(ctx, "%s: Read %s -> %s", who, diagChildren[i], UA_StatusCode_name(r));
@@ -334,8 +335,8 @@ static void t_sec_diag(ga_ctx *ctx, void *p) {
     if(!st_admin_or_not_tested(ctx, t))
         return;
     UA_NodeId diag;
-    UA_StatusCode r = uac_find_child(t->client, ns0(UA_NS0ID_SERVERCONFIGURATION),
-                                     "TransactionDiagnostics", &diag);
+    UA_StatusCode r = st_seen(t->client, uac_find_child(t->client, ns0(UA_NS0ID_SERVERCONFIGURATION),
+                                     "TransactionDiagnostics", &diag), "Browse for TransactionDiagnostics");
     if(!st_answered_or_not_tested(ctx, t->client, r, "TransactionDiagnostics"))
         return;
     if(r != UA_STATUSCODE_GOOD) {
@@ -392,7 +393,7 @@ static void t_sec_tl_read(ga_ctx *ctx, void *p) {
         UA_UInt32 masks = ST_MASK_ALL;
         UA_Variant in;
         UA_Variant_setScalar(&in, &masks, &UA_TYPES[UA_TYPES_UINT32]);
-        r = open_probe(c, TLM(OPENWITHMASKS), &in);
+        r = open_probe(c, "OpenWithMasks", TLM(OPENWITHMASKS), &in);
         bool answered = !st_no_answer(c, r);
         st_client_free(c);
         ga_note(ctx, "%s: OpenWithMasks(All) -> %s", who, UA_StatusCode_name(r));

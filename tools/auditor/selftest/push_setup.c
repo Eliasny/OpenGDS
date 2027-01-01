@@ -37,6 +37,7 @@ static struct {
     bool inSetup;
     bool shuttingDown; /* ResetToServerDefaults: State Shutdown until the stop */
     bool resetRequested;
+    UA_DateTime started;
     UA_IdentityMappingRuleType ids[PS_MAX_IDENTITIES];
     size_t idsN;
     UA_StatusCode (*libVerify)(UA_CertificateGroup *, const UA_ByteString *);
@@ -318,6 +319,30 @@ static UA_StatusCode resetToServerDefaults(UA_Server *server, const UA_NodeId *s
     return UA_STATUSCODE_GOOD;
 }
 
+/* The ServerStatus Variable, so that it says what its State says */
+static UA_StatusCode read_status(UA_Server *server, const UA_NodeId *sessionId,
+                                 void *sessionContext, const UA_NodeId *nodeId, void *nodeContext,
+                                 UA_Boolean includeSourceTimeStamp, const UA_NumericRange *range,
+                                 UA_DataValue *value) {
+    (void)sessionId, (void)sessionContext, (void)nodeId, (void)nodeContext;
+    (void)includeSourceTimeStamp;
+    if(range)
+        return UA_STATUSCODE_BADINDEXRANGEINVALID;
+    UA_ServerStatusDataType s;
+    UA_ServerStatusDataType_init(&s);
+    s.startTime = S.started;
+    s.currentTime = UA_DateTime_now();
+    s.state = UA_SERVERSTATE_RUNNING;
+    if(S.shuttingDown)
+        s.state = UA_SERVERSTATE_SHUTDOWN;
+    else if(S.inSetup && !pm_breaking("setup-state-running") &&
+            !pm_breaking("setup-status-running"))
+        s.state = UA_SERVERSTATE_NOCONFIGURATION;
+    s.buildInfo = UA_Server_getConfig(server)->buildInfo; /* borrowed: the copy is deep */
+    value->hasValue = true;
+    return UA_Variant_setScalarCopy(&value->value, &s, &UA_TYPES[UA_TYPES_SERVERSTATUSDATATYPE]);
+}
+
 /* setup-no-cert: the endpoints present no certificate (GetEndpoints copies
  * each SecurityPolicy's localCertificate) */
 static void drop_endpoint_certs(UA_ServerConfig *c) {
@@ -363,8 +388,10 @@ UA_StatusCode ps_install(UA_Server *server, const char *pki, ps_admin_fn isAdmin
         return UA_STATUSCODE_BADINTERNALERROR;
     load_identities();
     S.inSetup = !setup_done_stored();
+    S.started = UA_DateTime_now();
     UA_ServerConfig *c = UA_Server_getConfig(server);
     UA_CallbackValueSource inSetup = {read_in_setup, NULL}, state = {read_state, NULL};
+    UA_CallbackValueSource status = {read_status, NULL};
     if(optional_nodes(server) != UA_STATUSCODE_GOOD)
         return UA_STATUSCODE_BADINTERNALERROR;
     const struct {
@@ -373,6 +400,8 @@ UA_StatusCode ps_install(UA_Server *server, const char *pki, ps_admin_fn isAdmin
     } steps[] = {
         {"InApplicationSetup", UA_Server_setVariableNode_callbackValueSource(
                                    server, ns0(UA_NS0ID_SERVERCONFIGURATION_INAPPLICATIONSETUP), inSetup)},
+        {"ServerStatus", UA_Server_setVariableNode_callbackValueSource(
+                             server, ns0(UA_NS0ID_SERVER_SERVERSTATUS), status)},
         {"ServerStatus.State", UA_Server_setVariableNode_callbackValueSource(
                                    server, ns0(UA_NS0ID_SERVER_SERVERSTATUS_STATE), state)},
         {"AddIdentity", UA_Server_setMethodNodeCallback(

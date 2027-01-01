@@ -20,9 +20,14 @@
 #   few      the target allows two Sessions, and the one that ApplyChanges cut
 #            off still counts: SRV-TXN-11 gets no second one. It is Not tested,
 #            and the target gets its snapshot back
+#   one      the target allows one Session: the tests that need a second are
+#            Not tested, none is a Fail, and the snapshot comes back
+# The same losses in a run that writes (--allow-changes), verdicts pinned:
+#   lost-hang, lost-close  no Fail, and no verdict that the loss could have made
 # Two more runs have no target at all: nobody listens, so nothing is run and
 # the exit code is 2, with --tofu and with --server-cert.
-# Usage: run_own_connection.sh <bindir> <workdir> <expected-dir> <port>
+# Usage: run_own_connection.sh <bindir> <workdir> <expected-dir> <port> [writes]
+#   writes: only the runs "one" and "lost-*", which are a test of their own
 # SPDX-License-Identifier: MPL-2.0
 set -u
 . "$(dirname "$0")/../../../tests/listening.sh" # listening()
@@ -94,6 +99,34 @@ not_tested() {
     grep -A1 " - $2 " "$W/$1.tap" | grep -q "verdict: not_tested ([0-9]* ms) $3" ||
         failed "$1" "$2 should be not_tested with \"$3\""
 }
+
+if [ "${5:-}" = writes ]; then
+    echo "=== one: the target allows one session"
+    start one --trust "$W/auditor-admin.der" --admin-cert "$W/auditor-admin.der" --max-sessions 1
+    audit one 3 --allow-changes --only SRV-TL-02,SRV-UPD-01,SRV-TXN-03,SRV-TXN-11
+    stop
+    if grep -q "verdict: fail" "$W/one.tap"; then
+        failed one "a test failed"
+    fi
+    grep -q "^# restore: snapshot pushed back and applied" "$W/one.tap" ||
+        failed one "the snapshot was not restored"
+
+LOSING=SRV-SEC-03,SRV-SEC-04,SRV-SEC-05,SRV-SEC-06,SRV-TL-02,SRV-UPD-01,SRV-UPD-10
+LOSING=$LOSING,SRV-TXN-01,SRV-TXN-03,SRV-TXN-04,SRV-TXN-10,SRV-KC-01,SRV-KC-02
+    # write runs that lose the admin session. close: the next test opens a new one
+    for how in hang close; do
+        echo "=== lost-$how: a run that writes loses its session"
+        start_losing "lost-$how" "$how"
+        audit "lost-$how" 0 --allow-changes --request-timeout 5 --settle-timeout 10 \
+            --only "$LOSING" --expect "$E/own_connection_lost_$how.csv"
+        stop
+        if grep -q "verdict: fail" "$W/lost-$how.tap"; then
+            failed "lost-$how" "a test failed"
+        fi
+    done
+    [ $RC -eq 0 ] && echo "one session, or the session lost in a write run: no Fail"
+    exit $RC
+fi
 
 # nobody <name> [options]: a port no test listens on
 nobody() {

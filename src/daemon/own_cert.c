@@ -27,10 +27,12 @@
 #include <unistd.h>
 
 #include "ca_ipc.h"
+#include "client/gdsc_gds.h"
 #include "common/ids.h"
 #include "common/limits.h"
 #include "common/platform.h"
 #include "common/renew.h"
+#include "common/url_host.h"
 #include "gds_server.h"
 #include "common/banned.h"
 
@@ -309,6 +311,30 @@ static bool log_safe(const UA_String *s) {
     return true;
 }
 
+/* A former name that is no URI: FindApplications refuses it (12 §6.5.4), so
+ * the command names the record by its ApplicationId. The store does not hold
+ * the GDS's namespace index: the namespace goes by its URI */
+static void tell_former_id(const UA_String *name, const UA_NodeId *appId) {
+    UA_String s = UA_STRING_NULL;
+    char id[129] = ""; /* `gdsadm apps unregister --id` takes 128 bytes */
+    int n = -1;
+    if(UA_NodeId_print(appId, &s) == UA_STATUSCODE_GOOD)
+        n = snprintf(id, sizeof(id), "nsu=" GDSC_GDS_NS_URI ";%.*s", (int)s.length,
+                     (const char *)s.data);
+    UA_String_clear(&s);
+    const bool named = log_safe(name);
+    const bool command = n > 0 && (size_t)n < sizeof(id) && !strchr(id, '\'');
+    fprintf(stderr,
+            "opengdsd: application_uri has changed. The record of the former name%s%.*s%s "
+            "stays registered with its certificate.%s%s%s\n",
+            named ? ", " : "", named ? (int)name->length : 0, (const char *)name->data,
+            named ? "," : "",
+            command ? " When no client needs it any more, remove it: gdsadm apps unregister "
+                      "--id '"
+                    : "",
+            command ? id : "", command ? "' CONNECTION" : "");
+}
+
 /* A certificate of a former application_uri: says that the record of that
  * name is still there. Removing it is the administrator's decision. */
 static void tell_former_record(const gdsd_own_params *p, gds_store *st, const gds_buf *cert) {
@@ -323,7 +349,9 @@ static void tell_former_record(const gdsd_own_params *p, gds_store *st, const gd
     size_t n = 0;
     if(got && uri.length > 0 && uri.length < GDSD_MAX_VALUE &&
        gds_store_app_find_uri(st, &uri, 1, &found, &n) == GDS_OK && n == 1) {
-        if(!log_safe(&uri))
+        if(!gds_uri_text_ok((const char *)uri.data, uri.length))
+            tell_former_id(&uri, &found[0].applicationId);
+        else if(!log_safe(&uri))
             fprintf(stderr, "opengdsd: application_uri has changed. The record of the former "
                             "name stays registered with its certificate.\n");
         else if(memchr(uri.data, '\'', uri.length)) /* no quoting for the command */

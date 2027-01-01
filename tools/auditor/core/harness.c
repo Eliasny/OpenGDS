@@ -284,16 +284,25 @@ static ga_verdict run_one(const ga_test *t, size_t k, void *profile, const ga_ru
     emit(&start);
     currentTest = k;
     double t0 = now_ms();
+    bool ran = false;
     if(ga_abort_requested())
         ga_not_tested(&ctx, "run aborted");
     else if(t->needsWrite && !opt->allowChanges)
         ga_not_tested(&ctx, "changes the target; run with --allow-changes");
     else if(t->needsOperator && !opt->operatorAvailable)
         ga_not_tested(&ctx, "needs an operator or hook (not available in this run)");
-    else if(!opt->ready || opt->ready(&ctx, t, profile))
+    else if(!opt->ready || opt->ready(&ctx, t, profile)) {
+        ran = true;
         t->fn(&ctx, profile);
+    }
     if(!ctx.decided)
         ga_fail(&ctx, "test ended without a verdict (harness bug)");
+    const char *why = opt->unanswered ? opt->unanswered(profile, ran && t->needsWrite) : NULL;
+    if(why && ctx.verdict != GA_NOT_TESTED) {
+        ga_note(&ctx, "without the loss: %s, %s", ga_verdict_name(ctx.verdict), ctx.evidence);
+        ctx.decided = false;
+        ga_not_tested(&ctx, "%s", why);
+    }
     double ms = now_ms() - t0;
     currentTest = 0;
     const char *directive = "";
