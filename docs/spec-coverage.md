@@ -178,6 +178,16 @@ end with opengdsd by `tests/spec/run_annex_g_vs_opengdsd.sh`.
 | Pull: an existing record that does not match is used and reported, not changed | 12 §6.4 (Table 3, FindApplications) | `unit_pull_agent` |
 | Pull: a LastUpdateTime that is not known (DateTime.MinValue) does not stop the download, and the same list is no change | 12 §7.6 (Table 21, GetTrustList), §7.8.2.1 | `annexg.g1.list-unknown-time` (pass) |
 
+## Peers on the SDK alone (`tests/sdk/`)
+
+A Server and a Client that share no code with OpenGDS, against `opengdsd` and `gdsadm`. The OPC Foundation's Compliance Test Tool was not run.
+
+| Test | What it shows | Clauses |
+|---|---|---|
+| `integration_sdk_pull` | registration, signing request, approval, renewal, a key from the GDS, revocation, trust list | §6.4, §7.6, §7.9.3 to §7.9.10 |
+| `integration_sdk_push` | push to the library's ServerConfiguration: first push, removal of a CA, renewal, restart, a Client that may not push | §7.7.2 to §7.7.4 |
+| `integration_sdk_pair` | the two trust each other through the GDS; a revoked certificate is refused on both sides; RegisterServer2 leaves no record | §6.4, §7.6, §7.7.2 to §7.7.4, §7.9.6 |
+
 ## UASM (Part 14 SKS, Part 21 onboarding, Part 100)
 
 UASM keeps its own matrix in `tests/spec/coverage.csv` in the UASM
