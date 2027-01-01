@@ -28,7 +28,10 @@
 #       revoked on the GDS (keycred-delete)
 #   7c. approval = manual: the request is still waiting when --poll-seconds
 #       ends; the command gdsadm prints, with an argument that needs quoting,
-#       collects it after the approval
+#       collects it after the approval; run once more, it says that the GDS no
+#       longer has the request
+#   7c2. opengdsd is killed while a request waits: stdout holds one command,
+#       and that command delivers the credential once opengdsd is back
 #   7d. a device that holds a credential refuses the next one: gdsadm says
 #       that the old secret is no longer known to the GDS
 #   7e. a device without one refuses: the same report without that sentence
@@ -70,10 +73,12 @@ W=$(cd "$W" && pwd)
 PID=""
 DPID=""
 D2PID=""
+GPID=""
 cleanup() {
     [ -n "$PID" ] && kill "$PID" 2>/dev/null
     [ -n "$DPID" ] && kill "$DPID" 2>/dev/null
     [ -n "$D2PID" ] && kill "$D2PID" 2>/dev/null
+    [ -n "$GPID" ] && kill "$GPID" 2>/dev/null
     true
 }
 trap cleanup EXIT INT TERM
@@ -384,7 +389,7 @@ print(con.execute("SELECT count(*) FROM kc_requests").fetchone()[0])
 PY
 }
 restart_gds() { # restart_gds <approval> <log>
-    kill "$PID" && wait "$PID" 2>/dev/null
+    [ -z "$PID" ] || { kill "$PID" && wait "$PID" 2>/dev/null; }
     sed "s/^approval = .*/approval = $1/" "$W/opengds.conf" > "$W/opengds-$1.conf"
     "$GDSD" --config "$W/opengds-$1.conf" > "$2" 2>&1 &
     PID=$!
@@ -416,6 +421,51 @@ sh -c "$RESUME" > "$W/kc7.txt" 2>&1 || { cat "$W/kc7.txt"; fail "push keycred --
 cat "$W/kc7.txt"
 expect "pushed to .* (existing Object, .*#Aes256_Sha256_RsaPss)" "$W/kc7.txt"
 ID3=$(sed -n 's/^credential \(opengds-[0-9A-Fa-f]*\) pushed.*/\1/p' "$W/kc7.txt")
+[ -n "$ID3" ] && [ "$(kc_ids)" = "$ID3" ] || fail "the store does not hold the collected credential"
+[ "$(kc_requests)" = "$ASKED" ] || fail "--request-id made a new request"
+# the request was collected: the same command says so (§8.5.6)
+sh -c "$RESUME" > "$W/kc7.txt" 2>&1 && { cat "$W/kc7.txt"; fail "collected twice"; }
+expect "The request is not valid: the GDS no longer has this request .* Run the command again without --request-id\.$" "$W/kc7.txt"
+
+echo "=============== 7c2. the GDS goes away while a request waits ==============="
+# shellcheck disable=SC2046
+"$GDSADM" push keycred "$DEV_URI" --service mqtt --poll-seconds 60 $(conn admin "$W/admin.pw") \
+    > "$W/kc10.out" 2> "$W/kc10.err" &
+GPID=$!
+i=0
+until [ "$(kc_requests)" -gt "$ASKED" ]; do
+    i=$((i + 1))
+    kill -0 "$GPID" 2>/dev/null || { cat "$W/kc10.out" "$W/kc10.err"; fail "no request to wait for"; }
+    [ $i -gt 300 ] && fail "no StartRequest in 30 s"
+    sleep 0.1
+done
+# opengdsd answers in turn: after this call it has answered the StartRequest
+# shellcheck disable=SC2046
+"$GDSADM" roles list $(conn secadm "$W/secadm.pw") > "$W/kc-roles.txt" 2>&1 \
+    || { cat "$W/kc-roles.txt"; fail "roles list"; }
+kill -9 "$PID"
+wait "$PID" 2>/dev/null
+PID=""
+wait "$GPID" && fail "a request nobody approved was delivered"
+GPID=""
+cat "$W/kc10.out" "$W/kc10.err"
+# one instruction: the command on stdout, to which stderr points
+[ "$(grep -c '^  ' "$W/kc10.out")" = 1 ] || fail "not exactly one command line on stdout"
+grep -qE "connection to the GDS was lost while|may still be open at the GDS" "$W/kc10.out" \
+    || fail "no report of the request that is left"
+expect "Use the command below\.$" "$W/kc10.err"
+grep -q "Run the command" "$W/kc10.err" && fail "a second instruction"
+RESUME=$(sed -n 's/^  \(.*--request-id .*\)$/\1/p' "$W/kc10.out")
+RID=$(printf '%s\n' "$RESUME" | sed -n 's/.*--request-id .*g=\([0-9A-Fa-f-]*\).*/\1/p')
+[ -n "$RID" ] || fail "no command to go on with"
+restart_gds manual "$W/gds-manual2.log"
+"$GDSADM" approvals approve --url "$GDS" --user ra --password-file "$W/ra.pw" \
+    --trust "$W/ca/ca.der" --crl "$W/ca/ca.crl" "$RID" > "$W/kc-approve2.txt" 2>&1 \
+    || { cat "$W/kc-approve2.txt"; fail "approvals approve"; }
+ASKED=$(kc_requests)
+sh -c "$RESUME" > "$W/kc11.txt" 2>&1 || { cat "$W/kc11.txt"; fail "push keycred after the GDS is back"; }
+cat "$W/kc11.txt"
+ID3=$(sed -n 's/^credential \(opengds-[0-9A-Fa-f]*\) pushed.*/\1/p' "$W/kc11.txt")
 [ -n "$ID3" ] && [ "$(kc_ids)" = "$ID3" ] || fail "the store does not hold the collected credential"
 [ "$(kc_requests)" = "$ASKED" ] || fail "--request-id made a new request"
 restart_gds auto "$W/gds-auto.log"

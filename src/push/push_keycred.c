@@ -31,8 +31,72 @@ const char *push_kc_step_name(push_kc_step s) {
     case PUSH_KC_STEP_POLICY: return "choose the SecurityPolicy";
     case PUSH_KC_STEP_ACCESS: return "check the right to call UpdateCredential";
     case PUSH_KC_STEP_CERTIFICATE: return "compare the certificate";
+    case PUSH_KC_STEP_THUMBPRINT: return "read the certificate thumbprint";
     default: return "?";
     }
+}
+
+bool push_keycred_no_answer(UA_StatusCode r) {
+    static const UA_StatusCode lost[] = {
+        UA_STATUSCODE_BADTIMEOUT,
+        UA_STATUSCODE_BADCONNECTIONCLOSED,
+        UA_STATUSCODE_BADSECURECHANNELCLOSED,
+        UA_STATUSCODE_BADSERVERNOTCONNECTED,
+        UA_STATUSCODE_BADNOTCONNECTED,
+        UA_STATUSCODE_BADSHUTDOWN,
+        UA_STATUSCODE_BADDISCONNECT,
+        UA_STATUSCODE_BADCONNECTIONREJECTED,
+        UA_STATUSCODE_BADCOMMUNICATIONERROR,
+        UA_STATUSCODE_BADSECURITYCHECKSFAILED,
+        UA_STATUSCODE_BADSECURECHANNELIDINVALID,
+        UA_STATUSCODE_BADSECURECHANNELTOKENUNKNOWN,
+        UA_STATUSCODE_BADTCPMESSAGETYPEINVALID,
+        UA_STATUSCODE_BADDECODINGERROR,
+        UA_STATUSCODE_BADRESPONSETOOLARGE,
+    };
+    for(size_t i = 0; i < GDS_ARRAY_SIZE(lost); i++)
+        if(r == lost[i])
+            return true;
+    return false;
+}
+
+static push_kc_end request_end(UA_StatusCode r, const gdsc_kc_finish_state *state) {
+    if(state->answered)
+        return PUSH_KC_END_ANSWERED;
+    if(gdsc_kc_not_yet(r))
+        return PUSH_KC_END_WAITING;
+    if(state->waited && (push_keycred_no_answer(r) || r == UA_STATUSCODE_BADSESSIONIDINVALID ||
+                         r == UA_STATUSCODE_BADSESSIONCLOSED))
+        return PUSH_KC_END_LOST;
+    switch(r) {
+    case UA_STATUSCODE_BADUSERACCESSDENIED:
+    case UA_STATUSCODE_BADNOTFOUND: return PUSH_KC_END_REFUSED;
+    case UA_STATUSCODE_BADREQUESTNOTALLOWED: return PUSH_KC_END_REJECTED;
+    case UA_STATUSCODE_BADINVALIDARGUMENT: return PUSH_KC_END_GONE;
+    default: return PUSH_KC_END_UNKNOWN;
+    }
+}
+
+push_kc_advice push_keycred_advice(UA_StatusCode r, const gdsc_kc_finish_state *state,
+                                   bool resumed) {
+    push_kc_advice a = {request_end(r, state), PUSH_KC_NEXT_NONE, false};
+    a.maybeCompleted = a.end == PUSH_KC_END_LOST || a.end == PUSH_KC_END_UNKNOWN;
+    switch(a.end) {
+    case PUSH_KC_END_ANSWERED:
+    case PUSH_KC_END_GONE:
+        a.next = resumed ? PUSH_KC_NEXT_WITHOUT_ID : PUSH_KC_NEXT_AGAIN;
+        break;
+    case PUSH_KC_END_WAITING:
+    case PUSH_KC_END_LOST: a.next = PUSH_KC_NEXT_COMMAND; break;
+    case PUSH_KC_END_REFUSED:
+        a.next = resumed ? PUSH_KC_NEXT_NONE : PUSH_KC_NEXT_COMMAND;
+        break;
+    case PUSH_KC_END_UNKNOWN:
+        a.next = resumed ? PUSH_KC_NEXT_AS_IT_IS : PUSH_KC_NEXT_COMMAND;
+        break;
+    case PUSH_KC_END_REJECTED: break;
+    }
+    return a;
 }
 
 static gds_status failed(push_kc_report *rep, push_kc_step step, UA_StatusCode r) {
@@ -73,6 +137,21 @@ static gds_buf leaf_of(const gds_buf *der) {
 gds_status push_keycred_thumbprint(const gds_buf *channel, char out[GDS_SHA1_HEX]) {
     gds_buf leaf = leaf_of(channel);
     return leaf.len ? gds_sha1_hex(&leaf, out) : GDS_EINVAL;
+}
+
+/* The hex digits of a CertificateThumbprint, into out. false: it does not
+ * hold exactly those of a SHA1 hash. */
+static bool thumbprint_digits(const char *thumb, char out[GDS_SHA1_HEX]) {
+    size_t n = 0;
+    for(const char *p = thumb; *p; p++) {
+        if(*p == ':' || *p == '-' || *p == ' ')
+            continue;
+        if(n + 1 >= GDS_SHA1_HEX || !strchr("0123456789abcdefABCDEF", *p))
+            return false;
+        out[n++] = *p;
+    }
+    out[n] = '\0';
+    return n + 1 == GDS_SHA1_HEX;
 }
 
 /* Can a secret be encrypted for cert with this policy? */
@@ -191,11 +270,12 @@ static gds_status deliver(UA_Client *c, const push_kc_job *job, const char *poli
                           push_kc_report *rep) {
     memcpy(rep->credentialId, cred->id, sizeof(rep->credentialId));
     if(cred->policy[0]) { /* encrypted by the service: passed on unchanged */
-        char own[GDS_SHA1_HEX] = "";
+        char own[GDS_SHA1_HEX] = "", named[GDS_SHA1_HEX] = "";
+        if(cred->thumbprint[0] && !thumbprint_digits(cred->thumbprint, named))
+            return failed(rep, PUSH_KC_STEP_THUMBPRINT, UA_STATUSCODE_BADCERTIFICATEINVALID);
         /* of no use to a Server with another certificate */
-        if(cred->thumbprint[0] &&
-           push_keycred_thumbprint(job->serverCert, own) == GDS_OK &&
-           strcasecmp(own, cred->thumbprint) != 0)
+        if(named[0] && push_keycred_thumbprint(job->serverCert, own) == GDS_OK &&
+           strcasecmp(own, named) != 0)
             return failed(rep, PUSH_KC_STEP_CERTIFICATE, UA_STATUSCODE_BADCERTIFICATEINVALID);
         memcpy(rep->policy, cred->policy, sizeof(rep->policy));
         return update(c, obj, &cred->secret, cred->thumbprint, rep);

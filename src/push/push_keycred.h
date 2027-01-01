@@ -30,7 +30,9 @@
  *   3. StartRequest with the Server's certificate as PublicKey,
  *      FinishRequest;
  *   4. UpdateCredential with the secret, thumbprint and policy as received,
- *      unless the thumbprint names another certificate than the Server's.
+ *      unless the thumbprint names another certificate than the Server's or
+ *      is none: 40 hex digits, whatever their case, with or without ':', '-'
+ *      and spaces (§8.5.6 fixes no layout).
  * Where the certificate is not RSA, or the service answers with a plain
  * secret all the same, steps 3 and 4 of push_keycred_run do the encryption.
  *
@@ -81,7 +83,8 @@ typedef enum {
     PUSH_KC_STEP_DELETE,
     PUSH_KC_STEP_POLICY, /* no SecurityPolicy to have the secret encrypted with */
     PUSH_KC_STEP_ACCESS, /* UpdateCredential is not the user's to call */
-    PUSH_KC_STEP_CERTIFICATE /* the secret was encrypted for another certificate */
+    PUSH_KC_STEP_CERTIFICATE, /* the secret was encrypted for another certificate */
+    PUSH_KC_STEP_THUMBPRINT   /* CertificateThumbprint cannot be read */
 } push_kc_step;
 
 typedef struct {
@@ -113,6 +116,44 @@ GDS_MUST_CHECK gds_status push_keycred_run_cert(UA_Client *c, const push_kc_job 
 GDS_MUST_CHECK gds_status push_keycred_delete(UA_Client *c, const char *resourceUri,
                                               push_kc_report *rep);
 const char *push_kc_step_name(push_kc_step s);
+
+/* A status the client gives a call that has no answer from the server: the
+ * server may or may not have run it */
+bool push_keycred_no_answer(UA_StatusCode r);
+
+/* What is known of a request after FinishRequest */
+typedef enum {
+    PUSH_KC_END_ANSWERED, /* Good: completed and handed out (§8.5.6) */
+    PUSH_KC_END_WAITING,  /* not completed yet */
+    PUSH_KC_END_LOST,     /* connection or Session lost while it waited */
+    PUSH_KC_END_REFUSED,  /* the caller was refused; the request stands */
+    PUSH_KC_END_REJECTED, /* Bad_RequestNotAllowed */
+    PUSH_KC_END_GONE,     /* Bad_InvalidArgument: not a valid request */
+    PUSH_KC_END_UNKNOWN   /* nothing shows whether it ended */
+} push_kc_end;
+
+/* How to go on */
+typedef enum {
+    PUSH_KC_NEXT_NONE,       /* the status says it */
+    PUSH_KC_NEXT_AGAIN,      /* run the command again */
+    PUSH_KC_NEXT_WITHOUT_ID, /* run it without --request-id */
+    PUSH_KC_NEXT_AS_IT_IS,   /* again; if the request is then not valid,
+                              * without --request-id */
+    PUSH_KC_NEXT_COMMAND     /* the command that has the RequestId */
+} push_kc_next;
+
+typedef struct {
+    push_kc_end end;
+    push_kc_next next;
+    bool maybeCompleted; /* the service may have completed the request unseen, and
+                          * with that replaced the Server's credential */
+} push_kc_advice;
+
+/* For a run that ends without a usable answer of FinishRequest, or whose
+ * answer was not delivered. r and state are those of gdsc_kc_finish; resumed:
+ * the RequestId was given to this run, not returned by its StartRequest. */
+push_kc_advice push_keycred_advice(UA_StatusCode r, const gdsc_kc_finish_state *state,
+                                   bool resumed);
 /* The thumbprint of the Server certificate in what a channel showed (DER, a
  * chain may follow it). GDS_EINVAL: it starts with none. */
 GDS_MUST_CHECK gds_status push_keycred_thumbprint(const gds_buf *channel,

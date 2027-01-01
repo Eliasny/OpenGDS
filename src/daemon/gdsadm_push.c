@@ -62,7 +62,8 @@
  *       KeyCredentialAdmin for the device's ApplicationUri, with the
  *       device's certificate, so that the GDS encrypts the secret for it
  *       (§8.4, §8.5.5, §8.5.6); UpdateCredential (§8.6.7). A request the GDS
- *       has not completed in --poll-seconds goes on with --request-id
+ *       has not completed in --poll-seconds, or that may still be open after
+ *       a failure, goes on with --request-id
  *
  *   gdsadm push keycred-delete URI --service NAME [device options] CONNECTION
  *       DeleteCredential on the device's Object for the service (§8.6.8),
@@ -914,7 +915,6 @@ typedef struct {
     unsigned pollSeconds;
     const UA_String *gdsPolicy; /* of the Session with the GDS */
     UA_NodeId requestId; /* null until StartRequest, or --request-id */
-    bool waiting;        /* the GDS has not completed the request */
     bool finishCalled;
     UA_StatusCode finishStatus;
     gdsc_kc_finish_state finish;
@@ -937,7 +937,6 @@ static UA_StatusCode request_via_gds(void *ctx, const gds_buf *publicKey, const 
     r = gdsc_kc_finish(k->gds, k->svc, &k->requestId, k->pollSeconds, out, &k->finish);
     k->finishCalled = true;
     k->finishStatus = r;
-    k->waiting = gdsc_kc_not_yet(r);
     memcpy(k->thumbprint, out->thumbprint, sizeof(k->thumbprint));
     if(r != UA_STATUSCODE_GOOD)
         report("KeyCredential FinishRequest on the GDS", r);
@@ -986,26 +985,33 @@ static bool request_id(const kc_ctx *k, UA_String *id) {
     return false;
 }
 
-/* The command that collects the credential of a request still waiting: this
- * one, with its --request-id. lost: the connection broke while it waited. */
-static void print_resume(const kc_ctx *k, bool resumed, bool lost) {
+/* The command that goes on with a request that has not ended: this one, with
+ * its --request-id */
+static void print_resume(const kc_ctx *k, bool resumed, push_kc_end end) {
+    bool lost = end == PUSH_KC_END_LOST;
+    bool waiting = lost || end == PUSH_KC_END_WAITING;
     UA_String id;
     if(!request_id(k, &id)) {
         printf("%s, and its RequestId is too long to show\n",
-               lost ? "The connection to the GDS was lost while the request was waiting"
-                    : "the request is still waiting");
+               lost      ? "The connection to the GDS was lost while the request was waiting"
+               : waiting ? "the request is still waiting"
+                         : "no credential was delivered, and the request may still be open at "
+                           "the GDS");
         return;
     }
-    printf("%s", lost ? "The connection to the GDS was lost while the request "
-                      : "the GDS has not completed the request yet. RequestId: ");
+    printf("%s", lost      ? "The connection to the GDS was lost while the request "
+                 : waiting ? "the GDS has not completed the request yet. RequestId: "
+                           : "no credential was delivered, and the request may still be open "
+                             "at the GDS. RequestId: ");
     gdsadm_put_text(stdout, id.data, id.length);
     if(lost)
         printf(" was waiting.");
+    const char *when = waiting ? "once it is approved, " : "";
     bool ok = typable((const char *)id.data, id.length);
     for(int i = 0; ok && i < k->argc; i++)
         ok = typable(k->argv[i], strlen(k->argv[i]));
     if(ok) {
-        printf("\nonce it is approved, this command collects the credential and delivers it:\n ");
+        printf("\n%sthis command collects the credential and delivers it:\n ", when);
         for(int i = 0; i < k->argc; i++) {
             putchar(' ');
             print_word(k->argv[i], strlen(k->argv[i]));
@@ -1015,8 +1021,7 @@ static void print_resume(const kc_ctx *k, bool resumed, bool lost) {
             print_word((const char *)id.data, id.length);
         }
     } else {
-        printf("\nonce it is approved, run the command again with --request-id and this "
-               "RequestId");
+        printf("\n%srun the command again with --request-id and this RequestId", when);
     }
     printf("\nuse --request-id only with the device URI and --service of this command: gdsadm "
            "cannot check that a request belongs to the device named\n");
@@ -1059,61 +1064,40 @@ static bool holds_credential(UA_Client *dev, const char *resourceUri) {
     return held;
 }
 
-/* A status the client gives a call that has no answer from the server: the
- * server may or may not have run it */
-static bool no_answer(UA_StatusCode r) {
-    static const UA_StatusCode lost[] = {
-        UA_STATUSCODE_BADTIMEOUT,
-        UA_STATUSCODE_BADCONNECTIONCLOSED,
-        UA_STATUSCODE_BADSECURECHANNELCLOSED,
-        UA_STATUSCODE_BADSERVERNOTCONNECTED,
-        UA_STATUSCODE_BADNOTCONNECTED,
-        UA_STATUSCODE_BADSHUTDOWN,
-        UA_STATUSCODE_BADDISCONNECT,
-        UA_STATUSCODE_BADCONNECTIONREJECTED,
-        UA_STATUSCODE_BADCOMMUNICATIONERROR,
-        UA_STATUSCODE_BADSECURITYCHECKSFAILED,
-        UA_STATUSCODE_BADSECURECHANNELIDINVALID,
-        UA_STATUSCODE_BADSECURECHANNELTOKENUNKNOWN,
-        UA_STATUSCODE_BADTCPMESSAGETYPEINVALID,
-        UA_STATUSCODE_BADDECODINGERROR,
-        UA_STATUSCODE_BADRESPONSETOOLARGE,
-    };
-    for(size_t i = 0; i < GDS_ARRAY_SIZE(lost); i++)
-        if(r == lost[i])
-            return true;
-    return false;
-}
-
-/* The connection or the Session broke after the GDS had said "not yet" */
-static bool lost_waiting(const kc_ctx *k) {
-    UA_StatusCode r = k->finishStatus;
-    return k->finishCalled && k->finish.waited && !k->finish.answered &&
-           (no_answer(r) || r == UA_STATUSCODE_BADSESSIONIDINVALID ||
-            r == UA_STATUSCODE_BADSESSIONCLOSED);
-}
-
-/* A status of FinishRequest that says the GDS did not complete the request */
-static bool not_completed(UA_StatusCode r) {
-    return gdsc_kc_not_yet(r) || r == UA_STATUSCODE_BADREQUESTNOTALLOWED ||
-           r == UA_STATUSCODE_BADUSERACCESSDENIED || r == UA_STATUSCODE_BADINVALIDARGUMENT ||
-           r == UA_STATUSCODE_BADNOTFOUND;
-}
-
-/* FinishRequest failed: what that may mean for the device's secret */
-static void explain_finish(const kc_ctx *k, bool resumed) {
-    /* where the resume command follows, it says which way to run again */
-    const char *again = resumed && !lost_waiting(k)
-                            ? "Run the command again without --request-id."
-                            : "Run the command again.";
-    if(k->finish.answered)
+/* FinishRequest gave no credential: what that may mean for the device's
+ * secret, and what to do */
+static void explain_finish(const kc_ctx *k, push_kc_advice advice) {
+    push_kc_next next = advice.next;
+    if(next == PUSH_KC_NEXT_COMMAND) {
+        UA_String id; /* without it print_resume has no command to show */
+        if(request_id(k, &id))
+            UA_String_clear(&id);
+        else
+            next = PUSH_KC_NEXT_AGAIN;
+    }
+    const char *again = "";
+    switch(next) {
+    case PUSH_KC_NEXT_NONE: break;
+    case PUSH_KC_NEXT_AGAIN: again = " Run the command again."; break;
+    case PUSH_KC_NEXT_WITHOUT_ID: again = " Run the command again without --request-id."; break;
+    case PUSH_KC_NEXT_AS_IT_IS:
+        again = " Run the command again as it is. If the GDS then says that the request is not "
+                "valid, run it without --request-id.";
+        break;
+    case PUSH_KC_NEXT_COMMAND: again = " Use the command below."; break;
+    }
+    if(advice.end == PUSH_KC_END_ANSWERED)
         fprintf(stderr, "gdsadm: The GDS has issued a new credential, but its answer could not "
                         "be used (%s): it has replaced the device's credential, and the "
-                        "device's old secret is no longer valid. %s\n",
+                        "device's old secret is no longer valid.%s\n",
                 UA_StatusCode_name(k->finishStatus), again);
-    else if(!not_completed(k->finishStatus))
+    else if(advice.end == PUSH_KC_END_GONE) /* §8.5.6 */
+        fprintf(stderr, "gdsadm: The request is not valid: the GDS no longer has this request "
+                        "(its credential was collected, or it was cancelled), or it is not one "
+                        "of this service.%s\n", again);
+    else if(advice.maybeCompleted)
         fprintf(stderr, "gdsadm: If the GDS completed the request, it has replaced the device's "
-                        "credential, and the device's old secret is no longer valid. %s\n",
+                        "credential, and the device's old secret is no longer valid.%s\n",
                 again);
 }
 
@@ -1130,6 +1114,18 @@ static void explain_other_cert(const push_kc_report *rep, const kc_ctx *k, const
                     "was made for another device, that device has not received its credential.\n",
             own, resumed ? "run the command again without --request-id"
                          : "run the same command again");
+}
+
+/* CertificateThumbprint does not say for which certificate the secret is */
+static void explain_thumbprint(const push_kc_report *rep, bool held, bool resumed) {
+    fprintf(stderr, "gdsadm: The GDS has issued a new credential%s%s%s, but its answer names no "
+                    "readable certificate thumbprint, so the credential was not sent to the "
+                    "device. ",
+            rep->credentialId[0] ? " (id " : "", rep->credentialId,
+            rep->credentialId[0] ? ")" : "");
+    if(held)
+        fprintf(stderr, "The device still uses its old secret, which the GDS no longer knows. ");
+    fprintf(stderr, "Run the command again%s.\n", resumed ? " without --request-id" : "");
 }
 
 /* UpdateCredential is not the user's to call, or the Object has none */
@@ -1160,7 +1156,7 @@ static void explain_undelivered(const push_kc_report *rep, bool held, bool resum
             rep->credentialId[0] ? ")" : "");
     const char *again = resumed ? "Run the command again without --request-id"
                                 : "Run the same command again";
-    if(rep->failedStep == PUSH_KC_STEP_UPDATE && no_answer(rep->failedCode)) {
+    if(rep->failedStep == PUSH_KC_STEP_UPDATE && push_keycred_no_answer(rep->failedCode)) {
         fprintf(stderr, ". gdsadm got no answer to UpdateCredential (%s), so the device may or "
                         "may not have taken it. %s to issue and deliver a new one.\n",
                 UA_StatusCode_name(rep->failedCode), again);
@@ -1175,7 +1171,7 @@ static void explain_undelivered(const push_kc_report *rep, bool held, bool resum
 
 /* What to say beyond "failed at ..." */
 static void explain_kc(const push_kc_report *rep, const kc_ctx *k, const char *service,
-                       const char *own, bool held, bool resumed) {
+                       const char *own, push_kc_advice advice, bool held, bool resumed) {
     switch(rep->failedStep) {
     case PUSH_KC_STEP_POLICY:
         fprintf(stderr, "gdsadm: the KeyCredentialService %s lists no SecurityPolicy that gdsadm "
@@ -1187,10 +1183,13 @@ static void explain_kc(const push_kc_report *rep, const kc_ctx *k, const char *s
         break;
     case PUSH_KC_STEP_ISSUE:
         if(k->finishCalled)
-            explain_finish(k, resumed);
+            explain_finish(k, advice);
         break;
     case PUSH_KC_STEP_CERTIFICATE:
         explain_other_cert(rep, k, own, resumed);
+        break;
+    case PUSH_KC_STEP_THUMBPRINT:
+        explain_thumbprint(rep, held, resumed);
         break;
     case PUSH_KC_STEP_KEY:
     case PUSH_KC_STEP_ENCRYPT:
@@ -1238,9 +1237,12 @@ static int kc_push(const adm_args *a, gdsc_session *dev, kc_ctx *k, const char *
         own[0] = '\0';
     gds_buf_free(&seen);
     print_kc_report(&rep, url, false);
-    explain_kc(&rep, k, a->service, own, held, resumed);
-    if(k->waiting || lost_waiting(k))
-        print_resume(k, resumed, !k->waiting);
+    push_kc_advice advice = {PUSH_KC_END_UNKNOWN, PUSH_KC_NEXT_NONE, false};
+    if(k->finishCalled)
+        advice = push_keycred_advice(k->finishStatus, &k->finish, resumed);
+    explain_kc(&rep, k, a->service, own, advice, held, resumed);
+    if(advice.next == PUSH_KC_NEXT_COMMAND)
+        print_resume(k, resumed, advice.end);
     return s == GDS_OK ? 0 : 1;
 }
 

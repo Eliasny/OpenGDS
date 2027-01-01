@@ -48,6 +48,8 @@ static struct {
     bool ignoreKey;       /* a plain secret, whatever certificate was sent */
     bool otherKey;        /* encrypts for caCert instead */
     bool longId;          /* a CredentialId longer than the client takes */
+    /* writes the CertificateThumbprint anew */
+    void (*retell)(char *thumb, size_t len);
     unsigned starts, finishes;
     UA_ByteString key;
     UA_String policy;
@@ -118,11 +120,15 @@ METHOD(finish_cb) {
             return UA_STATUSCODE_BADINTERNALERROR;
         }
     }
+    char told[128] = "";
+    memcpy(told, thumb, sizeof(thumb));
+    if(svc.retell && thumb[0])
+        svc.retell(told, sizeof(told));
     static char tooLong[GDSC_KC_ID_MAX + 2];
     memset(tooLong, 'x', sizeof(tooLong) - 1);
     UA_String id = UA_STRING(svc.longId ? tooLong : "cred-1");
     UA_ByteString out = {enc.len ? enc.len : secret.len, enc.len ? enc.data : secret.data};
-    UA_String tp = thumb[0] ? UA_STRING(thumb) : UA_STRING_NULL;
+    UA_String tp = told[0] ? UA_STRING(told) : UA_STRING_NULL;
     UA_String pol = policy[0] ? UA_STRING(policy) : UA_STRING_NULL;
     UA_StatusCode r = UA_Variant_setScalarCopy(&output[0], &id, &UA_TYPES[UA_TYPES_STRING]);
     r |= UA_Variant_setScalarCopy(&output[1], &out, &UA_TYPES[UA_TYPES_BYTESTRING]);
@@ -392,6 +398,148 @@ static void case_encrypted_by_service(UA_Client *c) {
     CHECK(!rep.updated && strcmp(rep.credentialId, "cred-1") == 0);
 }
 
+/* ---- CertificateThumbprint in other layouts (§8.5.6 fixes none) ---- */
+
+/* in pairs with sep between them, letters in the other case */
+static void in_pairs(char *thumb, size_t len, char sep) {
+    char out[128];
+    size_t n = 0;
+    for(size_t i = 0; thumb[i] && n + 3 < sizeof(out); i++) {
+        char c = thumb[i];
+        if(c >= 'a' && c <= 'f')
+            c = (char)(c - 'a' + 'A');
+        else if(c >= 'A' && c <= 'F')
+            c = (char)(c - 'A' + 'a');
+        if(i && i % 2 == 0)
+            out[n++] = sep;
+        out[n++] = c;
+    }
+    out[n] = '\0';
+    if(n < len)
+        memcpy(thumb, out, n + 1);
+}
+
+static void with_colons(char *t, size_t len) { in_pairs(t, len, ':'); }
+static void with_dashes(char *t, size_t len) { in_pairs(t, len, '-'); }
+static void with_spaces(char *t, size_t len) { in_pairs(t, len, ' '); }
+static void one_digit_less(char *t, size_t len) {
+    (void)len;
+    t[39] = '\0';
+}
+static void one_digit_more(char *t, size_t len) {
+    (void)len;
+    t[40] = '0';
+    t[41] = '\0';
+}
+static void not_hex(char *t, size_t len) {
+    (void)len;
+    t[7] = 'g';
+}
+/* the right digits with something else after them */
+static void trailing_text(char *t, size_t len) {
+    (void)len;
+    memcpy(t + 40, " (SHA1)", sizeof(" (SHA1)"));
+}
+static void only_separators(char *t, size_t len) {
+    (void)len;
+    memcpy(t, ": :", sizeof(": :"));
+}
+/* longer than the client takes */
+static void very_long(char *t, size_t len) {
+    memset(t, 'a', len - 1);
+    t[len - 1] = '\0';
+}
+
+static void case_thumbprint(UA_Client *c) {
+    printf("the thumbprint in other layouts\n");
+    void (*const same[])(char *, size_t) = {with_colons, with_dashes, with_spaces};
+    push_kc_report rep;
+    for(size_t i = 0; i < 3; i++) {
+        reset();
+        svc.retell = same[i];
+        CHECK_EQ_INT(push(c, RES_FULL, GDS_POLICY_AES256_RSAPSS, 0, &rep), GDS_OK);
+        CHECK_EQ_INT(dev.updates, 1);
+    }
+
+    printf("another certificate, with separators\n");
+    reset();
+    svc.otherKey = true;
+    svc.retell = with_colons;
+    CHECK_EQ_INT(push(c, RES_FULL, GDS_POLICY_AES256_RSAPSS, 0, &rep), GDS_EREMOTE);
+    CHECK_EQ_INT(rep.failedStep, PUSH_KC_STEP_CERTIFICATE);
+    CHECK_EQ_INT(dev.updates, 0);
+
+    printf("no thumbprint of 40 hex digits\n");
+    void (*const bad[])(char *, size_t) = {one_digit_less, one_digit_more, not_hex,
+                                           trailing_text, only_separators};
+    for(size_t i = 0; i < 5; i++) {
+        reset();
+        svc.retell = bad[i];
+        CHECK_EQ_INT(push(c, RES_FULL, GDS_POLICY_AES256_RSAPSS, 0, &rep), GDS_EREMOTE);
+        CHECK_EQ_INT(rep.failedStep, PUSH_KC_STEP_THUMBPRINT);
+        CHECK_EQ_INT(dev.updates, 0);
+    }
+
+    printf("a very long thumbprint\n");
+    reset();
+    svc.retell = very_long;
+    CHECK_EQ_INT(push(c, RES_FULL, GDS_POLICY_AES256_RSAPSS, 0, &rep), GDS_EREMOTE);
+    CHECK_EQ_INT(rep.failedStep, PUSH_KC_STEP_ISSUE); /* the answer is not taken */
+    CHECK_EQ_INT(rep.failedCode, UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED);
+    CHECK_EQ_INT(dev.updates, 0);
+}
+
+/* What gdsadm says for each way a run ends */
+static void case_advice(void) {
+    printf("how to go on\n");
+    static const struct {
+        UA_StatusCode r;
+        bool answered, waited;
+        push_kc_end end;
+        push_kc_next fresh, resumed;
+        bool maybeCompleted;
+    } t[] = {
+        {UA_STATUSCODE_GOOD, true, false, PUSH_KC_END_ANSWERED, PUSH_KC_NEXT_AGAIN,
+         PUSH_KC_NEXT_WITHOUT_ID, false},
+        {UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED, true, true, PUSH_KC_END_ANSWERED,
+         PUSH_KC_NEXT_AGAIN, PUSH_KC_NEXT_WITHOUT_ID, false},
+        {UA_STATUSCODE_BADREQUESTNOTCOMPLETE, false, false, PUSH_KC_END_WAITING,
+         PUSH_KC_NEXT_COMMAND, PUSH_KC_NEXT_COMMAND, false},
+        {UA_STATUSCODE_BADNOTHINGTODO, false, true, PUSH_KC_END_WAITING, PUSH_KC_NEXT_COMMAND,
+         PUSH_KC_NEXT_COMMAND, false},
+        {UA_STATUSCODE_BADCONNECTIONCLOSED, false, true, PUSH_KC_END_LOST,
+         PUSH_KC_NEXT_COMMAND, PUSH_KC_NEXT_COMMAND, true},
+        {UA_STATUSCODE_BADSESSIONCLOSED, false, true, PUSH_KC_END_LOST, PUSH_KC_NEXT_COMMAND,
+         PUSH_KC_NEXT_COMMAND, true},
+        /* no answer to the first FinishRequest */
+        {UA_STATUSCODE_BADCONNECTIONCLOSED, false, false, PUSH_KC_END_UNKNOWN,
+         PUSH_KC_NEXT_COMMAND, PUSH_KC_NEXT_AS_IT_IS, true},
+        {UA_STATUSCODE_BADTIMEOUT, false, false, PUSH_KC_END_UNKNOWN, PUSH_KC_NEXT_COMMAND,
+         PUSH_KC_NEXT_AS_IT_IS, true},
+        {UA_STATUSCODE_BADINVALIDSTATE, false, true, PUSH_KC_END_UNKNOWN, PUSH_KC_NEXT_COMMAND,
+         PUSH_KC_NEXT_AS_IT_IS, true},
+        {UA_STATUSCODE_BADINTERNALERROR, false, false, PUSH_KC_END_UNKNOWN,
+         PUSH_KC_NEXT_COMMAND, PUSH_KC_NEXT_AS_IT_IS, true},
+        {UA_STATUSCODE_BADUSERACCESSDENIED, false, false, PUSH_KC_END_REFUSED,
+         PUSH_KC_NEXT_COMMAND, PUSH_KC_NEXT_NONE, false},
+        {UA_STATUSCODE_BADNOTFOUND, false, true, PUSH_KC_END_REFUSED, PUSH_KC_NEXT_COMMAND,
+         PUSH_KC_NEXT_NONE, false},
+        {UA_STATUSCODE_BADREQUESTNOTALLOWED, false, true, PUSH_KC_END_REJECTED,
+         PUSH_KC_NEXT_NONE, PUSH_KC_NEXT_NONE, false},
+        {UA_STATUSCODE_BADINVALIDARGUMENT, false, false, PUSH_KC_END_GONE, PUSH_KC_NEXT_AGAIN,
+         PUSH_KC_NEXT_WITHOUT_ID, false},
+    };
+    for(size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        gdsc_kc_finish_state state = {t[i].answered, t[i].waited};
+        for(int resumed = 0; resumed < 2; resumed++) {
+            push_kc_advice a = push_keycred_advice(t[i].r, &state, resumed);
+            CHECK_EQ_INT(a.end, t[i].end);
+            CHECK_EQ_INT(a.next, resumed ? t[i].resumed : t[i].fresh);
+            CHECK_EQ_INT(a.maybeCompleted, t[i].maybeCompleted);
+        }
+    }
+}
+
 /* What gdsadm is told about how FinishRequest came to its status */
 static void case_finish_state(UA_Client *c) {
     printf("gdsc_kc_finish: an answer it does not take, and a refusal\n");
@@ -560,6 +708,8 @@ int main(void) {
         case_policy(c);
         case_no_policy_uris(c);
         case_finish_state(c);
+        case_thumbprint(c);
+        case_advice();
         case_encrypted_by_service(c);
         case_no_encrypting_key(c);
         case_plain_issue(c);
