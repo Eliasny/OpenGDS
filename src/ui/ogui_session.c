@@ -21,6 +21,7 @@
 #include "client/gdsc_session.h"
 #include "ogui_cert.h"
 
+#include "common/der_first.h"
 #include "common/no_prompt.h"
 #include "common/url_host.h"
 #include "common/banned.h"
@@ -870,10 +871,28 @@ typedef struct {
     gpointer data;
     GBytes *der;
     guint32 status;
+    /* NULL: the endpoint's field alone is asked for */
+    GBytes *appCert, *appKey;
 } fetch_job;
 
 static int policy_rank(const UA_String *uri) {
     return gdsc_policy_rank(uri);
+}
+
+/* The certificate with the CA certificates the server sends after it in its
+ * OpenSecureChannel answer; anything that goes wrong leaves j->der as it is */
+static void fetch_chain(fetch_job *j, const UA_EndpointDescription *ep, gsize leafLen) {
+    gsize cl = 0, kl = 0;
+    const void *cd = g_bytes_get_data(j->appCert, &cl), *kd = g_bytes_get_data(j->appKey, &kl);
+    const gds_buf cert = {(uint8_t *)(uintptr_t)cd, cl}, key = {(uint8_t *)(uintptr_t)kd, kl};
+    gds_buf chain = {0};
+    if(gdsc_fetch_server_chain(j->url, ep, &cert, &key, j->timeoutMs, &chain) ==
+           UA_STATUSCODE_GOOD &&
+       chain.len > leafLen) {
+        g_bytes_unref(j->der);
+        j->der = g_bytes_new(chain.data, chain.len);
+    }
+    gds_buf_free(&chain);
 }
 
 static void fetch_thread(GTask *t, gpointer src, gpointer data, GCancellable *cancel) {
@@ -898,15 +917,25 @@ static void fetch_thread(GTask *t, gpointer src, gpointer data, GCancellable *ca
         r = UA_Client_getEndpoints(c, j->url, &n, &eps);
     const UA_EndpointDescription *best = NULL;
     for(size_t i = 0; r == UA_STATUSCODE_GOOD && i < n; i++) {
-        if(eps[i].securityMode != UA_MESSAGESECURITYMODE_SIGNANDENCRYPT || !eps[i].serverCertificate.length)
+        const UA_ByteString *sc = &eps[i].serverCertificate;
+        if(eps[i].securityMode != UA_MESSAGESECURITYMODE_SIGNANDENCRYPT ||
+           sc->length > GDS_MAX_CERT_SIZE * GDS_MAX_CHAIN_LEN ||
+           !gds_der_first_len(sc->data, sc->length))
             continue;
         if(!best || policy_rank(&eps[i].securityPolicyUri) > policy_rank(&best->securityPolicyUri))
             best = &eps[i];
     }
     if(r == UA_STATUSCODE_GOOD && !best)
         r = UA_STATUSCODE_BADSECURITYPOLICYREJECTED;
-    if(best)
-        j->der = g_bytes_new(best->serverCertificate.data, best->serverCertificate.length);
+    /* The first certificate alone: nothing vouches for what the field holds
+     * after it. CA certificates come from fetch_chain only */
+    if(best) {
+        const size_t len = gds_der_first_len(best->serverCertificate.data,
+                                             best->serverCertificate.length);
+        j->der = g_bytes_new(best->serverCertificate.data, len);
+        if(j->appCert)
+            fetch_chain(j, best, len);
+    }
     j->status = r;
     UA_Array_delete(eps, n, &UA_TYPES[UA_TYPES_ENDPOINTDESCRIPTION]);
     if(c)
@@ -927,21 +956,38 @@ static void fetch_free(gpointer p) {
     g_free(j->url);
     if(j->der)
         g_bytes_unref(j->der);
+    if(j->appCert)
+        g_bytes_unref(j->appCert);
+    wipe_bytes(j->appKey);
     g_free(j);
 }
 
-void ogui_fetch_server_cert(const char *url, guint timeoutMs, OguiCertFunc done, gpointer data) {
+static void fetch_start(const char *url, guint timeoutMs, GBytes *appCert, GBytes *appKey,
+                        OguiCertFunc done, gpointer data) {
     gds_no_prompt();
     fetch_job *j = g_new0(fetch_job, 1);
     j->url = g_strdup(url);
     j->timeoutMs = timeoutMs;
     j->done = done;
     j->data = data;
+    if(appCert && appKey) {
+        j->appCert = g_bytes_ref(appCert);
+        j->appKey = bytes_copy(appKey);
+    }
     GTask *t = g_task_new(NULL, NULL, fetch_ready, NULL);
     g_task_set_task_data(t, j, fetch_free);
     g_atomic_int_inc(&fetching);
     g_task_run_in_thread(t, fetch_thread);
     g_object_unref(t);
+}
+
+void ogui_fetch_server_cert(const char *url, guint timeoutMs, OguiCertFunc done, gpointer data) {
+    fetch_start(url, timeoutMs, NULL, NULL, done, data);
+}
+
+void ogui_session_fetch_server_cert(OguiSession *s, const char *url, guint timeoutMs,
+                                    OguiCertFunc done, gpointer data) {
+    fetch_start(url, timeoutMs, s->appCert, s->appKey, done, data);
 }
 
 /* ---- trust list ---- */

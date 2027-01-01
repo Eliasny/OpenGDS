@@ -12,6 +12,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "common/der_first.h"
 #include "common/limits.h"
 #include "common/no_prompt.h"
 #include "common/url_host.h"
@@ -40,6 +41,12 @@ typedef struct {
     UA_StatusCode verdict;
     UA_Client *opened; /* set once gdsc_session_open has succeeded */
     bool said;
+    /* gdsc_fetch_server_chain: the one certificate that is accepted
+     * (borrowed), the SenderCertificate of the OpenSecureChannel answer, and
+     * the policy's own comparison, which tap_compare calls */
+    UA_ByteString pin, sender;
+    UA_StatusCode (*compare)(const UA_SecurityPolicy *p, const void *channel,
+                             const UA_ByteString *certificate);
 } cert_tap;
 
 struct gdsc_session {
@@ -234,6 +241,9 @@ static UA_StatusCode check_names(cert_tap *t, const UA_ByteString *cert) {
 
 static UA_StatusCode tap_verify(UA_CertificateGroup *cg, const UA_ByteString *cert) {
     cert_tap *t = tap_of(cg);
+    if(t->pin.length)
+        return UA_ByteString_equal(cert, &t->pin) ? UA_STATUSCODE_GOOD
+                                                  : UA_STATUSCODE_BADCERTIFICATEUNTRUSTED;
     UA_ByteString_clear(&t->seen);
     UA_StatusCode r = UA_ByteString_copy(cert, &t->seen);
     if(r == UA_STATUSCODE_GOOD)
@@ -289,6 +299,7 @@ static void tap_clear(UA_CertificateGroup *cg) {
     if(t->inner.clear)
         t->inner.clear(&t->inner);
     UA_ByteString_clear(&t->seen);
+    UA_ByteString_clear(&t->sender);
     UA_String_clear(&t->uri);
     free(t);
     cg->context = NULL;
@@ -381,6 +392,130 @@ static UA_Client *client_new(const gdsc_session_cfg *pc, cert_tap **tap) {
     if(!c)
         UA_ClientConfig_clear(&cfg);
     return c;
+}
+
+static UA_UInt64 now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (UA_UInt64)t.tv_sec * 1000u + (UA_UInt64)t.tv_nsec / 1000000u;
+}
+
+/* ---- the server's CA certificates, read before trust ---- */
+
+/* The tap of the fetch that runs on this thread: the library calls the
+ * policy's member on the calling thread and gives it no context of ours */
+static _Thread_local cert_tap *fetchTap;
+
+/* Keeps the SenderCertificate as received; its signature is checked next */
+static UA_StatusCode tap_compare(const UA_SecurityPolicy *p, const void *channel,
+                                 const UA_ByteString *certificate) {
+    cert_tap *t = fetchTap;
+    if(!t)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    if(certificate->length > GDS_MAX_CERT_SIZE * GDS_MAX_CHAIN_LEN)
+        return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+    UA_ByteString_clear(&t->sender);
+    UA_StatusCode r = UA_ByteString_copy(certificate, &t->sender);
+    return r == UA_STATUSCODE_GOOD ? t->compare(p, channel, certificate) : r;
+}
+
+/* The client uses ep as it is, with leaf as its certificate, and dials only url */
+static UA_StatusCode fetch_config(UA_Client *c, cert_tap *t, const char *url,
+                                  const UA_EndpointDescription *ep, const gds_buf *leaf) {
+    UA_ClientConfig *cc = UA_Client_getConfig(c);
+    UA_EndpointDescription_clear(&cc->endpoint);
+    UA_StatusCode r = UA_EndpointDescription_copy(ep, &cc->endpoint);
+    if(r != UA_STATUSCODE_GOOD)
+        return r;
+    const UA_ByteString own = {leaf->len, leaf->data};
+    const UA_String dial = UA_STRING((char *)(uintptr_t)url);
+    UA_ByteString_clear(&cc->endpoint.serverCertificate);
+    UA_String_clear(&cc->endpoint.endpointUrl);
+    r = UA_ByteString_copy(&own, &cc->endpoint.serverCertificate);
+    if(r == UA_STATUSCODE_GOOD)
+        r = UA_String_copy(&dial, &cc->endpoint.endpointUrl);
+    cc->noReconnect = true;
+    t->pin = own; /* exactly this certificate, also one of a CA we lack */
+    for(size_t i = 0; r == UA_STATUSCODE_GOOD && i < cc->securityPoliciesSize; i++) {
+        UA_SecurityPolicy *p = &cc->securityPolicies[i];
+        if(UA_String_equal(&p->policyUri, &ep->securityPolicyUri)) {
+            t->compare = p->compareCertificate;
+            p->compareCertificate = tap_compare;
+            return UA_STATUSCODE_GOOD;
+        }
+    }
+    return r == UA_STATUSCODE_GOOD ? UA_STATUSCODE_BADSECURITYPOLICYREJECTED : r;
+}
+
+/* Opens the SecureChannel, and no session */
+static UA_StatusCode fetch_open(UA_Client *c, const char *url, UA_UInt32 timeoutMs) {
+    const UA_UInt64 deadline = now_ms() + (timeoutMs ? timeoutMs : DEFAULT_TIMEOUT_MS);
+    UA_StatusCode r = UA_Client_connectSecureChannelAsync(c, url);
+    while(r == UA_STATUSCODE_GOOD) {
+        (void)UA_Client_run_iterate(c, 50);
+        UA_SecureChannelState cs;
+        UA_SessionState ss;
+        UA_Client_getState(c, &cs, &ss, &r);
+        if(r != UA_STATUSCODE_GOOD || cs == UA_SECURECHANNELSTATE_OPEN)
+            break;
+        if(now_ms() >= deadline)
+            r = UA_STATUSCODE_BADTIMEOUT;
+    }
+    return r;
+}
+
+/* The answer, if it begins with the certificate that was asked for */
+static UA_StatusCode fetch_result(const cert_tap *t, gds_buf *out) {
+    if(t->sender.length < t->pin.length ||
+       memcmp(t->sender.data, t->pin.data, t->pin.length) != 0)
+        return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+    return gds_buf_dup(t->sender.data, t->sender.length, out) == GDS_OK
+               ? UA_STATUSCODE_GOOD
+               : UA_STATUSCODE_BADOUTOFMEMORY;
+}
+
+UA_StatusCode gdsc_fetch_server_chain(const char *endpointUrl, const UA_EndpointDescription *ep,
+                                      const gds_buf *cert, const gds_buf *key,
+                                      UA_UInt32 timeoutMs, gds_buf *out) {
+    if(!out)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    *out = (gds_buf){0};
+    if(!endpointUrl || !ep || !cert || !cert->data || !key || !key->data ||
+       ep->securityMode != UA_MESSAGESECURITYMODE_SIGNANDENCRYPT ||
+       gdsc_policy_rank(&ep->securityPolicyUri) == 0 ||
+       ep->serverCertificate.length > GDS_MAX_CERT_SIZE * GDS_MAX_CHAIN_LEN)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    const gds_buf leaf = {ep->serverCertificate.data,
+                          gds_der_first_len(ep->serverCertificate.data,
+                                            ep->serverCertificate.length)};
+    if(leaf.len == 0)
+        return UA_STATUSCODE_BADCERTIFICATEINVALID;
+    gdsc_session_cfg pc;
+    memset(&pc, 0, sizeof(pc));
+    pc.endpointUrl = endpointUrl;
+    pc.cert = cert;
+    pc.key = key;
+    pc.trust = &leaf;
+    pc.trustN = 1;
+    pc.identity = GDSC_IDENTITY_APP_CERT;
+    pc.timeoutMs = timeoutMs;
+    cert_tap *tap = NULL;
+    UA_Client *c = client_new(&pc, &tap);
+    if(!c)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    UA_StatusCode r = fetch_config(c, tap, endpointUrl, ep, &leaf);
+    if(r == UA_STATUSCODE_GOOD) {
+        fetchTap = tap;
+        /* OPEN comes after the signature check of the whole answer, so what
+         * was kept was sent by the holder of the certificate's key */
+        r = fetch_open(c, endpointUrl, timeoutMs);
+        if(r == UA_STATUSCODE_GOOD)
+            r = fetch_result(tap, out);
+        fetchTap = NULL;
+    }
+    UA_Client_disconnect(c);
+    UA_Client_delete(c);
+    return r;
 }
 
 gds_status gdsc_cert_uri(const gds_buf *certDer, char *out, size_t outLen) {
@@ -507,12 +642,6 @@ static UA_StatusCode check_server_identity(gdsc_session *s, const gdsc_session_c
 }
 
 /* ---- Reverse Connect (OPC 10000-6 §7.1.3) ---- */
-
-static UA_UInt64 now_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (UA_UInt64)t.tv_sec * 1000u + (UA_UInt64)t.tv_nsec / 1000000u;
-}
 
 /* Listen for one connection from the Server and drive the client on it until
  * the session is activated (Good), the channel closes after GetEndpoints
@@ -703,9 +832,11 @@ const UA_String *gdsc_session_policy(const gdsc_session *s) {
 gds_status gdsc_session_server_cert(const gdsc_session *s, gds_buf *out) {
     out->data = NULL;
     out->len = 0;
-    if(!s || !s->tap || s->tap->seen.length == 0)
+    if(!s || !s->tap)
         return GDS_ENOTFOUND;
-    return gds_buf_dup(s->tap->seen.data, s->tap->seen.length, out);
+    /* a server may have put its CA certificates after its own */
+    const size_t n = gds_der_first_len(s->tap->seen.data, s->tap->seen.length);
+    return n ? gds_buf_dup(s->tap->seen.data, n, out) : GDS_ENOTFOUND;
 }
 
 UA_StatusCode gdsc_session_server_description(gdsc_session *s, UA_ApplicationDescription *out) {

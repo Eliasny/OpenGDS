@@ -222,6 +222,18 @@ static X509_CRL *load_crl(const unsigned char *data, size_t len) {
     return x;
 }
 
+gboolean ogui_cert_is_ca(GBytes *der) {
+    gsize len = 0;
+    const unsigned char *d = g_bytes_get_data(der, &len);
+    X509 *x = load_cert(d, len);
+    const gboolean ca = x && (X509_get_extension_flags(x) & EXFLAG_CA) != 0 &&
+                        (X509_get_extension_flags(x) & EXFLAG_KUSAGE) != 0 &&
+                        (X509_get_key_usage(x) & KU_KEY_CERT_SIGN) != 0 &&
+                        (X509_get_key_usage(x) & KU_CRL_SIGN) != 0;
+    X509_free(x);
+    return ca;
+}
+
 bool ogui_cert_parse(const unsigned char *data, size_t len, ogui_cert_info *c) {
     memset(c, 0, sizeof(*c));
     X509 *x = load_cert(data, len);

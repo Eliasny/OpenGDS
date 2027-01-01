@@ -17,7 +17,7 @@ OPC UA, and what is missing, is in `frontends/screen-gaps.md` there.
 
 | Library    | Needs                       | Holds |
 |------------|-----------------------------|-------|
-| `ogui_core` | OpenSSL                    | certificate and CRL facts (`ogui_cert`), trust list comparison (`ogui_trustdiff`), StatusCode texts and alarm priorities (`ogui_text`) |
+| `ogui_core` | OpenSSL, GLib              | certificate and CRL facts (`ogui_cert`), trust list comparison (`ogui_trustdiff`), StatusCode texts and alarm priorities (`ogui_text`) |
 | `ogui_gtk`  | `ogui_core`, GTK 4.12+     | style and icons (`ogui_style`), window (`ogui_shell`), tables (`ogui_table`), tree (`ogui_nav`), properties (`ogui_props`), alarm markers and lists (`ogui_alarm`), confirmations and errors (`ogui_dialog`), certificate and trust list views (`ogui_certview`), the program's own certificates (`ogui_pki`) |
 | `ogui_net`  | `ogui_gtk`, open62541, `gds_client` | the session on a worker thread (`ogui_session`), the sign-in dialog (`ogui_signin`) |
 
@@ -200,13 +200,56 @@ its certificate and SHA-1 thumbprint and asks whether to trust it
 saved in the program's store (below) and trusted from then on. The
 dialog trusts that one certificate, not its CA:
 
-- If the server sent its issuers with its certificate (OPC 10000-6 §6.7.2
-  allows it), they are stored as issuers. Issuers only complete the chain
-  and vouch for no other server.
-- If it did not, a CA-issued server still fails with
-  BadCertificateChainIncomplete. The dialog then asks for the CA
-  certificate, in the field **Trust** (the integration test covers both
-  cases).
+- A CA certificate (basicConstraints cA, and a keyUsage with keyCertSign and
+  cRLSign) cannot be trusted as a server's certificate: every certificate the
+  CA issues would be accepted. To check servers against a CA, its file goes
+  into the field **Trust**. Such a file in `pki/trusted` is not used, with a
+  line on stderr; it is not deleted.
+- A server may send its CA certificates after its own, in the
+  SenderCertificate of its OpenSecureChannel answer (OPC 10000-6 §6.7.2.3);
+  `opengdsd` does. GetEndpoints gives the certificate alone, so while it
+  reads the server's certificate the dialog opens one SecureChannel more,
+  with the program's certificate and without a session
+  (`ogui_session_fetch_server_cert`): no password and no token is sent. CA
+  certificates are taken from that answer only, which is signed with the
+  certificate's key; what follows the certificate in the GetEndpoints field
+  is dropped. A server that does not open the channel gives the certificate
+  alone.
+- Of what follows the server's certificate only its real chain is stored
+  as issuers: each a CA certificate whose key verifies the one before it.
+  Issuers only complete the chain and vouch for no other server. At most 8
+  certificates of at most 16 KiB are read.
+- A certificate that was trusted before without its CA certificates gets
+  them at the next sign-in, without a question: the trust stays that one
+  certificate.
+- A server that sends no CA certificates and has one from a CA still fails
+  with BadCertificateChainIncomplete. The dialog then asks for the CA
+  certificate, in the field **Trust**.
+
+With a list in the field **Revocation list** every CA of the chain needs
+its list, also the CA of a trusted certificate. If none comes from that CA
+the dialog says so; it does not try again by itself. Clearing the field
+ends all revocation checks. Without the CA's revocation list the program
+cannot see that a trusted certificate was revoked.
+
+When the program trusts another certificate with the same ApplicationUri,
+the question says so. Whether the same CA issued both is checked with the CA
+certificate the server sends after the new one:
+
+| The new certificate | What the question says |
+|---|---|
+| of the same CA, issued later | the server shows a new certificate, as after a renewal |
+| of the same CA, issued earlier | the trusted one is the later one |
+| that CA certificate issued only one of the two | it differs and does not come from the same CA |
+| no CA certificate that issued either | it differs, and it cannot be told whether the same CA issued both |
+
+The first two inform. The last two warn: a certificate of another CA, and one
+of which nothing can be told, are also what somebody who pretends to be the
+server would show.
+
+"Trust this server" removes every trusted certificate with the same
+ApplicationUri that was issued earlier; a later one is kept. The question
+says how many it will remove.
 
 The certificate also has to name the server: the host of the address
 (Table 100, "Host Name") and the ApplicationUri the server describes
@@ -276,12 +319,12 @@ reads a TrustList object with Open, Read and Close (OPC 10000-12 §7.8.2.2).
 | Test | What |
 |------|------|
 | `ui_core` | certificate and CRL facts, CRL signer and age, comparison cases, StatusCode names against open62541, priority bands, audit event types; no pass phrase asked at the terminal |
-| `integration_ui_session` | `OguiSession` against a real `opengdsd`: no trust, server certificate fetch, wrong password, sign-in, a waiting request as a DialogCondition with ConditionRefresh, a job, the DefaultApplicationGroup trust list, Respond2 approval (the pull client then finishes), disconnect, pinned certificate with and without its issuer, and `ogui_session_shutdown` |
+| `integration_ui_session` | `OguiSession` against a real `opengdsd`: no trust, server certificate fetch, wrong password, sign-in, a waiting request as a DialogCondition with ConditionRefresh, a job, the DefaultApplicationGroup trust list, Respond2 approval (the pull client then finishes), disconnect, the CA certificate the server sends, the pinned certificate with it and without the CA file, and `ogui_session_shutdown` |
 | `ui_trust_list` | `ogui_session_read_trust_list` against a GDS whose Reads return less than asked for (the same list), or more (Bad_UnexpectedError), or whose last one is a Null Variant |
 | `ui_smoke` | every part on a display (xvfb-run) |
 | `ui_screenshots` | the gallery pictures |
-| `integration_ui_signin` | the sign-in dialog in a window with the Manager's pages against a real `opengdsd`, which is stopped for a moment to hold an answer back: a sign-in cancelled while it runs, then a second one; a failed sign-in while the program signs in by itself; the text of the page Applications while and after a reading; the dialog's error texts (display needed) |
-| `ui_shell` | the shortcuts and tools of the window, on a display (xvfb-run); the first tool of the OpenGDS Manager's pages in a window of their own and embedded; the trust list's choices, messages and files, the password length range, a file that cannot be written, the order of the event list, the status of an application whose certificates are not given, and that dialogs fit the screen and end at their buttons |
+| `integration_ui_signin` | the sign-in dialog in a window with the Manager's pages against a real `opengdsd`, which is stopped for a moment to hold an answer back: a sign-in cancelled while it runs, then a second one; a failed sign-in while the program signs in by itself; the text of the page Applications while and after a reading; the dialog's error texts; trust without a CA file, a revocation list of another CA, and a server that sends no CA certificate (display needed) |
+| `ui_shell` | the shortcuts and tools of the window, on a display (xvfb-run); the first tool of the OpenGDS Manager's pages in a window of their own and embedded; the trust list's choices, messages and files, the password length range, a file that cannot be written, the order of the event list, the status of an application whose certificates are not given, and that dialogs fit the screen and end at their buttons; what "Trust this server" stores and removes, the question about another certificate of a trusted application, and that a CA certificate is not trusted as a server's |
 | `ui_shell_keys` | real key presses (`xdotool`; left out without it): Ctrl+C in a text field, a property and a table, typing around Ctrl+F, F5 and Ctrl+Q from a text field, the keys in a dialog, Escape in each kind of modal window, Tab out of the Register form's Discovery URLs, and the close button of a tab in the background |
 | `integration_ui_close` | the same window and server: a form that goes with its window; the pages' window and the sign-in dialog destroyed before their answers; a sign-in cancelled, also under the trust question (display needed; the memory faults show under ASan) |
 | `integration_ui_quit` | the OpenGDS Manager is quit with Ctrl+Q while the server answers, while it is stopped, and while a call is not answered: gone soon, with no session thread left for the exit handlers (display, `xdotool`, Linux) |

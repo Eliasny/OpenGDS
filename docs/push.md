@@ -199,6 +199,32 @@ reach the application's persist callback together. The GDS must be trusted
 beforehand; user credentials are used only until the first certificate is
 issued and are never stored.
 
+- **A record that is there.** The agent looks for its ApplicationUri
+  (FindApplications) before it registers. It uses a record it finds. Where
+  that record does not match the one the agent would register (ApplicationType,
+  names, ProductUri, DiscoveryUrls, ServerCapabilities), the result says which
+  fields differ (`recordDiffers`), and the example prints a warning. Such a
+  registration "must be verified with a DiscoveryAdmin" (§6.4 Table 3): the
+  agent does not change it. A GDS may fill the certificate from its record.
+- **What a certificate has to be.** A new certificate replaces the old one only
+  when it has the public key of the request and the application's
+  ApplicationUri, is valid now (its notBefore may be up to 5 minutes ahead of
+  the application's clock), and a path of CA certificates that are valid now
+  leads from it to one of the trust list (OPC 10000-4 §6.1.3 Table 100). The
+  IssuerCertificates may come in any order, and what the path does not need is
+  ignored; there may be at most 8 of at most 16 KiB each, and an answer above
+  that is refused as a whole. Where there is no path and no issuer is unusable
+  (no CA certificate, or not valid now), the status says: a chain that ends at
+  a self-signed certificate which the TrustList does not hold:
+  Bad_CertificateUntrusted; a chain with an issuer missing, also when no
+  IssuerCertificates came: Bad_CertificateChainIncomplete. The trust list is
+  the one the run downloads, or the stored one when it cannot be read. A
+  certificate that fails is not installed: the old one and its key stay, and
+  the run ends with the status code of Table 100. A later run asks again when
+  the GDS says that an update is required, or holds a certificate that the
+  application does not have. Only when the trust list cannot be read and the
+  stored one does not vouch for the certificate does the request stay pending.
+  Revocation lists are not looked at here.
 - **Names in the CSR.** The CSR of a Server names the hosts of its
   DiscoveryUrls (§7.9.3), that of a Client only the ApplicationUri.
 - **An answer that gets lost.** When FinishRequest fails without an answer
@@ -409,7 +435,7 @@ the secret encrypted for the device.
 | `tests/spec/test_spec_annex_g.c` | Annex G and Reverse Connect spec tests |
 | `tests/spec/run_annex_g_vs_opengdsd.sh` | The same end to end with opengdsd |
 | `tests/unit/test_pull_agent.c` | The pull agent against a GDS with faults (`fault_gds.c`): lost answers, refused and waiting requests, missing chains, short Reads, Null Variants |
-| `tests/integration/pull/run_client_profile_agent.sh` | `examples/pull_agent` under the Auditor's client profile |
+| `tests/integration/pull/run_client_profile_agent.sh` | `examples/pull_agent` under the Auditor's client profile; `pull_probe.c` connects with what it installed |
 | `tests/integration/pull/run_pull_agent_files.sh` | The files of `examples/pull_agent`: a stop and a failure at every step of a save (`stop_hook.h`), one run at a time, folders it refuses |
 | `tests/integration/test_push_flow.c` | Push engine against `push_test_server`: refusals, cancel, a full push |
 | `tests/integration/test_push_engine.c` | The scheduler against `push_test_server`: renewal, trust list, rejected dialog, back-off, standby, issuer list, setup state |
