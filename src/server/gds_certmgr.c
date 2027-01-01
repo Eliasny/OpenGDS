@@ -616,6 +616,8 @@ static gds_status deliver(gds_server *s, gds_request *q, gds_buf *key) {
 /* key: the generated private key of a key pair request, else empty. */
 static UA_StatusCode finish_outputs(const gds_request *q, const gds_buf *ib, const gds_buf *key,
                                     UA_Variant *output) {
+    if(!ib)
+        return UA_STATUSCODE_BADUNEXPECTEDERROR; /* take_result is Good only with one */
     UA_ByteString cert = {q->cert.len, q->cert.data}, pk = {key->len, key->data};
     UA_ByteString issuer = {ib->len, ib->data};
     UA_StatusCode r = UA_Variant_setScalarCopy(&output[0], &cert, &UA_TYPES[UA_TYPES_BYTESTRING]);
