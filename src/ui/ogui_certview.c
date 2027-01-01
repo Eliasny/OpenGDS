@@ -286,7 +286,7 @@ static GtkWidget *trust_banner(const char *url, GBytes *der) {
         markup = g_markup_printf_escaped(
             "<b>The server at %s shows a different certificate than the one you trusted.</b> "
             "Whether the same CA issued the earlier one (fingerprint %s, valid until %s) cannot "
-            "be told: the server sent no CA certificate that issued either. Expect this only if "
+            "be told from what the server sent. Expect this only if "
             "a self-signed certificate was renewed, if the server was set up anew, or if two "
             "servers use the same ApplicationUri. Compare the fingerprint below with the one the "
             "server shows; if in doubt, do not trust it.", at, old.sha1, until);
