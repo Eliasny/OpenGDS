@@ -49,6 +49,7 @@ static void test_altered(gds_buf *blob, const uint8_t priv[32]);
 
 static void check_opens(const gds_buf *blob, const uint8_t priv[32], int64_t created) {
     gds_seal_contents o;
+    CHECK(blob->len > 6 && blob->data[4] == 0 && blob->data[5] == 1); /* the version */
     CHECK(gds_seal_open(blob->data, blob->len, priv, &o) == GDS_OK);
     CHECK(o.created == created && o.n == 2);
     CHECK(o.items[0].issuer == GDS_CA_ISSUER_RSA && o.items[1].issuer == GDS_CA_ISSUER_P384);
@@ -105,6 +106,36 @@ static void test_altered(gds_buf *blob, const uint8_t priv[32]) {
     CHECK_EQ_INT(opened, 0);
     CHECK(gds_seal_open(blob->data, blob->len - 1, priv, &o) != GDS_OK);
     CHECK(gds_seal_open(blob->data, 10, priv, &o) == GDS_EINVAL);
+}
+
+/* Version 2 only for an issuer after P-384: everything else stays readable
+ * for a reader from before. */
+static void test_version_2(void) {
+    uint8_t priv[32], pub[32];
+    keypair(priv, pub);
+    gds_seal_contents c;
+    memset(&c, 0, sizeof(c));
+    c.n = 2;
+    c.items[0].issuer = GDS_CA_ISSUER_RSA;
+    c.items[1].issuer = GDS_CA_ISSUER_ED448;
+    CHECK(dup_bytes("cert-rsa", &c.items[0].cert) == GDS_OK);
+    CHECK(dup_bytes("key-rsa", &c.items[0].key) == GDS_OK);
+    CHECK(dup_bytes("cert-448", &c.items[1].cert) == GDS_OK);
+    CHECK(dup_bytes("key-448", &c.items[1].key) == GDS_OK);
+    gds_buf blob = {0};
+    CHECK(gds_seal_ca_keys(&c, (const uint8_t (*)[32])pub, 1, &blob) == GDS_OK);
+    if(CHECK(blob.data && blob.len > 6)) {
+        CHECK(blob.data[4] == 0 && blob.data[5] == 2);
+        gds_seal_contents o;
+        CHECK(gds_seal_open(blob.data, blob.len, priv, &o) == GDS_OK && o.n == 2);
+        CHECK(o.items[1].issuer == GDS_CA_ISSUER_ED448 && o.items[1].key.len == 7 &&
+              memcmp(o.items[1].key.data, "key-448", 7) == 0);
+        gds_seal_contents_clear(&o);
+        blob.data[5] = 3;
+        CHECK(gds_seal_open(blob.data, blob.len, priv, &o) == GDS_EINVAL);
+    }
+    gds_buf_free(&blob);
+    gds_seal_contents_clear(&c);
 }
 
 #define HEX_A "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
@@ -164,12 +195,20 @@ static void test_read(const char *dir) {
     CHECK(gds_seal_recipients_read("/nonexistent/recipients", k, 4, &n) != GDS_OK);
 }
 
-/* The OpenSSL CA's export: each issuer's key matches its certificate. */
-static void test_openssl_export(const char *dir) {
+/* The OpenSSL CA's export: each issuer's key matches its certificate.
+ * issuers: how many CAs there are, and the version the export has then. */
+static void test_openssl_export(const char *dir, const char *name, unsigned issuers,
+                                uint8_t version) {
     static uint8_t pw[] = "seal-test-passphrase";
     static gds_buf pass = {pw, sizeof(pw) - 1};
     char caDir[1100];
-    CHECK(gds_path(caDir, sizeof(caDir), "%s/ca", dir) == GDS_OK);
+    CHECK(gds_path(caDir, sizeof(caDir), "%s/%s", dir, name) == GDS_OK);
+    for(unsigned i = GDS_CA_ISSUERS_BASE; i < issuers; i++) {
+        char sub[1200];
+        CHECK(gds_path(sub, sizeof(sub), "%s/%s", caDir,
+                       gds_ca_issuer_dir((gds_ca_issuer)i)) == GDS_OK);
+        CHECK(gds_mkdirs(sub, 0700) == GDS_OK);
+    }
     gds_ca_config cfg;
     gds_ca_config_init(&cfg);
     cfg.dir = caDir;
@@ -183,10 +222,11 @@ static void test_openssl_export(const char *dir) {
     gds_buf blob = {0};
     CHECK(gds_ca_export_keys(ca, NULL, 0, &blob) == GDS_EINVAL); /* in process: names some */
     CHECK(gds_ca_export_keys(ca, (const uint8_t (*)[32])pub, 1, &blob) == GDS_OK);
+    CHECK(blob.len > 6 && blob.data[5] == version);
     gds_seal_contents o;
     memset(&o, 0, sizeof(o));
     CHECK(blob.data && gds_seal_open(blob.data, blob.len, priv, &o) == GDS_OK);
-    CHECK_EQ_INT(o.n, GDS_CA_ISSUERS);
+    CHECK_EQ_INT(o.n, issuers);
     for(size_t i = 0; i < o.n; i++) {
         gds_buf want = {0};
         CHECK(gds_ca_get_issuer_cert(ca, o.items[i].issuer, &want) == GDS_OK);
@@ -216,8 +256,10 @@ int main(int argc, char **argv) {
     }
     CHECK(gds_mkdirs(argv[1], 0700) == GDS_OK);
     test_round_trip();
+    test_version_2();
     test_parse();
     test_read(argv[1]);
-    test_openssl_export(argv[1]);
+    test_openssl_export(argv[1], "ca", GDS_CA_ISSUERS_BASE, 1);
+    test_openssl_export(argv[1], "ca-all", GDS_CA_ISSUERS, 2);
     return CHECK_DONE();
 }

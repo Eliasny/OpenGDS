@@ -16,7 +16,7 @@
 /* One issuing CA (one key, certificate and CRL). */
 typedef struct {
     gds_ca_issuer issuer;
-    const EVP_MD *md; /* SHA-256; SHA-384 for P-384 (ECC-nistP384 profile) */
+    const EVP_MD *md; /* cax_issuer_md: NULL for Ed25519 and Ed448 */
     EVP_PKEY *key;
     X509 *cert;
     pthread_mutex_t crlLock; /* guards crl: worker threads read it as well */

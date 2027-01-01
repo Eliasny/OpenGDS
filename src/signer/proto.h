@@ -16,6 +16,8 @@
  *   GET_CHAIN  [issuer u8]
  *   ISSUE_CRL  [issuer u8]
  *              issuer is a gds_ca_issuer other than RSA; absent = RSA.
+ *              A signer from before one of them answers its byte with a
+ *              SIGN_CSR reply of GDS_EINVAL.
  *   TOKEN_CHAIN   uriLen u16 | ServiceUri (gds_ca_token_chain)
  *   TOKEN_SIGN    inputLen u32 | JWS signing input (gds_ca_token_sign;
  *              the signer checks it is one)
