@@ -1672,7 +1672,7 @@ static bool uri_args(int argc, char **argv, adm_args *a) {
 }
 
 /* An ApplicationId as text: "ns=2;g=...", or with the namespace by its URI
- * (OPC 10000-6 §5.3.1.10), "nsu=http://opcfoundation.org/UA/GDS/;g=...".
+ * (OPC 10000-6 §5.1.12), "nsu=http://opcfoundation.org/UA/GDS/;g=...".
  * byUri: the GDS's namespace index is to be set once it is known */
 static bool parse_app_id(const char *text, UA_NodeId *id, bool *byUri) {
     *byUri = strncmp(text, GDS_ID_PREFIX, sizeof(GDS_ID_PREFIX) - 1) == 0;

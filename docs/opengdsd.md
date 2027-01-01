@@ -312,7 +312,7 @@ gdsadm apps unregister urn:example:device CONNECTION
 gdsadm apps unregister --id 'nsu=http://opcfoundation.org/UA/GDS/;g=0f8c2a4e-1d5b-4c3a-9a57-2b6f0e1d9c11' CONNECTION
 ```
 
-The id is the last column of `gdsadm apps list --store PATH`. It is a NodeId in its text form (OPC 10000-6 §5.3.1.10): the namespace is named by its URI, as the store does not hold the GDS's namespace index. The form with the index, which `apps register` and `apps import` print (`ns=2;g=...`), works too. Quote it, as it contains `;`.
+The id is the last column of `gdsadm apps list --store PATH`. It is a NodeId in its text form (OPC 10000-6 §5.1.12): the namespace is named by its URI, as the store does not hold the GDS's namespace index. The form with the index, which `apps register` and `apps import` print (`ns=2;g=...`), works too. Quote it, as it contains `;`.
 
 CONNECTION is the same as for `gdsadm push now`: `--gds URL --cert DER --key DER --trust DER [--crl DER] --user NAME --password-file FILE`.
 
