@@ -227,10 +227,12 @@ static UA_StatusCode open_settled(const push_setup_job *j, const gdsc_session_cf
  * device presents the certificate, the Session is got back for the close */
 static UA_StatusCode rejoin_after_apply(const push_setup_job *j, gdsc_session *s,
                                         const push_report *pushed) {
-    if(pushed->certificateUpdated && !j->conn.reversePort &&
-       gdsc_wait_presents(j->conn.endpointUrl, &j->certificateType, &pushed->issued,
-                          j->settleMs ? j->settleMs : DEFAULT_SETTLE_MS) != UA_STATUSCODE_GOOD) {
-        /* the rejoin says whether the Session can be had */
+    if(pushed->certificateUpdated && !j->conn.reversePort) {
+        /* in time or not: the rejoin says whether the Session can be had */
+        const UA_StatusCode waited =
+            gdsc_wait_presents(j->conn.endpointUrl, &j->certificateType, &pushed->issued,
+                               j->settleMs ? j->settleMs : DEFAULT_SETTLE_MS);
+        (void)waited;
     }
     return gdsc_session_rejoin(s);
 }
