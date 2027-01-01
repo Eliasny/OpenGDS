@@ -316,7 +316,7 @@ static bool log_safe(const UA_String *s) {
  * the GDS's namespace index: the namespace goes by its URI */
 static void tell_former_id(const UA_String *name, const UA_NodeId *appId) {
     UA_String s = UA_STRING_NULL;
-    char id[129]; /* `gdsadm apps unregister --id` takes 128 bytes */
+    char id[129] = ""; /* `gdsadm apps unregister --id` takes 128 bytes */
     int n = -1;
     if(UA_NodeId_print(appId, &s) == UA_STATUSCODE_GOOD)
         n = snprintf(id, sizeof(id), "nsu=" GDSC_GDS_NS_URI ";%.*s", (int)s.length,
