@@ -46,6 +46,8 @@ the service Object, which is itself Optional.
 | CertificateDeliveredAuditEventType | Event | M | §7.9.13 | `gds.ev.certificate_requested_delivered` (pass) |
 | CertificateRevokedAuditEventType | Event | O | §7.9.14 | `gds.ev.certificate_revoked` (pass) |
 | CertificateManager roles | CertificateAuthorityAdmin, self-admin | M | §7.2 | `gds.acc.get_certificates_other` (pass), `gds.acc.revoke_needs_ca_admin` (pass), `gds.acc.sign_other` (pass), `gds.acc.tl_add_needs_ca_admin` (pass), `gds.sec.none_session` (pass); self-admin ends when the certificate is revoked: `unit_revoked_app` (pass) |
+| EccBrainpoolP256r1-, EccBrainpoolP384r1-ApplicationCertificateType | CertificateType | O | §7.8.4.13, §7.8.4.14 | `integration_types_vs_opengdsd`, `unit_cert_requests`, `unit_ca` (pass) |
+| EccCurve25519-, EccCurve448ApplicationCertificateType | CertificateType | O | §7.8.4.15, §7.8.4.16 | `integration_types_vs_opengdsd`, `unit_cert_requests`, `unit_ca` (pass) |
 | TrustListType | Object, LastUpdateTime, FileType | M | §7.8.2.1 | `gds.ev.trustlist_updated` (pass), `gds.model.certificate_group` (pass), `gds.tl.add_remove` (pass), `gds.tl.close_discards` (pass), `gds.tl.write_update` (pass); LastUpdateTime "shall also reflect changes made in other ways" (a new CRL, a new CA certificate): `unit_revoked_lists` (pass) |
 | Open | Method (FileType) | M | §7.8.2.2 | `gds.tl.open_bad_mode` (pass), `gds.tl.write_anonymous` (pass) |
 | OpenWithMasks | Method | M | §7.8.2.3 | `gds.tl.open_with_masks` (pass) |
@@ -191,6 +193,11 @@ says why none applies, or names the open decision it waits on.
 
 These items have no test yet, and each needs work before it can have one:
 
+- Connecting with a Brainpool, Ed25519 or Ed448 certificate. §7.3: "The
+  CertificateManager shall ensure that any application with a Certificate
+  issued by the CertificateManager may connect securely to the
+  CertificateManager using that Certificate". opengdsd has no endpoint for
+  these keys yet.
 - AccessTokens for the UserName and X.509 UserTokenPolicies. The Auditor
   has no user credentials of the target, so `gds.az.token_flow` uses the
   Session's own identity (an Anonymous policy, §9.3 Implicit); opengdsd's

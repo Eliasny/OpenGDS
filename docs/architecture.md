@@ -202,7 +202,7 @@ What a fresh `opengdsd` does with an empty config:
 | User tokens | X.509 user certificates; UserName only if a password user exists, and never over a None channel; Anonymous never | Config |
 | Approval | Manual for new applications; auto-approve only for renewals by the holder of the prior certificate that name nothing new | Policy properties (SecurityAdmin) |
 | Admin roles | No role has an identity until `gdsctl init`; `init` refuses one identity for all three admin roles without `--single-admin` | `gdsctl`, Part 18 methods |
-| Key sizes | RSA at least 2048 (3072 for new CAs), ECC P-256 or stronger | Config can raise, not lower |
+| Key sizes | RSA at least 2048 (3072 for new CAs); ECC NIST or Brainpool P-256 and P-384, Ed25519, Ed448 | Config can raise, not lower |
 | Validity | 1 year application certificates, ±10% jitter | Policy |
 | Clock | Refuses to issue while the system clock is not synchronised | `--allow-unsynchronised-clock` for labs, logged on every issuance |
 | Files | State directory 0700, keys 0600, refuses to start if permissions are looser or the owner is wrong | Not configurable |
