@@ -206,8 +206,9 @@ const char *gdsc_pull_step_name(gdsc_pull_step s);
 GDS_MUST_CHECK bool gdsc_pull_pair_fits(const gds_buf *cert, const gds_buf *key);
 
 /* A new key pair for the certificate type (RSA 2048 for the RSA types, the
- * named curve for the NIST ECC types) and a CSR signed with it, naming
- * applicationUri in the SubjectAltName and commonName in the subject. */
+ * curve of an ECC type: NIST P-256 and P-384, Brainpool P-256 and P-384,
+ * Ed25519, Ed448) and a CSR signed with it, naming applicationUri in the
+ * SubjectAltName and commonName in the subject. */
 GDS_MUST_CHECK gds_status gdsc_make_csr(const UA_NodeId *certType, const char *applicationUri,
                                         const char *commonName, gds_buf *keyOut,
                                         gds_buf *csrOut);
@@ -224,7 +225,9 @@ GDS_MUST_CHECK gds_status gdsc_make_csr_hosts(const UA_NodeId *certType,
 
 /* One run. The state is updated in place and persisted through the callback
  * whenever it changed, also when the run failed. Good when every step
- * succeeded, including a request that is still pending (result.pending). */
+ * succeeded, including a request that is still pending (result.pending).
+ * A Brainpool, Ed25519 or Ed448 certificateType is Bad_NotSupported at the
+ * connect step: no connection to the GDS can use such a certificate yet. */
 GDS_MUST_CHECK UA_StatusCode gdsc_pull_agent_run(const gdsc_pull_cfg *cfg, gdsc_pull_state *st,
                                                  gdsc_pull_result *res);
 

@@ -69,15 +69,25 @@ static gds_status round_trip(ipc_ca *c, const gds_buf *req, size_t *len) {
     return recv_reply(c, len);
 }
 
-/* Send one encoded request (taken) and decode its reply into issued or der. */
-static gds_status exchange(ipc_ca *c, gds_sigp_op op, gds_buf req, gds_ca_issued *issued,
-                           gds_buf *der) {
+/* Send one encoded request (taken) and decode its reply into issued or der.
+ * A signer from before an issuer cannot decode a request that names it, and
+ * answers that as a SIGN_CSR reply of GDS_EINVAL: it has no such CA. */
+static gds_status exchange(ipc_ca *c, gds_sigp_op op, gds_ca_issuer issuer, gds_buf req,
+                           gds_ca_issued *issued, gds_buf *der) {
     size_t len = 0;
     pthread_mutex_lock(&c->lock);
     gds_status r = round_trip(c, &req, &len);
     gds_status remote = GDS_EREMOTE;
-    if(r == GDS_OK)
+    if(r == GDS_OK) {
         r = gds_sigp_decode_reply(op, c->rx, len, &remote, issued, der);
+        gds_status older = GDS_OK;
+        if(r != GDS_OK && issuer > GDS_CA_ISSUER_P384 &&
+           gds_sigp_decode_reply(GDS_SIGP_SIGN_CSR, c->rx, len, &older, NULL, NULL) == GDS_OK &&
+           older == GDS_EINVAL) {
+            r = GDS_OK;
+            remote = GDS_ENOTFOUND;
+        }
+    }
     pthread_mutex_unlock(&c->lock);
     gds_buf_free(&req);
     return r == GDS_OK ? remote : r;
@@ -87,7 +97,7 @@ static gds_status call(ipc_ca *c, gds_sigp_op op, const UA_Guid *reqId, gds_ca_i
                        gds_buf *der) {
     gds_buf req = {0};
     gds_status r = gds_sigp_encode_request(op, reqId, &req);
-    return r == GDS_OK ? exchange(c, op, req, issued, der) : r;
+    return r == GDS_OK ? exchange(c, op, GDS_CA_ISSUER_RSA, req, issued, der) : r;
 }
 
 static gds_status ipc_sign_csr(void *ctx, const gds_ca_subject *subj, const gds_buf *csrDer,
@@ -131,7 +141,7 @@ static gds_status ipc_revoke(void *ctx, const gds_buf *serial) {
     if(r != GDS_OK)
         return r;
     gds_buf crl = {0}; /* the new CRL; trust lists fetch it again */
-    r = exchange(ctx, GDS_SIGP_REVOKE, req, NULL, &crl);
+    r = exchange(ctx, GDS_SIGP_REVOKE, GDS_CA_ISSUER_RSA, req, NULL, &crl);
     gds_buf_free(&crl);
     return r;
 }
@@ -139,7 +149,7 @@ static gds_status ipc_revoke(void *ctx, const gds_buf *serial) {
 static gds_status ipc_issuer_get(void *ctx, gds_sigp_op op, gds_ca_issuer issuer, gds_buf *out) {
     gds_buf req = {0};
     gds_status r = gds_sigp_encode_issuer_request(op, issuer, &req);
-    return r == GDS_OK ? exchange(ctx, op, req, NULL, out) : r;
+    return r == GDS_OK ? exchange(ctx, op, issuer, req, NULL, out) : r;
 }
 
 static gds_status ipc_get_issuer_cert(void *ctx, gds_ca_issuer issuer, gds_buf *out) {
@@ -156,7 +166,7 @@ static gds_status ipc_revoke_issuer(void *ctx, gds_ca_issuer issuer, const gds_b
     if(r != GDS_OK)
         return r;
     gds_buf crl = {0}; /* the new CRL; trust lists fetch it again */
-    r = exchange(ctx, GDS_SIGP_REVOKE, req, NULL, &crl);
+    r = exchange(ctx, GDS_SIGP_REVOKE, issuer, req, NULL, &crl);
     gds_buf_free(&crl);
     return r;
 }
@@ -164,7 +174,7 @@ static gds_status ipc_revoke_issuer(void *ctx, gds_ca_issuer issuer, const gds_b
 static gds_status ipc_token(void *ctx, gds_sigp_op op, const gds_buf *data, gds_buf *out) {
     gds_buf req = {0};
     gds_status r = gds_sigp_encode_token(op, data, &req);
-    return r == GDS_OK ? exchange(ctx, op, req, NULL, out) : r;
+    return r == GDS_OK ? exchange(ctx, op, GDS_CA_ISSUER_RSA, req, NULL, out) : r;
 }
 
 static gds_status ipc_token_chain(void *ctx, const char *serviceUri, gds_buf *out) {

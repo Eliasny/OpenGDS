@@ -69,7 +69,9 @@ GDS_MUST_CHECK gds_status gds_verify_audit(gds_store *store, const char *const *
                                            size_t nJournals, gds_va_report report, void *ctx,
                                            gds_va_summary *sum);
 
-#define GDS_VA_MAX_CRL_FILES 256 /* CRLs, and CA certificates, of one check */
+/* CRLs, and CA certificates, of one check: those beside 64 journals (seven CAs
+ * each) and 64 named */
+#define GDS_VA_MAX_CRL_FILES 512
 
 /* Where the CRLs and the CA certificates that verify them are: DER files. */
 typedef struct {
@@ -77,8 +79,9 @@ typedef struct {
     size_t nCrls;
     const char *const *caCerts;
     size_t nCaCerts;
-    /* Also ca.crl and ca.der in each journal's directory and in its nistP256/
-     * and nistP384/ (a CA directory, docs/ca.md), where they exist. */
+    /* Also ca.crl and ca.der in each journal's directory and in the
+     * directories of its other issuers (a CA directory, docs/ca.md), where
+     * they exist. */
     bool besideJournals;
 } gds_va_crl_files;
 

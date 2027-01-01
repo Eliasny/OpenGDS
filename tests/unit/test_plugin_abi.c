@@ -301,6 +301,87 @@ static void test_users_file(const char *dir) {
     (void)unlink(path);
 }
 
+/* A CA backend of an older ABI: it counts the calls that reach it. */
+static int backendCalls = 0;
+static gds_status old_sign(void *ctx, const gds_ca_subject *s, const gds_buf *c,
+                           gds_ca_issued *o) {
+    (void)ctx, (void)s, (void)c, (void)o;
+    backendCalls++;
+    return GDS_EIO;
+}
+static gds_status old_buf(void *ctx, gds_buf *out) {
+    (void)ctx, (void)out;
+    return GDS_EIO;
+}
+static gds_status old_key_pair(void *ctx, const gds_ca_subject *s, const gds_ca_keyreq *kr,
+                               gds_ca_issued *o, gds_buf *key) {
+    (void)ctx, (void)s, (void)kr, (void)o, (void)key;
+    backendCalls++;
+    return GDS_EIO;
+}
+static gds_status old_get(void *ctx, gds_ca_issuer issuer, gds_buf *out) {
+    (void)ctx, (void)issuer, (void)out;
+    backendCalls++;
+    return GDS_EIO;
+}
+static gds_status old_revoke(void *ctx, gds_ca_issuer issuer, const gds_buf *serial) {
+    (void)ctx, (void)issuer, (void)serial;
+    backendCalls++;
+    return GDS_EIO;
+}
+static void old_destroy(void *ctx) {
+    (void)ctx;
+}
+
+/* A backend of ABI 6 never sees an issuer or a CertificateType after P-384;
+ * ABI 7 does; a newer one than this is not taken. */
+static void test_ca_abi(void) {
+    gds_ca_backend b = {.abiVersion = 6,
+                        .sign_csr = old_sign,
+                        .get_ca_cert = old_buf,
+                        .get_crl = old_buf,
+                        .destroy = old_destroy,
+                        .new_key_pair = old_key_pair,
+                        .get_issuer_cert = old_get,
+                        .get_issuer_crl = old_get,
+                        .revoke_issuer = old_revoke};
+    uint8_t one = 1;
+    gds_buf serial = {&one, 1};
+    UA_Guid id = UA_GUID_NULL;
+    UA_ApplicationRecordDataType rec;
+    UA_ApplicationRecordDataType_init(&rec);
+    gds_ca_subject subj = {&id, &rec, 615, UA_NS0ID_ECCCURVE448APPLICATIONCERTIFICATETYPE};
+    gds_ca_keyreq kr = {GDS_CA_KEY_PEM, NULL};
+    for(uint32_t version = 6; version <= 7; version++) {
+        b.abiVersion = version;
+        gds_ca *ca = NULL;
+        if(!CHECK(gds_ca_wrap(&b, NULL, &ca) == GDS_OK) || !ca)
+            return;
+        backendCalls = 0;
+        bool old = version < 7;
+        gds_status want = old ? GDS_ENOTFOUND : GDS_EIO;
+        gds_buf out = {0}, key = {0};
+        gds_ca_issued issued;
+        memset(&issued, 0, sizeof(issued));
+        CHECK_EQ_INT(gds_ca_get_issuer_cert(ca, GDS_CA_ISSUER_BP256, &out), want);
+        CHECK_EQ_INT(gds_ca_get_issuer_crl(ca, GDS_CA_ISSUER_BP256, &out), want);
+        CHECK_EQ_INT(gds_ca_revoke_issuer(ca, GDS_CA_ISSUER_BP256, &serial), want);
+        want = old ? GDS_EUNSUPPORTED : GDS_EIO;
+        gds_buf csr = {&one, 1};
+        CHECK_EQ_INT(gds_ca_sign_csr(ca, &subj, &csr, &issued), want);
+        CHECK_EQ_INT(gds_ca_new_key_pair(ca, &subj, &kr, &issued, &key), want);
+        CHECK_EQ_INT(backendCalls, old ? 0 : 5);
+        /* the three issuers of before are the backend's as ever */
+        backendCalls = 0;
+        CHECK_EQ_INT(gds_ca_get_issuer_cert(ca, GDS_CA_ISSUER_P384, &out), GDS_EIO);
+        CHECK_EQ_INT(backendCalls, 1);
+        gds_ca_close(ca);
+    }
+    b.abiVersion = 8;
+    gds_ca *ca = NULL;
+    CHECK_EQ_INT(gds_ca_wrap(&b, NULL, &ca), GDS_EINVAL);
+}
+
 int main(int argc, char **argv) {
     if(argc < 2) {
         fprintf(stderr, "usage: %s <dir>\n", argv[0]);
@@ -313,6 +394,7 @@ int main(int argc, char **argv) {
     (void)unlink(db);
 
     test_users_file(argv[1]);
+    test_ca_abi();
 
     static uint8_t pw[] = "plugin-test-passphrase";
     static gds_buf pass = {pw, sizeof(pw) - 1};

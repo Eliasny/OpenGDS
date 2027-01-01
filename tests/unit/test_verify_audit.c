@@ -128,11 +128,15 @@ static void tamper(const char *path, int n) {
 
 /* ---- revoked certificates whose record is gone ---- */
 
-#define ISSUERS 3
+#define ISSUERS GDS_CA_ISSUERS
 #define RSA_TYPE UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE
 
-static const char *const crlFiles[ISSUERS] = {"ca.crl", "nistP256/ca.crl", "nistP384/ca.crl"};
-static const char *const certFiles[ISSUERS] = {"ca.der", "nistP256/ca.der", "nistP384/ca.der"};
+static const char *const crlFiles[ISSUERS] = {
+    "ca.crl", "nistP256/ca.crl", "nistP384/ca.crl", "brainpoolP256r1/ca.crl",
+    "brainpoolP384r1/ca.crl", "curve25519/ca.crl", "curve448/ca.crl"};
+static const char *const certFiles[ISSUERS] = {
+    "ca.der", "nistP256/ca.der", "nistP384/ca.der", "brainpoolP256r1/ca.der",
+    "brainpoolP384r1/ca.der", "curve25519/ca.der", "curve448/ca.der"};
 static uint8_t caPassBytes[] = "the CA key passphrase";
 static const gds_buf caPass = {caPassBytes, sizeof(caPassBytes) - 1};
 
@@ -156,14 +160,18 @@ static gds_ca *open_ca(const char *dir) {
 
 /* A CSR with a new key for the issuer. */
 static bool make_csr(unsigned issuer, gds_buf *out) {
-    EVP_PKEY *key = issuer == GDS_CA_ISSUER_RSA
-                        ? EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)2048)
-                        : EVP_PKEY_Q_keygen(NULL, NULL, "EC",
-                                            issuer == GDS_CA_ISSUER_P256 ? "P-256" : "P-384");
+    static const char *const alg[ISSUERS] = {"RSA", "EC",      "EC",   "EC",
+                                             "EC",  "ED25519", "ED448"};
+    static const char *const curve[ISSUERS] = {
+        NULL, "P-256", "P-384", "brainpoolP256r1", "brainpoolP384r1", NULL, NULL};
+    bool eddsa = issuer == GDS_CA_ISSUER_ED25519 || issuer == GDS_CA_ISSUER_ED448;
+    EVP_PKEY *key = issuer == GDS_CA_ISSUER_RSA ? EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)2048)
+                    : curve[issuer] ? EVP_PKEY_Q_keygen(NULL, NULL, alg[issuer], curve[issuer])
+                                    : EVP_PKEY_Q_keygen(NULL, NULL, alg[issuer]);
     X509_REQ *req = X509_REQ_new();
     unsigned char *der = NULL;
     int len = key && req && X509_REQ_set_pubkey(req, key) == 1 &&
-                      X509_REQ_sign(req, key, EVP_sha256()) > 0
+                      X509_REQ_sign(req, key, eddsa ? NULL : EVP_sha256()) > 0
                   ? i2d_X509_REQ(req, &der)
                   : 0;
     bool ok = len > 0 && gds_buf_dup(der, (size_t)len, out) == GDS_OK;
@@ -178,7 +186,11 @@ static bool make_csr(unsigned issuer, gds_buf *out) {
 static bool sign(gds_ca *ca, gds_journal *j, unsigned issuer, gds_ca_issued *out) {
     static const UA_UInt32 types[ISSUERS] = {RSA_TYPE,
                                              UA_NS0ID_ECCNISTP256APPLICATIONCERTIFICATETYPE,
-                                             UA_NS0ID_ECCNISTP384APPLICATIONCERTIFICATETYPE};
+                                             UA_NS0ID_ECCNISTP384APPLICATIONCERTIFICATETYPE,
+                                             UA_NS0ID_ECCBRAINPOOLP256R1APPLICATIONCERTIFICATETYPE,
+                                             UA_NS0ID_ECCBRAINPOOLP384R1APPLICATIONCERTIFICATETYPE,
+                                             UA_NS0ID_ECCCURVE25519APPLICATIONCERTIFICATETYPE,
+                                             UA_NS0ID_ECCCURVE448APPLICATIONCERTIFICATETYPE};
     UA_ApplicationRecordDataType rec;
     UA_ApplicationRecordDataType_init(&rec);
     UA_LocalizedText name = UA_LOCALIZEDTEXT("en", "Audited");
@@ -211,11 +223,19 @@ static bool copy(const char *fromDir, const char *toDir, const char *name) {
     return ok;
 }
 
+/* The directories of the issuers beside RSA's: the CAs of the last four are
+ * made where theirs is there. */
+static void ca_dirs(const char *dir) {
+    for(unsigned i = GDS_CA_ISSUER_P256; i < ISSUERS; i++) {
+        path d;
+        CHECK(gds_mkdirs(in(d, dir, gds_ca_issuer_dir((gds_ca_issuer)i)), 0700) == GDS_OK);
+    }
+}
+
 /* A directory with the journal and these files of the CA directory. */
 static void copy_ca(const char *from, const char *to, bool certs, bool crls) {
     path d;
-    CHECK(gds_mkdirs(in(d, to, "nistP256"), 0700) == GDS_OK);
-    CHECK(gds_mkdirs(in(d, to, "nistP384"), 0700) == GDS_OK);
+    ca_dirs(to);
     (void)copy(from, to, GDS_JOURNAL_FILE);
     for(unsigned i = 0; i < ISSUERS; i++) {
         (void)unlink(in(d, to, certFiles[i]));
@@ -326,7 +346,9 @@ static bool setup(fixture *x, const char *top, const char *gdsctl) {
     (void)unlink(x->db);
     (void)unlink(x->journal);
     static const char *const made[] = {"ca.der", "ca.crl", "ca.key.pem"};
-    static const char *const sub[] = {"", "nistP256/", "nistP384/"};
+    static const char *const sub[ISSUERS] = {
+        "",           "nistP256/", "nistP384/", "brainpoolP256r1/", "brainpoolP384r1/",
+        "curve25519/", "curve448/"};
     const char *const dirs[] = {x->caDir, x->otherDir};
     for(unsigned i = 0; i < (size_t)2 * ISSUERS * GDS_ARRAY_SIZE(made); i++) {
         path name, file;
@@ -334,6 +356,8 @@ static bool setup(fixture *x, const char *top, const char *gdsctl) {
                        made[i / 2 / ISSUERS]) == GDS_OK);
         (void)unlink(in(file, dirs[i % 2], name));
     }
+    ca_dirs(x->caDir);
+    ca_dirs(x->otherDir);
     x->ca = open_ca(x->caDir);
     x->other = open_ca(x->otherDir);
     return x->ca && x->other && CHECK(gds_store_open(x->db, &x->st) == GDS_OK) &&
@@ -377,7 +401,7 @@ static void unregistered(fixture *x) {
     gds_va_summary sum;
     gds_va_crl_result res;
     CHECK(with_crls(x->st, x->journal, &s, &sum, &res) == GDS_OK);
-    CHECK_EQ_INT(sum.certificates, 4);
+    CHECK_EQ_INT(sum.certificates, ISSUERS + 1);
     CHECK_EQ_INT(sum.findings, 0);
     CHECK_EQ_INT(res.crls, ISSUERS);
     CHECK_EQ_INT(res.revoked, 0);
@@ -397,17 +421,17 @@ static void removed_is_no_finding(fixture *x) {
     gds_va_crl_result res;
     CHECK(with_crls(x->st, x->journal, &s, &sum, &res) == GDS_OK);
     CHECK_EQ_INT(sum.certificates, 1);
-    CHECK_EQ_INT(sum.issued, 4);
+    CHECK_EQ_INT(sum.issued, ISSUERS + 1);
     CHECK_EQ_INT(sum.findings, 0);
-    CHECK_EQ_INT(res.revoked, 3);
+    CHECK_EQ_INT(res.revoked, ISSUERS);
     const char *const js[] = {x->journal};
     memset(&s, 0, sizeof(s));
     CHECK(gds_verify_audit(x->st, js, 1, collect, &s, &sum) == GDS_OK); /* as before */
-    CHECK_EQ_INT(sum.findings, 3);
-    CHECK_EQ_INT(s.count[GDS_VA_SIGNED_NOT_COMMITTED], 3);
+    CHECK_EQ_INT(sum.findings, ISSUERS);
+    CHECK_EQ_INT(s.count[GDS_VA_SIGNED_NOT_COMMITTED], ISSUERS);
     const char *const plain[] = {"--journal", x->journal, NULL};
     CHECK_EQ_INT(audit(x->gdsctl, x->db, plain, x->out), 0);
-    CHECK(says(x->out, "4 issued entries, 3 revoked, record removed\n"));
+    CHECK(says(x->out, "8 issued entries, 7 revoked, record removed\n"));
     CHECK(says(x->out, "findings: 0\n"));
 }
 
@@ -422,15 +446,19 @@ static void copied_journal(fixture *x) {
     const char *const bare[] = {"--journal", x->copied, NULL};
     CHECK_EQ_INT(audit(x->gdsctl, x->db, bare, x->out), 1);
     CHECK(says(x->out, "\nno CRL: "));
-    CHECK(says(x->out, "findings: 3\n"));
+    CHECK(says(x->out, "findings: 7\n"));
     const char *const unverified[] = {"--journal", x->copied, "--crl", crl[0], NULL};
     CHECK_EQ_INT(audit(x->gdsctl, x->db, unverified, x->out), 2);
     CHECK(says(x->out, "/ca/ca.crl: no CA certificate verifies this CRL\n"));
-    const char *const named[] = {"--journal", x->copied, "--crl",     crl[0],   "--crl",
-                                 crl[1],      "--crl",   crl[2],      "--ca-cert", cert[0],
-                                 "--ca-cert", cert[1],   "--ca-cert", cert[2],  NULL};
+    const char *named[3 + 4 * ISSUERS] = {"--journal", x->copied};
+    for(unsigned i = 0; i < ISSUERS; i++) {
+        named[2 + 4 * i] = "--crl";
+        named[3 + 4 * i] = crl[i];
+        named[4 + 4 * i] = "--ca-cert";
+        named[5 + 4 * i] = cert[i];
+    }
     CHECK_EQ_INT(audit(x->gdsctl, x->db, named, x->out), 0);
-    CHECK(says(x->out, "3 revoked, record removed\n"));
+    CHECK(says(x->out, "7 revoked, record removed\n"));
     /* the CA certificates beside a journal verify a CRL that is named */
     copy_ca(x->caDir, x->copyDir, true, false);
     const char *const beside[] = {"--journal", x->copied, "--crl", crl[0], NULL};
@@ -441,7 +469,7 @@ static void copied_journal(fixture *x) {
     copy_ca(x->caDir, x->copyDir, true, true);
     resign_crl(x->caDir, in(f, x->copyDir, "ca.crl"), true, false);
     CHECK_EQ_INT(audit(x->gdsctl, x->db, bare, x->out), 0);
-    CHECK(says(x->out, "3 revoked, record removed\n"));
+    CHECK(says(x->out, "7 revoked, record removed\n"));
 }
 
 /* Signed and never stored, and not revoked: still a finding, whatever
@@ -454,7 +482,7 @@ static void never_stored(fixture *x) {
     gds_va_crl_result res;
     CHECK(with_crls(x->st, x->journal, &s, &sum, &res) == GDS_OK);
     CHECK_EQ_INT(sum.findings, 1);
-    CHECK_EQ_INT(res.revoked, 3);
+    CHECK_EQ_INT(res.revoked, ISSUERS);
     CHECK_EQ_INT(s.count[GDS_VA_SIGNED_NOT_COMMITTED], 1);
     const char *const plain[] = {"--journal", x->journal, NULL};
     CHECK_EQ_INT(audit(x->gdsctl, x->db, plain, x->out), 1);

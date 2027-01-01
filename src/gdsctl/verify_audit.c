@@ -45,7 +45,9 @@ typedef struct {
 } pki;
 
 /* The CA directory and the sub-directories of its other issuers (docs/ca.md). */
-static const char *const issuerDirs[] = {"", "nistP256/", "nistP384/"};
+static const char *const issuerDirs[] = {
+    "", "nistP256/", "nistP384/", "brainpoolP256r1/", "brainpoolP384r1/", "curve25519/",
+    "curve448/"};
 
 static void found(state *st, const gds_va_finding *f) {
     st->sum->findings++;
