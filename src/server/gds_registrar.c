@@ -333,7 +333,7 @@ static gds_status sign_checks(gds_server *s, const char *actor, const UA_NodeId 
 
 static gds_status deliver(gds_server *s, const gds_request *q, UA_ByteString *cert,
                           UA_ByteString **issuers, size_t *nIssuers) {
-    const gds_buf *ib = gds_issuer_for(s, q->certType);
+    const gds_buf *ib = gds_issuer_for(s, q->certType, &q->cert);
     if(!ib)
         return GDS_EREMOTE; /* its CA is gone: as a CA that cannot be reached */
     gds_lock(s);

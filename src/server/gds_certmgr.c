@@ -14,6 +14,7 @@
  * certificate carries the record's ApplicationUri, §7.2).
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/nodeids.h>
+#include <openssl/err.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
@@ -106,23 +107,61 @@ static bool offered(const gds_server *s, UA_UInt32 type) {
     return gds_issuer_cert(s, type) != NULL;
 }
 
-const gds_buf *gds_issuer_for(const gds_server *s, UA_UInt32 certType) {
-    const gds_buf *b = gds_issuer_cert(s, certType);
-    gds_ca_issuer i;
-    if(b || (gds_ca_issuer_of(certType, &i) && i != GDS_CA_ISSUER_RSA)) {
-        if(!b)
-            gds_ca_missing(i);
-        return b;
+void gds_cas_parse(const gds_server *s, X509 *ca[GDS_CA_ISSUERS]) {
+    for(size_t i = 0; i < GDS_CA_ISSUERS; i++) {
+        const unsigned char *p = s->issuerCert[i].data;
+        ca[i] = s->issuerCert[i].len ? d2i_X509(NULL, &p, (long)s->issuerCert[i].len) : NULL;
     }
-    return &s->caCert; /* requests stored before ECC are all RSA */
+}
+
+void gds_cas_free(X509 *ca[GDS_CA_ISSUERS]) {
+    for(size_t i = 0; i < GDS_CA_ISSUERS; i++) {
+        X509_free(ca[i]);
+        ca[i] = NULL;
+    }
+}
+
+bool gds_signed_by(X509 *const ca[GDS_CA_ISSUERS], X509 *x, gds_ca_issuer *i) {
+    unsigned first = (unsigned)*i;
+    bool found = false;
+    (void)ERR_set_mark(); /* every other CA's key fails, and says so */
+    for(unsigned n = 0; x && !found && n <= GDS_CA_ISSUERS; n++) {
+        unsigned c = n == 0 ? first : n - 1;
+        EVP_PKEY *k = c < GDS_CA_ISSUERS && (n == 0 || c != first) && ca[c]
+                          ? X509_get0_pubkey(ca[c])
+                          : NULL;
+        found = k && X509_verify(x, k) == 1;
+        if(found)
+            *i = (gds_ca_issuer)c; // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange): c < GDS_CA_ISSUERS
+    }
+    (void)ERR_pop_to_mark();
+    return found;
+}
+
+const gds_buf *gds_issuer_for(const gds_server *s, UA_UInt32 certType, const gds_buf *cert) {
+    gds_ca_issuer i = GDS_CA_ISSUER_RSA, type = GDS_CA_ISSUER_RSA;
+    if(gds_ca_issuer_of(certType, &type))
+        i = type; /* tried first */
+    const unsigned char *p = cert->data;
+    X509 *x = cert->len ? d2i_X509(NULL, &p, (long)cert->len) : NULL;
+    X509 *ca[GDS_CA_ISSUERS];
+    gds_cas_parse(s, ca);
+    bool found = gds_signed_by(ca, x, &i);
+    gds_cas_free(ca);
+    X509_free(x);
+    if(!found) {
+        gds_ca_missing(type);
+        return NULL;
+    }
+    return &s->issuerCert[i];
 }
 
 void gds_ca_missing(gds_ca_issuer issuer) {
     const char *dir = gds_ca_issuer_dir(issuer);
     if(dir)
         fprintf(stderr, "opengds: no CA for ca_dir/%s, which issued certificates in the store: "
-                        "the directory is missing (or the signer is older than it); restore it "
-                        "from the backup, do not make an empty one\n", dir);
+                        "the directory is missing or holds another key (or the signer is older "
+                        "than it); restore it from the backup, do not make an empty one\n", dir);
     else
         fprintf(stderr, "opengds: no CA of this server issued a certificate in the store\n");
 }
@@ -575,10 +614,9 @@ static gds_status deliver(gds_server *s, gds_request *q, gds_buf *key) {
 }
 
 /* key: the generated private key of a key pair request, else empty. */
-static UA_StatusCode finish_outputs(gds_server *s, const gds_request *q, const gds_buf *key,
+static UA_StatusCode finish_outputs(const gds_request *q, const gds_buf *ib, const gds_buf *key,
                                     UA_Variant *output) {
     UA_ByteString cert = {q->cert.len, q->cert.data}, pk = {key->len, key->data};
-    const gds_buf *ib = gds_issuer_for(s, q->certType);
     UA_ByteString issuer = {ib->len, ib->data};
     UA_StatusCode r = UA_Variant_setScalarCopy(&output[0], &cert, &UA_TYPES[UA_TYPES_BYTESTRING]);
     if(r == UA_STATUSCODE_GOOD)
@@ -602,9 +640,10 @@ static bool same_caller(const void *sessionContext, const gds_request *q) {
  * generated key in key, and the request is Delivered from now on. A
  * certificate may be fetched again (a client that lost the answer); a key
  * pair is handed over once, then its request is not valid any more and the
- * client starts a new one (§7.9.5). */
+ * client starts a new one (§7.9.5). *issuer: the CA that signed it. */
 static UA_StatusCode take_result(gds_server *s, const void *sessionContext, const UA_Guid *appId,
-                                 const UA_Guid *reqId, gds_request *q, gds_buf *key) {
+                                 const UA_Guid *reqId, gds_request *q, gds_buf *key,
+                                 const gds_buf **issuer) {
     bool lost = false; /* the key of a signed key pair request is gone */
     gds_lock(s);
     gds_status st = gds_store_req_get(s->store, reqId, q);
@@ -617,7 +656,7 @@ static UA_StatusCode take_result(gds_server *s, const void *sessionContext, cons
     /* a certificate whose CA is gone is not handed out with another one's:
      * it stays Issued until the CA is back */
     if(st == GDS_OK && (q->state == GDS_REQ_ISSUED || q->state == GDS_REQ_DELIVERED) &&
-       !gds_issuer_for(s, q->certType))
+       !(*issuer = gds_issuer_for(s, q->certType, &q->cert)))
         st = GDS_EREMOTE;
     if(st == GDS_OK && q->state == GDS_REQ_ISSUED) {
         st = deliver(s, q, key);
@@ -668,9 +707,10 @@ static GDS_METHOD(finish_request) {
     gds_request q;
     memset(&q, 0, sizeof(q));
     gds_buf key = {0};
-    r = take_result(s, sessionContext, &appId, &reqId, &q, &key);
+    const gds_buf *issuer = NULL; /* set for every Good answer */
+    r = take_result(s, sessionContext, &appId, &reqId, &q, &key, &issuer);
     if(r == UA_STATUSCODE_GOOD)
-        r = finish_outputs(s, &q, &key, output);
+        r = finish_outputs(&q, issuer, &key, output);
     if(r == UA_STATUSCODE_GOOD)
         audit_delivered(s, sessionContext, q.certType, inputSize, input);
     gds_buf_free_secret(&key);

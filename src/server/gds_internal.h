@@ -599,10 +599,17 @@ void gds_holds_free(gds_server *s);
 bool gds_group_type(const gds_server *s, const UA_NodeId *t, UA_UInt32 *type);
 /* The issuer certificate of a CertificateType (borrowed), or NULL. */
 const gds_buf *gds_issuer_cert(const gds_server *s, UA_UInt32 certType);
-/* The issuer to return with a certificate of certType: its issuer; the RSA
- * one for an RSA type or none (requests stored before ECC). NULL, with the
- * log line of gds_ca_missing, when the type's CA is not there. */
-const gds_buf *gds_issuer_for(const gds_server *s, UA_UInt32 certType);
+/* Each CA's certificate at its issuer's place, NULL where there is none;
+ * free with gds_cas_free. */
+void gds_cas_parse(const gds_server *s, X509 *ca[GDS_CA_ISSUERS]);
+void gds_cas_free(X509 *ca[GDS_CA_ISSUERS]);
+/* The CA of this server whose key signed x, in *i; *i is tried first. A
+ * name or a CertificateType alone does not say it: a CA can be made anew
+ * under its old name, and an embedder's long name can be cut to the same. */
+bool gds_signed_by(X509 *const ca[GDS_CA_ISSUERS], X509 *x, gds_ca_issuer *i);
+/* The issuer to return with the certificate cert of certType: the CA that
+ * signed it. NULL, with the log line of gds_ca_missing, when none here did. */
+const gds_buf *gds_issuer_for(const gds_server *s, UA_UInt32 certType, const gds_buf *cert);
 /* Log that the store holds certificates of a CA that is not there (issuer),
  * or, for GDS_CA_ISSUER_RSA, of none of this server's CAs. */
 void gds_ca_missing(gds_ca_issuer issuer);
