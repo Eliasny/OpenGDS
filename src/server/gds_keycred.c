@@ -867,22 +867,32 @@ static bool finish_allowed(gds_server *s, const void *sessionContext, const gds_
 
 /* The end of a request that its caller cancelled. §8.5.9 has its event for
  * a request that the server accepts or rejects, so this is the plain record
- * of a Method call that changed something. */
+ * of a Method call that changed something. FinishRequest takes RequestId and
+ * CancelRequest (§8.5.6): the record has those two as they were sent, and the
+ * Message names the application the request was for. */
+#define CANCEL_URI_SHOWN 160
 static void audit_cancel(gds_server *s, const void *sessionContext, const UA_Guid *app,
                          const UA_Variant *input) {
     UA_String uri;
     app_uri(s, app, &uri);
-    bool own = uri.length > 0 && gds_session_is_app(sessionContext, &uri);
+    const bool own = uri.length > 0 && gds_session_is_app(sessionContext, &uri);
+    const char *what = own ? "cancelled by the application" : "cancelled";
+    char msg[64 + CANCEL_URI_SHOWN];
+    int n = -1;
+    if(uri.length > 0) {
+        const size_t shown = uri.length < CANCEL_URI_SHOWN ? uri.length : CANCEL_URI_SHOWN;
+        n = snprintf(msg, sizeof(msg), own ? "%s %.*s%s" : "%s, for the application %.*s%s", what,
+                     (int)shown, (const char *)uri.data, shown < uri.length ? "..." : "");
+    }
+    if(n < 0 || (size_t)n >= sizeof(msg))
+        n = snprintf(msg, sizeof(msg), "%s", what);
     UA_String_clear(&uri);
-    UA_NodeId appId = UA_NODEID_GUID(s->ns, *app);
-    UA_Variant args[3]; /* ApplicationId; RequestId and CancelRequest as sent */
-    UA_Variant_setScalar(&args[0], &appId, &UA_TYPES[UA_TYPES_NODEID]);
-    args[1] = input[0];
-    args[2] = input[1];
-    gds_status a = gds_method_audit(s, gds_session_actor(sessionContext), 0,
-                                    UA_GDSID_KEYCREDENTIALSERVICETYPE_FINISHREQUEST,
-                                    UA_GDSID_WELLKNOWNROLE_KEYCREDENTIALADMIN, NULL, 0, args, 3,
-                                    true, own ? "cancelled by the application" : "cancelled");
+    gds_status a = n < 0 || (size_t)n >= sizeof(msg)
+                       ? GDS_EINVAL
+                       : gds_method_audit(s, gds_session_actor(sessionContext), 0,
+                                          UA_GDSID_KEYCREDENTIALSERVICETYPE_FINISHREQUEST,
+                                          UA_GDSID_WELLKNOWNROLE_KEYCREDENTIALADMIN, NULL, 0, input,
+                                          2, true, msg);
     if(a != GDS_OK && a != GDS_EUNSUPPORTED)
         fprintf(stderr, "opengds: audit of a cancelled KeyCredential request: %s\n",
                 gds_status_name(a));

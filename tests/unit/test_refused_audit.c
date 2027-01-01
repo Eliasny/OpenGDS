@@ -1131,14 +1131,13 @@ static UA_StatusCode kc_cancel(UA_Client *c, const UA_NodeId *reqId) {
 
 /* InputArguments of a cancel: ApplicationId, RequestId, CancelRequest */
 static void check_cancel_args(const UA_Variant *v, const UA_NodeId *reqId) {
-    if(!CHECK(v && v->type == &UA_TYPES[UA_TYPES_VARIANT] && v->arrayLength == 3))
+    /* exactly what FinishRequest takes (OPC 10000-12 8.5.6) */
+    if(!CHECK(v && v->type == &UA_TYPES[UA_TYPES_VARIANT] && v->arrayLength == 2))
         return;
     const UA_Variant *a = v->data;
-    UA_NodeId appId = UA_NODEID_GUID(NS, app);
-    CHECK(same(&a[0], &appId, &UA_TYPES[UA_TYPES_NODEID]));
-    CHECK(same(&a[1], reqId, &UA_TYPES[UA_TYPES_NODEID]));
-    CHECK(UA_Variant_hasScalarType(&a[2], &UA_TYPES[UA_TYPES_BOOLEAN]) &&
-          *(const UA_Boolean *)a[2].data);
+    CHECK(same(&a[0], reqId, &UA_TYPES[UA_TYPES_NODEID]));
+    CHECK(UA_Variant_hasScalarType(&a[1], &UA_TYPES[UA_TYPES_BOOLEAN]) &&
+          *(const UA_Boolean *)a[1].data);
 }
 
 static void check_cancel_row(const row *r, const UA_NodeId *reqId, const char *user,
@@ -1154,7 +1153,7 @@ static void check_cancel_row(const row *r, const UA_NodeId *reqId, const char *u
 }
 
 static void check_cancel_event(const UA_Variant *f, const UA_NodeId *reqId) {
-    UA_LocalizedText message = UA_LOCALIZEDTEXT("", "cancelled by the application");
+    UA_LocalizedText message = UA_LOCALIZEDTEXT("", "cancelled by the application " APP_URI);
     UA_NodeId type = UA_NODEID_NUMERIC(0, METHOD_EVENT);
     UA_NodeId m = UA_NODEID_NUMERIC(NS, UA_GDSID_KEYCREDENTIALSERVICETYPE_FINISHREQUEST);
     CHECK(same(&f[F_TYPE], &type, &UA_TYPES[UA_TYPES_NODEID]));
@@ -1191,10 +1190,10 @@ static void test_kc_cancelled(gds_server *s, gds_store *st) {
 
         CHECK_EQ_INT(kc_cancel(own, &pending), UA_STATUSCODE_GOOD);
         if(CHECK_EQ_INT(new_rows(s, st), 1))
-            check_cancel_row(&rows[0], &pending, "", "cancelled by the application");
+            check_cancel_row(&rows[0], &pending, "", "cancelled by the application " APP_URI);
         CHECK_EQ_INT(kc_cancel(own, &approved), UA_STATUSCODE_GOOD);
         if(CHECK_EQ_INT(new_rows(s, st), 1))
-            check_cancel_row(&rows[0], &approved, "", "cancelled by the application");
+            check_cancel_row(&rows[0], &approved, "", "cancelled by the application " APP_URI);
         CHECK_EQ_INT(kc_cancel(own, &approved), UA_STATUSCODE_BADINVALIDARGUMENT);
         CHECK_EQ_INT(new_rows(s, st), 0);
 
@@ -1210,7 +1209,7 @@ static void test_kc_cancelled(gds_server *s, gds_store *st) {
         (void)new_rows(s, st);
         CHECK_EQ_INT(kc_cancel(kc, &theirs), UA_STATUSCODE_GOOD);
         if(CHECK_EQ_INT(new_rows(s, st), 1))
-            check_cancel_row(&rows[0], &theirs, "kc", "cancelled");
+            check_cancel_row(&rows[0], &theirs, "kc", "cancelled, for the application " APP_URI);
     }
     watcher_clear(&seen);
     disconnect(watch);
