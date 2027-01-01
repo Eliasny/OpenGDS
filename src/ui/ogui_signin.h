@@ -14,7 +14,9 @@
  * (no CA chosen, or the server's certificate is not from it), the dialog
  * fetches the server's certificate, shows it with ogui_cert_trust_dialog
  * and, only if the person trusts it, keeps it (ogui_pki_trust) and
- * connects again. The address, user name, file paths and the way of
+ * connects again. A renewal of a certificate trusted before by the same CA
+ * (ogui_pki_is_renewal) is kept without the question, and once connected the
+ * status bar of `parent`, a window of the shell, says so. The address, user name, file paths and the way of
  * signing in are remembered per program in
  * <config>/opengds/<program>.ini; passwords never are.
  * SPDX-License-Identifier: MPL-2.0 */
