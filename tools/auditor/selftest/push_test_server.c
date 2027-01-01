@@ -525,7 +525,7 @@ static int usage(const char *argv0) {
             "          [--admin-cert gds.der]... [--no-anonymous] [--accept-keys] [--setup]\n"
             "          [--reverse-connect URL]... [--lose-admin kill|hang|close]\n"
             "          [--max-sessions N] [--slow-csr S] [--stall S] [--break MUTANT]\n"
-            "          [--list-mutants]\n",
+            "          [--many-rejected] [--list-mutants]\n",
             argv0);
     return 2;
 }
@@ -550,6 +550,10 @@ int main(int argc, char **argv) {
         }
         if(!strcmp(a, "--accept-keys")) { /* SupportedPrivateKeyFormats ["PEM"] */
             pm_accept_keys(true);
+            continue;
+        }
+        if(!strcmp(a, "--many-rejected")) { /* a rejected list of 1.5 MB */
+            pm_many_rejected();
             continue;
         }
         if(!strcmp(a, "--setup")) { /* application setup state (Annex G.2) */

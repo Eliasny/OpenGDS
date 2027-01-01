@@ -34,6 +34,9 @@ void pm_store(const char *pki);
 /* --accept-keys: advertise SupportedPrivateKeyFormats ["PEM"] and take a
  * pushed private key (12 §7.10.5). Call before pm_install. */
 void pm_accept_keys(bool on);
+/* GetRejectedList answers with 100 entries of 15,000 bytes, more than an
+ * OpenGDS client takes in one message */
+void pm_many_rejected(void);
 /* --slow-csr: CreateSigningRequest takes this long before it answers, like a
  * device that makes a key pair slowly. */
 void pm_slow_csr(unsigned seconds);

@@ -1593,9 +1593,23 @@ static void reject_clear(void) {
     R.n = 0;
 }
 
+#define PM_MANY 100
+#define PM_MANY_SIZE 15000
+static bool manyRejected;
+
+void pm_many_rejected(void) { manyRejected = true; }
+
 static UA_StatusCode rejected_out(size_t outputSize, UA_Variant *output) {
     if(outputSize < 1)
         return UA_STATUSCODE_BADINTERNALERROR;
+    if(manyRejected) {
+        static UA_Byte entry[PM_MANY_SIZE];
+        static UA_ByteString many[PM_MANY];
+        for(size_t i = 0; i < PM_MANY; i++)
+            many[i] = (UA_ByteString){sizeof(entry), entry};
+        return UA_Variant_setArrayCopy(&output[0], many, PM_MANY,
+                                       &UA_TYPES[UA_TYPES_BYTESTRING]);
+    }
     UA_ByteString all[PM_MAX_REJECTED + 1];
     size_t n = R.n;
     memcpy(all, R.c, R.n * sizeof(R.c[0]));
