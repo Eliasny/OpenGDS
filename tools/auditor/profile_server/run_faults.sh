@@ -20,6 +20,8 @@
 #                        limit: SRV-TXN-10 never applies it
 #   late-wrong-key-upd   the same at SRV-UPD-02: nothing that builds on that
 #                        Session is applied
+#   uncertain-wrong-key  a wrong key accepted, answered with an Uncertain
+#                        status: SRV-TXN-10 never applies it
 #   slow-apply           a change is in use 18 s after its ApplyChanges, and
 #                        each channel and Session of the Auditor raises audit
 #                        events meanwhile: SRV-AUD-01 and -02 pass
@@ -42,6 +44,8 @@
 #                        Not tested, no crash
 # Usage: run_faults.sh <bindir> <workdir> <expected-dir> <port>
 #   ONLY  run only this one
+#   LAST  (set here) a line the server prints at its end: it is then ended
+#         with SIGINT, which alone lets it print
 # SPDX-License-Identifier: MPL-2.0
 set -u
 . "$(dirname "$0")/../../../tests/listening.sh" # listening()
@@ -94,6 +98,14 @@ fault() {
         --allow-changes $opts --only "$tests" --expect "$E/fault_$name.csv" \
         > "$W/$name.tap" 2>&1
     got=$?
+    if [ -n "${LAST:-}" ]; then
+        kill -INT "$SRV" 2>/dev/null
+        i=0
+        until grep -q "$LAST" "$W/server-$name.log" || [ $i -gt 100 ]; do
+            i=$((i + 1))
+            sleep 0.1
+        done
+    fi
     kill -KILL "$SRV" 2>/dev/null
     wait "$SRV" 2>/dev/null
     SRV=""
@@ -182,8 +194,35 @@ for name in late-wrong-key late-wrong-key-upd; do
         RC=1
     fi
 done
+LAST="^session events raised: "
 fault slow-apply 0 "SRV-TL-02,SRV-UPD-01,SRV-TXN-03,SRV-AUD-01,SRV-AUD-02" \
     "--settle-timeout 60" --apply-delay 18 --session-events
+LAST=
+# without these the verdicts would also hold with no change late and no event
+# to drop: more events than the Auditor holds (128)
+if [ -z "$ONLY" ] || [ "$ONLY" = slow-apply ]; then
+    if ! grep -q -e "--apply-delay: put in use" "$W/server-slow-apply.log"; then
+        echo "FAILED: slow-apply: no change was delayed"
+        RC=1
+    fi
+    n=$(sed -n 's/^session events raised: //p' "$W/server-slow-apply.log")
+    if [ "${n:-0}" -le 128 ]; then
+        echo "FAILED: slow-apply: ${n:-no} session events raised, more than 128 expected"
+        RC=1
+    fi
+fi
+fault uncertain-wrong-key 0 "SRV-TL-02,SRV-UPD-01,SRV-TXN-03,SRV-TXN-10,SRV-RESTORE" \
+    "--settle-timeout 20" --break update-wrong-key-uncertain
+if [ -z "$ONLY" ] || [ "$ONLY" = uncertain-wrong-key ]; then
+    if ! grep -q "UpdateCertificate(t-wrongkey) -> Uncertain" "$W/uncertain-wrong-key.tap"; then
+        echo "FAILED: uncertain-wrong-key: the answer was not Uncertain"
+        RC=1
+    fi
+    if grep -q "put in use a certificate whose key" "$W/server-uncertain-wrong-key.log"; then
+        echo "FAILED: uncertain-wrong-key: the wrong certificate was applied"
+        RC=1
+    fi
+fi
 
 [ $RC -eq 0 ] && echo "the pinned verdicts"
 exit $RC

@@ -44,6 +44,8 @@ void pm_apply_delay(unsigned seconds);
  * is opened, activated or closed, as a Server with Auditing TRUE raises them
  * (OPC 10000-5). Call after pm_install. */
 void pm_session_events(UA_Server *server);
+/* How many of them were raised */
+size_t pm_session_events_raised(void);
 /* A second mutant next to pm_install's; call it before pm_install. */
 void pm_also_break(const char *name);
 

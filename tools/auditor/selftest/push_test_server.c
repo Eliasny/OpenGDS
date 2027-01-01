@@ -874,6 +874,8 @@ int main(int argc, char **argv) {
                 port, pki, adminUsersSize, adminThumbsSize);
     res = UA_Server_runUntilInterrupt(server);
     UA_Server_delete(server);
+    if(sessionEvents) /* run_faults.sh reads it */
+        printf("session events raised: %zu\n", pm_session_events_raised());
     pm_clear();
     bool again = setupMode && ps_reset_requested();
     ps_clear();

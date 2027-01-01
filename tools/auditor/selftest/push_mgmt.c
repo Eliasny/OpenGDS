@@ -196,6 +196,8 @@ static const struct {
     {"kc-status-stale", "SRV-KC-10", "ServiceStatus never changes"},
     {"update-wrong-key-late", "SRV-UPD-02",
      "UpdateCertificate accepts a certificate for a key it does not hold, and answers 8 s late"},
+    {"update-wrong-key-uncertain", "SRV-UPD-02",
+     "UpdateCertificate accepts a certificate for a key it does not hold, and answers Uncertain"},
 };
 
 bool pm_mutant_known(const char *name) {
@@ -1107,6 +1109,10 @@ static UA_StatusCode scUpdateCertificate(METHOD_ARGS) {
     UA_ByteString ck = UA_BYTESTRING_NULL;
     UA_StatusCode r = update_key_checks(x, input, sessionId, &ck);
     X509_free(x);
+    /* update-wrong-key-uncertain: queued as if accepted, then answered so */
+    bool uncertain = r == UA_STATUSCODE_UNCERTAIN;
+    if(uncertain)
+        r = UA_STATUSCODE_GOOD;
     if(r != UA_STATUSCODE_GOOD && breaking("fail-aborts-txn") && P.txn && P.hasList &&
        UA_NodeId_equal(&P.owner, sessionId))
         txn_clear(); /* §7.10.2: a failed call must leave the transaction as it was */
@@ -1132,7 +1138,8 @@ static UA_StatusCode scUpdateCertificate(METHOD_ARGS) {
     if(pm_variant("apply-at-once") && (r = renegotiate_at_once()) != UA_STATUSCODE_GOOD)
         return r;
     UA_Boolean applyRequired = !pm_variant("apply-at-once");
-    return UA_Variant_setScalarCopy(&output[0], &applyRequired, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    r = UA_Variant_setScalarCopy(&output[0], &applyRequired, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    return r == UA_STATUSCODE_GOOD && uncertain ? UA_STATUSCODE_UNCERTAIN : r;
 }
 
 static UA_StatusCode txn_owner_check(const UA_NodeId *sessionId) {
@@ -1162,14 +1169,15 @@ static UA_SecurityPolicy *stale_policy(void) {
 #define DAG_NODE UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP
 #define DAG_TL_NODE UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST
 
-static void audit_event(UA_NodeId type, UA_UInt32 source, const char *what, UA_KeyValuePair *f,
-                        size_t n) {
+static UA_StatusCode audit_event(UA_NodeId type, UA_UInt32 source, const char *what,
+                                 UA_KeyValuePair *f, size_t n) {
     UA_KeyValueMap m = {n, f};
     UA_StatusCode r = UA_Server_createEvent(P.server, ns0(source), type, 100,
                                             UA_LOCALIZEDTEXT("en", (char *)(uintptr_t)what), &m,
                                             NULL, NULL);
     UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "audit event: %s -> %s", what,
                 UA_StatusCode_name(r));
+    return r;
 }
 
 static UA_StatusCode auditing_read(UA_Server *server, const UA_NodeId *sessionId,
@@ -1401,10 +1409,11 @@ static void note_uri(const UA_ByteString *cert) {
                        "put in use a certificate with another ApplicationUri");
 }
 
-/* update-no-key-check, update-wrong-key-late: says that the queued certificate, whose key is not
- * held, is about to be put in use, which run_faults.sh looks for */
+/* update-no-key-check, update-wrong-key-late and -uncertain: says that the queued certificate,
+ * whose key is not held, is about to be put in use, which run_faults.sh looks for */
 static void note_key(void) {
-    if(!breaking("update-no-key-check") && !breaking("update-wrong-key-late"))
+    if(!breaking("update-no-key-check") && !breaking("update-wrong-key-late") &&
+       !breaking("update-wrong-key-uncertain"))
         return;
     gds_buf c = {P.cert.data, P.cert.length};
     const UA_ByteString *key = P.certKey.length ? &P.certKey : &P.ownKey;
@@ -2205,9 +2214,14 @@ static UA_StatusCode update_checks(X509 *x, const UA_Variant *issuers, const UA_
     UA_StatusCode r = len > 0 ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADCERTIFICATEINVALID;
     if(r == UA_STATUSCODE_GOOD && !keyGiven && !breaking("update-no-key-check"))
         r = key_for(&c, session, key);
+    bool uncertain = false;
     if(r != UA_STATUSCODE_GOOD && !keyGiven && breaking("update-wrong-key-late")) {
         r = UA_STATUSCODE_GOOD;
         (void)sleep(LATE_ANSWER_S);
+    }
+    if(r != UA_STATUSCODE_GOOD && !keyGiven && breaking("update-wrong-key-uncertain")) {
+        r = UA_STATUSCODE_GOOD;
+        uncertain = true;
     }
     OPENSSL_free(der);
     if(r == UA_STATUSCODE_GOOD)
@@ -2221,7 +2235,7 @@ static UA_StatusCode update_checks(X509 *x, const UA_Variant *issuers, const UA_
     if(r != UA_STATUSCODE_GOOD)
         secret_clear(key);
     ERR_clear_error();
-    return r;
+    return r == UA_STATUSCODE_GOOD && uncertain ? UA_STATUSCODE_UNCERTAIN : r;
 }
 
 /* OPC 10000-4 validation, as far as this target goes: validity times, and a
@@ -2407,6 +2421,12 @@ static UA_StatusCode tlRemoveCertificate(METHOD_ARGS) {
 
 /* ---------------- --session-events ---------------- */
 
+static size_t sessionEventsRaised;
+
+size_t pm_session_events_raised(void) {
+    return sessionEventsRaised;
+}
+
 static void connection_event(UA_Server *server, UA_ApplicationNotificationType type,
                              const UA_KeyValueMap payload) {
     (void)server, (void)payload;
@@ -2429,7 +2449,8 @@ static void connection_event(UA_Server *server, UA_ApplicationNotificationType t
     for(size_t i = 0; i < GDS_ARRAY_SIZE(events); i++)
         if(events[i].what == type) /* a talkative Server: two of each */
             for(int k = 0; k < 2; k++)
-                audit_event(ns0(events[i].event), UA_NS0ID_SERVER, events[i].name, NULL, 0);
+                sessionEventsRaised += audit_event(ns0(events[i].event), UA_NS0ID_SERVER,
+                                                   events[i].name, NULL, 0) == UA_STATUSCODE_GOOD;
 }
 
 void pm_session_events(UA_Server *server) {

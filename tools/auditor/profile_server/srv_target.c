@@ -286,8 +286,12 @@ bool st_no_answer(UA_Client *c, UA_StatusCode r) {
 const char *st_unclear(UA_Client *c, UA_StatusCode r) {
     if(st_no_answer(c, r))
         return "no answer";
+    if(r != UA_STATUSCODE_GOOD && !UA_StatusCode_isBad(r)) /* Uncertain, or a Good sub-code */
+        return "an answer that is no refusal";
+    /* the last two: the client's own, when it cannot decode the response */
     if(r == UA_STATUSCODE_BADUNEXPECTEDERROR || r == UA_STATUSCODE_BADDECODINGERROR ||
-       r == UA_STATUSCODE_BADCOMMUNICATIONERROR)
+       r == UA_STATUSCODE_BADCOMMUNICATIONERROR || r == UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED ||
+       r == UA_STATUSCODE_BADOUTOFMEMORY)
         return "an answer the Auditor cannot read";
     return NULL;
 }
