@@ -23,6 +23,8 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <stdio.h>
 #include <unistd.h>
 
 #include "ca.h"
@@ -69,8 +71,8 @@ static UA_StatusCode call_status(gds_server *s, gds_session *as, UA_UInt32 metho
     return r;
 }
 
-/* A CSR of the registered application for certType: RSA 2048, or an EC key
- * on the type's curve. */
+/* A CSR of the registered application for certType: RSA 2048, or a key of
+ * the type's curve. */
 static gds_status make_csr_of(gds_server *s, const UA_NodeId *appId, UA_UInt32 certType,
                               gds_buf *out) {
     UA_ApplicationRecordDataType rec;
@@ -84,6 +86,8 @@ static gds_status make_csr_of(gds_server *s, const UA_NodeId *appId, UA_UInt32 c
         key = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
     else if(certType == UA_NS0ID_ECCNISTP384APPLICATIONCERTIFICATETYPE)
         key = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-384");
+    else if(certType == UA_NS0ID_ECCCURVE448APPLICATIONCERTIFICATETYPE)
+        key = EVP_PKEY_Q_keygen(NULL, NULL, "ED448");
     else
         key = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)2048);
     gds_status r = csr_make(key, san, out);
@@ -117,10 +121,12 @@ static bool register_app(gds_server *s, const char *uri, UA_NodeId *appId) {
 static void check_issuers(gds_server *s, UA_UInt32 certType, const UA_Variant *v) {
     const gds_buf *want = gds_issuer_cert(s, certType);
     const UA_ByteString *got = v->data;
-    if(CHECK(want != NULL) && CHECK(v->arrayLength == 1) &&
+    if(CHECK(want != NULL) && want && CHECK(v->arrayLength == 1) &&
        CHECK(UA_Variant_hasArrayType(v, &UA_TYPES[UA_TYPES_BYTESTRING])))
         CHECK(got[0].length == want->len && memcmp(got[0].data, want->data, want->len) == 0);
 }
+
+static UA_NodeId lastRequest; /* the newest one issue_type fetched */
 
 /* StartSigningRequest for certType, then FinishRequest until the worker
  * has signed: the issued certificate in *cert. */
@@ -160,7 +166,8 @@ static bool issue_type(gds_server *s, const UA_NodeId *appId, UA_UInt32 certType
         if(r == UA_STATUSCODE_BADNOTHINGTODO)
             usleep(20000);
     }
-    UA_NodeId_clear(&reqId);
+    UA_NodeId_clear(&lastRequest);
+    lastRequest = reqId;
     return ok && CHECK_EQ_INT(r, UA_STATUSCODE_GOOD) && cert->length > 0;
 }
 
@@ -328,9 +335,9 @@ static void test_get_and_check(gds_server *s, const UA_NodeId *app, const UA_Byt
 /* open62541 loads the ECC CRLs, which are below 256 bytes when empty
  * (docs/upstream/09-short-der-crl.md, patch 0007). */
 static void check_crls_load(gds_ca *ca) {
-    for(unsigned i = GDS_CA_ISSUER_P256; i < GDS_CA_ISSUERS; i++) {
+    for(unsigned i = GDS_CA_ISSUER_P256; i < GDS_CA_ISSUERS_BASE; i++) {
         gds_buf der = {0};
-        if(!CHECK(gds_ca_get_issuer_crl(ca, (gds_ca_issuer)i, &der) == GDS_OK)) // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange): i < GDS_CA_ISSUERS
+        if(!CHECK(gds_ca_get_issuer_crl(ca, (gds_ca_issuer)i, &der) == GDS_OK)) // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange): i < GDS_CA_ISSUERS_BASE
             continue;
         CHECK(der.len < 256); /* empty: the short DER form 0x30 0x81 */
         UA_ByteString b = {der.len, der.data};
@@ -538,7 +545,8 @@ static void test_unregister(gds_server *s, gds_ca *ca, const UA_NodeId *b) {
 
 /* Remove the CA of an earlier run: each issuer's directory holds these. */
 static void fresh_ca(const char *caDir) {
-    static const char *const sub[] = {"", "/nistP256", "/nistP384"};
+    static const char *const sub[] = {"", "/nistP256", "/nistP384", "/curve448",
+                                      "/curve448.away"};
     static const char *const file[] = {"ca.der", "ca.crl", "ca.key.pem"};
     for(size_t i = GDS_ARRAY_SIZE(sub); i-- > 0;) {
         char path[1100];
@@ -548,6 +556,182 @@ static void fresh_ca(const char *caDir) {
         if(i > 0 && gds_path(path, sizeof(path), "%s%s", caDir, sub[i]) == GDS_OK)
             (void)rmdir(path);
     }
+}
+
+/* ---- a CA whose directory is gone ---- */
+
+static gds_server *server_up(const gds_server_config *cfg) {
+    gds_server *s = NULL;
+    if(!CHECK(gds_server_new(cfg, &s) == GDS_OK) || !s)
+        return NULL;
+    UA_Server_setAdminSessionContext(gds_server_ua(s), &admin);
+    CHECK(gds_threads_start(s) == GDS_OK);
+    return s;
+}
+
+static void server_down(gds_server *s) {
+    if(s)
+        UA_Server_setAdminSessionContext(gds_server_ua(s), NULL);
+    gds_server_delete(s);
+}
+
+/* server_up; said: what went to stderr meanwhile, a string */
+static gds_server *server_up_said(const char *dir, const gds_server_config *cfg, gds_buf *said) {
+    char err[1100];
+    gds_buf_free(said);
+    if(!CHECK(gds_path(err, sizeof(err), "%s/stderr", dir) == GDS_OK))
+        return NULL;
+    int fd = open(err, O_WRONLY | O_CREAT | O_TRUNC, 0600), was = dup(2);
+    if(!CHECK(fd >= 0 && was >= 0 && dup2(fd, 2) == 2))
+        return NULL;
+    gds_server *s = server_up(cfg);
+    CHECK(dup2(was, 2) == 2);
+    (void)close(was);
+    (void)close(fd);
+    if(CHECK(gds_file_read(err, 65536, said) == GDS_OK &&
+             gds_buf_append(said, "", 1, 65537) == GDS_OK))
+        fputs((const char *)said->data, stderr);
+    return s;
+}
+
+static UA_StatusCode unregister(gds_server *s, const UA_NodeId *appId) {
+    UA_Variant in;
+    UA_Variant_setScalar(&in, (void *)(uintptr_t)appId, &UA_TYPES[UA_TYPES_NODEID]);
+    return call_status(s, &admin, UA_GDSID_DIRECTORY_UNREGISTERAPPLICATION, &in, 1);
+}
+
+static UA_StatusCode finish_again(gds_server *s, const UA_NodeId *appId, const UA_NodeId *reqId) {
+    UA_Variant in[2];
+    UA_Variant_setScalar(&in[0], (void *)(uintptr_t)appId, &UA_TYPES[UA_TYPES_NODEID]);
+    UA_Variant_setScalar(&in[1], (void *)(uintptr_t)reqId, &UA_TYPES[UA_TYPES_NODEID]);
+    UA_CallMethodResult res = call_as(s, &admin, UA_GDSID_DIRECTORY_FINISHREQUEST, in, 2);
+    UA_StatusCode r = res.statusCode;
+    UA_CallMethodResult_clear(&res);
+    return r;
+}
+
+/* What the checks of a server without the Curve448 CA look at */
+typedef struct {
+    gds_ca *ca;
+    UA_NodeId x, y, xReq;
+    UA_ByteString rsa, cx, cy; /* x's RSA and Curve448 certificates, y's */
+} gone;
+
+/* Nothing of the CA that is gone can be revoked, and no other CA gets it. */
+static void check_without_ca(gds_server *s, const gone *g) {
+    int before = 0, n = 0;
+    CHECK(!on_crl(g->ca, &g->cx, &before));
+    CHECK_EQ_INT(finish_again(s, &g->x, &g->xReq), UA_STATUSCODE_BADUNEXPECTEDERROR);
+    CHECK_EQ_INT(revoke_cert(s, &admin, &g->x, &g->cx), UA_STATUSCODE_BADINTERNALERROR);
+    CHECK(!on_crl(g->ca, &g->cx, &n) && n == before);
+    /* the serial for the library's own revocation, both ways to name its CA */
+    UA_ByteString serial = store_revoke(s, &g->x, &g->cx);
+    UA_NodeId t = UA_NODEID_NUMERIC(0, UA_NS0ID_ECCCURVE448APPLICATIONCERTIFICATETYPE);
+    CHECK_EQ_INT(gds_server_revoke_serial(s, &serial, &g->cx, NULL), GDS_ENOTFOUND);
+    CHECK_EQ_INT(gds_server_revoke_serial(s, &serial, NULL, &t), GDS_ENOTFOUND);
+    UA_ByteString_clear(&serial);
+    CHECK(!on_crl(g->ca, &g->cx, &n) && n == before);
+    /* nothing of y's can be revoked; x's RSA one is, and both stay */
+    CHECK_EQ_INT(unregister(s, &g->y), UA_STATUSCODE_BADINTERNALERROR);
+    CHECK(!on_crl(g->ca, &g->cy, &n) && n == before);
+    CHECK_EQ_INT(unregister(s, &g->x), UA_STATUSCODE_BADINTERNALERROR);
+    CHECK(on_crl(g->ca, &g->rsa, &n) && n == before + 1);
+    CHECK(!on_crl(g->ca, &g->cx, NULL));
+    UA_ApplicationRecordDataType rec;
+    CHECK_EQ_INT(gds_load_app(s, &g->y.identifier.guid, &rec), UA_STATUSCODE_GOOD);
+    UA_ApplicationRecordDataType_clear(&rec);
+}
+
+/* Two applications with certificates, x's and y's Curve448 ones among them */
+static bool issue_for_two(const gds_server_config *cfg, gone *g) {
+    gds_server *s = server_up(cfg);
+    bool ok = s && register_app(s, TEST_URI ":x", &g->x) && register_app(s, TEST_URI ":y", &g->y) &&
+              issue(s, &g->x, &g->rsa) &&
+              issue_type(s, &g->x, UA_NS0ID_ECCCURVE448APPLICATIONCERTIFICATETYPE, &g->cx) &&
+              UA_NodeId_copy(&lastRequest, &g->xReq) == UA_STATUSCODE_GOOD &&
+              issue_type(s, &g->y, UA_NS0ID_ECCCURVE448APPLICATIONCERTIFICATETYPE, &g->cy);
+    server_down(s);
+    return ok;
+}
+
+/* The directory taken away: the start says so, and the calls fail. */
+static void without_ca(const char *d, const gds_ca_config *cc, gds_server_config *cfg, gone *g) {
+    if(!CHECK(gds_ca_openssl_open(cc, &g->ca) == GDS_OK))
+        return;
+    cfg->ca = g->ca;
+    gds_buf said = {0};
+    gds_server *s = server_up_said(d, cfg, &said);
+    CHECK(said.data && strstr((const char *)said.data, "no CA for ca_dir/curve448, which") &&
+          strstr((const char *)said.data, "restore it from the backup"));
+    if(s)
+        check_without_ca(s, g);
+    server_down(s);
+    gds_buf_free(&said);
+    gds_ca_close(g->ca);
+    g->ca = NULL;
+}
+
+/* With it back, all works again. */
+static void with_ca_back(const char *d, const gds_ca_config *cc, gds_server_config *cfg, gone *g) {
+    if(!CHECK(gds_ca_openssl_open(cc, &g->ca) == GDS_OK))
+        return;
+    cfg->ca = g->ca;
+    gds_buf said = {0};
+    gds_server *s = server_up_said(d, cfg, &said);
+    CHECK(said.data && !strstr((const char *)said.data, "no CA "));
+    if(s) {
+        CHECK_EQ_INT(unregister(s, &g->y), UA_STATUSCODE_GOOD);
+        CHECK(on_issuer_crl(g->ca, GDS_CA_ISSUER_ED448, &g->cy, NULL));
+    }
+    server_down(s);
+    gds_buf_free(&said);
+    gds_ca_close(g->ca);
+    g->ca = NULL;
+}
+
+/* The Curve448 CA's directory is taken away after it issued certificates: no
+ * other CA gets their serials or stands in for theirs, revoking them fails,
+ * the start says which directory is gone, and with it back all works. */
+static void test_missing_ca(const char *dir, const gds_server_config *base,
+                            const gds_ca_config *baseCa) {
+    char d[1024], db[1100], caDir[1100], sub[1200], away[1200];
+    if(!CHECK(gds_path(d, sizeof(d), "%s/gone", dir) == GDS_OK &&
+              gds_path(db, sizeof(db), "%s/store.db", d) == GDS_OK &&
+              gds_path(caDir, sizeof(caDir), "%s/ca", d) == GDS_OK &&
+              gds_path(sub, sizeof(sub), "%s/curve448", caDir) == GDS_OK &&
+              gds_path(away, sizeof(away), "%s.away", sub) == GDS_OK))
+        return;
+    (void)unlink(db);
+    fresh_ca(caDir);
+    CHECK(gds_mkdirs(sub, 0700) == GDS_OK);
+    gds_ca_config cc = *baseCa;
+    cc.dir = caDir;
+    gds_server_config cfg = *base;
+    gone g;
+    memset(&g, 0, sizeof(g));
+    gds_store *st = NULL;
+    if(!CHECK(gds_ca_openssl_open(&cc, &g.ca) == GDS_OK) ||
+       !CHECK(gds_store_open(db, &st) == GDS_OK)) {
+        gds_ca_close(g.ca);
+        return;
+    }
+    cfg.ca = g.ca;
+    cfg.store = st;
+    bool ok = issue_for_two(&cfg, &g);
+    gds_ca_close(g.ca);
+    g.ca = NULL;
+    if(ok && CHECK(rename(sub, away) == 0)) {
+        without_ca(d, &cc, &cfg, &g);
+        if(CHECK(rename(away, sub) == 0))
+            with_ca_back(d, &cc, &cfg, &g);
+    }
+    gds_store_close(st);
+    UA_NodeId_clear(&g.x);
+    UA_NodeId_clear(&g.y);
+    UA_NodeId_clear(&g.xReq);
+    UA_ByteString_clear(&g.rsa);
+    UA_ByteString_clear(&g.cx);
+    UA_ByteString_clear(&g.cy);
 }
 
 int main(int argc, char **argv) {
@@ -626,8 +810,10 @@ int main(int argc, char **argv) {
     }
     gds_server_delete(s);
     gds_store_close(st);
+    gds_ca_close(ca);
+    test_missing_ca(argv[1], &cfg, &cc);
+    UA_NodeId_clear(&lastRequest);
     UA_ByteString_clear(&cert);
     UA_ByteString_clear(&key);
-    gds_ca_close(ca);
     return CHECK_DONE();
 }

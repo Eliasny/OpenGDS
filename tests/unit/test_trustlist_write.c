@@ -271,8 +271,8 @@ static void test_open_rules(gds_server *s) {
  * certificates, Issuer CRLs. tc and tl count one entry for the GDS: the
  * other issuing CAs (P-256, P-384) and their CRLs are added here. */
 static bool sizes(gds_server *s, size_t tc, size_t tl, size_t ic, size_t il) {
-    tc += GDS_CA_ISSUERS - 1;
-    tl += GDS_CA_ISSUERS - 1;
+    tc += GDS_CA_ISSUERS_BASE - 1;
+    tl += GDS_CA_ISSUERS_BASE - 1;
     UA_TrustListDataType now;
     if(gds_trustlist_data(s, UA_TRUSTLISTMASKS_ALL, &now) != UA_STATUSCODE_GOOD)
         return false;
@@ -338,7 +338,7 @@ static void test_write_apply(gds_server *s, const tcert *app) {
     CHECK(last_update(s) > lu1);
     CHECK(gds_trustlist_data(s, UA_TRUSTLISTMASKS_TRUSTEDCERTIFICATES, &tl) ==
           UA_STATUSCODE_GOOD);
-    CHECK(tl.trustedCertificatesSize == GDS_CA_ISSUERS + 1 && tl.trustedCrlsSize == 0 &&
+    CHECK(tl.trustedCertificatesSize == GDS_CA_ISSUERS_BASE + 1 && tl.trustedCrlsSize == 0 &&
           tl.specifiedLists == UA_TRUSTLISTMASKS_TRUSTEDCERTIFICATES);
     UA_TrustListDataType_clear(&tl);
 }
@@ -417,7 +417,7 @@ static void test_remove(gds_server *s, const tcert *app) {
     CHECK(remove_tp(s, "not hex", true) == UA_STATUSCODE_BADINVALIDARGUMENT);
     CHECK(remove_tp(s, tp, false) == UA_STATUSCODE_BADINVALIDARGUMENT); /* wrong list */
     CHECK(remove_tp(s, tpGds, true) == UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE);
-    for(size_t i = 1; i < GDS_CA_ISSUERS; i++) { /* the ECC CAs stay as well */
+    for(size_t i = 1; i < GDS_CA_ISSUERS_BASE; i++) { /* the ECC CAs stay as well */
         char tpEcc[41];
         UA_ByteString ecc = {s->issuerCert[i].len, s->issuerCert[i].data};
         if(!CHECK(ecc.length > 0))

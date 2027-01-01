@@ -599,9 +599,16 @@ void gds_holds_free(gds_server *s);
 bool gds_group_type(const gds_server *s, const UA_NodeId *t, UA_UInt32 *type);
 /* The issuer certificate of a CertificateType (borrowed), or NULL. */
 const gds_buf *gds_issuer_cert(const gds_server *s, UA_UInt32 certType);
-/* The issuer to return with a certificate of certType: its issuer, else
- * the RSA one. */
+/* The issuer to return with a certificate of certType: its issuer; the RSA
+ * one for an RSA type or none (requests stored before ECC). NULL, with the
+ * log line of gds_ca_missing, when the type's CA is not there. */
 const gds_buf *gds_issuer_for(const gds_server *s, UA_UInt32 certType);
+/* Log that the store holds certificates of a CA that is not there (issuer),
+ * or, for GDS_CA_ISSUER_RSA, of none of this server's CAs. */
+void gds_ca_missing(gds_ca_issuer issuer);
+/* Once at start: one such line for each CA the store holds certificates of
+ * and the CA slot does not have. */
+void gds_report_missing_cas(gds_server *s);
 /* The issuer certificates, parsed: out[0..*n) (X509_free each). */
 void gds_issuers_parse(const gds_server *s, X509 *out[GDS_CA_ISSUERS], size_t *n);
 /* StartNewKeyPairRequest secrets (gds_keypair.c). Any thread. add: copies

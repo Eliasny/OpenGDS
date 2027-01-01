@@ -799,7 +799,9 @@ GDS_MUST_CHECK gds_status gds_server_set_keycred_source(struct gds_server *s,
  * failure of that part is logged and does not change the result.
  * GDS_ESTATE on a STANDBY node (gds_server_set_role),
  * GDS_EINVAL for an empty or oversized serial or an unknown
- * certificateType, otherwise the CA's status. It blocks while the CA
+ * certificateType, GDS_ENOTFOUND when this server does not have the CA
+ * that certificate or certificateType names (no other CA gets the serial),
+ * otherwise the CA's status. It blocks while the CA
  * answers; call it from a method callback or a thread of the embedder's
  * own, after gds_server_new, and hold no lock then that a callback of
  * yours takes (it writes to the address space). No audit event: the

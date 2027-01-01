@@ -719,6 +719,7 @@ gds_status gds_server_new(const gds_server_config *cfg, gds_server **out) {
         gds_server_delete(s);
         return GDS_ENOMEM;
     }
+    gds_report_missing_cas(s);
     *out = s;
     return GDS_OK;
 }

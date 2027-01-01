@@ -42,6 +42,14 @@
 #define PLUGIN_NS "urn:opengds:test:requests:plugin"
 #define RSA_TYPE UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE
 #define P256_TYPE UA_NS0ID_ECCNISTP256APPLICATIONCERTIFICATETYPE
+#define BP256_TYPE UA_NS0ID_ECCBRAINPOOLP256R1APPLICATIONCERTIFICATETYPE
+#define BP384_TYPE UA_NS0ID_ECCBRAINPOOLP384R1APPLICATIONCERTIFICATETYPE
+#define ED25519_TYPE UA_NS0ID_ECCCURVE25519APPLICATIONCERTIFICATETYPE
+#define ED448_TYPE UA_NS0ID_ECCCURVE448APPLICATIONCERTIFICATETYPE
+
+/* The directories of the CAs that are made where theirs is there */
+static const char *const moreDirs[] = {"brainpoolP256r1", "brainpoolP384r1", "curve25519",
+                                       "curve448"};
 
 static gds_session admin, discovery;
 
@@ -188,7 +196,7 @@ static void g_destroy(void *ctx) {
 
 static gds_status gate_open(gds_ca *inner, gds_ca **out) {
     static gds_ca_backend b;
-    b.abiVersion = 4;
+    b.abiVersion = GDS_CA_ABI_VERSION;
     b.sign_csr = g_sign;
     b.get_ca_cert = g_ca_cert;
     b.get_crl = g_crl;
@@ -588,8 +596,23 @@ static EVP_PKEY *make_key(const key_case *c) {
                     : EVP_PKEY_Q_keygen(NULL, NULL, c->alg);
 }
 
+/* The certificate is signed with the key of certType's CA. */
+static void from_ca_of(const UA_ByteString *cert, UA_UInt32 certType) {
+    gds_ca_issuer i = GDS_CA_ISSUER_RSA;
+    gds_buf der = {0};
+    CHECK(gds_ca_issuer_of(certType, &i) &&
+          gds_ca_get_issuer_cert(g.inner, i, &der) == GDS_OK);
+    const unsigned char *p = cert->data, *q = der.data;
+    X509 *x = cert->length ? d2i_X509(NULL, &p, (long)cert->length) : NULL;
+    X509 *ca = der.len ? d2i_X509(NULL, &q, (long)der.len) : NULL;
+    CHECK(x && ca && X509_verify(x, X509_get0_pubkey(ca)) == 1);
+    X509_free(x);
+    X509_free(ca);
+    gds_buf_free(&der);
+}
+
 /* §7.9.3 Bad_NotSupported: "public algorithm or public key size"; the sizes
- * are §7.8.4.9's, the curves §7.8.4.11's and §7.8.4.12's. */
+ * are §7.8.4.9's, the curves §7.8.4.11's to §7.8.4.16's. */
 static void test_key(gds_server *s, const UA_NodeId *app) {
     static const key_case c[] = {
         {"RSA", 1024, NULL, RSA_TYPE, UA_STATUSCODE_BADNOTSUPPORTED},
@@ -599,6 +622,16 @@ static void test_key(gds_server *s, const UA_NodeId *app) {
         {"RSA", 2048, NULL, P256_TYPE, UA_STATUSCODE_BADNOTSUPPORTED},
         {"EC", 0, "P-384", P256_TYPE, UA_STATUSCODE_BADNOTSUPPORTED},
         {"EC", 0, "P-256", P256_TYPE, UA_STATUSCODE_GOOD},
+        {"EC", 0, "brainpoolP256r1", P256_TYPE, UA_STATUSCODE_BADNOTSUPPORTED},
+        {"EC", 0, "P-256", BP256_TYPE, UA_STATUSCODE_BADNOTSUPPORTED},
+        {"EC", 0, "brainpoolP384r1", BP256_TYPE, UA_STATUSCODE_BADNOTSUPPORTED},
+        {"EC", 0, "brainpoolP256r1", BP256_TYPE, UA_STATUSCODE_GOOD},
+        {"EC", 0, "P-384", BP384_TYPE, UA_STATUSCODE_BADNOTSUPPORTED},
+        {"EC", 0, "brainpoolP384r1", BP384_TYPE, UA_STATUSCODE_GOOD},
+        {"ED448", 0, NULL, ED25519_TYPE, UA_STATUSCODE_BADNOTSUPPORTED},
+        {"ED25519", 0, NULL, ED25519_TYPE, UA_STATUSCODE_GOOD},
+        {"ED25519", 0, NULL, ED448_TYPE, UA_STATUSCODE_BADNOTSUPPORTED},
+        {"ED448", 0, NULL, ED448_TYPE, UA_STATUSCODE_GOOD},
         {"RSA", 3072, NULL, RSA_TYPE, UA_STATUSCODE_GOOD},
     };
     gds_buf csr = {0};
@@ -610,8 +643,11 @@ static void test_key(gds_server *s, const UA_NodeId *app) {
             refused(s, app, c[i].type, &csr, c[i].want);
         } else {
             UA_NodeId req;
+            UA_ByteString cert = UA_BYTESTRING_NULL;
             CHECK_EQ_INT(start_raw(s, &admin, app, c[i].type, &csr, &req), UA_STATUSCODE_GOOD);
-            CHECK_EQ_INT(finish_wait(s, &admin, app, &req, NULL, NULL), UA_STATUSCODE_GOOD);
+            CHECK_EQ_INT(finish_wait(s, &admin, app, &req, &cert, NULL), UA_STATUSCODE_GOOD);
+            from_ca_of(&cert, c[i].type);
+            UA_ByteString_clear(&cert);
         }
         gds_buf_free(&csr);
     }
@@ -1084,6 +1120,49 @@ static void test_unregister_race(gds_server *s) {
     CHECK_EQ_INT(unregister(s, &app), UA_STATUSCODE_BADNOTFOUND);
 }
 
+/* A CA without the four directories: their types are not offered and not
+ * known (§7.9.3 Bad_InvalidArgument). */
+static void test_without_dirs(const char *dir, const gds_server_config *base,
+                              const gds_ca_config *baseCa) {
+    char db[1024], caDir[1024];
+    if(!CHECK(gds_path(db, sizeof(db), "%s/three.db", dir) == GDS_OK &&
+              gds_path(caDir, sizeof(caDir), "%s/ca-three", dir) == GDS_OK))
+        return;
+    (void)unlink(db);
+    gds_ca_config cc = *baseCa;
+    cc.dir = caDir;
+    gds_server_config cfg = *base;
+    gds_ca *ca = NULL;
+    gds_store *st = NULL;
+    gds_server *s = NULL;
+    if(CHECK(gds_ca_openssl_open(&cc, &ca) == GDS_OK) && CHECK(gds_store_open(db, &st) == GDS_OK)) {
+        cfg.ca = ca;
+        cfg.store = st;
+        CHECK(gds_server_new(&cfg, &s) == GDS_OK);
+    }
+    if(s) {
+        UA_Server_setAdminSessionContext(gds_server_ua(s), &admin);
+        UA_Variant v;
+        UA_Variant_init(&v);
+        UA_NodeId types = UA_NODEID_NUMERIC(
+            s->ns, UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_CERTIFICATETYPES);
+        CHECK(UA_Server_readValue(gds_server_ua(s), types, &v) == UA_STATUSCODE_GOOD);
+        CHECK_EQ_INT(v.arrayLength, 3);
+        UA_Variant_clear(&v);
+        UA_NodeId app;
+        gds_buf csr = {0};
+        EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, "ED25519");
+        if(register_app(s, APP_URI, &app) && CHECK(csr_make(key, "URI:" APP_URI, &csr) == GDS_OK))
+            refused(s, &app, ED25519_TYPE, &csr, UA_STATUSCODE_BADINVALIDARGUMENT);
+        EVP_PKEY_free(key);
+        gds_buf_free(&csr);
+        UA_Server_setAdminSessionContext(gds_server_ua(s), NULL);
+    }
+    gds_server_delete(s);
+    gds_store_close(st);
+    gds_ca_close(ca);
+}
+
 /* ---- main ---- */
 
 static void run(gds_server *s, const char *dir) {
@@ -1127,6 +1206,11 @@ int main(int argc, char **argv) {
     cc.dir = caDir;
     cc.caKeyBits = 2048;
     cc.keyPassphrase = &pass;
+    for(size_t i = 0; i < GDS_ARRAY_SIZE(moreDirs); i++) {
+        char d[1100];
+        CHECK(gds_path(d, sizeof(d), "%s/%s", caDir, moreDirs[i]) == GDS_OK &&
+              gds_mkdirs(d, 0700) == GDS_OK);
+    }
     gds_ca *inner = NULL, *ca = NULL;
     gds_store *st = NULL;
     UA_ByteString cert = UA_BYTESTRING_NULL, key = UA_BYTESTRING_NULL;
@@ -1170,6 +1254,7 @@ int main(int argc, char **argv) {
     gds_store_close(st);
     gds_ca_close(ca);
     gds_ca_close(inner);
+    test_without_dirs(argv[1], &cfg, &cc);
     serials_clear(&g.issued);
     serials_clear(&g.revoked);
     UA_ByteString_clear(&cert);

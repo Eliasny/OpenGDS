@@ -333,6 +333,9 @@ static gds_status sign_checks(gds_server *s, const char *actor, const UA_NodeId 
 
 static gds_status deliver(gds_server *s, const gds_request *q, UA_ByteString *cert,
                           UA_ByteString **issuers, size_t *nIssuers) {
+    const gds_buf *ib = gds_issuer_for(s, q->certType);
+    if(!ib)
+        return GDS_EREMOTE; /* its CA is gone: as a CA that cannot be reached */
     gds_lock(s);
     gds_status st = gds_store_req_set_state(s->store, &q->id, GDS_REQ_DELIVERED, &q->cert,
                                             UA_STATUSCODE_GOOD);
@@ -340,7 +343,6 @@ static gds_status deliver(gds_server *s, const gds_request *q, UA_ByteString *ce
     if(st != GDS_OK)
         return st;
     UA_ByteString c = {q->cert.len, q->cert.data}, ca = {0, NULL};
-    const gds_buf *ib = gds_issuer_for(s, q->certType);
     ca.length = ib->len;
     ca.data = ib->data;
     if(UA_ByteString_copy(&c, cert) != UA_STATUSCODE_GOOD ||

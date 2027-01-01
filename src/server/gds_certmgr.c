@@ -75,11 +75,15 @@ static UA_StatusCode group_arg(gds_server *s, size_t inputSize, const UA_Variant
 
 /* DefaultApplicationGroup.CertificateTypes (12 §7.8.3.1): the types the CA
  * issues for the group, those whose issuer the CA slot has. RsaMin is
- * deprecated with its SecurityPolicies; Elias chose RSA, P-256 and P-384
- * for 1.0 (2026-11-09). The first entry is the default. */
+ * deprecated with its SecurityPolicies and is not issued. The first entry is
+ * the default. */
 static const UA_UInt32 groupCertTypes[] = {UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE,
                                            UA_NS0ID_ECCNISTP256APPLICATIONCERTIFICATETYPE,
-                                           UA_NS0ID_ECCNISTP384APPLICATIONCERTIFICATETYPE};
+                                           UA_NS0ID_ECCNISTP384APPLICATIONCERTIFICATETYPE,
+                                           UA_NS0ID_ECCBRAINPOOLP256R1APPLICATIONCERTIFICATETYPE,
+                                           UA_NS0ID_ECCBRAINPOOLP384R1APPLICATIONCERTIFICATETYPE,
+                                           UA_NS0ID_ECCCURVE25519APPLICATIONCERTIFICATETYPE,
+                                           UA_NS0ID_ECCCURVE448APPLICATIONCERTIFICATETYPE};
 
 const gds_buf *gds_issuer_cert(const gds_server *s, UA_UInt32 certType) {
     gds_ca_issuer i;
@@ -104,7 +108,23 @@ static bool offered(const gds_server *s, UA_UInt32 type) {
 
 const gds_buf *gds_issuer_for(const gds_server *s, UA_UInt32 certType) {
     const gds_buf *b = gds_issuer_cert(s, certType);
-    return b ? b : &s->caCert; /* requests stored before ECC are all RSA */
+    gds_ca_issuer i;
+    if(b || (gds_ca_issuer_of(certType, &i) && i != GDS_CA_ISSUER_RSA)) {
+        if(!b)
+            gds_ca_missing(i);
+        return b;
+    }
+    return &s->caCert; /* requests stored before ECC are all RSA */
+}
+
+void gds_ca_missing(gds_ca_issuer issuer) {
+    const char *dir = gds_ca_issuer_dir(issuer);
+    if(dir)
+        fprintf(stderr, "opengds: no CA for ca_dir/%s, which issued certificates in the store: "
+                        "the directory is missing (or the signer is older than it); restore it "
+                        "from the backup, do not make an empty one\n", dir);
+    else
+        fprintf(stderr, "opengds: no CA of this server issued a certificate in the store\n");
 }
 
 bool gds_group_type(const gds_server *s, const UA_NodeId *t, UA_UInt32 *type) {
@@ -594,6 +614,11 @@ static UA_StatusCode take_result(gds_server *s, const void *sessionContext, cons
         st = GDS_EDENIED;
     if(st == GDS_OK && q->state == GDS_REQ_DELIVERED && q->csr.len == 0)
         st = GDS_ENOTFOUND;
+    /* a certificate whose CA is gone is not handed out with another one's:
+     * it stays Issued until the CA is back */
+    if(st == GDS_OK && (q->state == GDS_REQ_ISSUED || q->state == GDS_REQ_DELIVERED) &&
+       !gds_issuer_for(s, q->certType))
+        st = GDS_EREMOTE;
     if(st == GDS_OK && q->state == GDS_REQ_ISSUED) {
         st = deliver(s, q, key);
         lost = st == GDS_OK && q->state == GDS_REQ_FAILED;

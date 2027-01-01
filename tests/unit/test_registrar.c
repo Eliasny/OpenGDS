@@ -200,14 +200,14 @@ static void test_trust_list(gds_server *s) {
     UA_TrustListDataType tl;
     if(CHECK(gds_server_get_trust_list(s, NULL, &tl) == GDS_OK)) {
         CHECK_EQ_INT(tl.specifiedLists, UA_TRUSTLISTMASKS_ALL);
-        CHECK(tl.trustedCertificatesSize == GDS_CA_ISSUERS &&
+        CHECK(tl.trustedCertificatesSize == GDS_CA_ISSUERS_BASE &&
               tl.trustedCertificates[0].length == s->caCert.len &&
               memcmp(tl.trustedCertificates[0].data, s->caCert.data, s->caCert.len) == 0);
-        for(size_t i = 0; i < tl.trustedCertificatesSize && i < GDS_CA_ISSUERS; i++)
+        for(size_t i = 0; i < tl.trustedCertificatesSize && i < GDS_CA_ISSUERS_BASE; i++)
             CHECK(tl.trustedCertificates[i].length == s->issuerCert[i].len &&
                   memcmp(tl.trustedCertificates[i].data, s->issuerCert[i].data,
                          s->issuerCert[i].len) == 0);
-        CHECK_EQ_INT(tl.trustedCrlsSize, GDS_CA_ISSUERS);
+        CHECK_EQ_INT(tl.trustedCrlsSize, GDS_CA_ISSUERS_BASE);
     }
     /* DefaultApplicationGroup.CertificateTypes: RSA first, then the curves */
     UA_Variant v;
