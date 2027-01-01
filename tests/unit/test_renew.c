@@ -141,6 +141,7 @@ static bool same(const gds_buf *a, const gds_buf *b) {
 static const char *const otherUri = "carries another ApplicationUri than the configuration";
 static const char *const formerName = "application_uri has changed. The record of the former";
 static const char *const newOne = "opengdsd: the GDS has a new certificate. A client that";
+static const char *const command = "gdsadm apps unregister";
 
 static size_t times(const gds_buf *said, const char *line) {
     size_t n = 0;
@@ -238,7 +239,8 @@ static void test_changed_uri(const char *dir, gds_store *st, gds_ca *ca) {
         CHECK_EQ_INT(times(&said, otherUri), 1);
         CHECK_EQ_INT(times(&said, formerName), 1);
         CHECK_EQ_INT(times(&said, "name, urn:opengds:test:name-a, stays registered"), 1);
-        CHECK_EQ_INT(times(&said, "gdsadm apps unregister urn:opengds:test:name-a\n"), 1);
+        CHECK_EQ_INT(times(&said, "gdsadm apps unregister 'urn:opengds:test:name-a' "
+                                  "CONNECTION\n"), 1);
         CHECK_EQ_INT(times(&said, newOne), 1);
     }
     gds_buf_free(&first);
@@ -250,6 +252,86 @@ static void test_changed_uri(const char *dir, gds_store *st, gds_ca *ca) {
     gds_buf_free(&first);
     gds_buf_free(&cert);
     gds_buf_free(&said);
+}
+
+/* A CA that gives out its certificate and refuses to sign */
+static gds_status refuse_csr(void *ctx, const gds_ca_subject *subj, const gds_buf *csrDer,
+                             gds_ca_issued *out) {
+    (void)ctx, (void)subj, (void)csrDer, (void)out;
+    return GDS_ESTATE;
+}
+static gds_status real_ca_cert(void *ctx, gds_buf *out) {
+    return gds_ca_get_ca_cert(ctx, out);
+}
+static gds_status real_crl(void *ctx, gds_buf *out) {
+    return gds_ca_get_crl(ctx, out);
+}
+static void keep_ca(void *ctx) {
+    (void)ctx;
+}
+
+/* Issuing fails after application_uri changed: nothing about the former
+ * record, whose certificate stays in use. The start that can issue says it. */
+static void test_issue_fails(const char *dir, gds_store *st, gds_ca *ca) {
+    static const char a[] = "urn:opengds:test:fails-a", b[] = "urn:opengds:test:fails-b";
+    static const gds_ca_backend refusing = {.abiVersion = GDS_CA_ABI_VERSION,
+                                            .sign_csr = refuse_csr,
+                                            .get_ca_cert = real_ca_cert,
+                                            .get_crl = real_crl,
+                                            .destroy = keep_ca};
+    char data[1024];
+    gdsd_own_params p;
+    gds_buf first = {0}, cert = {0}, said = {0};
+    gds_ca *noSign = NULL;
+    if(own_dir(dir, "issue-fails", a, "gds.example", data, &p) &&
+       CHECK(gds_ca_wrap(&refusing, ca, &noSign) == GDS_OK) &&
+       own_start(data, &p, st, ca, &first, &said)) {
+        p.applicationUri = b;
+        if(own_start(data, &p, st, noSign, &cert, &said)) {
+            CHECK(same(&cert, &first));
+            CHECK_EQ_INT(times(&said, "going on with the present one"), 1);
+            CHECK(!times(&said, formerName) && !times(&said, command) && !times(&said, newOne));
+        }
+        if(own_start(data, &p, st, ca, &cert, &said)) {
+            CHECK(!same(&cert, &first));
+            CHECK_EQ_INT(times(&said, formerName), 1);
+            CHECK_EQ_INT(times(&said, command), 1);
+            CHECK_EQ_INT(times(&said, newOne), 1);
+        }
+    }
+    gds_ca_close(noSign);
+    gds_buf_free(&first);
+    gds_buf_free(&cert);
+    gds_buf_free(&said);
+}
+
+/* A former name in quotes for the shell; one with a quote: no command */
+static void test_quoted_former(const char *dir, gds_store *st, gds_ca *ca) {
+    static const struct {
+        const char *dir, *former, *line;
+        size_t commands;
+    } t[] = {
+        {"amp-uri", "urn:host:R&D:gds",
+         "gdsadm apps unregister 'urn:host:R&D:gds' CONNECTION\n", 1},
+        {"quote-uri", "urn:host:o'brien:gds",
+         "name, urn:host:o'brien:gds, stays registered with its certificate.\n", 0},
+    };
+    for(size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        char data[1024];
+        gdsd_own_params p;
+        gds_buf cert = {0}, said = {0};
+        if(own_dir(dir, t[i].dir, t[i].former, "gds.example", data, &p) &&
+           own_start(data, &p, st, ca, &cert, &said)) {
+            p.applicationUri = t[i].commands ? "urn:opengds:test:after-amp"
+                                             : "urn:opengds:test:after-quote";
+            if(own_start(data, &p, st, ca, &cert, &said)) {
+                CHECK_EQ_INT(times(&said, t[i].line), 1);
+                CHECK_EQ_INT(times(&said, command), t[i].commands);
+            }
+        }
+        gds_buf_free(&cert);
+        gds_buf_free(&said);
+    }
 }
 
 /* The certificate at certPath with uri as its only subjectAltName entry,
@@ -308,7 +390,7 @@ static void test_unprintable_former(const char *dir, gds_store *st, gds_ca *ca) 
        own_start(data, &p, st, ca, &cert, &said)) {
         CHECK_EQ_INT(times(&said, "record of the former name stays registered with its "
                                   "certificate.\n"), 1);
-        CHECK(!times(&said, "test:odd") && !times(&said, "gdsadm apps unregister"));
+        CHECK(!times(&said, "test:odd") && !times(&said, command));
     }
     gds_buf_free(&cert);
     gds_buf_free(&said);
@@ -588,6 +670,8 @@ int main(int argc, char **argv) {
         test_own_cert(argv[1], st, ca);
         test_changed_uri(argv[1], st, ca);
         test_unprintable_former(argv[1], st, ca);
+        test_issue_fails(argv[1], st, ca);
+        test_quoted_former(argv[1], st, ca);
         test_changed_host(argv[1], st, ca);
         test_changed_port(argv[1], st, ca);
         test_host_spelling(argv[1], st, ca);

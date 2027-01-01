@@ -323,16 +323,21 @@ static void tell_former_record(const gdsd_own_params *p, gds_store *st, const gd
     size_t n = 0;
     if(got && uri.length > 0 && uri.length < GDSD_MAX_VALUE &&
        gds_store_app_find_uri(st, &uri, 1, &found, &n) == GDS_OK && n == 1) {
-        if(log_safe(&uri))
+        if(!log_safe(&uri))
+            fprintf(stderr, "opengdsd: application_uri has changed. The record of the former "
+                            "name stays registered with its certificate.\n");
+        else if(memchr(uri.data, '\'', uri.length)) /* no quoting for the command */
+            fprintf(stderr,
+                    "opengdsd: application_uri has changed. The record of the former name, "
+                    "%.*s, stays registered with its certificate.\n",
+                    (int)uri.length, (const char *)uri.data);
+        else
             fprintf(stderr,
                     "opengdsd: application_uri has changed. The record of the former name, "
                     "%.*s, stays registered with its certificate. When no client needs it any "
-                    "more, remove it: gdsadm apps unregister %.*s\n",
+                    "more, remove it: gdsadm apps unregister '%.*s' CONNECTION\n",
                     (int)uri.length, (const char *)uri.data, (int)uri.length,
                     (const char *)uri.data);
-        else
-            fprintf(stderr, "opengdsd: application_uri has changed. The record of the former "
-                            "name stays registered with its certificate.\n");
     }
     UA_Array_delete(found, n, &UA_TYPES_GDS[UA_TYPES_GDS_APPLICATIONRECORDDATATYPE]);
     GENERAL_NAMES_free(names);
@@ -549,8 +554,6 @@ gds_status gdsd_own_cert(const gdsd_own_params *p, gds_store *st, gds_ca *ca, gd
         r = serves_configuration(p, st, cert, &now);
     if(r == GDS_OK && !now.wanted)
         return GDS_OK;
-    if(r == GDS_OK && had)
-        tell_former_record(p, st, cert);
     gds_buf newCert = {0}, newKey = {0};
     if(r == GDS_OK) {
         fprintf(stderr, "opengdsd: issuing the GDS's own certificate\n");
@@ -559,9 +562,10 @@ gds_status gdsd_own_cert(const gdsd_own_params *p, gds_store *st, gds_ca *ca, gd
     if(r == GDS_OK)
         r = gdsd_own_write(p, &newCert, &newKey);
     if(r == GDS_OK) {
-        if(had)
-            fprintf(stderr, "opengdsd: the GDS has a new certificate. A client that trusted the "
-                            "old certificate itself, and not the CA, has to trust the new one.\n");
+        if(had) {
+            fprintf(stderr, "opengdsd: the GDS has a new certificate. " GDSD_OWN_PINNED "\n");
+            tell_former_record(p, st, cert); /* the old one, before it goes */
+        }
         gds_buf_free(cert);
         gds_buf_free_secret(key);
         *cert = newCert;
