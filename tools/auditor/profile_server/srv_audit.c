@@ -41,7 +41,9 @@ static void nap_ms(long ms) {
 /* ---------------- The event watcher ---------------- */
 
 #define MAX_EVENTS 128 /* events of other kinds are dropped as they are classified */
-#define MAX_TYPES 32   /* event types whose kind is remembered */
+#define MAX_LOOKUPS 64 /* event types looked up in one test, each remembered */
+#define MORE_EVENTS "more events arrived than the Auditor holds: the counts may be wrong"
+#define TOO_MANY_TYPES "too many event types could not be looked up"
 
 /* The fields selected, in this order. The last ones are those every event of
  * an AuditUpdateMethodEventType carries (OPC 10000-5). */
@@ -65,7 +67,8 @@ static const char *const fieldNames[F_COUNT] = {
     "CertificateType", "MethodId",       "InputArguments",  "ActionTimeStamp",
     "Status",          "ServerId",       "ClientAuditEntryId", "ClientUserId"};
 
-typedef enum { KIND_UNKNOWN, KIND_TRUSTLIST, KIND_CERTIFICATE, KIND_OTHER } event_kind;
+/* KIND_LOST: the server says that its queue dropped events */
+typedef enum { KIND_UNKNOWN, KIND_TRUSTLIST, KIND_CERTIFICATE, KIND_LOST, KIND_OTHER } event_kind;
 
 typedef struct {
     UA_NodeId type;
@@ -79,13 +82,16 @@ typedef struct {
     UA_Client *c;
     event ev[MAX_EVENTS];
     size_t n;
-    /* an event did not fit in this step: one of the two types may be lost */
+    /* an event of this step did not fit here or in the server's queue: one of
+     * the two types may be lost */
     bool overflow;
     struct {
         UA_NodeId type;
         event_kind kind;
-    } known[MAX_TYPES]; /* one Browse for a type, not one for each event */
+    } known[MAX_LOOKUPS]; /* one lookup for a type, not one for each event */
     size_t knownN;
+    size_t lookups; /* of the whole test */
+    bool tooMany;   /* more than MAX_LOOKUPS were needed */
     UA_UInt32 subId;
     /* counted from ev by tally() */
     size_t tl, cert, certWrongSource;
@@ -132,6 +138,7 @@ static void on_event(UA_Client *client, UA_UInt32 subId, void *subContext, UA_UI
 static event_kind kind_of(UA_Client *c, const UA_NodeId *type) {
     UA_NodeId cur, tl = ns0(UA_NS0ID_TRUSTLISTUPDATEDAUDITEVENTTYPE),
                    cert = ns0(UA_NS0ID_CERTIFICATEUPDATEDAUDITEVENTTYPE),
+                   lost = ns0(UA_NS0ID_EVENTQUEUEOVERFLOWEVENTTYPE),
                    base = ns0(UA_NS0ID_BASEEVENTTYPE);
     if(UA_NodeId_copy(type, &cur) != UA_STATUSCODE_GOOD)
         return KIND_UNKNOWN;
@@ -139,6 +146,10 @@ static event_kind kind_of(UA_Client *c, const UA_NodeId *type) {
     for(int depth = 0; depth < 8; depth++) {
         if(UA_NodeId_equal(&cur, &tl) || UA_NodeId_equal(&cur, &cert)) {
             kind = UA_NodeId_equal(&cur, &tl) ? KIND_TRUSTLIST : KIND_CERTIFICATE;
+            break;
+        }
+        if(UA_NodeId_equal(&cur, &lost)) {
+            kind = KIND_LOST;
             break;
         }
         if(UA_NodeId_equal(&cur, &base)) {
@@ -170,17 +181,41 @@ static event_kind kind_of(UA_Client *c, const UA_NodeId *type) {
     return kind;
 }
 
-/* kind_of, remembered. A type that could not be browsed, and any type once
- * the table is full, is looked up again. */
+/* kind_of, MAX_LOOKUPS times at most in a test */
+static event_kind look_up(watcher *w, const UA_NodeId *type) {
+    if(w->lookups >= MAX_LOOKUPS) {
+        w->tooMany = true;
+        return KIND_UNKNOWN;
+    }
+    w->lookups++;
+    return kind_of(w->c, type);
+}
+
+/* look_up, remembered, also when the type could not be browsed: pump comes
+ * here for each such event on every turn. retry_unknown tries again. */
 static event_kind classify(watcher *w, const UA_NodeId *type) {
     for(size_t i = 0; i < w->knownN; i++)
         if(UA_NodeId_equal(&w->known[i].type, type))
             return w->known[i].kind;
-    event_kind kind = kind_of(w->c, type);
-    if(kind != KIND_UNKNOWN && w->knownN < MAX_TYPES &&
+    event_kind kind = look_up(w, type);
+    if(w->knownN < MAX_LOOKUPS &&
        UA_NodeId_copy(type, &w->known[w->knownN].type) == UA_STATUSCODE_GOOD)
         w->known[w->knownN++].kind = kind;
     return kind;
+}
+
+/* Once more for each type that could not be browsed and that an event held
+ * here is of. tally counts them then. */
+static void retry_unknown(watcher *w) {
+    UA_StatusCode kept = st_poll_begin(); /* as in tally */
+    for(size_t i = 0; i < w->knownN; i++) {
+        bool held = false;
+        for(size_t j = 0; j < w->n && !held; j++)
+            held = UA_NodeId_equal(&w->ev[j].type, &w->known[i].type);
+        if(held && w->known[i].kind == KIND_UNKNOWN)
+            w->known[i].kind = look_up(w, &w->known[i].type);
+    }
+    st_poll_end(kept);
 }
 
 /* Start a step: what the step before it counted or lost is gone */
@@ -191,19 +226,28 @@ static void counts_reset(watcher *w) {
     w->overflow = false;
 }
 
+/* What was let pass before the first step decides nothing: also not what
+ * tally keeps over the steps */
+static void forget_earlier(watcher *w) {
+    counts_reset(w);
+    w->tlMissing = w->certMissing = 0;
+    w->tlWrongList = false;
+}
+
 #define INHERITED ((1u << F_COUNT) - (1u << F_METHOD))
 
-/* Count the events received so far, by type, and drop those of other kinds */
+/* Count the events received so far, by type, and drop the others */
 static void tally(watcher *w) {
     w->tl = w->cert = w->certWrongSource = 0;
-    /* a Browse that fails here is tried again next time: no lost call */
+    /* a Browse that fails here is no lost call: the type stays unknown */
     UA_StatusCode kept = st_poll_begin();
     size_t keep = 0;
     for(size_t i = 0; i < w->n; i++) {
         event *e = &w->ev[i];
         if(e->kind == KIND_UNKNOWN)
             e->kind = classify(w, &e->type);
-        if(e->kind == KIND_OTHER) {
+        w->overflow = w->overflow || e->kind == KIND_LOST;
+        if(e->kind == KIND_OTHER || e->kind == KIND_LOST) {
             UA_NodeId_clear(&e->type);
             continue;
         }
@@ -279,6 +323,7 @@ static void await_events(srv_target *t, watcher *w, bool cert) {
         pump(w, 200);
     }
     pump(w, SETTLE_MS);
+    retry_unknown(w);
     tally(w);
     for(size_t i = 0; i < w->n; i++) /* how late the first one arrived */
         if(w->ev[i].kind == (cert ? KIND_CERTIFICATE : KIND_TRUSTLIST)) {
@@ -613,8 +658,10 @@ static void aud_trustlist_verdict(ga_ctx *ctx, const size_t n[4], bool addDone,
     bool ok = !s->twice && !s->noEvent && write == 1 && back == 1 &&
               (!addDone || (add == 1 && rem == 1));
     unsigned missing = w->tlMissing;
-    if(s->overflow)
-        ga_not_tested(ctx, "more events arrived than the Auditor holds: the counts may be wrong");
+    if(w->tooMany)
+        ga_not_tested(ctx, TOO_MANY_TYPES);
+    else if(!s->twice && s->overflow) /* more events cannot make two into one */
+        ga_not_tested(ctx, MORE_EVENTS);
     else if(!s->twice && s->unsure)
         ga_not_tested(ctx, "more than one event for a change after one with none (write %zu, write "
                            "back %zu, add %zu, remove %zu): an event of the earlier change may have "
@@ -656,13 +703,15 @@ static void t_aud_trustlist(ga_ctx *ctx, void *p) {
         return;
     }
     pump(&w, EARLIER_MS);
-    counts_reset(&w);
+    forget_earlier(&w);
     size_t write = 0, back = 0, add = 0, rem = 0;
     aud_steps s = {0};
     r = aud_change_list(t, ctx, &w, &write, &back, &s);
     if(r != UA_STATUSCODE_GOOD) {
         unwatch(t, &w);
-        if(s.twice)
+        if(w.tooMany)
+            ga_not_tested(ctx, TOO_MANY_TYPES);
+        else if(s.twice)
             ga_fail(ctx, "more than one TrustListUpdatedAuditEventType for a change (write %zu, "
                          "write back %zu); a later step failed: %s",
                     write, back, UA_StatusCode_name(r));
@@ -670,6 +719,8 @@ static void t_aud_trustlist(ga_ctx *ctx, void *p) {
             ga_not_tested(ctx, "more than one event for a change after one with none: an event of "
                                "the earlier change may have come late; a later step failed: %s",
                           UA_StatusCode_name(r));
+        else if(s.noEvent && s.overflow)
+            ga_not_tested(ctx, MORE_EVENTS);
         else if(s.noEvent && !s.lost)
             ga_fail(ctx, "no TrustListUpdatedAuditEventType for a change; a later step failed: %s",
                     UA_StatusCode_name(r));
@@ -724,7 +775,7 @@ static void t_aud_cert(ga_ctx *ctx, void *p) {
         return;
     }
     pump(&w, EARLIER_MS);
-    counts_reset(&w);
+    forget_earlier(&w);
     /* 1. a failing call: a certificate for a key the target does not hold */
     gds_buf good = {0}, csr = {0};
     bool acr = false;
@@ -748,6 +799,7 @@ static void t_aud_cert(ga_ctx *ctx, void *p) {
     tally(&w);
     size_t onFailure = w.cert;
     bool overflow = w.overflow;
+    bool unknownOnFailure = unclassified(&w); /* may be the event not wanted */
     counts_reset(&w);
     /* 2. a new certificate for the target's key, applied */
     r = st_admin(t);
@@ -797,8 +849,10 @@ static void t_aud_cert(ga_ctx *ctx, void *p) {
             onFailure, changed, wrongSource);
     if(!inUse)
         ga_not_tested(ctx, "t-aud-02 is not presented after ApplyChanges (SRV-TXN-03 checks it)");
+    else if(w.tooMany)
+        ga_not_tested(ctx, TOO_MANY_TYPES);
     else if(overflow)
-        ga_not_tested(ctx, "more events arrived than the Auditor holds: the counts may be wrong");
+        ga_not_tested(ctx, MORE_EVENTS);
     else if(onFailure)
         ga_fail(ctx, "a CertificateUpdatedAuditEventType for the failed UpdateCertificate");
     else if(cannotTell)
@@ -816,6 +870,9 @@ static void t_aud_cert(ga_ctx *ctx, void *p) {
         ga_warn(ctx, "one CertificateUpdatedAuditEventType, but without %s", field_list(missing));
     else if(late > ST_SLOW_SEC)
         ga_warn(ctx, "one CertificateUpdatedAuditEventType, but only %ld s after the change", late);
+    else if(unknownOnFailure)
+        ga_not_tested(ctx, "an event arrived during the failed UpdateCertificate whose type the "
+                           "Auditor could not browse");
     else
         ga_pass(ctx, "one CertificateUpdatedAuditEventType from ServerConfiguration; none for the "
                      "failed call");
