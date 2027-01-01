@@ -16,7 +16,8 @@
  * A serial goes on the CRL of the CA whose key signed its certificate and
  * on no other. When this server does not have that CA (its directory is
  * gone, or was made anew), the call fails. Only a store without cert_scan
- * cannot say which CA that is: then every CA here gets the serial.
+ * cannot say which CA that is: then every CA here gets the serial, and a
+ * certificate of none of them is not noticed (the start says so).
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/server.h>
 #include <openssl/x509.h>
@@ -36,17 +37,15 @@
 #define UNREGISTER_ROUNDS 32
 
 /* Certificates no CA here issued: bit i for the CA of issuer i, which is not
- * there, NO_CA for none that can be named and ANY_CA where the store cannot
- * say which CA it was */
+ * there, and NO_CA for none that can be named */
 #define NO_CA (1u << GDS_CA_ISSUERS)
-#define ANY_CA (1u << (GDS_CA_ISSUERS + 1))
 
 typedef struct {
     gds_buf *serials;
     gds_ca_issuer *issuers; /* the CA that issued serials[i] */
     size_t n, cap;
     gds_status err;
-    unsigned orphans;    /* NO_CA, ANY_CA and the bits of the CAs that are not there */
+    unsigned orphans;    /* NO_CA and the bits of the CAs that are not there */
     bool everyCa;        /* issuers[] says nothing: each serial goes to every CA */
     X509 *const *ca;     /* the scan's: the CAs' certificates */
     UA_Guid app;         /* the scan's filter */
@@ -126,10 +125,6 @@ static void log_orphans(unsigned bits) {
     for(unsigned i = 0; i < GDS_CA_ISSUERS; i++)
         if(bits & (1u << i))
             gds_ca_missing((gds_ca_issuer)i); // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange): i < GDS_CA_ISSUERS
-    if(bits & ANY_CA)
-        fprintf(stderr, "opengds: the store (no cert_scan) cannot say which CA issued an "
-                        "application's certificates, and not every CA is here: one may be left "
-                        "unrevoked\n");
 }
 
 static void serial_list_clear(serial_list *l) {
@@ -164,12 +159,8 @@ static gds_status revoked_of(gds_server *s, const UA_Guid *appId, serial_list *l
         } else {
             serial_list_clear(&scan);
             if(sc == GDS_EUNSUPPORTED) {
-                /* as for a serial with neither certificate nor type (serial_cas);
-                 * a CA that is not here may be the one that issued it */
+                /* as for a serial with neither certificate nor type (serial_cas) */
                 l->everyCa = true;
-                for(size_t i = 0; l->n > 0 && i < GDS_CA_ISSUERS; i++)
-                    if(s->issuerCert[i].len == 0)
-                        l->orphans = ANY_CA;
             } else {
                 st = sc;
             }
@@ -467,7 +458,12 @@ void gds_report_missing_cas(gds_server *s) {
     gds_cas_free(ca);
     if(st == GDS_OK)
         log_orphans(l.orphans);
-    else if(st != GDS_EUNSUPPORTED) /* a store without cert_scan cannot be asked */
+    else if(st == GDS_EUNSUPPORTED)
+        fprintf(stderr, "opengds: the store (no cert_scan) cannot say which CA issued a "
+                        "certificate: an application's certificates are put on the revocation "
+                        "lists of all CAs of this server, and a certificate of a CA that is no "
+                        "longer here, or that was made anew, is not noticed\n");
+    else
         fprintf(stderr, "opengds: checking the store's certificates against the CAs: %s\n",
                 gds_status_name(st));
 }

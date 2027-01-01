@@ -16,7 +16,8 @@
  * revoked on the issuer's CRL by certificate, by type, or on all of them.
  * The CA of a certificate is the one whose key signed it: a CA that is gone
  * or was made anew gets no serial, CAs whose names are cut to the same get
- * their own, and a store without cert_scan puts a serial on all of them.
+ * their own, and a store without cert_scan puts a serial on all the CAs there
+ * are.
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/plugin/certificategroup.h>
 #include <open62541/plugin/create_certificate.h>
@@ -957,23 +958,50 @@ static bool serial_on(gds_ca *ca, gds_ca_issuer issuer, const UA_ByteString *cer
     return found;
 }
 
-/* All seven CAs: one of them issued it, and each got the serial. */
-static void unregister_with_all(own_gds *o, const UA_NodeId *app, const UA_ByteString *p384) {
-    own_down(o);
-    for(size_t i = 0; i < GDS_ARRAY_SIZE(MORE_CAS); i++) {
-        char sub[1200];
-        CHECK(gds_path(sub, sizeof(sub), "%s/%s", o->caDir, MORE_CAS[i]) == GDS_OK &&
-              gds_mkdirs(sub, 0700) == GDS_OK);
+static bool said_once(const gds_buf *said, const char *what) {
+    const char *p = said->data ? strstr((const char *)said->data, what) : NULL;
+    return p && !strstr(p + 1, what);
+}
+
+/* A CA that is here and does not take the serial (a directory stands where
+ * its list is written): the unregistration fails and the record stays. */
+static void refusing_ca(own_gds *o, const UA_NodeId *app) {
+    char crl[1200], kept[1300];
+    if(!CHECK(gds_path(crl, sizeof(crl), "%s/nistP384/ca.crl", o->caDir) == GDS_OK &&
+              gds_path(kept, sizeof(kept), "%s.kept", crl) == GDS_OK && rename(crl, kept) == 0))
+        return;
+    if(CHECK(mkdir(crl, 0700) == 0)) {
+        CHECK_EQ_INT(unregister(o->s, app), UA_STATUSCODE_BADINTERNALERROR);
+        UA_ApplicationRecordDataType rec;
+        CHECK_EQ_INT(gds_load_app(o->s, &app->identifier.guid, &rec), UA_STATUSCODE_GOOD);
+        UA_ApplicationRecordDataType_clear(&rec);
+        CHECK(rmdir(crl) == 0);
     }
-    if(own_up(o)) {
-        CHECK_EQ_INT(unregister(o->s, app), UA_STATUSCODE_GOOD);
-        CHECK(serial_on(o->ca, GDS_CA_ISSUER_ED448, p384));
+    CHECK(rename(kept, crl) == 0);
+}
+
+/* An installation with RSA, P-256 and P-384 only: the application goes, and
+ * each of its serials is on all three lists. */
+static void unregister_unscanned(own_gds *o, const UA_NodeId *app, const UA_ByteString *rsa,
+                                 const UA_ByteString *p256) {
+    static const gds_ca_issuer here[] = {GDS_CA_ISSUER_RSA, GDS_CA_ISSUER_P256,
+                                         GDS_CA_ISSUER_P384};
+    gds_buf said = {0};
+    int was = said_begin(o->dir);
+    CHECK_EQ_INT(unregister(o->s, app), UA_STATUSCODE_GOOD);
+    said_end(o->dir, was, &said);
+    CHECK(said.data && !strstr((const char *)said.data, "cert_scan")); /* not per call */
+    UA_ApplicationRecordDataType rec;
+    CHECK_EQ_INT(gds_load_app(o->s, &app->identifier.guid, &rec), UA_STATUSCODE_BADNOTFOUND);
+    for(size_t i = 0; i < GDS_ARRAY_SIZE(here); i++) {
+        CHECK(serial_on(o->ca, here[i], rsa));
+        CHECK(serial_on(o->ca, here[i], p256));
     }
+    gds_buf_free(&said);
 }
 
 /* A store plugin without cert_scan: it cannot say which CA issued what, so
- * each serial goes to every CA here. Only with all seven here is that sure
- * to be the right one. */
+ * each serial goes to every CA here. The start says what that cannot see. */
 static void test_no_scan(const char *dir, const gds_server_config *base,
                          const gds_ca_config *baseCa) {
     static gds_store_backend old;
@@ -985,31 +1013,25 @@ static void test_no_scan(const char *dir, const gds_server_config *base,
        !CHECK(gds_store_sqlite_open(o.db, false, &ctx) == GDS_OK) ||
        !CHECK(gds_store_open_backend(&old, ctx, &o.st) == GDS_OK))
         return;
-    UA_NodeId app = UA_NODEID_NULL;
-    UA_ByteString rsa = UA_BYTESTRING_NULL, p384 = UA_BYTESTRING_NULL;
     gds_buf said = {0};
-    if(own_up(&o) && register_app(o.s, TEST_URI ":noscan", &app) && issue(o.s, &app, &rsa) &&
-       issue_type(o.s, &app, UA_NS0ID_ECCNISTP384APPLICATIONCERTIFICATETYPE, &p384)) {
-        /* three CAs: both are revoked where that can be done, and the call
-         * does not say all is well */
-        int was = said_begin(o.dir);
-        CHECK_EQ_INT(unregister(o.s, &app), UA_STATUSCODE_BADINTERNALERROR);
-        said_end(o.dir, was, &said);
-        CHECK(said_has(&said, "(no cert_scan) cannot say which CA"));
-        CHECK(!said_has(&said, "no CA for"));
-        CHECK(on_issuer_crl(o.ca, GDS_CA_ISSUER_P384, &p384, NULL));
-        CHECK(serial_on(o.ca, GDS_CA_ISSUER_P256, &p384));
-        CHECK(on_issuer_crl(o.ca, GDS_CA_ISSUER_RSA, &rsa, NULL));
-        /* the record stays */
-        UA_ApplicationRecordDataType rec;
-        CHECK_EQ_INT(gds_load_app(o.s, &app.identifier.guid, &rec), UA_STATUSCODE_GOOD);
-        UA_ApplicationRecordDataType_clear(&rec);
-        unregister_with_all(&o, &app, &p384);
+    int was = said_begin(o.dir);
+    bool up = own_up(&o);
+    said_end(o.dir, was, &said);
+    CHECK(said_once(&said, "the store (no cert_scan) cannot say which CA issued"));
+    UA_NodeId app = UA_NODEID_NULL, other = UA_NODEID_NULL;
+    UA_ByteString rsa = UA_BYTESTRING_NULL, p256 = UA_BYTESTRING_NULL, more = UA_BYTESTRING_NULL;
+    if(up && register_app(o.s, TEST_URI ":noscan", &app) && issue(o.s, &app, &rsa) &&
+       issue_type(o.s, &app, UA_NS0ID_ECCNISTP256APPLICATIONCERTIFICATETYPE, &p256) &&
+       register_app(o.s, TEST_URI ":refused", &other) && issue(o.s, &other, &more)) {
+        refusing_ca(&o, &other);
+        unregister_unscanned(&o, &app, &rsa, &p256);
     }
     gds_buf_free(&said);
     UA_ByteString_clear(&rsa);
-    UA_ByteString_clear(&p384);
+    UA_ByteString_clear(&p256);
+    UA_ByteString_clear(&more);
     UA_NodeId_clear(&app);
+    UA_NodeId_clear(&other);
     own_down(&o);
     gds_store_close(o.st);
 }
