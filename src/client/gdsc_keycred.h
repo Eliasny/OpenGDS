@@ -31,6 +31,8 @@
 #define GDSC_KC_URI_MAX 1024        /* ResourceUri, ProfileUri, SecurityPolicyUri */
 #define GDSC_KC_SECRET_MAX 4096     /* a plaintext secret */
 #define GDSC_KC_MAX_OBJECTS 64      /* KeyCredentialConfiguration Objects looked at */
+#define GDSC_KC_ENCRYPTED_MAX 9216  /* an EncryptedSecret */
+#define GDSC_KC_THUMB_MAX 64        /* CertificateThumbprint */
 
 /* ---- The GDS (§8.5) ---- */
 
@@ -49,13 +51,61 @@ void gdsc_kc_service_clear(gdsc_kc_service *s);
 
 /* StartRequest(applicationUri, no PublicKey, no SecurityPolicyUri, no
  * roles) and FinishRequest until the GDS has an answer, polling for up to
- * pollSeconds while it answers Bad_RequestNotComplete (§8.5.6, approval).
+ * pollSeconds while it has none yet (gdsc_kc_not_yet).
  * The secret comes back in plain text inside the encrypted session; wipe
  * it with gds_buf_free_secret. */
 GDS_MUST_CHECK UA_StatusCode gdsc_kc_request(UA_Client *c, const gdsc_kc_service *svc,
                                              const char *applicationUri, unsigned pollSeconds,
                                              char credentialId[GDSC_KC_ID_MAX + 1],
                                              gds_buf *secret);
+
+/* What FinishRequest returns (§8.5.6) */
+typedef struct {
+    char id[GDSC_KC_ID_MAX + 1];           /* CredentialId */
+    gds_buf secret;                        /* CredentialSecret, as received */
+    char thumbprint[GDSC_KC_THUMB_MAX + 1]; /* CertificateThumbprint, "" none */
+    char policy[GDSC_KC_URI_MAX + 1];      /* SecurityPolicyUri; "": the secret is plain */
+} gdsc_kc_credential;
+
+/* Wipes the secret */
+void gdsc_kc_credential_clear(gdsc_kc_credential *c);
+
+/* The SecurityPolicy to ask the service to encrypt a secret with: one of its
+ * SecurityPolicyUris that gds_enc_secret supports, channelPolicy (the policy
+ * of the channel to whoever receives the secret, may be NULL) before the
+ * others. A service without that Property: gdsPolicy, that of the Session
+ * with the GDS (§8.5.4). Bad_SecurityPolicyRejected: there is no such
+ * policy. */
+GDS_MUST_CHECK UA_StatusCode gdsc_kc_service_policy(UA_Client *c, const gdsc_kc_service *svc,
+                                                    const UA_String *channelPolicy,
+                                                    const UA_String *gdsPolicy,
+                                                    char policy[GDSC_KC_URI_MAX + 1]);
+
+/* StartRequest (§8.5.5), no roles. publicKey: the DER certificate to encrypt
+ * the secret for, with policy; NULL and "" for a plain secret. */
+GDS_MUST_CHECK UA_StatusCode gdsc_kc_start(UA_Client *c, const gdsc_kc_service *svc,
+                                           const char *applicationUri, const gds_buf *publicKey,
+                                           const char *policy, UA_NodeId *requestId);
+
+/* How gdsc_kc_finish came to its status */
+typedef struct {
+    bool answered; /* the last call returned Good: a failure is then a check of
+                    * what it returned */
+    bool waited;   /* an earlier call said "not yet" */
+} gdsc_kc_finish_state;
+
+/* FinishRequest (§8.5.6), repeated for up to pollSeconds while the service
+ * has no answer yet; 0 calls it once. Same client certificate as
+ * gdsc_kc_start. *out is cleared with gdsc_kc_credential_clear; state may be
+ * NULL. */
+GDS_MUST_CHECK UA_StatusCode gdsc_kc_finish(UA_Client *c, const gdsc_kc_service *svc,
+                                            const UA_NodeId *requestId, unsigned pollSeconds,
+                                            gdsc_kc_credential *out,
+                                            gdsc_kc_finish_state *state);
+
+/* Is r FinishRequest's "not yet"? §8.5.4 names Bad_NothingToDo, §8.5.6
+ * Bad_RequestNotComplete. */
+bool gdsc_kc_not_yet(UA_StatusCode r);
 
 /* Revoke(CredentialId) (§8.5.7) */
 GDS_MUST_CHECK UA_StatusCode gdsc_kc_revoke(UA_Client *c, const gdsc_kc_service *svc,
@@ -89,6 +139,11 @@ GDS_MUST_CHECK UA_StatusCode gdsc_kc_config_update(UA_Client *c, const UA_NodeId
                                                    const char *credentialId,
                                                    const gds_buf *secret, const char *thumbprint,
                                                    const char *policy);
+
+/* The UserExecutable attribute of the Object's UpdateCredential for this
+ * session's user. Bad_NotFound: the Object has no such Method. */
+GDS_MUST_CHECK UA_StatusCode gdsc_kc_config_may_update(UA_Client *c, const UA_NodeId *obj,
+                                                       bool *may);
 
 /* DeleteCredential (§8.6.8) */
 GDS_MUST_CHECK UA_StatusCode gdsc_kc_config_delete(UA_Client *c, const UA_NodeId *obj);

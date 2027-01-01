@@ -251,12 +251,12 @@ These requests go through the same approval policy as signing requests. The pass
 A KeyCredential is a user name and secret that an application uses with a resource that is not an OPC UA server, for example an MQTT broker for PubSub (OPC 10000-12 §8). The administrator lists each resource in the configuration; `opengdsd` then offers a KeyCredentialService Object for it under `KeyCredentialManagement` (§8.5.3):
 
 ```
-keycred_service = mqtt urn:example:broker http://opcfoundation.org/UA/Profile/Transport/pubsub-mqtt-uadp
+keycred_service = mqtt urn:example:broker http://opcfoundation.org/UA-Profile/Authentication/mqtt-username
 ```
 
 The three words are the service name (1 to 64 of `A-Z a-z 0-9 . _ -`, the BrowseName of the Object), its ResourceUri and its ProfileUris, comma-separated (at most 8). The key may be repeated for up to 8 services. Each Object has ResourceUri, ProfileUris and SecurityPolicyUris (Basic256Sha256, Aes128_Sha256_RsaOaep and Aes256_Sha256_RsaPss), the methods StartRequest and FinishRequest, and the optional Revoke.
 
-An application asks with StartRequest (§8.5.5), for itself over its own channel, or a user with the KeyCredentialAdmin role asks for it. Every call needs a SignAndEncrypt session. When the caller gives a PublicKey (an RSA certificate) and a SecurityPolicyUri, the secret is returned encrypted for that certificate as an RsaEncryptedSecret (OPC 10000-4 §7.40.2.4); without them it is returned as plain text inside the encrypted session. ECC policies are refused with Bad_SecurityPolicyRejected.
+An application asks with StartRequest (§8.5.5), for itself over its own channel, or a user with the KeyCredentialAdmin role asks for it. RequestedRoles are ignored. Every call needs a SignAndEncrypt session. When the caller gives a PublicKey (an RSA certificate) and a SecurityPolicyUri, the secret is returned encrypted for that certificate as an RsaEncryptedSecret (OPC 10000-4 §7.40.2.4); without them it is returned as plain text inside the encrypted session. ECC policies are refused with Bad_SecurityPolicyRejected.
 
 Requests follow `approval` exactly as certificate requests do: `auto` approves every request, `renewals` approves a repeat request from the application itself for a service where it already holds a credential, and `manual` approves none. A waiting request is a DialogCondition named KeyCredentialRequest under `Approvals`, answered the same way (Respond2, RegistrationAuthorityAdmin). Until then FinishRequest (§8.5.6) answers Bad_RequestNotComplete, and after a rejection Bad_RequestNotAllowed. FinishRequest must come over the same certificate as StartRequest. With CancelRequest TRUE it ends the request without a credential.
 

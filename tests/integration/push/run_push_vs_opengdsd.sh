@@ -22,9 +22,19 @@
 #      Bad_CertificateUriInvalid): refused, gdsadm says why, nothing changes
 #   7. gdsadm certs status shows the device's certificate in the store
 #   7b. gdsadm push keycred: a KeyCredential from the GDS's KeyCredential
-#       service pushed to the device (12 §8.4, §8.6), pushed again into the
-#       same Object, refused without KeyCredentialAdmin, then deleted on the
-#       device and revoked on the GDS (keycred-delete)
+#       service pushed to the device (12 §8.4, §8.6), encrypted by the GDS
+#       for the device's certificate, pushed again into the same Object,
+#       refused without KeyCredentialAdmin, then deleted on the device and
+#       revoked on the GDS (keycred-delete)
+#   7c. approval = manual: the request is still waiting when --poll-seconds
+#       ends; the command gdsadm prints, with an argument that needs quoting,
+#       collects it after the approval; run once more, it says that the GDS no
+#       longer has the request
+#   7c2. opengdsd is killed while a request waits: stdout holds one command,
+#       and that command delivers the credential once opengdsd is back
+#   7d. a device that holds a credential refuses the next one: gdsadm says
+#       that the old secret is no longer known to the GDS
+#   7e. a device without one refuses: the same report without that sentence
 #   8-10. certs revoke and apps unregister (the CRL is checked with openssl)
 #   11. gdsadm apps import of a CSV and a JSON file: per-record report,
 #       already registered records left alone, those that differ reported,
@@ -63,10 +73,12 @@ W=$(cd "$W" && pwd)
 PID=""
 DPID=""
 D2PID=""
+GPID=""
 cleanup() {
     [ -n "$PID" ] && kill "$PID" 2>/dev/null
     [ -n "$DPID" ] && kill "$DPID" 2>/dev/null
     [ -n "$D2PID" ] && kill "$D2PID" 2>/dev/null
+    [ -n "$GPID" ] && kill "$GPID" 2>/dev/null
     true
 }
 trap cleanup EXIT INT TERM
@@ -90,15 +102,18 @@ wait_log() { # wait_log <pid> <log> <what>
 printf 'secret\n' > "$W/admin.pw"
 printf 'viewer-secret\n' > "$W/viewer.pw"
 printf 'secadm-secret\n' > "$W/secadm.pw"
+printf 'ra-secret\n' > "$W/ra.pw"
 printf 'push-tracer-ca-passphrase\n' > "$W/ca.pw"
-chmod 600 "$W/admin.pw" "$W/viewer.pw" "$W/secadm.pw" "$W/ca.pw"
+chmod 600 "$W/admin.pw" "$W/viewer.pw" "$W/secadm.pw" "$W/ra.pw" "$W/ca.pw"
 CRED=$("$GDSADM" hash-password < "$W/admin.pw") || fail "gdsadm hash-password"
 VCRED=$("$GDSADM" hash-password < "$W/viewer.pw") || fail "gdsadm hash-password"
 SCRED=$("$GDSADM" hash-password < "$W/secadm.pw") || fail "gdsadm hash-password"
+RCRED=$("$GDSADM" hash-password < "$W/ra.pw") || fail "gdsadm hash-password"
 {
     echo "admin DiscoveryAdmin,CertificateAuthorityAdmin,KeyCredentialAdmin $CRED"
     echo "viewer - $VCRED"
     echo "secadm SecurityAdmin $SCRED"
+    echo "ra RegistrationAuthorityAdmin $RCRED"
 } > "$W/users"
 chmod 600 "$W/users"
 cat > "$W/opengds.conf" <<CONF
@@ -335,6 +350,14 @@ ID1=$(sed -n 's/^credential \(opengds-[0-9A-Fa-f]*\) pushed.*/\1/p' "$W/kc1.txt"
 [ -n "$ID1" ] || fail "no CredentialId in the report"
 [ "$(kc_ids)" = "$ID1" ] || fail "the GDS store does not hold exactly $ID1 for the device"
 expect "UpdateCredential: a secret of 43 bytes" "$W/device.log"
+# StartRequest named the certificate the device presents, and nothing after it
+python3 - "$W/data/opengds.db" "$NEWEST" <<'PY' || fail "StartRequest did not ask for encryption for the device's certificate"
+import sqlite3, sys
+con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+(key, policy), = con.execute("SELECT public_key, policy FROM kc_requests ORDER BY rowid DESC LIMIT 1")
+with open(sys.argv[2], "rb") as f:
+    sys.exit(not (key == f.read() and policy.endswith("#Aes256_Sha256_RsaPss")))
+PY
 # shellcheck disable=SC2046
 "$GDSADM" push keycred "$DEV_URI" --service mqtt $(conn admin "$W/admin.pw") \
     > "$W/kc2.txt" 2>&1 || { cat "$W/kc2.txt"; fail "second push keycred"; }
@@ -356,6 +379,133 @@ cat "$W/kc4.txt"
 expect "credential $ID2 deleted on" "$W/kc4.txt"
 expect "credential $ID2 revoked on the GDS" "$W/kc4.txt"
 [ -z "$(kc_ids)" ] || fail "the GDS store still holds a credential for the device"
+
+echo "=============== 7c. an approval that comes after --poll-seconds ==============="
+kc_requests() {
+    python3 - "$W/data/opengds.db" <<'PY'
+import sqlite3, sys
+con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+print(con.execute("SELECT count(*) FROM kc_requests").fetchone()[0])
+PY
+}
+restart_gds() { # restart_gds <approval> <log>
+    [ -z "$PID" ] || { kill "$PID" && wait "$PID" 2>/dev/null; }
+    sed "s/^approval = .*/approval = $1/" "$W/opengds.conf" > "$W/opengds-$1.conf"
+    "$GDSD" --config "$W/opengds-$1.conf" > "$2" 2>&1 &
+    PID=$!
+    wait_log "$PID" "$2" opengdsd
+}
+restart_gds manual "$W/gds-manual.log"
+# a file name the printed command has to quote
+ODD="$W/pw file's \$x"
+cp -p "$W/admin.pw" "$ODD"
+if "$GDSADM" push keycred "$DEV_URI" --service mqtt --endpoint-url mqtts://127.0.0.1:1883 \
+    --poll-seconds 1 --gds "$GDS" --cert "$ADM_CERT" --key "$ADM_KEY" --trust "$W/ca/ca.der" \
+    --crl "$W/ca/ca.crl" --user admin --password-file "$ODD" > "$W/kc5.txt" 2>&1; then
+    cat "$W/kc5.txt"; fail "a request nobody approved was delivered"
+fi
+cat "$W/kc5.txt"
+expect "failed at issue the credential: BadRequestNotComplete" "$W/kc5.txt"
+RID=$(sed -n 's/.*RequestId: ns=[0-9]*;g=\([0-9A-Fa-f-]*\)$/\1/p' "$W/kc5.txt")
+[ -n "$RID" ] || fail "no RequestId"
+RESUME=$(sed -n 's/^  \(.*--request-id .*\)$/\1/p' "$W/kc5.txt")
+[ -n "$RESUME" ] || fail "no command to go on with"
+ASKED=$(kc_requests)
+# still waiting: the same command again, with one --request-id
+sh -c "$RESUME" > "$W/kc6.txt" 2>&1 && { cat "$W/kc6.txt"; fail "not approved yet, but delivered"; }
+grep -qxF "  $RESUME" "$W/kc6.txt" || { cat "$W/kc6.txt"; fail "not the same command again"; }
+"$GDSADM" approvals approve --url "$GDS" --user ra --password-file "$W/ra.pw" \
+    --trust "$W/ca/ca.der" --crl "$W/ca/ca.crl" "$RID" > "$W/kc-approve.txt" 2>&1 \
+    || { cat "$W/kc-approve.txt"; fail "approvals approve"; }
+sh -c "$RESUME" > "$W/kc7.txt" 2>&1 || { cat "$W/kc7.txt"; fail "push keycred --request-id"; }
+cat "$W/kc7.txt"
+expect "pushed to .* (existing Object, .*#Aes256_Sha256_RsaPss)" "$W/kc7.txt"
+ID3=$(sed -n 's/^credential \(opengds-[0-9A-Fa-f]*\) pushed.*/\1/p' "$W/kc7.txt")
+[ -n "$ID3" ] && [ "$(kc_ids)" = "$ID3" ] || fail "the store does not hold the collected credential"
+[ "$(kc_requests)" = "$ASKED" ] || fail "--request-id made a new request"
+# the request was collected: the same command says so (§8.5.6)
+sh -c "$RESUME" > "$W/kc7.txt" 2>&1 && { cat "$W/kc7.txt"; fail "collected twice"; }
+expect "The request is not valid: the GDS no longer has this request .* Run the command again without --request-id\.$" "$W/kc7.txt"
+
+echo "=============== 7c2. the GDS goes away while a request waits ==============="
+# shellcheck disable=SC2046
+"$GDSADM" push keycred "$DEV_URI" --service mqtt --poll-seconds 60 $(conn admin "$W/admin.pw") \
+    > "$W/kc10.out" 2> "$W/kc10.err" &
+GPID=$!
+i=0
+until [ "$(kc_requests)" -gt "$ASKED" ]; do
+    i=$((i + 1))
+    kill -0 "$GPID" 2>/dev/null || { cat "$W/kc10.out" "$W/kc10.err"; fail "no request to wait for"; }
+    [ $i -gt 300 ] && fail "no StartRequest in 30 s"
+    sleep 0.1
+done
+# opengdsd answers in turn: after this call it has answered the StartRequest
+# shellcheck disable=SC2046
+"$GDSADM" roles list $(conn secadm "$W/secadm.pw") > "$W/kc-roles.txt" 2>&1 \
+    || { cat "$W/kc-roles.txt"; fail "roles list"; }
+kill -9 "$PID"
+wait "$PID" 2>/dev/null
+PID=""
+wait "$GPID" && fail "a request nobody approved was delivered"
+GPID=""
+cat "$W/kc10.out" "$W/kc10.err"
+# one instruction: the command on stdout, to which stderr points
+[ "$(grep -c '^  ' "$W/kc10.out")" = 1 ] || fail "not exactly one command line on stdout"
+grep -qE "connection to the GDS was lost while|may still be open at the GDS" "$W/kc10.out" \
+    || fail "no report of the request that is left"
+expect "Use the command below\.$" "$W/kc10.err"
+grep -q "Run the command" "$W/kc10.err" && fail "a second instruction"
+RESUME=$(sed -n 's/^  \(.*--request-id .*\)$/\1/p' "$W/kc10.out")
+RID=$(printf '%s\n' "$RESUME" | sed -n 's/.*--request-id .*g=\([0-9A-Fa-f-]*\).*/\1/p')
+[ -n "$RID" ] || fail "no command to go on with"
+restart_gds manual "$W/gds-manual2.log"
+"$GDSADM" approvals approve --url "$GDS" --user ra --password-file "$W/ra.pw" \
+    --trust "$W/ca/ca.der" --crl "$W/ca/ca.crl" "$RID" > "$W/kc-approve2.txt" 2>&1 \
+    || { cat "$W/kc-approve2.txt"; fail "approvals approve"; }
+ASKED=$(kc_requests)
+sh -c "$RESUME" > "$W/kc11.txt" 2>&1 || { cat "$W/kc11.txt"; fail "push keycred after the GDS is back"; }
+cat "$W/kc11.txt"
+ID3=$(sed -n 's/^credential \(opengds-[0-9A-Fa-f]*\) pushed.*/\1/p' "$W/kc11.txt")
+[ -n "$ID3" ] && [ "$(kc_ids)" = "$ID3" ] || fail "the store does not hold the collected credential"
+[ "$(kc_requests)" = "$ASKED" ] || fail "--request-id made a new request"
+restart_gds auto "$W/gds-auto.log"
+
+echo "=============== 7d. a refused credential, on a device that holds one ==============="
+# A second certificate from the GDS: the device's channel takes it, but it is
+# not mapped to SecurityAdmin there, so UpdateCredential refuses it
+ADM2_URI="urn:opengds:push-tracer:gdsadm2"
+"$PULL" --gds "$GDS" --pki "$W/pki-adm2" --trust "$W/ca/ca.der" --crl "$W/ca/ca.crl" \
+    --user admin --password-file "$W/admin.pw" --app-uri "$ADM2_URI" \
+    > "$W/adm2-cert.txt" 2>&1 || { cat "$W/adm2-cert.txt"; fail "a second gdsadm certificate"; }
+# shellcheck disable=SC2046
+if "$GDSADM" push keycred "$DEV_URI" --service mqtt \
+    $(conn admin "$W/admin.pw" "$W/pki-adm2/own/cert.der" "$W/pki-adm2/own/private/key.der") \
+    > "$W/kc8.txt" 2>&1; then
+    cat "$W/kc8.txt"; fail "a credential the device refused was reported as delivered"
+fi
+cat "$W/kc8.txt"
+ID4=$(kc_ids)
+[ -n "$ID4" ] && [ "$ID4" != "$ID3" ] || fail "no new credential in the store"
+expect "The GDS has issued a new credential (id $ID4), but the device did not take it: UpdateCredential failed with BadUserAccessDenied. The device still uses its old secret, which the GDS no longer knows. Run the same command again" "$W/kc8.txt"
+# shellcheck disable=SC2046
+"$GDSADM" apps unregister "$ADM2_URI" $(conn admin "$W/admin.pw") \
+    > "$W/unreg2.txt" 2>&1 || { cat "$W/unreg2.txt"; fail "apps unregister of the second gdsadm"; }
+
+echo "=============== 7e. a refused credential, on a device without one ==============="
+kill "$DPID" && wait "$DPID" 2>/dev/null
+"$DEV" --port "$DEV_PORT" --pki "$W/pki-dev" --trust "$W/ca/ca.der" --crl "$W/ca/ca.crl" \
+    --admin-cert "$ADM_CERT" --break kc-update-refuse > "$W/refusing-device.log" 2>&1 &
+DPID=$!
+wait_log "$DPID" "$W/refusing-device.log" "push_test_server --break kc-update-refuse"
+# shellcheck disable=SC2046
+if "$GDSADM" push keycred "$DEV_URI" --service mqtt $(conn admin "$W/admin.pw") \
+    > "$W/kc9.txt" 2>&1; then
+    cat "$W/kc9.txt"; fail "a credential the device refused was reported as delivered"
+fi
+cat "$W/kc9.txt"
+ID5=$(kc_ids)
+[ -n "$ID5" ] && [ "$ID5" != "$ID4" ] || fail "no new credential in the store"
+expect "The GDS has issued a new credential (id $ID5), but the device did not take it: UpdateCredential failed with BadInvalidArgument. Run the same command again" "$W/kc9.txt"
 
 echo "=============== 8. gdsadm certs revoke (no CertificateAuthorityAdmin: refused) ==============="
 # shellcheck disable=SC2046
