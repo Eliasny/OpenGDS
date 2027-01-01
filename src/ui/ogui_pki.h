@@ -47,8 +47,10 @@ gboolean ogui_pki_trust(GBytes *chain, GError **error);
  * before it; the first that is not ends the chain. */
 guint ogui_pki_add_issuers(GBytes *chain, GError **error);
 /* Whether one CA issued two certificates, as far as the CA certificate after
- * the newer one tells: it verifies both, or only one of them, or there is
- * none that verifies either */
+ * the newer one tells, which has to be one that issued itself. Issued by it is
+ * a certificate that names its key as the authority key identifier and that
+ * the key verifies. Same: both were. Other: one was, and the key does not
+ * verify the other. Unknown: everything else */
 typedef enum { OGUI_CA_UNKNOWN = 0, OGUI_CA_SAME, OGUI_CA_OTHER } ogui_same_ca;
 
 /* Whether another certificate of the application is trusted: one, not equal
@@ -73,9 +75,15 @@ GBytes *ogui_pki_load_der(const char *path, GError **error);
  * may be trusted without asking; `old` as for ogui_pki_known_application. All
  * of: that function finds one, with OGUI_CA_SAME and the certificate of
  * `chain` newer; that certificate is valid now and no CA's; the second
- * certificate of `chain`, the CA's, is valid now. Revocation is not looked
- * at. */
+ * certificate of `chain`, the CA's, is valid now; that CA also issued every
+ * trusted certificate that ogui_pki_trust(chain) would remove. Revocation is
+ * not looked at. */
 gboolean ogui_pki_is_renewal(GBytes *chain, ogui_cert_info *old);
+
+/* Whether a later certificate could renew the first of `chain`: the second is
+ * a CA certificate (ogui_cert_is_ca) that issued itself, and the first names
+ * its key as the authority key identifier and is signed with it. */
+gboolean ogui_pki_can_renew(GBytes *chain);
 
 G_END_DECLS
 
