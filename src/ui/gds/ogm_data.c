@@ -93,6 +93,20 @@ static UA_StatusCode read_user_executable(UA_Client *c, const UA_NodeId *ids, si
     return r;
 }
 
+/* Does a successful probe of RegisterApplication say nothing about
+ * DiscoveryAdmin? A server that gives the ApplicationAdmin Privilege has the
+ * Property Directory.RegisterNeedsDiscoveryAdmin (gds_plugin.h). Only a
+ * server that answers that it has no such node is one where the probe proves
+ * the Role: after any other answer no Role is named from it. */
+static gboolean register_proves_no_role(UA_Client *c) {
+    UA_Variant v;
+    UA_Variant_init(&v);
+    UA_StatusCode r = UA_Client_readValueAttribute(
+        c, UA_NODEID_STRING(APP_NS, "Directory.RegisterNeedsDiscoveryAdmin"), &v);
+    UA_Variant_clear(&v);
+    return r != UA_STATUSCODE_BADNODEIDUNKNOWN;
+}
+
 /* What the session may call (OGM_MAY_*): the methods behind the buttons,
  * each asked for itself. On failure nothing is proven and *may is 0. */
 static UA_StatusCode read_rights(UA_Client *c, UA_UInt16 ns, guint32 *may) {
@@ -122,6 +136,8 @@ static UA_StatusCode read_rights(UA_Client *c, UA_UInt16 ns, guint32 *may) {
     for(size_t i = 0; r == UA_STATUSCODE_GOOD && i < G_N_ELEMENTS(probes); i++)
         if(yes[i])
             *may |= probes[i].bit;
+    if((*may & OGM_MAY_REGISTER) && register_proves_no_role(c))
+        *may |= OGM_REGISTER_PROVES_NO_ROLE;
     return r;
 }
 
@@ -159,7 +175,8 @@ char *ogm_user_text(const char *user, guint32 may) {
     const char *roles[G_N_ELEMENTS(proves) + 1] = {NULL};
     size_t n = 0;
     for(size_t i = 0; i < G_N_ELEMENTS(proves); i++)
-        if(may & proves[i].bit)
+        if((may & proves[i].bit) &&
+           !(proves[i].bit == OGM_MAY_REGISTER && (may & OGM_REGISTER_PROVES_NO_ROLE)))
             roles[n++] = proves[i].role;
     const char *name = user ? user : "";
     if(n == 0)

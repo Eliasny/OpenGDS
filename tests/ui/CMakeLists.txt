@@ -34,6 +34,17 @@ if(TARGET ogui_net)
         target_include_directories(test_ogm_rights PRIVATE "${PROJECT_SOURCE_DIR}/tests/unit")
         target_link_libraries(test_ogm_rights PRIVATE ogui_gds)
 
+        # The same data against a server in this process that has a
+        # registration hook; left out under TSan as ui_trust_list is
+        add_executable(test_ogm_hook test_ogm_hook.c)
+        target_include_directories(test_ogm_hook PRIVATE "${PROJECT_SOURCE_DIR}/tests/unit")
+        target_link_libraries(test_ogm_hook PRIVATE ogui_gds gds_server)
+        if(NOT OPENGDS_SANITIZE MATCHES "thread")
+            add_test(NAME ui_ogm_hook
+                     COMMAND test_ogm_hook "${CMAKE_CURRENT_BINARY_DIR}/ogm-hook-run")
+            set_tests_properties(ui_ogm_hook PROPERTIES TIMEOUT 120)
+        endif()
+
         # The Manager's forms and pages, driven in the test's own window; it
         # needs a display (below)
         add_executable(test_ogm_pages test_ogm_pages.c)
