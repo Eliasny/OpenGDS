@@ -43,6 +43,7 @@ v1.5.10 (`93c3bdfc9`), on Ubuntu 24.04, GCC 13, OpenSSL 3.0.13.
 | [14. updateCertificate takes RsaSha256 only](14-update-certificate-types.md) | Not yet searched upstream. | [v1.5.11 0010](patches/v1.5.11/0010-update-certificate-configured-types.patch) | Carried: the certificates of ECC policies can be exchanged at runtime. Can go when a release takes every configured type. |
 | [15. Issuer certificates with one subject name](15-issuers-with-one-name.md) | Not yet searched upstream. OPC 10000-4 §6.1.3 (Table 100, "Trust List Check" and "Revocation Check"). | [v1.5.11 0013](patches/v1.5.11/0013-issuers-with-one-name.patch) | Carried: with several CAs of one subject name, a certificate gets the result of the CA that signed it. Can go when a release does that. |
 | [16. Browse lists nodes the session may not browse](16-browse-targets.md) | Not yet searched upstream. OPC 10000-3 §8.55: the Browse permission. | [v1.5.11 0014](patches/v1.5.11/0014-access-control-browse-targets.patch) | Carried: the dialogs of waiting approval requests are not listed to sessions that may not see them. |
+| [19. A sender holds its own message limit against its peer](19-message-limits.md) | Not yet searched upstream. OPC 10000-6 §6.7.3, §7.1.2.3 and §7.1.2.4. | none | Not carried: OpenGDS cuts its own answers. |
 
 ## Results
 

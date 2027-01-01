@@ -136,6 +136,27 @@ Clients of other libraries were tried against opengdsd before and after it began
 
 Sessions run only over SignAndEncrypt. SecurityPolicy None is open only for FindServers and GetEndpoints.
 
+A message on a connection has a limit, the same in `opengdsd` and in the clients of OpenGDS: the Acknowledge and the Hello say buffers of 65,536 bytes (less when the peer's are smaller), MaxMessageSize 1,310,720 and MaxChunkCount 320.
+
+- A chunk above the buffer: `opengdsd` sends an Error message with Bad_TcpMessageTooLarge (OPC 10000-6 §7.1.5) and closes the connection.
+- A request above MaxMessageSize or MaxChunkCount, which a client must not send (§7.1.2.4): the same Error at the chunk that passes the limit, and the connection is closed. The standard names no status for this; it is what open62541 answers.
+- An answer of `opengdsd` above the limit: an Error message with Bad_ResponseTooLarge, and the connection is closed. `opengdsd` also applies its own limit when a client accepts more, and cuts the answers that can grow (below), so only a caller that asks for very much in one request gets there: thousands of nodes in one Read, or one field of an event selected many times.
+- A server's answer above the limit of an OpenGDS client: the client closes the SecureChannel, the call returns Bad_SecureChannelClosed, and standard error has `Processing the message returned the error code BadTcpMessageTooLarge`.
+
+What `opengdsd` cuts, to at most 1 MiB in one answer:
+
+| Answer | How the rest comes |
+|---|---|
+| Read of a TrustList file | shorter than asked for (OPC 10000-20 §4.2.4); Read on |
+| QueryApplications | fewer records than maxRecordsToReturn, and NextRecordId says where to go on |
+| HistoryRead of events | fewer events, and a continuation point |
+| GetRejectedList | the older entries are left out (OPC 10000-12, GetRejectedList) |
+| Publish | at most 16 notifications; MoreNotifications says there are more |
+
+QueryServers has no way to say that there is more, so it answers Bad_ResponseTooLarge instead (Application records).
+
+An embedding program changes the server's limits as `gds_server.h` says.
+
 `opengdsd` holds up to `max_sessions` Sessions at once (default 500, at most 1000), and a tenth more SecureChannels. When a table is full, the oldest SecureChannel without an activated Session, or the oldest Session that has not been activated, is closed to make room. A client that has not authenticated cannot hold a slot that an authenticated client needs. When every Session is activated, a new client gets Bad_TooManySessions.
 
 ## Announcing the GDS on the network (mDNS)
@@ -167,7 +188,7 @@ The certificate the GDS issues is built from the record (docs/ca.md), so an appl
 
 QueryApplications and QueryServers take LIKE patterns (OPC 10000-4 §7.7.3): `%`, `_`, `\`, `[abc]`, `[a-f]` and `[^abc]`, compared case-sensitively. A pattern with a list that does not end, or with `\` as its last character, matches nothing. An empty filter matches everything.
 
-QueryServers has no NextRecordId; a client continues with the recordId of the last entry (§6.5.11). One answer therefore never splits the URLs of a record: it can hold more entries than maxRecordsToReturn when the first record alone has more. An answer that would have more than 1000 entries is refused with Bad_ResponseTooLarge, so ask for at most 1000. QueryApplications returns at most 1000 records and sets NextRecordId when there are more.
+QueryServers has no NextRecordId; a client continues with the recordId of the last entry (§6.5.11). One answer therefore never splits the URLs of a record: it can hold more entries than maxRecordsToReturn when the first record alone has more. An answer that would have more than 1000 entries, or take more than 1 MiB, is refused with Bad_ResponseTooLarge: ask for fewer with maxRecordsToReturn (100 entries fit whatever the records are like), and go on from the last recordId. QueryApplications returns at most 1000 records and 1 MiB, and sets NextRecordId when there are more, also when it returned fewer than maxRecordsToReturn.
 
 Both queries give the application name that fits the session's locales best: the same locale, else the same language, else the record's first name.
 

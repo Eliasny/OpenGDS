@@ -328,6 +328,7 @@ gives the same verdicts, with these differences:
 | `gds.acc.*` tests fail because a call succeeded | First check that the GDS gave `<work>/own/cert.der` no Role and no Privilege (section 6) |
 | Client tests are all Not tested | No trigger after `--`, or the trigger exits nonzero; see `<work>/trigger.log` |
 | A wire test warns after 30 s | The target took longer than 30 s to re-key; it fails only past `--settle-timeout` |
+| `Processing the message returned the error code BadTcpMessageTooLarge`, then Bad_SecureChannelClosed | The target answered with a message of more than 1,310,720 bytes or 320 chunks, which the Auditor does not take |
 | The run ends with `restore FAILED` | Check and fix the target's trust list and certificate by hand before reuse |
 
 To check the Auditor itself, run it against its self-test targets:
