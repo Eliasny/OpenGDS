@@ -37,9 +37,11 @@
  * With "trust", "renewed" or "other-ca" instead, one run each over the same
  * settings folder, the server at URL being another for each:
  *   13. "Trust this server"
- *   14. the server has a renewed certificate of the same CA: no question, a
- *       connection, the new certificate trusted in place of the old one, and
- *       the status bar says so
+ *   14. the server has a renewed certificate of the same CA. By an address the
+ *       certificate does not name: the question, and the old one stays
+ *       trusted. By the server's, with a wrong password: no question, the new
+ *       certificate trusted in place of the old one, and the dialog says so.
+ *       With the right one: a connection, and the status bar says so
  *   15. the server at the address is of another CA, with the same
  *       ApplicationUri: the question, with its warning
  * Usage: test_ogui_signin URL CA_DER CRL_DER PASSWORD_FILE SERVER_PID
@@ -1026,6 +1028,10 @@ static gboolean asked_or_done(void) {
     return asked() || no_dialog();
 }
 
+static gboolean asked_or_answered(void) {
+    return asked() || dialog_answered();
+}
+
 static void test_first_trust(void) {
     printf("=== 13. trust the server\n");
     test_pki_empty();
@@ -1039,31 +1045,101 @@ static void test_first_trust(void) {
         g_bytes_unref(cert);
 }
 
+/* The renewed certificate does not name "127.1": asked about, as ever, and not
+ * to be trusted for that address */
+static void renewed_for_another_address(GBytes *cert) {
+    char **part = g_strsplit(T.url, "127.0.0.1", 2);
+    char *byAddress = g_strconcat(part[0], "127.1", part[1], NULL);
+    const char *right = T.url;
+    T.url = byAddress;
+    dialog d = {0};
+    if(open_with(&d, "", "")) {
+        press(d.connect);
+        CHECK(wait_for(asked_or_done));
+        if(CHECK(asked())) {
+            GtkWidget *trust = answer("Trust this server"), *cancel = answer("Cancel");
+            CHECK(trust && !gtk_widget_get_sensitive(trust));
+            if(CHECK(cancel != NULL))
+                press(cancel);
+            check_said("Not connected: the server's certificate was not trusted.");
+        }
+        CHECK(!connected());
+        CHECK(!trusted_is(cert));
+        CHECK_EQ_INT(test_pki("trusted", FALSE), 1);
+        press(d.cancel);
+    }
+    g_clear_weak_pointer(&d.win);
+    T.url = right;
+    g_free(byAddress);
+    g_strfreev(part);
+}
+
+/* What the dialog says of `cert`, where its errors are; g_free it */
+static char *renewed_line(GBytes *cert) {
+    ogui_cert_info c;
+    gsize len = 0;
+    const unsigned char *d = g_bytes_get_data(cert, &len);
+    char until[32] = "";
+    if(CHECK(ogui_cert_parse(d, len, &c)))
+        ogui_format_date(c.notAfter, FALSE, until, sizeof(until));
+    return g_strdup_printf("The server's certificate was renewed by the CA that issued the one "
+                           "you trusted (fingerprint %s, valid until %s). It is trusted now in "
+                           "its place.", c.sha1, until);
+}
+
+static gboolean dialog_shows(const dialog *d, const char *line) {
+    GtkWidget *l = d->win ? first_widget(GTK_WIDGET(d->win), has_label, line) : NULL;
+    return l && gtk_widget_get_visible(l);
+}
+
+/* The dialog after the refused password, then the right one */
+static void renewed_then_connected(dialog *d, GBytes *cert) {
+    char *line = renewed_line(cert), *want = renewed_notice(cert);
+    CHECK(trusted_is(cert));
+    CHECK(dialog_shows(d, line));
+    check_said("Connecting failed: the user name or password is wrong, or this user may not "
+               "sign in here. After too many failed sign-ins OpenGDS refuses the right "
+               "password too, for five minutes or longer. (BadUserAccessDenied)");
+    CHECK(!connected());
+    CHECK(shown_notice() == NULL);
+    GtkWidget *pw = first_widget(GTK_WIDGET(d->win), is_password, NULL);
+    if(CHECK(pw != NULL))
+        gtk_editable_set_text(GTK_EDITABLE(pw), T.password);
+    press(d->connect);
+    CHECK(dialog_shows(d, line)); /* beside what follows */
+    CHECK(wait_for(no_dialog));
+    CHECK(connected());
+    GtkWidget *l = shown_notice();
+    CHECK(l && strcmp(gtk_label_get_text(GTK_LABEL(l)), want) == 0);
+    g_free(want);
+    g_free(line);
+}
+
 static void test_renewed(void) {
     printf("=== 14. a renewed certificate of the same CA\n");
     GBytes *cert = servers_certificate();
     CHECK(cert != NULL && !trusted_is(cert)); /* the old one still */
     CHECK_EQ_INT(test_pki("trusted", FALSE), 1);
+    if(!cert)
+        return;
+    renewed_for_another_address(cert);
     dialog d = {0};
-    if(cert && open_with(&d, "", "")) {
+    if(open_with(&d, "", "")) {
+        GtkWidget *pw = first_widget(GTK_WIDGET(d.win), is_password, NULL);
+        if(CHECK(pw != NULL))
+            gtk_editable_set_text(GTK_EDITABLE(pw), "not the password");
         press(d.connect);
         /* a question would wait for its answer */
-        CHECK(wait_for(asked_or_done));
+        CHECK(wait_for(asked_or_answered));
         if(CHECK(!asked())) {
-            CHECK(connected());
-            CHECK(trusted_is(cert));
-            char *want = renewed_notice(cert);
-            GtkWidget *l = shown_notice();
-            CHECK(l && strcmp(gtk_label_get_text(GTK_LABEL(l)), want) == 0);
-            g_free(want);
+            renewed_then_connected(&d, cert);
             /* the next sign-in has nothing to say */
             sign_in_without_question();
             CHECK(shown_notice() == NULL);
         }
     }
     g_clear_weak_pointer(&d.win);
-    if(cert)
-        g_bytes_unref(cert);
+    g_bytes_unref(cert);
 }
 
 static void test_other_ca(void) {
