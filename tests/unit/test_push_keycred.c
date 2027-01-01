@@ -494,40 +494,39 @@ static void case_advice(void) {
     printf("how to go on\n");
     static const struct {
         UA_StatusCode r;
-        bool answered, waited;
         push_kc_end end;
         push_kc_next fresh, resumed;
-        bool maybeCompleted;
+        bool answered, waited, maybeCompleted;
     } t[] = {
-        {UA_STATUSCODE_GOOD, true, false, PUSH_KC_END_ANSWERED, PUSH_KC_NEXT_AGAIN,
-         PUSH_KC_NEXT_WITHOUT_ID, false},
-        {UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED, true, true, PUSH_KC_END_ANSWERED,
-         PUSH_KC_NEXT_AGAIN, PUSH_KC_NEXT_WITHOUT_ID, false},
-        {UA_STATUSCODE_BADREQUESTNOTCOMPLETE, false, false, PUSH_KC_END_WAITING,
-         PUSH_KC_NEXT_COMMAND, PUSH_KC_NEXT_COMMAND, false},
-        {UA_STATUSCODE_BADNOTHINGTODO, false, true, PUSH_KC_END_WAITING, PUSH_KC_NEXT_COMMAND,
-         PUSH_KC_NEXT_COMMAND, false},
-        {UA_STATUSCODE_BADCONNECTIONCLOSED, false, true, PUSH_KC_END_LOST,
-         PUSH_KC_NEXT_COMMAND, PUSH_KC_NEXT_COMMAND, true},
-        {UA_STATUSCODE_BADSESSIONCLOSED, false, true, PUSH_KC_END_LOST, PUSH_KC_NEXT_COMMAND,
-         PUSH_KC_NEXT_COMMAND, true},
+        {UA_STATUSCODE_GOOD, PUSH_KC_END_ANSWERED, PUSH_KC_NEXT_AGAIN,
+         PUSH_KC_NEXT_WITHOUT_ID, true, false, false},
+        {UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED, PUSH_KC_END_ANSWERED, PUSH_KC_NEXT_AGAIN,
+         PUSH_KC_NEXT_WITHOUT_ID, true, true, false},
+        {UA_STATUSCODE_BADREQUESTNOTCOMPLETE, PUSH_KC_END_WAITING, PUSH_KC_NEXT_COMMAND,
+         PUSH_KC_NEXT_COMMAND, false, false, false},
+        {UA_STATUSCODE_BADNOTHINGTODO, PUSH_KC_END_WAITING, PUSH_KC_NEXT_COMMAND,
+         PUSH_KC_NEXT_COMMAND, false, true, false},
+        {UA_STATUSCODE_BADCONNECTIONCLOSED, PUSH_KC_END_LOST, PUSH_KC_NEXT_COMMAND,
+         PUSH_KC_NEXT_COMMAND, false, true, true},
+        {UA_STATUSCODE_BADSESSIONCLOSED, PUSH_KC_END_LOST, PUSH_KC_NEXT_COMMAND,
+         PUSH_KC_NEXT_COMMAND, false, true, true},
         /* no answer to the first FinishRequest */
-        {UA_STATUSCODE_BADCONNECTIONCLOSED, false, false, PUSH_KC_END_UNKNOWN,
-         PUSH_KC_NEXT_COMMAND, PUSH_KC_NEXT_AS_IT_IS, true},
-        {UA_STATUSCODE_BADTIMEOUT, false, false, PUSH_KC_END_UNKNOWN, PUSH_KC_NEXT_COMMAND,
-         PUSH_KC_NEXT_AS_IT_IS, true},
-        {UA_STATUSCODE_BADINVALIDSTATE, false, true, PUSH_KC_END_UNKNOWN, PUSH_KC_NEXT_COMMAND,
-         PUSH_KC_NEXT_AS_IT_IS, true},
-        {UA_STATUSCODE_BADINTERNALERROR, false, false, PUSH_KC_END_UNKNOWN,
-         PUSH_KC_NEXT_COMMAND, PUSH_KC_NEXT_AS_IT_IS, true},
-        {UA_STATUSCODE_BADUSERACCESSDENIED, false, false, PUSH_KC_END_REFUSED,
-         PUSH_KC_NEXT_COMMAND, PUSH_KC_NEXT_NONE, false},
-        {UA_STATUSCODE_BADNOTFOUND, false, true, PUSH_KC_END_REFUSED, PUSH_KC_NEXT_COMMAND,
-         PUSH_KC_NEXT_NONE, false},
-        {UA_STATUSCODE_BADREQUESTNOTALLOWED, false, true, PUSH_KC_END_REJECTED,
-         PUSH_KC_NEXT_NONE, PUSH_KC_NEXT_NONE, false},
-        {UA_STATUSCODE_BADINVALIDARGUMENT, false, false, PUSH_KC_END_GONE, PUSH_KC_NEXT_AGAIN,
-         PUSH_KC_NEXT_WITHOUT_ID, false},
+        {UA_STATUSCODE_BADCONNECTIONCLOSED, PUSH_KC_END_UNKNOWN, PUSH_KC_NEXT_COMMAND,
+         PUSH_KC_NEXT_AS_IT_IS, false, false, true},
+        {UA_STATUSCODE_BADTIMEOUT, PUSH_KC_END_UNKNOWN, PUSH_KC_NEXT_COMMAND,
+         PUSH_KC_NEXT_AS_IT_IS, false, false, true},
+        {UA_STATUSCODE_BADINVALIDSTATE, PUSH_KC_END_UNKNOWN, PUSH_KC_NEXT_COMMAND,
+         PUSH_KC_NEXT_AS_IT_IS, false, true, true},
+        {UA_STATUSCODE_BADINTERNALERROR, PUSH_KC_END_UNKNOWN, PUSH_KC_NEXT_COMMAND,
+         PUSH_KC_NEXT_AS_IT_IS, false, false, true},
+        {UA_STATUSCODE_BADUSERACCESSDENIED, PUSH_KC_END_REFUSED, PUSH_KC_NEXT_COMMAND,
+         PUSH_KC_NEXT_NONE, false, false, false},
+        {UA_STATUSCODE_BADNOTFOUND, PUSH_KC_END_REFUSED, PUSH_KC_NEXT_COMMAND,
+         PUSH_KC_NEXT_NONE, false, true, false},
+        {UA_STATUSCODE_BADREQUESTNOTALLOWED, PUSH_KC_END_REJECTED, PUSH_KC_NEXT_NONE,
+         PUSH_KC_NEXT_NONE, false, true, false},
+        {UA_STATUSCODE_BADINVALIDARGUMENT, PUSH_KC_END_GONE, PUSH_KC_NEXT_AGAIN,
+         PUSH_KC_NEXT_WITHOUT_ID, false, false, false},
     };
     for(size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
         gdsc_kc_finish_state state = {t[i].answered, t[i].waited};
