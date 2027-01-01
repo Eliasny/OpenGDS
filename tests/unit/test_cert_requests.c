@@ -1160,6 +1160,8 @@ int main(int argc, char **argv) {
     gds_server *s = NULL;
     if(CHECK(gds_server_new(&cfg, &s) == GDS_OK) && s) {
         UA_Server_setAdminSessionContext(gds_server_ua(s), &admin);
+        /* no loop here, and the signing worker comes with its first turn */
+        CHECK(gds_threads_start(s) == GDS_OK);
         run(s, argv[1]);
         UA_Server_setAdminSessionContext(gds_server_ua(s), NULL);
     }

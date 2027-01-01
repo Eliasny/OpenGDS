@@ -183,6 +183,11 @@ struct gds_server {
     pthread_mutex_t workLock;
     pthread_cond_t workCond;
     bool workPending, workStop;
+    /* The server's threads (gds_threads_start): the timer that tries again,
+     * and, under plugLock, whether they are up and whether the pool for a
+     * provider's calls is wanted */
+    UA_UInt64 threadsRetry;
+    bool threadsUp, plugWanted;
     bool plugStop; /* plugin workers stop (plugLock); here for packing */
     bool started;  /* gds_server_run was called (__atomic); here for packing */
     bool stopping; /* gds_server_delete began (__atomic): queued callbacks
@@ -395,7 +400,8 @@ typedef UA_StatusCode (*gds_defer_run_fn)(void *ctx, const gds_caller *caller, s
 typedef UA_StatusCode (*gds_defer_done_fn)(gds_server *s, void *ctx, UA_StatusCode status,
                                            UA_Variant *output);
 typedef void (*gds_defer_free_fn)(void *ctx);
-/* Starts the plugin workers if they are not running yet. */
+/* Starts the plugin workers if they are not running yet; before the server
+ * has its threads (gds_threads_start) it only notes that they are wanted. */
 GDS_MUST_CHECK gds_status gds_embed_pool_start(gds_server *s);
 GDS_MUST_CHECK UA_StatusCode gds_embed_defer(gds_server *s, const UA_NodeId *sessionId,
                                              void *sessionContext, const UA_NodeId *objectId,
@@ -719,6 +725,11 @@ UA_StatusCode gds_roles_store_status(gds_status st);
 void gds_roles_audit(gds_server *s, const void *sessionContext, UA_UInt32 type,
                      const UA_NodeId *source, const UA_NodeId *method, const UA_Variant *args,
                      size_t nArgs, UA_StatusCode result);
+
+/* The server's own threads (gds_server.c): the signing worker, and the
+ * plugin workers when they are wanted. Does nothing for what runs already.
+ * Server thread only, so no lock keeps two calls apart. */
+GDS_MUST_CHECK gds_status gds_threads_start(gds_server *s);
 
 /* Signing worker (gds_certmgr.c). */
 GDS_MUST_CHECK gds_status gds_worker_start(gds_server *s);
