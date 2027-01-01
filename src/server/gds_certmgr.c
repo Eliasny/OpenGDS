@@ -261,20 +261,28 @@ static UA_StatusCode approval_hook(gds_server *s, const method_call *mc, gds_req
  * worker. Shared by StartSigningRequest and StartNewKeyPairRequest. */
 static UA_StatusCode submit_request(gds_server *s, const method_call *mc, gds_request *q);
 
+/* May the caller request certificates for the ApplicationId it named? */
+static bool has_right(gds_server *s, void *sessionContext, size_t inputSize,
+                      const UA_Variant *input) {
+    UA_Guid id;
+    return gds_session_has(sessionContext, GDS_ROLE_CERTIFICATE_AUTHORITY_ADMIN) ||
+           (gds_in_guid(s, inputSize, input, 0, &id) == UA_STATUSCODE_GOOD &&
+            check_app(s, sessionContext, &id) == UA_STATUSCODE_GOOD);
+}
+
 /* CertificateRequestedAuditEventType (§7.9.12) for a StartSigningRequest
  * or StartNewKeyPairRequest: accepted (Status TRUE) or refused; one event
  * for the call, which also says if the embedder's hook approved it. The
- * InputArguments are the first nArgs inputs: never the key password. */
-static void audit_requested(gds_server *s, void *sessionContext, UA_UInt32 method,
-                            size_t inputSize, const UA_Variant *input, size_t nArgs,
-                            UA_StatusCode r) {
-    if(!gds_audit_result(r))
+ * InputArguments are the first nArgs inputs: never the key password. A
+ * refusal, and any failure of a caller without the right, is recorded within
+ * limits (gds_refused.c). */
+static void audit_requested(gds_server *s, const UA_NodeId *sessionId, void *sessionContext,
+                            UA_UInt32 method, size_t inputSize, const UA_Variant *input,
+                            size_t nArgs, UA_StatusCode r) {
+    bool refused = r == UA_STATUSCODE_BADUSERACCESSDENIED ||
+                   r == UA_STATUSCODE_BADSECURITYMODEINSUFFICIENT;
+    if(!refused && !gds_audit_result(r))
         return;
-    const gds_session *ss = sessionContext;
-    bool byHook = ss && ss->approvalAsked && ss->approvalGranted;
-    const char *msg = r != UA_STATUSCODE_GOOD ? UA_StatusCode_name(r)
-                      : byHook ? "request accepted, approved by the embedder's approval hook"
-                               : "request accepted";
     UA_UInt32 type = 0; /* the type asked for as given; 0 (null) if none can be named */
     if(inputSize > 2 && UA_Variant_hasScalarType(&input[2], &UA_TYPES[UA_TYPES_NODEID])) {
         const UA_NodeId *t = input[2].data;
@@ -283,13 +291,29 @@ static void audit_requested(gds_server *s, void *sessionContext, UA_UInt32 metho
         else if(t->namespaceIndex == 0 && t->identifierType == UA_NODEIDTYPE_NUMERIC)
             type = t->identifier.numeric;
     }
+    size_t n = inputSize < nArgs ? inputSize : nArgs;
+    if(refused ||
+       (r != UA_STATUSCODE_GOOD && !has_right(s, sessionContext, inputSize, input))) {
+        gds_cert_fields c;
+        gds_cert_event_fields(s, type, &c);
+        gds_refused_audit(s, sessionId, sessionContext,
+                          UA_GDSID_CERTIFICATEREQUESTEDAUDITEVENTTYPE, method,
+                          UA_GDSID_WELLKNOWNROLE_CERTIFICATEAUTHORITYADMIN, c.f, 2, input, n, r);
+        return;
+    }
+    const gds_session *ss = sessionContext;
+    bool byHook = ss && ss->approvalAsked && ss->approvalGranted;
+    const char *msg = r != UA_STATUSCODE_GOOD ? UA_StatusCode_name(r)
+                      : byHook ? "request accepted, approved by the embedder's approval hook"
+                               : "request accepted";
     gds_status a = gds_cert_audit(s, gds_session_actor(sessionContext),
                                   UA_GDSID_CERTIFICATEREQUESTEDAUDITEVENTTYPE, method, type, input,
-                                  inputSize < nArgs ? inputSize : nArgs, r == UA_STATUSCODE_GOOD,
-                                  msg);
+                                  n, r == UA_STATUSCODE_GOOD, msg);
     if(a != GDS_OK && a != GDS_EUNSUPPORTED)
         fprintf(stderr, "opengds: audit of a certificate request: %s\n", gds_status_name(a));
 }
+
+#define SIGNING_AUDITED_ARGS 4
 
 static GDS_METHOD(start_signing_request);
 
@@ -327,8 +351,9 @@ static GDS_METHOD(start_signing_request) {
     UA_StatusCode r = start_signing_impl(server, sessionId, sessionContext, methodId,
                                          methodContext, objectId, objectContext, inputSize,
                                          input, outputSize, output);
-    audit_requested(gds_ctx(methodContext), sessionContext, UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST,
-                    inputSize, input, 4, r);
+    audit_requested(gds_ctx(methodContext), sessionId, sessionContext,
+                    UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST, inputSize, input, SIGNING_AUDITED_ARGS,
+                    r);
     return r;
 }
 
@@ -469,10 +494,22 @@ static GDS_METHOD(start_new_key_pair_request) {
     UA_StatusCode r = start_new_key_pair_impl(server, sessionId, sessionContext, methodId,
                                               methodContext, objectId, objectContext, inputSize,
                                               input, outputSize, output);
-    audit_requested(gds_ctx(methodContext), sessionContext,
+    audit_requested(gds_ctx(methodContext), sessionId, sessionContext,
                     UA_GDSID_DIRECTORY_STARTNEWKEYPAIRREQUEST, inputSize, input,
                     KEYPAIR_AUDITED_ARGS, r);
     return r;
+}
+
+void gds_certmgr_hook_refused(gds_server *s, UA_MethodCallback fn, const UA_NodeId *sessionId,
+                              void *sessionContext, size_t inputSize, const UA_Variant *input) {
+    if(fn == start_signing_request)
+        audit_requested(s, sessionId, sessionContext, UA_GDSID_DIRECTORY_STARTSIGNINGREQUEST,
+                        inputSize, input, SIGNING_AUDITED_ARGS,
+                        UA_STATUSCODE_BADUSERACCESSDENIED);
+    else if(fn == start_new_key_pair_request)
+        audit_requested(s, sessionId, sessionContext, UA_GDSID_DIRECTORY_STARTNEWKEYPAIRREQUEST,
+                        inputSize, input, KEYPAIR_AUDITED_ARGS,
+                        UA_STATUSCODE_BADUSERACCESSDENIED);
 }
 
 /* CertificateRequestedAuditEventType with Status FALSE: "a new certificate
