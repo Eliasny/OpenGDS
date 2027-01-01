@@ -166,6 +166,7 @@ typedef struct {
     bool tlValid;
     uint8_t tlSent[PUSH_HASH_LEN];
     bool harvested, tlPushed, certPushed;
+    bool applied; /* ApplyChanges answered Good */
     bool holdSeen; /* the job decided whether the renewal is held back */
     char heldHost[GDS_MAX_HOST + 1];
     char held[PUSH_HELD_LEN];
@@ -272,6 +273,7 @@ static void run_push(push_engine *e, UA_Client *c, const job_in *in, UA_TrustLis
     job.signCtx = &sc;
     push_report rep;
     gds_status st = push_run(c, &job, &rep);
+    out->applied = rep.applied;
     if(rep.trustListUpdated && st == GDS_OK) {
         out->tlPushed = true;
         out->tlValid = true;
@@ -543,6 +545,15 @@ static void run_job(push_engine *e, const job_in *in, job_out *out) {
         run_push(e, cl, in, &tl, cur, needTl, needCert, out);
     else if(cut)
         (void)gdsc_session_rejoin(dev); /* whatever it says, only the close is left */
+    if(out->applied) {
+        /* after the wait of run_push: ApplyChanges closes the SecureChannel,
+         * and the Session stays on the Server (§7.10.9) */
+        const UA_StatusCode r = gdsc_session_rejoin(dev);
+        if(r != UA_STATUSCODE_GOOD)
+            fprintf(stderr, "opengds: push: %s: the Session could not be closed after the "
+                            "change: %s; the device keeps it until its timeout\n",
+                    in->uri, UA_StatusCode_name(r));
+    }
     gdsc_session_close(dev);
     UA_TrustListDataType_clear(&tl);
 }

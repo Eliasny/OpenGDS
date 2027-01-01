@@ -203,11 +203,11 @@ static bool self_signed(const char *cn, const char *uri, UA_ByteString *cert,
 
 /* ---- the device ---- */
 
-/* <work>/pki-<name>, <work>/<name>.log; opt, val, more: more arguments, up to
- * the first NULL */
+/* <work>/pki-<name>, <work>/<name>.log; opt, val, more, last: more arguments,
+ * up to the first NULL */
 static gds_status start_device_with(const char *bin, long portNo, const char *name,
                                     const char *opt, const char *val, const char *more,
-                                    pid_t *pid) {
+                                    const char *last, pid_t *pid) {
     char pki[GDS_MAX_PATH], caf[GDS_MAX_PATH], crlf[GDS_MAX_PATH], gdsf[GDS_MAX_PATH],
         log[GDS_MAX_PATH], port[16];
     gds_status s;
@@ -226,7 +226,7 @@ static gds_status start_device_with(const char *bin, long portNo, const char *na
         rc = posix_spawn_file_actions_adddup2(&fa, 1, 2);
     char *argv[] = {(char *)(uintptr_t)bin, "--port", port, "--pki", pki, "--trust", caf, "--crl",
                     crlf, "--admin-cert", gdsf, (char *)(uintptr_t)opt, (char *)(uintptr_t)val,
-                    (char *)(uintptr_t)more, NULL};
+                    (char *)(uintptr_t)more, (char *)(uintptr_t)last, NULL};
     if(rc == 0)
         rc = posix_spawn(pid, bin, &fa, NULL, argv, environ);
     posix_spawn_file_actions_destroy(&fa);
@@ -235,7 +235,7 @@ static gds_status start_device_with(const char *bin, long portNo, const char *na
 
 static gds_status start_device(const char *bin, long portNo, const char *name, const char *opt,
                                const char *val, pid_t *pid) {
-    return start_device_with(bin, portNo, name, opt, val, NULL, pid);
+    return start_device_with(bin, portNo, name, opt, val, NULL, NULL, pid);
 }
 
 static gds_status read_self_signed(const char *name, gds_buf *out) {
@@ -1147,7 +1147,7 @@ static void case_rejected_too_large_again(const char *bin, long port) {
     char log[GDS_MAX_PATH];
     const int was = log_to("engine-few.log", log, sizeof(log));
     ok = ok && was >= 0 &&
-         start_device_with(bin, port, "many", "--max-sessions", "1", "--many-rejected",
+         start_device_with(bin, port, "many", "--max-sessions", "1", "--many-rejected", NULL,
                            &F.manyDevice) == GDS_OK;
     harvestsBefore = status_of(SERVER_URI).rejectedHarvests + 1; /* two more */
     ok = ok && wait_for(harvested_anew, WAIT_S);
@@ -1184,6 +1184,85 @@ static void case_rejected_too_large(const char *bin, long port) {
            given && st.certificatePushes > certPushesBefore && st.lastResult == UA_STATUSCODE_GOOD,
            UA_StatusCode_name(st.lastResult));
     log_back(was);
+    gds_buf_free(&self);
+}
+
+/* ---- the Session after a change ---- */
+
+static bool stop_device(pid_t *pid) {
+    const bool ok = *pid > 0 && kill(*pid, SIGTERM) == 0 && waitpid(*pid, NULL, 0) == *pid;
+    if(ok)
+        *pid = 0;
+    return ok;
+}
+
+#define LEFT_OPEN "opengds: push: " SERVER_URI ": the Session could not be closed after the change: "
+
+static bool cert_pushed_anew(void) {
+    return status_of(SERVER_URI).certificatePushes > certPushesBefore;
+}
+
+/* The target moves to a new device with room for one Session. It gets a
+ * certificate, closes the SecureChannel (7.10.9), and the job of the next
+ * period gets its own Session at once */
+static void case_session_closed(const char *bin, long port) {
+    char url[64];
+    (void)snprintf(url, sizeof(url), "opc.tcp://localhost:%ld", port);
+    gds_buf self = {0};
+    bool ok = stop_device(&F.manyDevice) &&
+              start_device(bin, port, "one", "--max-sessions", "1", &F.manyDevice) == GDS_OK &&
+              wait_device("one", url, &self);
+    const UA_ByteString cert = {self.len, self.data};
+    ok = ok && gds_server_trust_certificate(F.server, "test", &cert, 10000) == GDS_OK;
+    char log[GDS_MAX_PATH];
+    const int was = log_to("engine-one.log", log, sizeof(log));
+    certPushesBefore = status_of(SERVER_URI).certificatePushes;
+    ok = ok && was >= 0 && target(SERVER_URI, url) && wait_for(cert_pushed_anew, WAIT_S);
+    harvestsBefore = status_of(SERVER_URI).rejectedHarvests;
+    ok = ok && wait_for(harvested_anew, WAIT_S);
+    const push_target_status st = status_of(SERVER_URI);
+    log_back(was);
+    result("session-closed-after-push",
+           ok && st.lastResult == UA_STATUSCODE_GOOD &&
+               in_file(log, "BadTooManySessions") == 0 && in_file(log, LEFT_OPEN) == 0,
+           UA_StatusCode_name(st.lastResult));
+    gds_buf_free(&self);
+}
+
+static char leftLog[GDS_MAX_PATH];
+
+static bool left_said(void) {
+    const size_t n = in_file(leftLog, LEFT_OPEN);
+    return n > 0 && n != SIZE_MAX;
+}
+
+/* A device that restarts for its certificate and is not back in time: the
+ * job fails as for any such device, and one line says what it keeps */
+static void case_session_left(const char *bin, long port) {
+    char url[64];
+    (void)snprintf(url, sizeof(url), "opc.tcp://localhost:%ld", port);
+    gds_buf self = {0};
+    bool ok = stop_device(&F.manyDevice) &&
+              start_device_with(bin, port, "away", "--variant", "restarts", "--away", "60",
+                                &F.manyDevice) == GDS_OK &&
+              wait_device("away", url, &self);
+    const UA_ByteString cert = {self.len, self.data};
+    ok = ok && gds_server_trust_certificate(F.server, "test", &cert, 10000) == GDS_OK;
+    const int was = log_to("engine-away.log", leftLog, sizeof(leftLog));
+    F.pc.presentTimeoutMs = 3000; /* well under --away */
+    ok = ok && was >= 0 && restart_engine(true) && target(SERVER_URI, url) &&
+         wait_for(left_said, WAIT_S);
+    const push_target_status st = status_of(SERVER_URI);
+    push_engine_stop(F.engine);
+    F.engine = NULL;
+    log_back(was);
+    result("session-left-said",
+           ok && in_file(leftLog, LEFT_OPEN) == 1 &&
+               in_file(leftLog, "does not present the new certificate: ") == 1 &&
+               st.certificatePushes == 0 && st.lastResult != UA_STATUSCODE_GOOD,
+           UA_StatusCode_name(st.lastResult));
+    F.pc.presentTimeoutMs = 20000;
+    result("session-left-engine-back", restart_engine(true), NULL);
     gds_buf_free(&self);
 }
 
@@ -1440,6 +1519,8 @@ int main(int argc, char **argv) {
         case_setup_state(argv[1], port + 3);
         case_rejected_too_large(argv[1], port + 6);
         case_rejected_too_large_again(argv[1], port + 6);
+        case_session_closed(argv[1], port + 6);
+        case_session_left(argv[1], port + 6);
         result("slot", __atomic_load_n(&F.nextCalls, __ATOMIC_RELAXED) > 0 &&
                            __atomic_load_n(&F.doneCalls, __ATOMIC_RELAXED) > 0,
                NULL);
