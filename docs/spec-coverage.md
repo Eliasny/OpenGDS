@@ -139,7 +139,7 @@ KeyCredential push (§8.6), against `push_test_server` with a mutant per test:
 | UpdateCredential: RsaEncryptedSecret, SecurityPolicy, thumbprint, plaintext | 12 §8.6.7 | `SRV-KC-05` .. `SRV-KC-08` (pass) |
 | DeleteCredential | 12 §8.6.8 | `SRV-KC-09` (pass) |
 | ServiceStatus | 12 §8.6.5 | `SRV-KC-10` (pass, slow) |
-| OpenGDS as the administration component (§8.4): `gdsadm push keycred` and `keycred-delete` | 12 §8.4, §8.5.5 - §8.5.7, §8.6.3 - §8.6.8 | `integration_push_vs_opengdsd` step 7b |
+| OpenGDS as the administration component (§8.4): `gdsadm push keycred` and `keycred-delete` | 12 §8.4, §8.5.5 - §8.5.7, §8.6.3 - §8.6.8 | `integration_push_vs_opengdsd` steps 7b to 7d, `unit_push_keycred` |
 
 OpenGDS as the CertificateManager and Administration Component that pushes
 (`src/push/`, `gdsadm`):
@@ -177,6 +177,16 @@ end with opengdsd by `tests/spec/run_annex_g_vs_opengdsd.sh`.
 | Pull: a certificate that the application cannot use (other key or ApplicationUri, not valid now, no path of valid CA certificates to the TrustList) is not installed; IssuerCertificates are taken in any order | 12 §7.9.5; 4 §6.1.3 (Table 100); 6 §6.2.2 | `unit_pull_agent`, `client_profile_vs_pull_agent` (CLI-FLT-03 to -06) |
 | Pull: an existing record that does not match is used and reported, not changed | 12 §6.4 (Table 3, FindApplications) | `unit_pull_agent` |
 | Pull: a LastUpdateTime that is not known (DateTime.MinValue) does not stop the download, and the same list is no change | 12 §7.6 (Table 21, GetTrustList), §7.8.2.1 | `annexg.g1.list-unknown-time` (pass) |
+
+## Peers on the SDK alone (`tests/sdk/`)
+
+A Server and a Client that share no code with OpenGDS, against `opengdsd` and `gdsadm`. The OPC Foundation's Compliance Test Tool was not run.
+
+| Test | What it shows | Clauses |
+|---|---|---|
+| `integration_sdk_pull` | registration, signing request, approval, renewal, a key from the GDS, revocation, trust list | §6.4, §7.6, §7.9.3 to §7.9.10 |
+| `integration_sdk_push` | push to the library's ServerConfiguration: first push, removal of a CA, renewal, restart, a Client that may not push | §7.7.2 to §7.7.4 |
+| `integration_sdk_pair` | the two trust each other through the GDS; a revoked certificate is refused on both sides; RegisterServer2 leaves no record | §6.4, §7.6, §7.7.2 to §7.7.4, §7.9.6 |
 
 ## UASM (Part 14 SKS, Part 21 onboarding, Part 100)
 
