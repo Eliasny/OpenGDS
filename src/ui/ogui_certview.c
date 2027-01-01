@@ -266,11 +266,15 @@ static GtkWidget *trust_banner(const char *url, GBytes *der) {
     gboolean newer = FALSE;
     const char *at = url ? url : "this address";
     if(!ogui_pki_known_application(der, &old, &ca, &newer)) {
+        /* a renewal by the CA of this one is accepted without asking */
+        const char *then = ogui_pki_can_renew(der)
+                               ? "this certificate, and a newer one that the same CA issues for "
+                                 "this server, without asking again."
+                               : "this certificate, and only this one, from now on.";
         char *markup = g_markup_printf_escaped(
             "<b>Nothing vouches for the server at %s yet.</b> Compare the fingerprint below with "
             "the one the server shows on its own screen or in its documentation. Trust it only if "
-            "they are the same: this program will then accept this certificate, and only this "
-            "one, from now on.", at);
+            "they are the same: this program will then accept %s", at, then);
         GtkWidget *b = ogui_banner_new(0, markup);
         g_free(markup);
         return b;
@@ -282,7 +286,7 @@ static GtkWidget *trust_banner(const char *url, GBytes *der) {
         markup = g_markup_printf_escaped(
             "<b>The server at %s shows a different certificate than the one you trusted.</b> "
             "Whether the same CA issued the earlier one (fingerprint %s, valid until %s) cannot "
-            "be told: the server sent no CA certificate that issued either. Expect this only if "
+            "be told from what the server sent. Expect this only if "
             "a self-signed certificate was renewed, if the server was set up anew, or if two "
             "servers use the same ApplicationUri. Compare the fingerprint below with the one the "
             "server shows; if in doubt, do not trust it.", at, old.sha1, until);
