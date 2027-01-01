@@ -25,8 +25,9 @@
  * hook (ApplicationAdmin, UASM ask A14). FinishRequest also needs the
  * channel certificate that called StartRequest (§8.5.6).
  *
- * Audit (§8.5.8 - §8.5.11): KeyCredentialRequested (accepted or refused),
- * Delivered and Revoked, with the ResourceUri; never a secret.
+ * Audit (§8.5.8 - §8.5.11): KeyCredentialRequested (accepted, refused or
+ * rejected), Delivered and Revoked, with the ResourceUri; never a secret. A
+ * cancelled request has the plain record of a Method call.
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/nodeids.h>
 #include <openssl/evp.h>
@@ -864,7 +865,31 @@ static bool finish_allowed(gds_server *s, const void *sessionContext, const gds_
     return allowed;
 }
 
-static UA_StatusCode finish_cancel(gds_server *s, const UA_Guid *reqId, const gds_kc_request *q,
+/* The end of a request that its caller cancelled. §8.5.9 has its event for
+ * a request that the server accepts or rejects, so this is the plain record
+ * of a Method call that changed something. */
+static void audit_cancel(gds_server *s, const void *sessionContext, const UA_Guid *app,
+                         const UA_Variant *input) {
+    UA_String uri;
+    app_uri(s, app, &uri);
+    bool own = uri.length > 0 && gds_session_is_app(sessionContext, &uri);
+    UA_String_clear(&uri);
+    UA_NodeId appId = UA_NODEID_GUID(s->ns, *app);
+    UA_Variant args[3]; /* ApplicationId; RequestId and CancelRequest as sent */
+    UA_Variant_setScalar(&args[0], &appId, &UA_TYPES[UA_TYPES_NODEID]);
+    args[1] = input[0];
+    args[2] = input[1];
+    gds_status a = gds_method_audit(s, gds_session_actor(sessionContext), 0,
+                                    UA_GDSID_KEYCREDENTIALSERVICETYPE_FINISHREQUEST,
+                                    UA_GDSID_WELLKNOWNROLE_KEYCREDENTIALADMIN, NULL, 0, args, 3,
+                                    true, own ? "cancelled by the application" : "cancelled");
+    if(a != GDS_OK && a != GDS_EUNSUPPORTED)
+        fprintf(stderr, "opengds: audit of a cancelled KeyCredential request: %s\n",
+                gds_status_name(a));
+}
+
+static UA_StatusCode finish_cancel(gds_server *s, const void *sessionContext, const UA_Guid *reqId,
+                                   const gds_kc_request *q, const UA_Variant *input,
                                    UA_Variant *output) {
     if(q->state != GDS_KC_PENDING && q->state != GDS_KC_APPROVED)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
@@ -873,8 +898,11 @@ static UA_StatusCode finish_cancel(gds_server *s, const UA_Guid *reqId, const gd
     gds_unlock(s);
     if(st == GDS_OK && q->state == GDS_KC_PENDING)
         gds_approvals_drop(s, reqId);
-    if(st == GDS_OK) /* no credential: empty outputs */
+    if(st == GDS_OK) {
+        audit_cancel(s, sessionContext, &q->appId, input);
+        /* no credential: empty outputs */
         UA_Variant_setArray(&output[4], UA_EMPTY_ARRAY_SENTINEL, 0, &UA_TYPES[UA_TYPES_NODEID]);
+    }
     return gds_status_to_ua(st);
 }
 
@@ -929,7 +957,7 @@ static GDS_METHOD(finish_impl) {
         return r;
     }
     if(cancel)
-        r = finish_cancel(s, &reqId, &q, output);
+        r = finish_cancel(s, sessionContext, &reqId, &q, input, output);
     else if(q.state == GDS_KC_PENDING)
         r = UA_STATUSCODE_BADREQUESTNOTCOMPLETE;
     else if(q.state == GDS_KC_REJECTED)
