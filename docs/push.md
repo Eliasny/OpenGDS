@@ -348,20 +348,78 @@ gdsadm push keycred-delete urn:example:plc7 --service mqtt CONNECTION
 `push keycred` connects to the device as for `push now` (the same device
 options). It finds the device's KeyCredentialConfiguration Object with the
 service's ResourceUri, or makes one with CreateCredential (§8.6.3); the
-Object is named after the service and gets the `--endpoint-url` URLs. Only
-then does it ask the GDS for a credential: StartRequest and FinishRequest
-for the device's ApplicationUri (§8.5.5, §8.5.6), which needs the
-KeyCredentialAdmin role and follows the GDS's `approval` setting
-(`--poll-seconds` waits for an approval). The GDS keeps only a salted hash
-of the secret, and the new credential replaces the device's earlier one.
-`gdsadm` then calls GetEncryptingKey (§8.6.6), encrypts the secret for the
-device's certificate as an RsaEncryptedSecret (OPC 10000-4 §7.40.2.4) and
-hands it over with UpdateCredential (§8.6.7). The secret never goes to the
-device in plain text, although §8.6.7 would allow that inside the
-encrypted channel, and it is never written anywhere by `gdsadm`. When
-GetEncryptingKey returns no certificate, the certificate the device
-presented on the channel is used (§8.4). Devices that offer only ECC or
-RSA-DH policies there are refused with Bad_SecurityPolicyRejected.
+Object is named after the service and gets the `--endpoint-url` URLs. When
+the Object says that this user may not execute UpdateCredential (§8.6.7), or
+has no such Method, it stops there. Only then does it ask the GDS for a
+credential: StartRequest and FinishRequest for the device's ApplicationUri
+(§8.5.5, §8.5.6), which needs the KeyCredentialAdmin role and follows the
+GDS's `approval` setting.
+
+StartRequest carries the certificate the device presented on the channel
+(§8.4), so the GDS encrypts the secret for the device as an
+RsaEncryptedSecret (OPC 10000-4 §7.40.2.4) and `gdsadm` never has it in
+plain text: what FinishRequest returns goes to UpdateCredential unchanged.
+The SecurityPolicy is one of the service's SecurityPolicyUris (§8.5.4) that
+`gdsadm` supports (Basic256Sha256, Aes128_Sha256_RsaOaep,
+Aes256_Sha256_RsaPss), the one of the connection to the device if listed.
+A service without SecurityPolicyUris is asked for the SecurityPolicy of
+`gdsadm`'s own connection to the GDS, which the GDS has to support (§8.5.4).
+When the list has none of these and the device's certificate is RSA, nothing
+is requested.
+
+Where the device's certificate is not RSA, or the GDS returns a plain secret
+all the same, `gdsadm` calls GetEncryptingKey (§8.6.6) and encrypts the
+secret itself; a device without that Method (it is Optional), or one that
+returns no certificate, gets it encrypted for the certificate of the
+connection. Devices that offer only ECC or RSA-DH policies there are refused
+with Bad_SecurityPolicyRejected. The secret never goes to the device in
+plain text, although §8.6.7 would allow that inside the encrypted channel,
+and `gdsadm` writes it nowhere. The GDS keeps only a salted hash of it.
+
+The new credential replaces the device's earlier one in the GDS as soon as it
+is issued. A secret that the GDS encrypted for another certificate than the
+one the device presents is not sent to the device. The CertificateThumbprint
+is read as 40 hex digits, in either case, with or without `:`, `-` and spaces
+(§8.5.6 fixes no layout); with anything else in it the secret is not sent
+either. An answer without a thumbprint is passed on as it is.
+
+`--poll-seconds` waits for an approval. When the request is still waiting at
+the end, or the connection to the GDS is lost while it waits, `gdsadm` prints
+its RequestId and the command that goes on:
+
+```sh
+gdsadm push keycred urn:example:plc7 --service mqtt ... --request-id 'ns=2;g=...'
+```
+
+With `--request-id` no new request is made: FinishRequest, from the same
+client certificate (§8.5.6), then the same delivery.
+
+Use `--request-id` with the same device URI and `--service` as the command
+that printed it. `gdsadm` cannot check that a request belongs to the device
+named: FinishRequest does not say for whom it was made. An encrypted secret
+for another certificate than the device's (another device's, or an earlier one
+of this device) is not delivered; a plain secret would be.
+
+When the run ends without the credential on the device, `gdsadm` says what to
+do next. The lines that begin with `gdsadm:` go to stderr; the report
+(`failed at ...`), the RequestId and the command that goes on go to stdout.
+The exit code is 1.
+
+| What happened | What `gdsadm` says |
+| --- | --- |
+| The credential was issued, and the device did not get or did not take it | that the GDS has issued a new credential; run the command again, without `--request-id` |
+| UpdateCredential got no answer | that the device may or may not have taken the credential; run the command again, without `--request-id` |
+| FinishRequest answered Good, and the answer cannot be used | that the device's old secret is no longer valid; run the command again, without `--request-id` |
+| FinishRequest answered Bad_InvalidArgument (the request was collected or cancelled before, or is not one of this service) | that the request is not valid; run the command again, without `--request-id` |
+| The request is still waiting | the RequestId and the command that goes on |
+| The connection to the GDS was lost while the request waited | that the GDS may have completed the request, and the RequestId and the command that goes on |
+| FinishRequest got no answer, or failed without saying that the request ended, in a run without `--request-id` | the same, as a request that may still be open |
+| The same in a run with `--request-id` | that the GDS may have completed the request; run the command again as it is, and without `--request-id` if the request is then not valid |
+| The GDS refused FinishRequest to this user (Bad_UserAccessDenied or Bad_NotFound), in a run without `--request-id` | the RequestId and the command that goes on |
+
+For a rejected request (Bad_RequestNotAllowed), for a refusal by FinishRequest
+in a run with `--request-id`, and for a StartRequest that fails or gets no
+answer, `gdsadm` prints the status and no advice.
 
 `push keycred-delete` reads the Object's CredentialId, calls
 DeleteCredential (§8.6.8) and then Revoke (§8.5.7) on the GDS for that
@@ -370,7 +428,8 @@ CredentialId.
 The scheduled push engine does not push KeyCredentials: which device gets
 which credential is the administrator's choice, made with these commands.
 `push_keycred.h` is the workflow both use, so an embedder can call it with
-its own issue callback.
+its own issue callback, or `push_keycred_run_cert` with a callback that has
+the secret encrypted for the device.
 
 ## Code
 
@@ -390,7 +449,7 @@ its own issue callback.
 | `src/client/gdsc_pull_agent.c` | Annex G.1 pull agent for applications |
 | `src/common/url_host.c` | The host in a URL, for the names in a CSR and in a certificate |
 | `src/client/gdsc_keycred.c` | KeyCredential methods: the GDS's service (§8.5) and the device's Objects (§8.6) |
-| `src/push/push_keycred.c` | §8.4 KeyCredential push: find or create, issue, encrypt, UpdateCredential |
+| `src/push/push_keycred.c` | §8.4 KeyCredential push: find or create, have the credential issued, UpdateCredential |
 | `src/daemon/gdsadm_push.c` | `gdsadm apps register`, `gdsadm push now`, `gdsadm push setup` |
 | `examples/pull_agent.c` | An application that embeds the pull agent |
 | `tests/spec/test_spec_annex_g.c` | Annex G and Reverse Connect spec tests |

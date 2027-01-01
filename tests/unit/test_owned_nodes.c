@@ -734,7 +734,7 @@ int main(int argc, char **argv) {
 
     static gds_users users;
     static const char *const profiles[] = {
-        "http://opcfoundation.org/UA-Profile/Transport/pubsub-mqtt-uadp"};
+        "http://opcfoundation.org/UA-Profile/Authentication/mqtt-username"};
     static const gds_keycred_service services[] = {{"mqtt", "mqtts://broker.example:8883", profiles, 1}};
     gds_server_config cfg = {0};
     cfg.loopbackOnly = true;
