@@ -43,9 +43,11 @@ void ogui_shell_hide_all(void);
 void ogui_shell_set_context(OguiShell *s, const char *context);
 
 /* The standard menus: File (Connect..., Disconnect, Quit), Edit (Copy,
- * Find), View (the three panels, Refresh), Window, Help (About). Their
- * actions are app.connect, app.disconnect, app.quit, win.copy, win.find,
- * win.refresh, app.about: the program adds those it supports. win.find is
+ * Find), View (the three panels, Refresh), Window (New window), Help
+ * (About). Their actions are app.connect, app.disconnect, app.quit,
+ * win.copy, win.find, win.refresh, app.new-window, app.about: the program
+ * adds those it supports. The Window menu is shown only by a program that
+ * has app.new-window when its window is first shown. win.find is
  * the shell's own: it puts the cursor in the toolbar's search field while
  * that field is shown; a program may replace it with its own. Product
  * menus go in with ogui_shell_insert_menu, after View.
