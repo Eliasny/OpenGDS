@@ -11,6 +11,10 @@
 /* Certificate serial (RFC 5280 §4.1.2.2: at most 20 octets; room for others) */
 #define GDS_MAX_SERIAL_SIZE       ((size_t)64)
 #define GDS_MAX_CHAIN_LEN         ((size_t)8)
+/* A certificate and its CA certificates as sent in the SenderCertificate of
+ * OpenSecureChannel: it has to fit into one chunk of at least 8192 bytes (OPC
+ * 10000-6 §6.7.2.3), less the headers and the encrypted answer */
+#define GDS_MAX_SENT_CHAIN_BYTES  ((size_t)6144)
 #define GDS_MAX_KEY_SIZE          ((size_t)16 * 1024)
 /* StartNewKeyPairRequest PrivateKeyPassword (UTF-8 bytes) */
 #define GDS_MAX_KEY_PASSWORD      ((size_t)256)

@@ -464,6 +464,42 @@ static void report_host(const args *a, const uint8_t *der, size_t len) {
                         "address, or give --suppress-hostname-invalid\n");
 }
 
+/* 12 §6.4 Table 3: a record that does not match "must be verified with a
+ * DiscoveryAdmin" */
+static void report_record(unsigned differs) {
+    static const struct {
+        unsigned bit;
+        const char *name;
+    } fields[] = {{GDSC_RECORD_APPLICATION_TYPE, "ApplicationType"},
+                  {GDSC_RECORD_APPLICATION_NAMES, "ApplicationNames"},
+                  {GDSC_RECORD_PRODUCT_URI, "ProductUri"},
+                  {GDSC_RECORD_DISCOVERY_URLS, "DiscoveryUrls"},
+                  {GDSC_RECORD_SERVER_CAPABILITIES, "ServerCapabilities"}};
+    fprintf(stderr, "pull_agent: warning: the GDS's record of this application differs in");
+    for(size_t i = 0; i < GDS_ARRAY_SIZE(fields); i++)
+        if(differs & fields[i].bit)
+            fprintf(stderr, " %s", fields[i].name);
+    fprintf(stderr, "; a DiscoveryAdmin has to verify it\n");
+}
+
+static void report_run(const char *appUri, const gdsc_pull_result *res,
+                       const gdsc_pull_state *st) {
+    if(res->registered)
+        printf("registered %s\n", appUri);
+    if(res->recordDiffers)
+        report_record(res->recordDiffers);
+    printf("update required: %s\n", res->updateRequired ? "yes" : "no");
+    if(res->certificateIssued)
+        printf("certificate issued\n");
+    if(res->pending)
+        printf("signing request pending; run again later\n");
+    if(res->trustListDownloaded)
+        printf("trust list updated (%zu trusted certificates)\n",
+               st->trustList.trustedCertificatesSize);
+    if(res->nextRunMs > 0)
+        printf("next run in %.0f ms (UpdateFrequency)\n", res->nextRunMs);
+}
+
 int main(int argc, char **argv) {
     args a;
     UA_ApplicationType type = UA_APPLICATIONTYPE_CLIENT;
@@ -538,18 +574,7 @@ int main(int argc, char **argv) {
     if(other.len)
         report_host(&a, other.data, other.len);
     gds_buf_free(&other);
-    if(res.registered)
-        printf("registered %s\n", a.appUri);
-    printf("update required: %s\n", res.updateRequired ? "yes" : "no");
-    if(res.certificateIssued)
-        printf("certificate issued\n");
-    if(res.pending)
-        printf("signing request pending; run again later\n");
-    if(res.trustListDownloaded)
-        printf("trust list updated (%zu trusted certificates)\n",
-               st.trustList.trustedCertificatesSize);
-    if(res.nextRunMs > 0)
-        printf("next run in %.0f ms (UpdateFrequency)\n", res.nextRunMs);
+    report_run(a.appUri, &res, &st);
     gdsc_pull_state_clear(&st);
     gds_buf_free(&trust);
     gds_buf_free(&crl);
