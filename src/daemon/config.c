@@ -13,7 +13,7 @@
 #define MAX_CONFIG_FILE ((size_t)64 * 1024)
 #define DEFAULT_PORT 58810
 
-typedef enum { T_STR, T_PATH, T_BOOL, T_PORT, T_APPROVAL, T_U32, T_HOSTS, T_CHECK } kind;
+typedef enum { T_STR, T_URI, T_PATH, T_BOOL, T_PORT, T_APPROVAL, T_U32, T_HOSTS, T_CHECK } kind;
 
 typedef struct {
     const char *key;
@@ -31,7 +31,7 @@ typedef struct {
 #define DAY 86400L
 
 static const field fields[] = {
-    F("application_uri", applicationUri, T_STR, true),
+    F("application_uri", applicationUri, T_URI, true),
     F("application_name", applicationName, T_STR, false),
     F("product_uri", productUri, T_STR, false),
     F("hostname", hostname, T_HOSTS, false),
@@ -202,9 +202,26 @@ static bool set_str(const field *f, const char *v, size_t n, char *dst) {
     return true;
 }
 
+/* application_uri: what RegisterApplication takes from others */
+static bool set_uri(const char *v, size_t n, gdsd_config *c) {
+    if(n <= GDSD_MAX_URI && gds_uri_text_ok(v, n)) {
+        memcpy(c->applicationUri, v, n); /* zeroed by defaults() */
+        return true;
+    }
+    const size_t shown = n < GDSD_URI_SHOWN ? n : GDSD_URI_SHOWN;
+    for(size_t i = 0; i < shown; i++)
+        c->refusedUri[i] = (unsigned char)v[i] < 0x20 || (unsigned char)v[i] > 0x7e ? '?' : v[i];
+    if(n > shown)
+        memcpy(c->refusedUri + shown, "...", sizeof("..."));
+    c->uriRefused = true;
+    return false;
+}
+
 static bool set_value(const field *f, const char *v, size_t n, gdsd_config *c) {
     char *dst = (char *)c + f->off;
     char tmp[GDSD_MAX_VALUE];
+    if(f->k == T_URI)
+        return set_uri(v, n, c); /* any length, to say why */
     if(n == 0 || n >= sizeof(tmp))
         return false;
     memcpy(tmp, v, n);
@@ -229,6 +246,7 @@ static bool set_value(const field *f, const char *v, size_t n, gdsd_config *c) {
     case T_U32:
         GDS_ASSERT(f->size == sizeof(uint32_t));
         return set_u32(f, tmp, dst);
+    case T_URI: /* above */
     default:
         return false;
     }

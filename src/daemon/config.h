@@ -3,7 +3,10 @@
  * One `key = value` per line; '#' starts a comment line; unknown keys and
  * repeated keys are errors. Paths must be absolute.
  *
- *   application_uri  = urn:example:opengds          (required)
+ *   application_uri  = urn:example:opengds          (required) a URI: printable
+ *                      ASCII without spaces, with a ':', at most
+ *                      GDSD_MAX_URI characters; with another value opengdsd
+ *                      does not start
  *   application_name = OpenGDS                      (default)
  *   product_uri      = https://opengds.org/opengds  (default)
  *   port             = 58810                        (default; 0 = any)
@@ -101,6 +104,9 @@
 #define GDSD_MAX_KC 8          /* keycred_service lines */
 #define GDSD_MAX_KC_PROFILES 8 /* ProfileUris per service */
 #define GDSD_MAX_HOSTS 8       /* names and addresses in hostname */
+/* the longest application_uri: with its NUL it fills GDSD_MAX_VALUE */
+#define GDSD_MAX_URI (GDSD_MAX_VALUE - 1)
+#define GDSD_URI_SHOWN 80      /* of a refused application_uri */
 
 /* One keycred_service line; the profile URIs are NUL-separated in
  * profiles, profile[i] their offsets. */
@@ -149,6 +155,10 @@ typedef struct {
     /* gdsd_config_parse failed on this entry of `hostname`, cut if too long */
     bool hostRefused;
     char refusedHost[GDS_MAX_HOST + 1];
+    /* gdsd_config_parse failed on application_uri. refusedUri is the value for
+     * a message: '?' for what is not printable ASCII, "..." where it is cut */
+    bool uriRefused;
+    char refusedUri[GDSD_URI_SHOWN + sizeof("...")];
 } gdsd_config;
 
 #define GDSD_PASSWORD_MIN_DEFAULT 15

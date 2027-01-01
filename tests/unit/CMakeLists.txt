@@ -119,6 +119,11 @@ set_tests_properties(unit_directory_records PROPERTIES TIMEOUT 120)
 add_executable(test_daemon_config test_daemon_config.c)
 target_link_libraries(test_daemon_config PRIVATE gds_daemon)
 add_test(NAME unit_daemon_config COMMAND test_daemon_config)
+# opengdsd itself: a refused application_uri stops it before anything exists
+add_test(NAME unit_opengdsd_uri
+         COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_config_uri.sh" "${CMAKE_BINARY_DIR}"
+                 "${CMAKE_CURRENT_BINARY_DIR}/config-uri-run")
+set_tests_properties(unit_opengdsd_uri PROPERTIES TIMEOUT 150)
 add_test(NAME gdsadm_refuses_bad_args COMMAND gdsadm apps list)
 set_tests_properties(gdsadm_refuses_bad_args PROPERTIES WILL_FAIL TRUE)
 # approve without the request id, and with a request id that is not a GUID
