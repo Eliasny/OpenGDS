@@ -756,6 +756,48 @@ static UA_StatusCode update_wrong_key(srv_target *t) {
     return bad;
 }
 
+/* What SRV-AUD-02 saw besides the watcher's counts */
+typedef struct {
+    bool inUse, overflow, cannotTell, unknownOnFailure;
+    size_t onFailure;
+} aud_cert_run;
+
+/* SRV-AUD-02's verdict */
+static void aud_cert_verdict(ga_ctx *ctx, const aud_cert_run *run, const watcher *w) {
+    size_t changed = w->cert, wrongSource = w->certWrongSource;
+    unsigned missing = w->certMissing;
+    long late = w->lateSec;
+    if(!run->inUse)
+        ga_not_tested(ctx, "t-aud-02 is not presented after ApplyChanges (SRV-TXN-03 checks it)");
+    else if(w->tooMany)
+        ga_not_tested(ctx, TOO_MANY_TYPES);
+    else if(run->overflow)
+        ga_not_tested(ctx, MORE_EVENTS);
+    else if(run->onFailure)
+        ga_fail(ctx, "a CertificateUpdatedAuditEventType for the failed UpdateCertificate");
+    else if(run->cannotTell)
+        ga_not_tested(ctx, "no event, but the event session or its subscription did not survive "
+                           "the certificate change: it may be lost");
+    else if(changed != 1)
+        ga_fail(ctx, "%s CertificateUpdatedAuditEventType for one changed certificate",
+                how_many(changed));
+    else if(wrongSource)
+        ga_fail(ctx, "the CertificateUpdatedAuditEventType's SourceNode is not ServerConfiguration");
+    else if(missing & (1u << F_GROUP | 1u << F_CERTTYPE))
+        ga_fail(ctx, "the CertificateUpdatedAuditEventType has no %s (Mandatory, §7.10.27)",
+                field_list(missing & (1u << F_GROUP | 1u << F_CERTTYPE)));
+    else if(missing)
+        ga_warn(ctx, "one CertificateUpdatedAuditEventType, but without %s", field_list(missing));
+    else if(late > ST_SLOW_SEC)
+        ga_warn(ctx, "one CertificateUpdatedAuditEventType, but only %ld s after the change", late);
+    else if(run->unknownOnFailure)
+        ga_not_tested(ctx, "an event arrived during the failed UpdateCertificate whose type the "
+                           "Auditor could not browse");
+    else
+        ga_pass(ctx, "one CertificateUpdatedAuditEventType from ServerConfiguration; none for the "
+                     "failed call");
+}
+
 /* SRV-AUD-02 (12 §7.10.27): one CertificateUpdatedAuditEventType per
  * changed certificate, with SourceNode the ServerConfiguration Object, and
  * none for a failed UpdateCertificate. */
@@ -837,45 +879,16 @@ static void t_aud_cert(ga_ctx *ctx, void *p) {
     ga_note(ctx, "event session on a new channel -> %s", UA_StatusCode_name(rc));
     await_events(t, &w, true);
     size_t changed = w.cert, wrongSource = w.certWrongSource;
-    unsigned missing = w.certMissing;
     /* an event lost with the channel or the Session is no fault of the server */
     bool cannotTell = changed == 0 && (rc != UA_STATUSCODE_GOOD || !subscribed(&w) ||
                                        unclassified(&w));
     overflow = overflow || w.overflow;
-    long late = w.lateSec;
     unwatch(t, &w);
     ga_note(ctx, "CertificateUpdatedAuditEventType: failed call %zu, change %zu (SourceNode not "
                  "ServerConfiguration: %zu)",
             onFailure, changed, wrongSource);
-    if(!inUse)
-        ga_not_tested(ctx, "t-aud-02 is not presented after ApplyChanges (SRV-TXN-03 checks it)");
-    else if(w.tooMany)
-        ga_not_tested(ctx, TOO_MANY_TYPES);
-    else if(overflow)
-        ga_not_tested(ctx, MORE_EVENTS);
-    else if(onFailure)
-        ga_fail(ctx, "a CertificateUpdatedAuditEventType for the failed UpdateCertificate");
-    else if(cannotTell)
-        ga_not_tested(ctx, "no event, but the event session or its subscription did not survive "
-                           "the certificate change: it may be lost");
-    else if(changed != 1)
-        ga_fail(ctx, "%s CertificateUpdatedAuditEventType for one changed certificate",
-                how_many(changed));
-    else if(wrongSource)
-        ga_fail(ctx, "the CertificateUpdatedAuditEventType's SourceNode is not ServerConfiguration");
-    else if(missing & (1u << F_GROUP | 1u << F_CERTTYPE))
-        ga_fail(ctx, "the CertificateUpdatedAuditEventType has no %s (Mandatory, §7.10.27)",
-                field_list(missing & (1u << F_GROUP | 1u << F_CERTTYPE)));
-    else if(missing)
-        ga_warn(ctx, "one CertificateUpdatedAuditEventType, but without %s", field_list(missing));
-    else if(late > ST_SLOW_SEC)
-        ga_warn(ctx, "one CertificateUpdatedAuditEventType, but only %ld s after the change", late);
-    else if(unknownOnFailure)
-        ga_not_tested(ctx, "an event arrived during the failed UpdateCertificate whose type the "
-                           "Auditor could not browse");
-    else
-        ga_pass(ctx, "one CertificateUpdatedAuditEventType from ServerConfiguration; none for the "
-                     "failed call");
+    const aud_cert_run run = {inUse, overflow, cannotTell, unknownOnFailure, onFailure};
+    aud_cert_verdict(ctx, &run, &w);
 }
 
 const ga_test srv_audit_tests[] = {
