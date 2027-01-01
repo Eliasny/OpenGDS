@@ -33,11 +33,12 @@ typedef struct {
 /* DER certificate and key from data_dir/own/, issued by the CA on first
  * start, when it is due for renewal (common/renew.h), when it does not name
  * every host above, when it does not carry applicationUri (compared byte for
- * byte), when the key is not its own, and when the CA did not sign it. When a new one is wanted and cannot be had, but the present one is not
- * expired, fits its key and was signed by this CA, that one is returned and
- * *later is set (later: NULL, or the caller's). The DiscoveryUrls of the GDS's
- * own record follow the hosts and the port. A changed applicationUri gets a
- * record of its own; the record of the former name stays registered. */
+ * byte), when the key is not its own, and when the CA did not sign it. When a
+ * new one is wanted and cannot be had, but the present one is not expired, fits
+ * its key and was signed by this CA, that one is returned and *later is set
+ * (later: NULL, or the caller's). The DiscoveryUrls of the GDS's own record
+ * follow the hosts and the port. A changed applicationUri gets a record of its
+ * own; the record of the former name stays registered. */
 GDS_MUST_CHECK gds_status gdsd_own_cert(const gdsd_own_params *p, gds_store *st, gds_ca *ca,
                                         gds_buf *cert, gds_buf *key, bool *later);
 
