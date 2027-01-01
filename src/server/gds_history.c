@@ -180,14 +180,15 @@ static bool matches(const query *q, const hrow *r) {
 
 /* ---- continuation points: the position in the log ---- */
 
-static void cp_write(UA_ByteString *cp, bool backward, int64_t pos) {
+static UA_StatusCode cp_write(UA_ByteString *cp, bool backward, int64_t pos) {
     if(UA_ByteString_allocBuffer(cp, CP_LEN) != UA_STATUSCODE_GOOD)
-        return; /* no continuation point: the client sees fewer records */
+        return UA_STATUSCODE_BADOUTOFMEMORY;
     memcpy(cp->data, CP_MAGIC, 4);
     cp->data[4] = backward ? 1 : 0;
     uint64_t u = (uint64_t)pos;
     for(int i = 0; i < 8; i++)
         cp->data[5 + i] = (UA_Byte)(u >> (56 - 8 * i));
+    return UA_STATUSCODE_GOOD;
 }
 
 static bool cp_read(const UA_ByteString *cp, bool backward, int64_t *pos) {
@@ -296,9 +297,10 @@ static UA_StatusCode field(UA_Server *ua, const hrow *r, const UA_SimpleAttribut
     bool own = false;
     if(is_name(qn, "EventId")) {
         UA_ByteString id;
-        cp_write(&id, false, r->seq); /* stable: the record's place in the log */
-        if(!id.data)
-            return UA_STATUSCODE_BADOUTOFMEMORY;
+        /* stable: the record's place in the log */
+        const UA_StatusCode made = cp_write(&id, false, r->seq);
+        if(made != UA_STATUSCODE_GOOD)
+            return made;
         UA_Variant_setScalar(out, UA_ByteString_new(), &UA_TYPES[UA_TYPES_BYTESTRING]);
         if(!out->data) {
             UA_ByteString_clear(&id);
@@ -383,16 +385,17 @@ static size_t cut_events(UA_HistoryEvent *he, size_t *left) {
 /* The continuation point, if the first `kept` matches are not all: forward the
  * next matching record that is not returned, backward below the oldest
  * returned */
-static void cp_set(UA_HistoryReadResult *res, const scan_ctx *c, bool backward, size_t kept) {
+static UA_StatusCode cp_set(UA_HistoryReadResult *res, const scan_ctx *c, bool backward,
+                            size_t kept) {
     const size_t n = c->n;
     if(!c->more && kept >= n)
-        return;
+        return UA_STATUSCODE_GOOD;
     int64_t at = c->next;
     if(backward)
         at = c->rows[(c->head + n - kept) % n].seq;
     else if(kept < n)
         at = c->rows[kept].seq;
-    cp_write(&res->continuationPoint, backward, at);
+    return cp_write(&res->continuationPoint, backward, at);
 }
 
 static UA_StatusCode read_node(gds_server *s, const UA_ReadEventDetails *d, bool release,
@@ -444,7 +447,7 @@ static UA_StatusCode read_node(gds_server *s, const UA_ReadEventDetails *d, bool
         r = fill(s->ua, f, &c.rows[k], &he->events[i]);
     }
     if(r == UA_STATUSCODE_GOOD)
-        cp_set(res, &c, q.backward, n ? cut_events(he, left) : 0);
+        r = cp_set(res, &c, q.backward, n ? cut_events(he, left) : 0);
     for(size_t i = 0; i < n; i++)
         UA_Variant_clear(&c.rows[i].body);
     free(c.rows);
