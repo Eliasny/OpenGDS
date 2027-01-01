@@ -260,20 +260,21 @@ static void watcher_clear(watcher *w) {
 /* The first n of the fields of the events */
 static void filter_of(UA_SimpleAttributeOperand *sel, UA_QualifiedName *names,
                       UA_EventFilter *filter, size_t n) {
+    /* a field: its BrowseName and the type that declares it */
     const struct {
-        UA_UInt16 nameNs, typeNs;
         const char *name;
         UA_UInt32 type;
+        UA_UInt16 nameNs, typeNs;
     } fields[N_FIELDS] = {
-        {0, 0, "EventType", UA_NS0ID_BASEEVENTTYPE},
-        {0, 0, "Status", UA_NS0ID_AUDITEVENTTYPE},
-        {0, 0, "ClientUserId", UA_NS0ID_AUDITEVENTTYPE},
-        {0, 0, "Message", UA_NS0ID_BASEEVENTTYPE},
-        {0, 0, "MethodId", UA_NS0ID_AUDITUPDATEMETHODEVENTTYPE},
-        {0, 0, "InputArguments", UA_NS0ID_AUDITUPDATEMETHODEVENTTYPE},
-        {NS, NS, "CertificateGroup", CERT_EVENT},
-        {NS, NS, "CertificateType", CERT_EVENT},
-        {0, 0, "ResourceUri", UA_NS0ID_KEYCREDENTIALAUDITEVENTTYPE},
+        {"EventType", UA_NS0ID_BASEEVENTTYPE, 0, 0},
+        {"Status", UA_NS0ID_AUDITEVENTTYPE, 0, 0},
+        {"ClientUserId", UA_NS0ID_AUDITEVENTTYPE, 0, 0},
+        {"Message", UA_NS0ID_BASEEVENTTYPE, 0, 0},
+        {"MethodId", UA_NS0ID_AUDITUPDATEMETHODEVENTTYPE, 0, 0},
+        {"InputArguments", UA_NS0ID_AUDITUPDATEMETHODEVENTTYPE, 0, 0},
+        {"CertificateGroup", CERT_EVENT, NS, NS},
+        {"CertificateType", CERT_EVENT, NS, NS},
+        {"ResourceUri", UA_NS0ID_KEYCREDENTIALAUDITEVENTTYPE, 0, 0},
     };
     for(size_t i = 0; i < n; i++) {
         names[i] = UA_QUALIFIEDNAME(fields[i].nameNs, (char *)(uintptr_t)fields[i].name);
@@ -855,7 +856,12 @@ static void test_long_arguments(gds_server *s, gds_store *st, UA_Client *anon) {
         }
     }
 
-    /* up to 4 KiB in all they are kept as sent, and the row is still small */
+}
+
+/* Up to 4 KiB in all, arguments are kept as sent, and the row is still small. */
+static void test_short_arguments(gds_server *s, gds_store *st, UA_Client *anon) {
+    static UA_Byte bytes[4200];
+    memset(bytes, 'y', sizeof(bytes));
     UA_ByteString under = {3900, bytes}, over = {4200, bytes};
     CHECK(signing_with(anon, UA_NODEID_GUID(NS, app), under) != UA_STATUSCODE_GOOD);
     CHECK(signing_with(anon, UA_NODEID_GUID(NS, app), over) != UA_STATUSCODE_GOOD);
@@ -1057,6 +1063,7 @@ static void run_limits(gds_server *s, gds_store *st, UA_Client *anon) {
         test_session_limit(s, st, ca);
         test_server_limit(s, st);
         test_long_arguments(s, st, anon);
+        test_short_arguments(s, st, anon);
         /* left out, and nothing comes after them: the stop writes it */
         pass_minutes(60);
         refuse(anon, 13);
@@ -1066,6 +1073,24 @@ static void run_limits(gds_server *s, gds_store *st, UA_Client *anon) {
     disconnect(watch);
     disconnect(obs);
     disconnect(ca);
+}
+
+static void run_cases(gds_server *s, gds_store *st, UA_Client *anon, phase_id phase) {
+    switch(phase) {
+    case PHASE_LIMITS: run_limits(s, st, anon); break;
+    case PHASE_HOOK:
+        test_hook(s, st, anon);
+        test_cancel(s, st, anon);
+        break;
+    case PHASE_SIGN: test_sign(s, st); break;
+    case PHASE_STANDBY:
+        pass_minutes(60);
+        refuse(anon, 13);
+        CHECK(gds_server_set_role(s, GDS_NODE_STANDBY, 150, 0) == GDS_OK);
+        (void)new_rows(s, st);
+        break;
+    default: break;
+    }
 }
 
 static void run_phase(const gds_server_config *cfg, gds_store *st, phase_id phase) {
@@ -1084,19 +1109,8 @@ static void run_phase(const gds_server_config *cfg, gds_store *st, phase_id phas
     if(!CHECK(pthread_create(&loop, NULL, loop_main, s) == 0))
         return;
     UA_Client *anon = connect_as(NULL);
-    if(anon && phase == PHASE_LIMITS) {
-        run_limits(s, st, anon);
-    } else if(anon && phase == PHASE_HOOK) {
-        test_hook(s, st, anon);
-        test_cancel(s, st, anon);
-    } else if(anon && phase == PHASE_SIGN) {
-        test_sign(s, st);
-    } else if(anon) {
-        pass_minutes(60);
-        refuse(anon, 13);
-        CHECK(gds_server_set_role(s, GDS_NODE_STANDBY, 150, 0) == GDS_OK);
-        (void)new_rows(s, st);
-    }
+    if(anon)
+        run_cases(s, st, anon, phase);
     disconnect(anon);
     (void)UA_Server_addTimedCallback(gds_server_ua(s), stop_cb, &running,
                                      UA_DateTime_nowMonotonic(), NULL);
