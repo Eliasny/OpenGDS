@@ -13,6 +13,7 @@
 
 #include "ca.h"
 #include "common/ua_args.h"
+#include "common/url_host.h"
 #include "gds_access.h"
 #include "gds_plugin.h"
 #include "gds_server.h"
@@ -124,12 +125,17 @@ void gds_lockout_failed(gds_lockout *l, const uint8_t client[32], bool unknown,
 void gds_lockout_succeeded(gds_lockout *l, const uint8_t client[32], bool unknown,
                            const uint8_t mark[GDS_MARK_LEN]);
 /* The client certificate of each open SecureChannel, for the failures that
- * open62541 finds itself (gds_access.c). When the table is full the oldest
- * goes. The server thread only, so no lock; the certificate is valid until
- * the next opened or closed, NULL for a channel that is not there. */
-void gds_lockout_channel_opened(gds_lockout *l, uint32_t channel, const UA_ByteString *cert);
+ * open62541 finds itself, and the Endpoint URL its Hello named (as
+ * gds_endpoint_url spells it, "" for none), for the Sessions on it
+ * (gds_access.c). A channel without a certificate is not kept. When the table
+ * is full the oldest goes. The server thread only, so no lock; what is
+ * returned is valid until the next opened or closed. For a channel that is not
+ * there the certificate is NULL and the URL "". */
+void gds_lockout_channel_opened(gds_lockout *l, uint32_t channel, const UA_ByteString *cert,
+                                const char *endpointUrl);
 void gds_lockout_channel_closed(gds_lockout *l, uint32_t channel);
 const UA_ByteString *gds_lockout_channel_cert(const gds_lockout *l, uint32_t channel);
+const char *gds_lockout_channel_url(const gds_lockout *l, uint32_t channel);
 /* The same for a SecureChannel's client certificate; id is the user name as
  * it was sent, or the user certificate. GDS_ID_NONE, with an empty id: a
  * failure with no identity, which no success forgets. refused: do not look
@@ -183,6 +189,11 @@ struct gds_server {
     pthread_mutex_t workLock;
     pthread_cond_t workCond;
     bool workPending, workStop;
+    /* The server's threads (gds_threads_start): the timer that tries again,
+     * and, under plugLock, whether they are up and whether the pool for a
+     * provider's calls is wanted */
+    UA_UInt64 threadsRetry;
+    bool threadsUp, plugWanted;
     bool plugStop; /* plugin workers stop (plugLock); here for packing */
     bool started;  /* gds_server_run was called (__atomic); here for packing */
     bool stopping; /* gds_server_delete began (__atomic): queued callbacks
@@ -292,6 +303,9 @@ struct gds_server {
     unsigned passwordMinLength;
     bool singleAdmin;
     bool signinAsked;
+    /* the SecureChannel of the ActivateSession in work; 0: none known
+     * (gds_access.c); the server thread only */
+    uint32_t signinChannel;
     /* the GDS methods that not every session may call, for the UserExecutable
      * attribute (gds_bind_method); fixed before the server runs */
     gds_role_method roleMethods[GDS_MAX_ROLE_METHODS];
@@ -395,7 +409,8 @@ typedef UA_StatusCode (*gds_defer_run_fn)(void *ctx, const gds_caller *caller, s
 typedef UA_StatusCode (*gds_defer_done_fn)(gds_server *s, void *ctx, UA_StatusCode status,
                                            UA_Variant *output);
 typedef void (*gds_defer_free_fn)(void *ctx);
-/* Starts the plugin workers if they are not running yet. */
+/* Starts the plugin workers if they are not running yet; before the server
+ * has its threads (gds_threads_start) it only notes that they are wanted. */
 GDS_MUST_CHECK gds_status gds_embed_pool_start(gds_server *s);
 GDS_MUST_CHECK UA_StatusCode gds_embed_defer(gds_server *s, const UA_NodeId *sessionId,
                                              void *sessionContext, const UA_NodeId *objectId,
@@ -719,6 +734,11 @@ UA_StatusCode gds_roles_store_status(gds_status st);
 void gds_roles_audit(gds_server *s, const void *sessionContext, UA_UInt32 type,
                      const UA_NodeId *source, const UA_NodeId *method, const UA_Variant *args,
                      size_t nArgs, UA_StatusCode result);
+
+/* The server's own threads (gds_server.c): the signing worker, and the
+ * plugin workers when they are wanted. Does nothing for what runs already.
+ * Server thread only, so no lock keeps two calls apart. */
+GDS_MUST_CHECK gds_status gds_threads_start(gds_server *s);
 
 /* Signing worker (gds_certmgr.c). */
 GDS_MUST_CHECK gds_status gds_worker_start(gds_server *s);

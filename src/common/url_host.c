@@ -31,7 +31,9 @@ static size_t scheme_len(const UA_String *url) {
     return 0;
 }
 
-gds_status gds_url_host(const UA_String *url, char *host, size_t hostLen, bool *isIp) {
+/* gds_url_host, and *end: the offset behind the host (and its brackets) */
+static gds_status scan_host(const UA_String *url, char *host, size_t hostLen, bool *isIp,
+                            size_t *end) {
     size_t pos = scheme_len(url);
     if(pos == 0)
         return GDS_EINVAL;
@@ -62,6 +64,80 @@ gds_status gds_url_host(const UA_String *url, char *host, size_t hostLen, bool *
     ASN1_OCTET_STRING_free(ip);
     if(bracketed && !*isIp)
         return GDS_EINVAL;
+    *end = pos;
+    return GDS_OK;
+}
+
+gds_status gds_url_host(const UA_String *url, char *host, size_t hostLen, bool *isIp) {
+    size_t end = 0;
+    return scan_host(url, host, hostLen, isIp, &end);
+}
+
+static unsigned char lower(unsigned char c) {
+    return c >= 'A' && c <= 'Z' ? (unsigned char)(c - 'A' + 'a') : c;
+}
+
+/* ":port" or nothing at *pos, then the end or a '/' */
+static bool port_of(const UA_String *url, size_t *pos, unsigned *port) {
+    size_t p = *pos;
+    *port = 4840;
+    if(p < url->length && url->data[p] == ':') {
+        unsigned v = 0, digits = 0;
+        for(p++; p < url->length && url->data[p] >= '0' && url->data[p] <= '9' && digits <= 5;
+            p++, digits++)
+            v = v * 10 + (unsigned)(url->data[p] - '0');
+        if(digits == 0 || digits > 5 || v == 0 || v > 65535)
+            return false;
+        *port = v;
+    }
+    *pos = p;
+    return p == url->length || url->data[p] == '/';
+}
+
+/* The host as it is written into the one spelling */
+static bool spell_host(const char *host, bool isIp, bool bracketed, char *out, size_t outLen) {
+    if(isIp) {
+        unsigned char ip[16];
+        const int family = bracketed ? AF_INET6 : AF_INET;
+        return inet_pton(family, host, ip) == 1 &&
+               inet_ntop(family, ip, out, (socklen_t)outLen) != NULL;
+    }
+    size_t n = strlen(host);
+    if(n > 0 && host[n - 1] == '.')
+        n--;
+    if(n == 0 || n >= outLen)
+        return false;
+    for(size_t i = 0; i < n; i++)
+        out[i] = (char)lower((unsigned char)host[i]);
+    out[n] = '\0';
+    return true;
+}
+
+gds_status gds_endpoint_url(const UA_String *url, char *out, size_t outLen, bool *hasPath) {
+    static const char scheme[] = "opc.tcp://";
+    const size_t s = sizeof(scheme) - 1;
+    *hasPath = false;
+    if(outLen)
+        out[0] = '\0';
+    char host[GDS_MAX_HOST + 1], spelled[GDS_MAX_HOST + 1];
+    bool isIp = false;
+    size_t pos = 0;
+    if(url->length <= s || strncasecmp((const char *)url->data, scheme, s) != 0 ||
+       scan_host(url, host, sizeof(host), &isIp, &pos) != GDS_OK)
+        return GDS_EINVAL;
+    const bool bracketed = url->data[s] == '[';
+    unsigned port = 0;
+    if(!port_of(url, &pos, &port) ||
+       !spell_host(host, isIp, bracketed, spelled, sizeof(spelled)))
+        return GDS_EINVAL;
+    const int n = snprintf(out, outLen, "%s%s%s%s:%u", scheme, bracketed ? "[" : "", spelled,
+                           bracketed ? "]" : "", port);
+    if(n < 0 || (size_t)n >= outLen) {
+        if(outLen)
+            out[0] = '\0';
+        return GDS_EINVAL;
+    }
+    *hasPath = url->length > pos + 1;
     return GDS_OK;
 }
 
@@ -81,10 +157,6 @@ static size_t address(const char *s, unsigned char out[16]) {
     if(inet_pton(AF_INET, s, out) == 1)
         return 4;
     return inet_pton(AF_INET6, s, out) == 1 ? 16 : 0;
-}
-
-static unsigned char lower(unsigned char c) {
-    return c >= 'A' && c <= 'Z' ? (unsigned char)(c - 'A' + 'a') : c;
 }
 
 static bool same_name(const unsigned char *a, const unsigned char *b, size_t n) {

@@ -285,8 +285,8 @@ static const UA_ByteString *channel_cert(gds_lockout *l, uint32_t id) {
     return gds_lockout_channel_cert(l, id);
 }
 
-/* The channels' certificates: a closed one is forgotten, and of a full table
- * the one opened first goes. */
+/* The channels' certificates and Endpoint URLs: a closed one is forgotten,
+ * and of a full table the one opened first goes. */
 static void test_channels(void) {
     gds_lockout *l = new_table();
     if(!l)
@@ -294,15 +294,19 @@ static void test_channels(void) {
     uint8_t b[4] = {1, 2, 3, 4};
     UA_ByteString cert = {sizeof(b), b}, none = {0, NULL};
     for(uint32_t i = 1; i <= GDS_MAX_CHANNELS; i++)
-        gds_lockout_channel_opened(l, i, &cert);
+        gds_lockout_channel_opened(l, i, &cert, i == 2 ? "opc.tcp://two:4840" : "");
+    CHECK(strcmp(gds_lockout_channel_url(l, 2), "opc.tcp://two:4840") == 0);
+    CHECK(strcmp(gds_lockout_channel_url(l, 1), "") == 0);
+    CHECK(strcmp(gds_lockout_channel_url(l, GDS_MAX_CHANNELS + 1), "") == 0);
     CHECK(channel_cert(l, 1) && UA_ByteString_equal(channel_cert(l, 1), &cert));
     gds_lockout_channel_closed(l, 2);
     CHECK(!channel_cert(l, 2));
-    gds_lockout_channel_opened(l, 5000, &cert); /* into the free place */
+    CHECK(strcmp(gds_lockout_channel_url(l, 2), "") == 0);
+    gds_lockout_channel_opened(l, 5000, &cert, ""); /* into the free place */
     CHECK(channel_cert(l, 1) && channel_cert(l, 5000));
-    gds_lockout_channel_opened(l, 5001, &cert);
+    gds_lockout_channel_opened(l, 5001, &cert, "");
     CHECK(!channel_cert(l, 1) && channel_cert(l, 3) && channel_cert(l, 5001));
-    gds_lockout_channel_opened(l, 5002, &none); /* nothing to count under */
+    gds_lockout_channel_opened(l, 5002, &none, ""); /* nothing to count under */
     CHECK(!channel_cert(l, 5002));
     gds_lockout_free(l);
 }
