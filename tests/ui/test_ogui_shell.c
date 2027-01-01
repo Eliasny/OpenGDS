@@ -25,6 +25,8 @@
  *  10. the event list is in time order, whatever order the events come in
  *  11. the application's status when its certificates are not given
  *  12. a dialog fits the screen, whatever its names, and ends at its buttons
+ *  13. the Window menu is there only with app.new-window, and product menus
+ *      go before it, or before Help
  *
  * With --keys the window waits for real key presses, which
  * run_ogui_keys.sh sends with xdotool. The program has a win.copy, a
@@ -1199,6 +1201,83 @@ static void test_dialog_sizes(GtkApplication *app) {
     g_object_unref(session);
 }
 
+/* ---- 16. the Window menu ---- */
+
+/* The labels of the menu bar, one space between them. */
+static char *bar_titles(OguiShell *s) {
+    GMenuModel *bar = G_MENU_MODEL(ogui_shell_menu(s));
+    GString *all = g_string_new(NULL);
+    for(int i = 0; i < g_menu_model_get_n_items(bar); i++) {
+        char *label = NULL;
+        if(g_menu_model_get_item_attribute(bar, i, G_MENU_ATTRIBUTE_LABEL, "s", &label))
+            g_string_append_printf(all, "%s%s", all->len ? " " : "", label);
+        g_free(label);
+    }
+    return g_string_free(all, FALSE);
+}
+
+static gboolean bar_is(OguiShell *s, const char *want) {
+    char *have = bar_titles(s);
+    gboolean same = strcmp(have, want) == 0;
+    if(!same)
+        printf("    the menu bar: %s\n", have);
+    g_free(have);
+    return same;
+}
+
+static void add_menu(OguiShell *s, const char *label) {
+    GMenu *m = g_menu_new();
+    g_menu_append(m, "_Thing", "win.thing");
+    ogui_shell_insert_menu(s, label, G_MENU_MODEL(m));
+    g_object_unref(m);
+}
+
+/* The label of the menu's entry: it is greyed out with the entry. */
+static gboolean is_new_window(GtkWidget *w) {
+    return GTK_IS_LABEL(w) && g_strcmp0(gtk_label_get_label(GTK_LABEL(w)), "_New window") == 0;
+}
+
+static void test_window_menu(GtkApplication *app) {
+    printf("=== 16. the Window menu\n");
+    /* no app.new-window: no menu once the window is shown */
+    OguiShell *s = ogui_shell_new(app, PRODUCT);
+    gtk_window_present(ogui_shell_window(s));
+    CHECK(bar_is(s, "_File _Edit _View _Help"));
+    add_menu(s, "_Product"); /* after the window is shown: before Help */
+    CHECK(bar_is(s, "_File _Edit _View _Product _Help"));
+    gtk_window_destroy(ogui_shell_window(s));
+
+    s = ogui_shell_new(app, PRODUCT);
+    add_menu(s, "_Product"); /* before it is shown: the same place */
+    gtk_window_present(ogui_shell_window(s));
+    CHECK(bar_is(s, "_File _Edit _View _Product _Help"));
+    gtk_window_destroy(ogui_shell_window(s));
+
+    /* with the action, added after the frame is made, the menu stays */
+    s = ogui_shell_new(app, PRODUCT);
+    int windows = 0;
+    GSimpleAction *open = add_counter(G_ACTION_MAP(app), "new-window", &windows);
+    add_menu(s, "_Product");
+    gtk_window_present(ogui_shell_window(s));
+    CHECK(bar_is(s, "_File _Edit _View _Product _Window _Help"));
+    add_menu(s, "_More");
+    CHECK(bar_is(s, "_File _Edit _View _Product _More _Window _Help"));
+    GtkWidget *entry = first_widget(GTK_WIDGET(ogui_shell_window(s)), is_new_window);
+    CHECK(entry && gtk_widget_is_sensitive(entry));
+    g_simple_action_set_enabled(open, FALSE); /* it is the action's entry */
+    CHECK(entry && !gtk_widget_is_sensitive(entry));
+    gtk_window_destroy(ogui_shell_window(s));
+
+    /* a window without an application has no such action */
+    s = ogui_shell_new(app, PRODUCT);
+    GtkWindow *win = ogui_shell_window(s);
+    gtk_window_set_application(win, NULL);
+    gtk_window_present(win);
+    CHECK(bar_is(s, "_File _Edit _View _Help"));
+    gtk_window_destroy(win);
+    g_action_map_remove_action(G_ACTION_MAP(app), "new-window");
+}
+
 static void on_activate(GtkApplication *app, gpointer data) {
     (void)data;
     OguiShell *first = NULL, *second = NULL;
@@ -1219,6 +1298,7 @@ static void on_activate(GtkApplication *app, gpointer data) {
     test_known_application();
     test_ca_as_server();
     test_dialog_sizes(app);
+    test_window_menu(app);
     gtk_window_destroy(ogui_shell_window(second));
     gtk_window_destroy(ogui_shell_window(first));
 }
