@@ -613,8 +613,8 @@ const gds_buf *gds_issuer_for(const gds_server *s, UA_UInt32 certType, const gds
 /* Log that the store holds certificates of a CA that is not there (issuer),
  * or, for GDS_CA_ISSUER_RSA, of none of this server's CAs. */
 void gds_ca_missing(gds_ca_issuer issuer);
-/* Once at start: one such line for each CA the store holds certificates of
- * and the CA slot does not have. */
+/* Once at start: one such line for each CA that did not sign certificates
+ * the store holds of it. */
 void gds_report_missing_cas(gds_server *s);
 /* The issuer certificates, parsed: out[0..*n) (X509_free each). */
 void gds_issuers_parse(const gds_server *s, X509 *out[GDS_CA_ISSUERS], size_t *n);

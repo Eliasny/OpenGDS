@@ -882,6 +882,26 @@ static void own_down(own_gds *o) {
     o->ca = NULL;
 }
 
+/* The RSA, P-256 and P-384 CAs have one subject name: what makes the test */
+static void check_one_name(gds_ca *ca) {
+    static const gds_ca_issuer issuer[] = {GDS_CA_ISSUER_RSA, GDS_CA_ISSUER_P256,
+                                           GDS_CA_ISSUER_P384};
+    X509_NAME *first = NULL;
+    for(size_t i = 0; i < 3; i++) {
+        gds_buf der = {0};
+        CHECK(gds_ca_get_issuer_cert(ca, issuer[i], &der) == GDS_OK);
+        const unsigned char *p = der.data;
+        X509 *x = der.len ? d2i_X509(NULL, &p, (long)der.len) : NULL;
+        if(CHECK(x != NULL) && x && !first)
+            first = X509_NAME_dup(X509_get_subject_name(x));
+        else if(x && first)
+            CHECK(X509_NAME_cmp(first, X509_get_subject_name(x)) == 0);
+        X509_free(x);
+        gds_buf_free(&der);
+    }
+    X509_NAME_free(first);
+}
+
 /* An embedder's CA name of 64 bytes leaves no room for " P-256": the three
  * CAs are called the same, and each still gets its own certificates. */
 static void test_cut_names(const char *dir, const gds_server_config *base,
@@ -901,20 +921,7 @@ static void test_cut_names(const char *dir, const gds_server_config *base,
         gds_store_close(o.st);
         return;
     }
-    X509_NAME *first = NULL;
-    for(size_t i = 0; i < 3; i++) {
-        gds_buf der = {0};
-        CHECK(gds_ca_get_issuer_cert(o.ca, issuer[i], &der) == GDS_OK);
-        const unsigned char *p = der.data;
-        X509 *ca = der.len ? d2i_X509(NULL, &p, (long)der.len) : NULL;
-        if(CHECK(ca != NULL) && ca && !first)
-            first = X509_NAME_dup(X509_get_subject_name(ca));
-        else if(ca && first)
-            CHECK(X509_NAME_cmp(first, X509_get_subject_name(ca)) == 0);
-        X509_free(ca);
-        gds_buf_free(&der);
-    }
-    X509_NAME_free(first);
+    check_one_name(o.ca);
     UA_NodeId app = UA_NODEID_NULL;
     UA_ByteString cert[3] = {{0, NULL}, {0, NULL}, {0, NULL}};
     bool ok = register_app(o.s, TEST_URI ":cut", &app);
@@ -950,6 +957,20 @@ static bool serial_on(gds_ca *ca, gds_ca_issuer issuer, const UA_ByteString *cer
     return found;
 }
 
+/* All seven CAs: one of them issued it, and each got the serial. */
+static void unregister_with_all(own_gds *o, const UA_NodeId *app, const UA_ByteString *p384) {
+    own_down(o);
+    for(size_t i = 0; i < GDS_ARRAY_SIZE(MORE_CAS); i++) {
+        char sub[1200];
+        CHECK(gds_path(sub, sizeof(sub), "%s/%s", o->caDir, MORE_CAS[i]) == GDS_OK &&
+              gds_mkdirs(sub, 0700) == GDS_OK);
+    }
+    if(own_up(o)) {
+        CHECK_EQ_INT(unregister(o->s, app), UA_STATUSCODE_GOOD);
+        CHECK(serial_on(o->ca, GDS_CA_ISSUER_ED448, p384));
+    }
+}
+
 /* A store plugin without cert_scan: it cannot say which CA issued what, so
  * each serial goes to every CA here. Only with all seven here is that sure
  * to be the right one. */
@@ -983,16 +1004,7 @@ static void test_no_scan(const char *dir, const gds_server_config *base,
         UA_ApplicationRecordDataType rec;
         CHECK_EQ_INT(gds_load_app(o.s, &app.identifier.guid, &rec), UA_STATUSCODE_GOOD);
         UA_ApplicationRecordDataType_clear(&rec);
-        own_down(&o);
-        for(size_t i = 0; i < GDS_ARRAY_SIZE(MORE_CAS); i++) {
-            char sub[1200];
-            CHECK(gds_path(sub, sizeof(sub), "%s/%s", o.caDir, MORE_CAS[i]) == GDS_OK &&
-                  gds_mkdirs(sub, 0700) == GDS_OK);
-        }
-        if(own_up(&o)) {
-            CHECK_EQ_INT(unregister(o.s, &app), UA_STATUSCODE_GOOD);
-            CHECK(serial_on(o.ca, GDS_CA_ISSUER_ED448, &p384));
-        }
+        unregister_with_all(&o, &app, &p384);
     }
     gds_buf_free(&said);
     UA_ByteString_clear(&rsa);
