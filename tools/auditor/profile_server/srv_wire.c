@@ -123,7 +123,9 @@ static void t_wire_new_cert(ga_ctx *ctx, void *p) {
 /* ---------------- SRV-WIRE-02, -03: channels after a new certificate ---------------- */
 
 #define CHAN_WARN_SEC 30
-#define CHAN_READ_SEC 30
+/* A Session that a test watches gets a Read this often, so that a server that
+ * revised its timeout down to 10 s or more still keeps it */
+#define SESSION_SERVICE_SEC 5
 
 /* What the watched client saw: its channel left OPEN (closed by the server,
  * or by the client because a renewal presented another certificate), and
@@ -204,7 +206,7 @@ static void kept_alive(UA_Client *client, void *userdata, UA_UInt32 requestId,
 }
 
 /* Iterate c until its channel left OPEN or the settle timeout; the seconds
- * waited. A Read now and then keeps the Session of c from timing out, which
+ * waited. A Read every few seconds keeps the Session of c from timing out, which
  * a server might take as a reason to close the channel. */
 static long chan_watch(const srv_target *t, UA_Client *c) {
     time_t start = time(NULL), asked = start;
@@ -214,7 +216,7 @@ static long chan_watch(const srv_target *t, UA_Client *c) {
         time_t now = time(NULL);
         waited = (long)(now - start);
         /* one that cannot be sent is tried again in the next round */
-        if(!W.closed && now - asked >= CHAN_READ_SEC &&
+        if(!W.closed && now - asked >= SESSION_SERVICE_SEC &&
            UA_Client_readValueAttribute_async(
                c, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_STATE), kept_alive, NULL,
                NULL) == UA_STATUSCODE_GOOD)
@@ -607,54 +609,85 @@ static void t_wire_unknown(ga_ctx *ctx, void *p) {
 /* ---------------- SRV-WIRE-07, -08: sessions after a trust list change ---------------- */
 
 #define WATCH_WARN_SEC 30
-/* A peer session idle longer than this, under the Session timeout the
- * Auditor asked for, may have ended by itself */
-#define PEER_IDLE_SEC 100
+/* A peer session that was not answered for longer than this, although it is
+ * serviced, may have ended by its timeout, which a server may revise down */
+#define PEER_IDLE_SEC (2 * SESSION_SERVICE_SEC)
 #define TL_OBJ UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST
 
 /* The request limit while watching: short, so that one Read that gets no
  * answer does not use up the settle timeout */
 #define WATCH_REQUEST_MS 5000
 
-/* Read ServerStatus/State on c until the target refuses the Read: the session
+/* The Session of a peer client that a test watches */
+typedef struct {
+    UA_Client *c;
+    time_t asked, answered; /* the last Read, and the last one answered */
+    long unanswered;        /* at the Read that found it gone: since answered */
+    UA_StatusCode gone;     /* Good while no Read was refused */
+    time_t goneAt;
+} peer;
+
+static void peer_start(peer *p, UA_Client *c) {
+    *p = (peer){c, time(NULL), time(NULL), 0, UA_STATUSCODE_GOOD, 0};
+    if(c)
+        UA_Client_getConfig(c)->timeout = WATCH_REQUEST_MS;
+}
+
+/* One Read of ServerStatus/State. A Bad code other than a timeout says the
+ * Session is gone; no Read follows it, as the client would open a new one. */
+static UA_StatusCode peer_read(peer *p) {
+    UA_Variant v;
+    UA_Variant_init(&v);
+    UA_StatusCode r = UA_Client_readValueAttribute(
+        p->c, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_STATE), &v);
+    UA_Variant_clear(&v);
+    p->asked = time(NULL);
+    if(r == UA_STATUSCODE_GOOD) {
+        p->answered = p->asked;
+    } else if(r != UA_STATUSCODE_BADTIMEOUT) {
+        p->gone = r;
+        p->goneAt = p->asked;
+        p->unanswered = (long)(p->asked - p->answered);
+    }
+    return r;
+}
+
+/* st_on_wait: the peer Session while the Auditor waits for the target */
+static void keep_peer(void *ctx) {
+    peer *p = ctx;
+    if(p->c && p->gone == UA_STATUSCODE_GOOD && time(NULL) - p->asked >= SESSION_SERVICE_SEC)
+        (void)peer_read(p); /* what it finds is in p */
+}
+
+/* Read on the peer's Session until the target refuses the Read: the session
  * is gone. The time counts from the response of the change, the time the
- * target was away included (D7). Within 30 s passes, within the settle timeout warns, else fails.
- * A Read without an answer proves nothing either way: read again, and if it
- * stays like that the test is Not tested. So does a session found gone by the
- * first Read after it sat idle since `connected` while the change was put in
- * use. */
-static void watch_closed(ga_ctx *ctx, const srv_target *t, UA_Client *c, const char *what,
-                         time_t connected) {
-    UA_Client_getConfig(c)->timeout = WATCH_REQUEST_MS;
-    time_t start = st_changed_at(), answered = time(NULL);
-    long waited = 0, idle = (long)(time(NULL) - connected);
-    bool read = false; /* a Read found the session */
-    UA_StatusCode r = UA_STATUSCODE_GOOD;
-    do {
-        UA_Variant v;
-        UA_Variant_init(&v);
-        r = UA_Client_readValueAttribute(c, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_STATE),
-                                         &v);
-        UA_Variant_clear(&v);
-        if(r == UA_STATUSCODE_GOOD) {
-            answered = time(NULL);
-            read = true;
+ * target was away included (D7). Within 30 s passes, within the settle timeout
+ * warns, else fails. A Read without an answer proves nothing either way: read
+ * again, and if it stays like that the test is Not tested. So does a session
+ * found gone after too long a time without an answered request. */
+static void watch_closed(ga_ctx *ctx, const srv_target *t, peer *p, const char *what) {
+    time_t start = st_changed_at();
+    UA_StatusCode r = p->gone;
+    while(p->gone == UA_STATUSCODE_GOOD) {
+        r = peer_read(p);
+        if(r == UA_STATUSCODE_GOOD)
             nap_ms(500);
-        } else if(r != UA_STATUSCODE_BADTIMEOUT) {
-            waited = (long)(time(NULL) - start);
+        if((long)(time(NULL) - start) > t->settleSec)
             break;
-        }
-        waited = (long)(time(NULL) - start);
-    } while(waited <= t->settleSec);
+    }
+    bool gone = p->gone != UA_STATUSCODE_GOOD;
+    long waited = (long)((gone ? p->goneAt : time(NULL)) - start);
+    if(gone)
+        r = p->gone;
     if(r == UA_STATUSCODE_BADTIMEOUT)
         ga_not_tested(ctx, "the session of %s: no answer to a Read for %ld s, past the settle "
                            "timeout (%ld s): the session may be open or closed",
-                      what, (long)(time(NULL) - answered), t->settleSec);
-    else if(r != UA_STATUSCODE_GOOD && !read && idle > PEER_IDLE_SEC)
-        ga_not_tested(ctx, "the session of %s was gone at the first Read (%s), after %ld s without "
-                           "a request: it may have timed out",
-                      what, UA_StatusCode_name(r), idle);
-    else if(r == UA_STATUSCODE_GOOD)
+                      what, (long)(time(NULL) - p->answered), t->settleSec);
+    else if(gone && p->unanswered > PEER_IDLE_SEC)
+        ga_not_tested(ctx, "the session of %s was gone (%s) after %ld s without an answered "
+                           "request: it may have timed out",
+                      what, UA_StatusCode_name(r), p->unanswered);
+    else if(!gone)
         ga_fail(ctx, "the session of %s is still open after the settle timeout (%ld s)", what,
                 t->settleSec);
     else if(waited > WATCH_WARN_SEC)
@@ -711,12 +744,15 @@ static void t_wire_removed(ga_ctx *ctx, void *p) {
     UA_Client *c = NULL;
     if(r == UA_STATUSCODE_GOOD)
         r = st_peer_connect(t, &t->peerCert, &t->peerKey, &c);
-    time_t connected = time(NULL);
+    peer pr;
+    peer_start(&pr, c);
     if(r == UA_STATUSCODE_GOOD)
         r = st_admin(t);
     UA_StatusCode rm = r == UA_STATUSCODE_GOOD ? remove_trusted(t->client, &t->peerCert) : r;
+    st_on_wait(t, keep_peer, &pr); /* only after the change it watches for */
     /* RemoveCertificate is in use at once unless a change is still queued */
     UA_StatusCode ra = rm == UA_STATUSCODE_GOOD ? st_finish(t, ctx, t->client) : rm;
+    st_on_wait(t, NULL, NULL);
     if(r != UA_STATUSCODE_GOOD || rm != UA_STATUSCODE_GOOD || ra != UA_STATUSCODE_GOOD) {
         st_client_free(c);
         ga_not_tested(ctx, "setup: peer-good trusted and connected -> %s; RemoveCertificate -> "
@@ -725,7 +761,7 @@ static void t_wire_removed(ga_ctx *ctx, void *p) {
         return;
     }
     st_close(t); /* an idle admin session would time out during the watch */
-    watch_closed(ctx, t, c, "peer-good after RemoveCertificate", connected);
+    watch_closed(ctx, t, &pr, "peer-good after RemoveCertificate");
     st_client_free(c);
 }
 
@@ -745,15 +781,19 @@ static void t_wire_crl_session(ga_ctx *ctx, void *p) {
     UA_StatusCode r = push_apply(t, &t->pushed, ctx, &sec);
     if(r == UA_STATUSCODE_GOOD)
         r = st_peer_connect(t, &t->peerCert, &t->peerKey, &c);
-    time_t connected = time(NULL);
+    peer pr;
+    peer_start(&pr, c);
     if(r == UA_STATUSCODE_GOOD)
         r = gds_status_to_ua(revoking_crl(&t->ca, &t->peerCert, &crl));
     if(r == UA_STATUSCODE_GOOD)
         r = UA_TrustListDataType_copy(&t->pushed, &l);
     if(r == UA_STATUSCODE_GOOD)
         r = swap_crl(&l, &t->caCrl, &crl);
-    if(r == UA_STATUSCODE_GOOD)
+    if(r == UA_STATUSCODE_GOOD) {
+        st_on_wait(t, keep_peer, &pr);
         r = push_apply(t, &l, ctx, &sec);
+        st_on_wait(t, NULL, NULL);
+    }
     UA_TrustListDataType_clear(&l);
     gds_buf_free(&crl);
     if(r != UA_STATUSCODE_GOOD) {
@@ -763,7 +803,7 @@ static void t_wire_crl_session(ga_ctx *ctx, void *p) {
         return;
     }
     st_close(t); /* an idle admin session would time out during the watch */
-    watch_closed(ctx, t, c, "peer-good after a CRL that lists it", connected);
+    watch_closed(ctx, t, &pr, "peer-good after a CRL that lists it");
     st_client_free(c);
 }
 
