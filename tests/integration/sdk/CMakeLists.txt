@@ -10,3 +10,11 @@ add_test(NAME integration_sdk_push
          COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_sdk_push.sh" "${CMAKE_BINARY_DIR}"
                  "${CMAKE_CURRENT_BINARY_DIR}/push-run")
 set_tests_properties(integration_sdk_push PROPERTIES TIMEOUT 300)
+
+# step 1 asks with gdsaudit what the registration made
+if(TARGET gdsaudit)
+    add_test(NAME integration_sdk_pair
+             COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_sdk_pair.sh" "${CMAKE_BINARY_DIR}"
+                     "${CMAKE_CURRENT_BINARY_DIR}/pair-run")
+    set_tests_properties(integration_sdk_pair PROPERTIES TIMEOUT 300)
+endif()
