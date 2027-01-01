@@ -959,11 +959,22 @@ static UA_StatusCode revocation(gds_server *s, gds_ca_issuer issuer, X509 *cert,
     return revoked ? UA_STATUSCODE_BADCERTIFICATEREVOKED : UA_STATUSCODE_GOOD;
 }
 
+/* Whether one of the CAs has the name of cert's issuer */
+static bool issuer_named(X509 *const ca[GDS_CA_ISSUERS], const X509 *cert) {
+    bool found = false;
+    for(unsigned i = 0; !found && i < GDS_CA_ISSUERS; i++)
+        found = ca[i] && X509_NAME_cmp(X509_get_issuer_name(cert),
+                                       X509_get_subject_name(ca[i])) == 0;
+    return found;
+}
+
 /* The first error found: Bad_CertificateInvalid for a certificate that does
  * not parse or whose signature does not verify ("The CertificateManager
  * shall check the signature"), Bad_CertificateRevocationUnknown for one
- * this CA did not issue, Bad_CertificateRevoked, else Good. Any session on
- * an authenticated channel may call it; opengdsd has no other kind. */
+ * this CA did not issue, Bad_CertificateRevoked, else Good. The issuing CA
+ * is the one whose key signed the certificate (gds_signed_by); a name alone
+ * tells only the two errors apart. Any session on an authenticated channel
+ * may call it; opengdsd has no other kind. */
 static GDS_METHOD(check_revocation_status) {
     GDS_METHOD_UNUSED;
     (void)sessionContext;
@@ -974,27 +985,19 @@ static GDS_METHOD(check_revocation_status) {
     if(gds_arg_bytes(&input[0], GDS_MAX_CERT_SIZE, &in) != UA_STATUSCODE_GOOD)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     gds_buf der = {in->data, in->length};
-    X509 *cert = parse_der(&der), *ca = NULL;
+    X509 *cert = parse_der(&der), *ca[GDS_CA_ISSUERS];
+    gds_cas_parse(s, ca);
     gds_ca_issuer issuer = GDS_CA_ISSUER_RSA;
-    for(unsigned i = 0; cert && !ca && i < GDS_CA_ISSUERS; i++) { /* the issuer by name */
-        ca = parse_der(&s->issuerCert[i]);
-        issuer = (gds_ca_issuer)i; // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange): i < GDS_CA_ISSUERS
-        if(ca && X509_NAME_cmp(X509_get_issuer_name(cert), X509_get_subject_name(ca)) != 0) {
-            X509_free(ca);
-            ca = NULL;
-        }
-    }
-    EVP_PKEY *caKey = ca ? X509_get0_pubkey(ca) : NULL;
     UA_StatusCode status;
     UA_DateTime validity = 0; /* DateTime.MinValue: unknown */
-    if(cert && !caKey)
-        status = UA_STATUSCODE_BADCERTIFICATEREVOCATIONUNKNOWN; /* not issued by this CA */
-    else if(!cert || X509_verify(cert, caKey) != 1)
-        status = UA_STATUSCODE_BADCERTIFICATEINVALID;
-    else
+    if(cert && gds_signed_by(ca, cert, &issuer))
         status = revocation(s, issuer, cert, &validity);
+    else if(cert && !issuer_named(ca, cert))
+        status = UA_STATUSCODE_BADCERTIFICATEREVOCATIONUNKNOWN; /* not issued by this CA */
+    else
+        status = UA_STATUSCODE_BADCERTIFICATEINVALID;
     X509_free(cert);
-    X509_free(ca);
+    gds_cas_free(ca);
     UA_StatusCode r = UA_Variant_setScalarCopy(&output[0], &status, &UA_TYPES[UA_TYPES_STATUSCODE]);
     if(r == UA_STATUSCODE_GOOD)
         r = UA_Variant_setScalarCopy(&output[1], &validity, &UA_TYPES[UA_TYPES_DATETIME]);

@@ -904,7 +904,8 @@ static void check_one_name(gds_ca *ca) {
 }
 
 /* An embedder's CA name of 64 bytes leaves no room for " P-256": the three
- * CAs are called the same, and each still gets its own certificates. */
+ * CAs are called the same, and each still gets its own certificates, also in
+ * CheckRevocationStatus. */
 static void test_cut_names(const char *dir, const gds_server_config *base,
                            const gds_ca_config *baseCa) {
     static const UA_UInt32 type[] = {UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE,
@@ -928,8 +929,17 @@ static void test_cut_names(const char *dir, const gds_server_config *base,
     bool ok = register_app(o.s, TEST_URI ":cut", &app);
     for(size_t i = 0; ok && i < 3; i++)
         ok = issue_type(o.s, &app, type[i], &cert[i]); /* checks FinishRequest's issuer */
+    for(size_t i = 0; ok && i < 3; i++) {
+        UA_DateTime v = 0;
+        CHECK_EQ_INT(check(o.s, &cert[i], &v), UA_STATUSCODE_GOOD);
+        CHECK(v > UA_DateTime_now());
+    }
     for(size_t i = 0; ok && i < 3; i++)
         CHECK_EQ_INT(revoke_cert(o.s, &admin, &app, &cert[i]), UA_STATUSCODE_GOOD);
+    for(size_t i = 0; ok && i < 3; i++) {
+        UA_DateTime v = 0;
+        CHECK_EQ_INT(check(o.s, &cert[i], &v), UA_STATUSCODE_BADCERTIFICATEREVOKED);
+    }
     for(size_t i = 0; ok && i < 3; i++) {
         int n = 0;
         CHECK(on_issuer_crl(o.ca, issuer[i], &cert[i], &n)); /* its own, and alone */
