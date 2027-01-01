@@ -549,24 +549,39 @@ set_access_control(UA_ServerConfig *config, const Options *o) {
     return UA_STATUSCODE_GOOD;
 }
 
-/* A 2048-bit certificate makes the library offer None and the deprecated
- * policies as well: their endpoints go. None stays for discovery alone. */
-static void
-remove_weak_endpoints(UA_ServerConfig *config) {
+static bool
+deprecated(const UA_String *policyUri) {
     UA_String basic128 = UA_STRING("http://opcfoundation.org/UA/SecurityPolicy#Basic128Rsa15");
     UA_String basic256 = UA_STRING("http://opcfoundation.org/UA/SecurityPolicy#Basic256");
+    return UA_String_equal(policyUri, &basic128) || UA_String_equal(policyUri, &basic256);
+}
+
+/* A 2048-bit certificate makes the library offer None and the deprecated
+ * policies as well: their endpoints go, and the deprecated policies are not
+ * loaded at all. None stays for discovery alone. */
+static void
+remove_weak(UA_ServerConfig *config) {
     size_t kept = 0;
     for(size_t i = 0; i < config->endpointsSize; i++) {
         UA_EndpointDescription *ep = &config->endpoints[i];
         if(ep->securityMode == UA_MESSAGESECURITYMODE_NONE ||
-           UA_String_equal(&ep->securityPolicyUri, &basic128) ||
-           UA_String_equal(&ep->securityPolicyUri, &basic256)) {
+           deprecated(&ep->securityPolicyUri)) {
             UA_EndpointDescription_clear(ep);
             continue;
         }
         config->endpoints[kept++] = *ep;
     }
     config->endpointsSize = kept;
+    kept = 0;
+    for(size_t i = 0; i < config->securityPoliciesSize; i++) {
+        UA_SecurityPolicy *policy = &config->securityPolicies[i];
+        if(deprecated(&policy->policyUri)) {
+            policy->clear(policy);
+            continue;
+        }
+        config->securityPolicies[kept++] = *policy;
+    }
+    config->securityPoliciesSize = kept;
     config->securityPolicyNoneDiscoveryOnly = true;
 }
 
@@ -583,6 +598,10 @@ configure(UA_Server *server, const Options *o, const UA_ByteString *cert,
     UA_LocalizedText_clear(&config->applicationDescription.applicationName);
     config->applicationDescription.applicationName =
         UA_LOCALIZEDTEXT_ALLOC("en-US", "SDK test server");
+    if(!config->applicationDescription.applicationUri.data ||
+       !config->applicationDescription.applicationName.locale.data ||
+       !config->applicationDescription.applicationName.text.data)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
 
     /* loopback only */
     char url[64];
@@ -591,6 +610,10 @@ configure(UA_Server *server, const Options *o, const UA_ByteString *cert,
     if(n <= 0 || n >= (int)sizeof(url) || !urls)
         return UA_STATUSCODE_BADOUTOFMEMORY;
     urls[0] = UA_STRING_ALLOC(url);
+    if(!urls[0].data) {
+        UA_Array_delete(urls, 1, &UA_TYPES[UA_TYPES_STRING]);
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    }
     UA_Array_delete(config->serverUrls, config->serverUrlsSize, &UA_TYPES[UA_TYPES_STRING]);
     config->serverUrls = urls;
     config->serverUrlsSize = 1;
@@ -598,7 +621,7 @@ configure(UA_Server *server, const Options *o, const UA_ByteString *cert,
     res = set_access_control(config, o);
     if(res != UA_STATUSCODE_GOOD)
         return res;
-    remove_weak_endpoints(config);
+    remove_weak(config);
     return collect_methods(server);
 }
 
@@ -740,6 +763,8 @@ discovery_client(UA_Server *server, const Options *o, UA_ClientConfig *cc) {
         cc->timeout = 30000;
         UA_String_clear(&cc->clientDescription.applicationUri);
         cc->clientDescription.applicationUri = UA_STRING_ALLOC(o->uri);
+        if(!cc->clientDescription.applicationUri.data)
+            res = UA_STATUSCODE_BADOUTOFMEMORY;
     }
     UA_TrustListDataType_clear(&list);
     UA_ByteString_clear(&cert);
