@@ -334,6 +334,37 @@ static void test_quoted_former(const char *dir, gds_store *st, gds_ca *ca) {
     }
 }
 
+/* A former name that is no URI: the command names the record by its id */
+static void test_no_uri_former(const char *dir, gds_store *st, gds_ca *ca) {
+    char data[1024], line[256];
+    gdsd_own_params p;
+    gds_buf cert = {0}, said = {0};
+    if(own_dir(dir, "no-uri", "mygds", "gds.example", data, &p) &&
+       own_start(data, &p, st, ca, &cert, &said)) {
+        p.applicationUri = "urn:opengds:test:after-mygds";
+        if(own_start(data, &p, st, ca, &cert, &said)) {
+            UA_String u = UA_STRING((char *)(uintptr_t)"mygds"), id = UA_STRING_NULL;
+            UA_ApplicationRecordDataType *found = NULL;
+            size_t n = 0;
+            if(CHECK(gds_store_app_find_uri(st, &u, 1, &found, &n) == GDS_OK && n == 1) &&
+               CHECK(UA_NodeId_print(&found[0].applicationId, &id) == UA_STATUSCODE_GOOD)) {
+                int len = snprintf(line, sizeof(line),
+                                   "gdsadm apps unregister --id "
+                                   "'nsu=http://opcfoundation.org/UA/GDS/;%.*s' CONNECTION\n",
+                                   (int)id.length, (const char *)id.data);
+                if(CHECK(len > 0 && (size_t)len < sizeof(line)))
+                    CHECK_EQ_INT(times(&said, line), 1);
+            }
+            CHECK_EQ_INT(times(&said, "name, mygds, stays registered"), 1);
+            CHECK_EQ_INT(times(&said, command), 1);
+            UA_String_clear(&id);
+            UA_Array_delete(found, n, &UA_TYPES_GDS[UA_TYPES_GDS_APPLICATIONRECORDDATATYPE]);
+        }
+    }
+    gds_buf_free(&cert);
+    gds_buf_free(&said);
+}
+
 /* The certificate at certPath with uri as its only subjectAltName entry,
  * signed by the CA again */
 static bool rename_own(const char *certPath, const char *uri) {
@@ -388,9 +419,11 @@ static void test_unprintable_former(const char *dir, gds_store *st, gds_ca *ca) 
        CHECK(gds_guid_random(&id) == GDS_OK) &&
        CHECK(gds_store_app_insert(st, &id, &rec) == GDS_OK) &&
        own_start(data, &p, st, ca, &cert, &said)) {
+        /* no URI: the name is left out, the command by the id is not */
         CHECK_EQ_INT(times(&said, "record of the former name stays registered with its "
-                                  "certificate.\n"), 1);
-        CHECK(!times(&said, "test:odd") && !times(&said, command));
+                                  "certificate. When no client needs it"), 1);
+        CHECK(!times(&said, "test:odd"));
+        CHECK_EQ_INT(times(&said, "gdsadm apps unregister --id 'nsu="), 1);
     }
     gds_buf_free(&cert);
     gds_buf_free(&said);
@@ -672,6 +705,7 @@ int main(int argc, char **argv) {
         test_unprintable_former(argv[1], st, ca);
         test_issue_fails(argv[1], st, ca);
         test_quoted_former(argv[1], st, ca);
+        test_no_uri_former(argv[1], st, ca);
         test_changed_host(argv[1], st, ca);
         test_changed_port(argv[1], st, ca);
         test_host_spelling(argv[1], st, ca);

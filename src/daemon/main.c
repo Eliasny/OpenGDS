@@ -408,6 +408,11 @@ int main(int argc, char **argv) {
                             "name or an IP address, without scheme or port; no label of a name "
                             "is empty or begins or ends with '-'\n",
                     argv[2], line, d.cfg.refusedHost);
+        else if(line && d.cfg.uriRefused)
+            fprintf(stderr, "opengdsd: %s:%u: application_uri '%s' refused: it must be a URI, "
+                            "for example urn:plant:gds: printable ASCII without spaces, with a "
+                            "':', at most %d characters\n",
+                    argv[2], line, d.cfg.refusedUri, GDSD_MAX_URI);
         else if(line)
             fprintf(stderr, "opengdsd: %s:%u: invalid line\n", argv[2], line);
         else
