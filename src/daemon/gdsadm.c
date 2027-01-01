@@ -165,26 +165,64 @@ static bool list_cb(void *ctx, int64_t recordId, const UA_ApplicationRecordDataT
     return true;
 }
 
-static bool status_cb(void *ctx, int64_t recordId, const UA_ApplicationRecordDataType *rec) {
-    gds_store *st = ctx;
+/* The newest certificate of one type in the default group */
+static gds_status latest_of(gds_store *st, const UA_Guid *appId, UA_UInt32 certType,
+                            int64_t *notAfter) {
     gds_buf der = {0};
-    int64_t notAfter = 0;
-    gds_status r = gds_store_cert_latest(
-        st, &rec->applicationId.identifier.guid,
-        UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP,
-        UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE, &der, &notAfter);
+    gds_status r = gds_store_cert_latest(st, appId,
+                                         UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP,
+                                         certType, &der, notAfter);
+    gds_buf_free(&der);
+    return r;
+}
+
+/* One line of certs status; type NULL: the RsaSha256 one, which names none */
+static void status_line(int64_t recordId, const UA_ApplicationRecordDataType *rec, gds_status r,
+                        int64_t notAfter, const char *type) {
     printf("%lld\t%.*s\t", (long long)recordId, (int)rec->applicationUri.length,
            (const char *)rec->applicationUri.data);
     if(r == GDS_OK) {
         /* the store keeps Unix seconds */
         UA_DateTimeStruct t = UA_DateTime_toStruct(UA_DateTime_fromUnixTime(notAfter));
         bool expired = notAfter < (int64_t)time(NULL);
-        printf("%s %04u-%02u-%02u\n", expired ? "expired" : "valid until", (unsigned)t.year,
+        printf("%s %04u-%02u-%02u", expired ? "expired" : "valid until", (unsigned)t.year,
                (unsigned)t.month, (unsigned)t.day);
     } else {
-        printf("%s\n", r == GDS_ENOTFOUND ? "no certificate" : gds_status_name(r));
+        printf("%s", r == GDS_ENOTFOUND ? "no certificate" : gds_status_name(r));
     }
-    gds_buf_free(&der);
+    if(type)
+        printf("\t%s", type);
+    printf("\n");
+}
+
+/* The RsaSha256 certificate, then a line for each ECC type that has one */
+static bool status_cb(void *ctx, int64_t recordId, const UA_ApplicationRecordDataType *rec) {
+    static const struct {
+        UA_UInt32 type;
+        const char *name;
+    } ecc[] = {
+        {UA_NS0ID_ECCNISTP256APPLICATIONCERTIFICATETYPE, "EccNistP256"},
+        {UA_NS0ID_ECCNISTP384APPLICATIONCERTIFICATETYPE, "EccNistP384"},
+        {UA_NS0ID_ECCBRAINPOOLP256R1APPLICATIONCERTIFICATETYPE, "EccBrainpoolP256r1"},
+        {UA_NS0ID_ECCBRAINPOOLP384R1APPLICATIONCERTIFICATETYPE, "EccBrainpoolP384r1"},
+        {UA_NS0ID_ECCCURVE25519APPLICATIONCERTIFICATETYPE, "EccCurve25519"},
+        {UA_NS0ID_ECCCURVE448APPLICATIONCERTIFICATETYPE, "EccCurve448"},
+    };
+    gds_store *st = ctx;
+    const UA_Guid *appId = &rec->applicationId.identifier.guid;
+    gds_status got[GDS_ARRAY_SIZE(ecc)];
+    int64_t until[GDS_ARRAY_SIZE(ecc)] = {0}, notAfter = 0;
+    bool any = false;
+    gds_status r = latest_of(st, appId, UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE, &notAfter);
+    for(size_t i = 0; i < GDS_ARRAY_SIZE(ecc); i++) {
+        got[i] = latest_of(st, appId, ecc[i].type, &until[i]);
+        any = any || got[i] != GDS_ENOTFOUND;
+    }
+    if(r != GDS_ENOTFOUND || !any)
+        status_line(recordId, rec, r, notAfter, NULL);
+    for(size_t i = 0; i < GDS_ARRAY_SIZE(ecc); i++)
+        if(got[i] != GDS_ENOTFOUND)
+            status_line(recordId, rec, got[i], until[i], ecc[i].name);
     return true;
 }
 

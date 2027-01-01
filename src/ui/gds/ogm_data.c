@@ -12,6 +12,7 @@
 
 #include "client/gdsc_gds.h"
 #include "client/gdsc_push.h"
+#include "client/gdsc_session.h"
 #include "common/limits.h"
 #include "ogui_cert.h"
 #include "common/banned.h"
@@ -1086,8 +1087,6 @@ UA_StatusCode ogm_job_load_access(UA_Client *c, gpointer data) {
     read_password_length(c, j);
 
     /* the Roles: components of ServerCapabilities/RoleSet (OPC 10000-18 §4.2) */
-    UA_BrowseRequest br;
-    UA_BrowseRequest_init(&br);
     UA_BrowseDescription bd;
     UA_BrowseDescription_init(&bd);
     bd.nodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERCAPABILITIES_ROLESET);
@@ -1096,14 +1095,10 @@ UA_StatusCode ogm_job_load_access(UA_Client *c, gpointer data) {
     bd.includeSubtypes = true;
     bd.nodeClassMask = UA_NODECLASS_OBJECT;
     bd.resultMask = UA_BROWSERESULTMASK_BROWSENAME;
-    br.nodesToBrowse = &bd;
-    br.nodesToBrowseSize = 1;
-    UA_BrowseResponse res = UA_Client_Service_browse(c, br);
-    UA_StatusCode r = res.responseHeader.serviceResult;
-    if(r == UA_STATUSCODE_GOOD && res.resultsSize == 1)
-        r = res.results[0].statusCode;
-    for(size_t i = 0; r == UA_STATUSCODE_GOOD && res.resultsSize == 1 && i < res.results[0].referencesSize; i++) {
-        const UA_ReferenceDescription *rd = &res.results[0].references[i];
+    UA_BrowseResult all;
+    UA_StatusCode r = gdsc_browse_all(c, &bd, &all);
+    for(size_t i = 0; r == UA_STATUSCODE_GOOD && i < all.referencesSize; i++) {
+        const UA_ReferenceDescription *rd = &all.references[i];
         ogm_role *role = g_new0(ogm_role, 1);
         (void)UA_NodeId_copy(&rd->nodeId.nodeId, &role->id);
         role->name = ua_strdup(&rd->browseName.name);
@@ -1111,7 +1106,7 @@ UA_StatusCode ogm_job_load_access(UA_Client *c, gpointer data) {
         read_identity_rights(c, role);
         g_ptr_array_add(j->roles, role);
     }
-    UA_BrowseResponse_clear(&res);
+    UA_BrowseResult_clear(&all);
     g_ptr_array_sort(j->roles, role_order);
     return r;
 }

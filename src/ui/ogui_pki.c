@@ -95,14 +95,14 @@ static gboolean make_own(const char *program, GBytes **certOut, GBytes **keyOut,
     EVP_PKEY *pk = EVP_RSA_gen(2048);
     X509 *x = X509_new();
     gboolean ok = pk && x;
-    unsigned char serial[16];
+    unsigned char serial[16] = {0};
     if(ok)
         ok = RAND_bytes(serial, sizeof(serial)) == 1;
     serial[0] &= 0x7f;
     BIGNUM *bn = ok ? BN_bin2bn(serial, sizeof(serial), NULL) : NULL;
     ok = ok && bn && BN_to_ASN1_INTEGER(bn, X509_get_serialNumber(x)) && X509_set_version(x, 2) == 1;
     BN_free(bn);
-    X509_NAME *name = X509_get_subject_name(x);
+    X509_NAME *name = ok ? X509_get_subject_name(x) : NULL;
     ok = ok && X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_UTF8, (const unsigned char *)cn, -1, -1, 0) == 1 &&
          X509_NAME_add_entry_by_txt(name, "DC", MBSTRING_UTF8, (const unsigned char *)host, -1, -1, 0) == 1 &&
          X509_set_issuer_name(x, name) == 1 && X509_gmtime_adj(X509_getm_notBefore(x), -3600) &&
@@ -407,16 +407,50 @@ guint ogui_pki_would_remove(GBytes *chain) {
     return n;
 }
 
-/* What the second certificate of the chain a tells about the two */
+/* A signature that verifies does not identify the key that made it. The key
+ * of the CA certificate a server sends is therefore tied to what a certificate
+ * says about its issuer: its authority key identifier has to be the SHA-1 of
+ * that key, computed from the key (the digest is a name for the key, which has
+ * to match a fixed value). For the trusted certificate, which is stored here
+ * and which a person trusted, the sender cannot change that value. */
+
+/* The second certificate of the chain a, when it is a CA certificate
+ * (ogui_cert_is_ca) that issued itself, else NULL; X509_free it */
+static X509 *chain_ca(const GPtrArray *a) {
+    X509 *ca = a->len > 1 && ogui_cert_is_ca(a->pdata[1]) ? x509_of(a->pdata[1]) : NULL;
+    if(ca && X509_NAME_cmp(X509_get_issuer_name(ca), X509_get_subject_name(ca)) == 0 &&
+       signed_by(ca, ca))
+        return ca;
+    X509_free(ca);
+    return NULL;
+}
+
+/* x names the key of ca as its issuer's, and that key verifies x */
+static gboolean issued_by(X509 *x, X509 *ca) {
+    unsigned char md[EVP_MAX_MD_SIZE];
+    unsigned int n = 0;
+    const ASN1_OCTET_STRING *id = X509_get0_authority_key_id(x);
+    const gboolean named = id && X509_pubkey_digest(ca, EVP_sha1(), md, &n) == 1 &&
+                           ASN1_STRING_length(id) == (int)n &&
+                           memcmp(ASN1_STRING_get0_data(id), md, n) == 0;
+    ERR_clear_error();
+    return named && signed_by(x, ca);
+}
+
+/* What the second certificate of the chain a tells about the two. "Other" only
+ * when it issued one of them and its key does not verify the other one */
 static ogui_same_ca who_issued(const GPtrArray *a, X509 *newOne, X509 *old) {
-    X509 *above = a->len > 1 ? x509_of(a->pdata[1]) : NULL;
-    const gboolean isCa = above && X509_check_ca(above) != 0;
-    const gboolean ofNew = isCa && signed_by(newOne, above);
-    const gboolean ofOld = isCa && signed_by(old, above);
-    X509_free(above);
+    X509 *ca = chain_ca(a);
+    if(!ca)
+        return OGUI_CA_UNKNOWN;
+    const gboolean ofNew = issued_by(newOne, ca), ofOld = issued_by(old, ca);
+    ogui_same_ca r = OGUI_CA_UNKNOWN;
     if(ofNew && ofOld)
-        return OGUI_CA_SAME;
-    return ofNew || ofOld ? OGUI_CA_OTHER : OGUI_CA_UNKNOWN;
+        r = OGUI_CA_SAME;
+    else if((ofNew && !signed_by(old, ca)) || (ofOld && !signed_by(newOne, ca)))
+        r = OGUI_CA_OTHER;
+    X509_free(ca);
+    return r;
 }
 
 gboolean ogui_pki_known_application(GBytes *chain, ogui_cert_info *old, ogui_same_ca *ca,
@@ -451,6 +485,53 @@ gboolean ogui_pki_known_application(GBytes *chain, ogui_cert_info *old, ogui_sam
     g_ptr_array_unref(a);
     g_ptr_array_unref(pins);
     return found;
+}
+
+static gboolean valid_now(GBytes *der) {
+    ogui_cert_info c;
+    gsize len = 0;
+    const unsigned char *d = g_bytes_get_data(der, &len);
+    return ogui_cert_parse(d, len, &c) && ogui_cert_validity(&c, time(NULL), 0) == OGUI_VALIDITY_OK;
+}
+
+/* Every trusted certificate that trusting leaf removes was issued by ca */
+static gboolean retires_only_of(GBytes *leaf, X509 *ca) {
+    GPtrArray *files = retired_by(leaf);
+    gboolean ok = TRUE;
+    for(guint i = 0; ok && i < files->len; i++) {
+        GBytes *b = ogui_pki_load_der(files->pdata[i], NULL);
+        X509 *x = b ? x509_of(b) : NULL;
+        ok = x && issued_by(x, ca);
+        X509_free(x);
+        if(b)
+            g_bytes_unref(b);
+    }
+    g_ptr_array_unref(files);
+    return ok;
+}
+
+gboolean ogui_pki_is_renewal(GBytes *chain, ogui_cert_info *old) {
+    ogui_same_ca same = OGUI_CA_UNKNOWN;
+    gboolean newer = FALSE;
+    if(!ogui_pki_known_application(chain, old, &same, &newer) || same != OGUI_CA_SAME || !newer)
+        return FALSE;
+    GPtrArray *a = ogui_pki_split_chain(chain);
+    X509 *ca = chain_ca(a);
+    const gboolean ok = ca && !ogui_cert_is_ca(a->pdata[0]) && valid_now(a->pdata[0]) &&
+                        valid_now(a->pdata[1]) && retires_only_of(a->pdata[0], ca);
+    X509_free(ca);
+    g_ptr_array_unref(a);
+    return ok;
+}
+
+gboolean ogui_pki_can_renew(GBytes *chain) {
+    GPtrArray *a = ogui_pki_split_chain(chain);
+    X509 *ca = chain_ca(a), *leaf = ca ? x509_of(a->pdata[0]) : NULL;
+    const gboolean ok = leaf && issued_by(leaf, ca);
+    X509_free(leaf);
+    X509_free(ca);
+    g_ptr_array_unref(a);
+    return ok;
 }
 
 gboolean ogui_pki_trust(GBytes *chain, GError **error) {

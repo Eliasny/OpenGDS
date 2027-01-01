@@ -300,6 +300,8 @@ struct gds_server {
     gds_lockout *lockout;
     /* the limits and count of refused requests (gds_refused.c) */
     struct gds_refused *refused;
+    /* the library's GetRejectedList, under ours (gds_own_config.c) */
+    UA_MethodCallback libraryRejectedList;
     /* securityRejectedSessionCount before the ActivateSession in work, and
      * whether the access control plugin was asked in it (gds_access.c); the
      * server thread only */
@@ -633,9 +635,24 @@ void gds_holds_free(gds_server *s);
 bool gds_group_type(const gds_server *s, const UA_NodeId *t, UA_UInt32 *type);
 /* The issuer certificate of a CertificateType (borrowed), or NULL. */
 const gds_buf *gds_issuer_cert(const gds_server *s, UA_UInt32 certType);
-/* The issuer to return with a certificate of certType: its issuer, else
- * the RSA one. */
-const gds_buf *gds_issuer_for(const gds_server *s, UA_UInt32 certType);
+/* Each CA's certificate at its issuer's place, NULL where there is none;
+ * free with gds_cas_free. */
+void gds_cas_parse(const gds_server *s, X509 *ca[GDS_CA_ISSUERS]);
+void gds_cas_free(X509 *ca[GDS_CA_ISSUERS]);
+/* The CA of this server whose key signed x, in *i; *i is tried first. A
+ * name or a CertificateType alone does not say it: a CA can be made anew
+ * under its old name, and an embedder's long name can be cut to the same. */
+bool gds_signed_by(X509 *const ca[GDS_CA_ISSUERS], X509 *x, gds_ca_issuer *i);
+/* The issuer to return with the certificate cert of certType: the CA that
+ * signed it. NULL, with the log line of gds_ca_missing, when none here did. */
+const gds_buf *gds_issuer_for(const gds_server *s, UA_UInt32 certType, const gds_buf *cert);
+/* Log that the store holds certificates of a CA that is not there (issuer),
+ * or, for GDS_CA_ISSUER_RSA, of none of this server's CAs. */
+void gds_ca_missing(gds_ca_issuer issuer);
+/* Once at start: one such line for each CA that did not sign certificates
+ * the store holds of it; for a store without cert_scan, that this cannot be
+ * seen. */
+void gds_report_missing_cas(gds_server *s);
 /* The issuer certificates, parsed: out[0..*n) (X509_free each). */
 void gds_issuers_parse(const gds_server *s, X509 *out[GDS_CA_ISSUERS], size_t *n);
 /* StartNewKeyPairRequest secrets (gds_keypair.c). Any thread. add: copies
@@ -775,6 +792,9 @@ GDS_MUST_CHECK UA_StatusCode gds_cond_set_two_state(UA_Server *ua, UA_NodeId c, 
  * for every group of the server without a certificate store. install: takes
  * the push management out; before the server runs. */
 void gds_own_accept_all(UA_CertificateGroup *g);
+/* The most bytes of an answer that OpenGDS cuts: four fifths of the server's
+ * MaxMessageSize, at most GDS_MAX_PAGE_BYTES (gds_server.c). */
+size_t gds_page_bytes(const gds_server *s);
 GDS_MUST_CHECK UA_StatusCode gds_own_config_install(gds_server *s);
 
 /* Plugin trust lists (gds_plugin_tl.c). Is this one of the FileType /

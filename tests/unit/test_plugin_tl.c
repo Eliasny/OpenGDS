@@ -7,7 +7,8 @@
  * CloseAndUpdate); another session may not write while it is open, a
  * session without the Role may not call at all, and UserWritable follows
  * the Role. gds_server_get_trust_list reads the group, and the list
- * survives a restart (file store).
+ * survives a restart (file store). On a server with a smaller
+ * MaxMessageSize, Read returns less than asked.
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/client_config_default.h>
 #include <open62541/client_highlevel.h>
@@ -557,6 +558,74 @@ static void served(fixture *f, gds_users *users, bool first) {
     gds_server_delete(s);
 }
 
+#define BIG_CERTS 3 /* within the 65,535 bytes a plugin's list holds */
+#define BIG_SANS 66
+
+/* A certificate of about 14 KiB, by DNS names of 200 characters */
+static bool big_cert(UA_ByteString *cert) {
+    static char dns[256], uri[] = "URI:urn:big";
+    static UA_String san[BIG_SANS + 1];
+    (void)snprintf(dns, sizeof(dns), "DNS:%0200d.invalid", 0);
+    san[0] = UA_STRING(uri);
+    for(size_t i = 1; i <= BIG_SANS; i++)
+        san[i] = UA_STRING(dns);
+    UA_String subject[] = {UA_STRING_STATIC("CN=push target, large")};
+    UA_ByteString key = UA_BYTESTRING_NULL;
+    bool ok = UA_CreateCertificate(UA_Log_Stdout, subject, 1, san, BIG_SANS + 1,
+                                   UA_CERTIFICATEFORMAT_DER, NULL, &key,
+                                   cert) == UA_STATUSCODE_GOOD;
+    UA_ByteString_clear(&key);
+    return ok;
+}
+
+/* Read returns no more than a page: four fifths of the server's
+ * MaxMessageSize (common/limits.h). */
+static void smaller(fixture *f, gds_users *users) {
+    UA_UInt16 port = (UA_UInt16)(19000 + getpid() % 1000 + 3);
+    gds_server *s = new_server(f, users, port);
+    if(!s)
+        return;
+    UA_Server_getConfig(gds_server_ua(s))->tcpMaxMsgSize = 40000;
+    setup(s, f, false);
+    UA_ByteString many[BIG_CERTS] = {0};
+    for(size_t i = 0; i < BIG_CERTS; i++)
+        CHECK(big_cert(&many[i]));
+    UA_NodeId g = group_id();
+    UA_TrustListDataType put;
+    UA_TrustListDataType_init(&put);
+    put.specifiedLists = UA_TRUSTLISTMASKS_TRUSTEDCERTIFICATES;
+    put.trustedCertificates = many;
+    put.trustedCertificatesSize = BIG_CERTS;
+    CHECK_EQ_INT(gds_server_set_trust_list(s, &g, &put), GDS_OK);
+    for(size_t i = 0; i < BIG_CERTS; i++)
+        UA_ByteString_clear(&many[i]);
+    pthread_t loop;
+    running = true;
+    if(CHECK(pthread_create(&loop, NULL, loop_main, s) == 0)) {
+        char url[64];
+        (void)snprintf(url, sizeof(url), "opc.tcp://127.0.0.1:%u", (unsigned)port);
+        UA_NodeId tl = tl_of(s);
+        UA_Client *admin = connect_as("admin", url, &f->cert);
+        UA_UInt32 h = 0;
+        if(CHECK(admin && open_tl(admin, &tl, 1, &h) == UA_STATUSCODE_GOOD)) {
+            UA_Int32 len = 1 << 20;
+            UA_Variant arg, out;
+            UA_Variant_setScalar(&arg, &len, &UA_TYPES[UA_TYPES_INT32]);
+            CHECK_EQ_INT(h_call(admin, &tl, UA_NS0ID_FILETYPE_READ, h, &arg, &out),
+                         UA_STATUSCODE_GOOD);
+            if(CHECK(UA_Variant_hasScalarType(&out, &UA_TYPES[UA_TYPES_BYTESTRING])) && out.data)
+                CHECK_EQ_INT(((const UA_ByteString *)out.data)->length, 32000);
+            UA_Variant_clear(&out);
+        }
+        disconnect(admin);
+        UA_NodeId_clear(&tl);
+        (void)UA_Server_addTimedCallback(gds_server_ua(s), stop_cb, &running,
+                                         UA_DateTime_nowMonotonic(), NULL);
+        (void)pthread_join(loop, NULL);
+    }
+    gds_server_delete(s);
+}
+
 /* A damaged saved list: the trust list is refused, not started empty. */
 static void damaged(fixture *f, gds_users *users) {
     char file[1100];
@@ -616,6 +685,7 @@ int main(int argc, char **argv) {
         f.caCert = (UA_ByteString){caBuf.len, caBuf.data};
         served(&f, &users, true);
         served(&f, &users, false);
+        smaller(&f, &users);
         damaged(&f, &users);
     }
     UA_ByteString_clear(&k);

@@ -14,7 +14,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define VERSION 1u
+#define VERSION 1u /* issuers RSA, P-256, P-384 only */
+#define VERSION_MORE 2u /* any issuer */
 #define HEADER 16u
 #define ENC_LEN 32u
 #define WRAPPED (GDS_SEAL_KEY_LEN + 16u)
@@ -99,6 +100,14 @@ static size_t plain_len(const gds_seal_contents *c) {
     return pt;
 }
 
+/* Version 1, which a reader from before opens, whenever it can say it all. */
+static uint16_t version_of(const gds_seal_contents *c) {
+    for(size_t i = 0; i < c->n; i++)
+        if(c->items[i].issuer > GDS_CA_ISSUER_P384)
+            return VERSION_MORE;
+    return VERSION;
+}
+
 static void write_plain(const gds_seal_contents *c, uint8_t *plain) {
     size_t o = 0;
     plain[o++] = (uint8_t)c->n;
@@ -161,7 +170,7 @@ gds_status gds_seal_ca_keys(const gds_seal_contents *c, const uint8_t (*recipien
     if(r == GDS_OK) {
         write_plain(c, plain);
         memcpy(blob, MAGIC, 4);
-        put16(blob + 4, VERSION);
+        put16(blob + 4, version_of(c));
         put16(blob + 6, (uint16_t)nRecipients);
         put64(blob + 8, (uint64_t)c->created);
         r = RAND_priv_bytes(cek, sizeof(cek)) == 1 ? GDS_OK : GDS_ECRYPTO;
@@ -245,8 +254,9 @@ static gds_status unwrap(const uint8_t *blob, size_t nr, const uint8_t priv[32],
 }
 
 /* One item of the plaintext; out->n counts it so a failure clears it. */
-static gds_status read_item(const uint8_t **p, const uint8_t *end, gds_seal_contents *out) {
-    if(*p >= end || **p >= GDS_CA_ISSUERS)
+static gds_status read_item(const uint8_t **p, const uint8_t *end, unsigned issuers,
+                            gds_seal_contents *out) {
+    if(*p >= end || **p >= issuers)
         return GDS_EINVAL;
     gds_seal_item *it = &out->items[out->n];
     it->issuer = (gds_ca_issuer) * (*p)++;
@@ -264,22 +274,26 @@ static gds_status read_item(const uint8_t **p, const uint8_t *end, gds_seal_cont
     return r;
 }
 
-static gds_status read_plain(const uint8_t *plain, size_t pt, gds_seal_contents *out) {
+/* issuers: how many the version knows; it holds at most that many items. */
+static gds_status read_plain(const uint8_t *plain, size_t pt, unsigned issuers,
+                             gds_seal_contents *out) {
     const uint8_t *p = plain, *end = plain + pt;
     size_t n = *p++;
-    if(n == 0 || n > GDS_CA_ISSUERS)
+    if(n == 0 || n > issuers)
         return GDS_EINVAL;
     gds_status r = GDS_OK;
     for(size_t i = 0; r == GDS_OK && i < n; i++)
-        r = read_item(&p, end, out);
+        r = read_item(&p, end, issuers, out);
     return r == GDS_OK && p != end ? GDS_EINVAL : r;
 }
 
 gds_status gds_seal_open(const uint8_t *blob, size_t len, const uint8_t priv[32],
                          gds_seal_contents *out) {
     memset(out, 0, sizeof(*out));
-    if(!blob || len < HEADER || memcmp(blob, MAGIC, 4) != 0 || get16(blob + 4) != VERSION)
+    if(!blob || len < HEADER || memcmp(blob, MAGIC, 4) != 0 ||
+       (get16(blob + 4) != VERSION && get16(blob + 4) != VERSION_MORE))
         return GDS_EINVAL;
+    unsigned issuers = get16(blob + 4) == VERSION ? GDS_CA_ISSUERS_BASE : GDS_CA_ISSUERS;
     size_t nr = get16(blob + 6);
     if(nr == 0 || nr > GDS_SEAL_MAX_RECIPIENTS || len < HEADER + nr * RECIPIENT + NONCE + 4 + TAG)
         return GDS_EINVAL;
@@ -304,7 +318,7 @@ gds_status gds_seal_open(const uint8_t *blob, size_t len, const uint8_t priv[32]
     OPENSSL_cleanse(cek, sizeof(cek));
     out->created = (int64_t)get64(blob + 8);
     if(r == GDS_OK)
-        r = read_plain(plain, pt, out);
+        r = read_plain(plain, pt, issuers, out);
     OPENSSL_cleanse(plain, pt);
     OPENSSL_secure_free(plain);
     if(r != GDS_OK)

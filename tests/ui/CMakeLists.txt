@@ -11,6 +11,15 @@ if(TARGET ogui_net)
     target_link_libraries(test_ogui_core PRIVATE ogui_net)
     add_test(NAME ui_core COMMAND test_ogui_core)
 
+    # Which new certificate of a trusted server is accepted without a question,
+    # on certificates made in the test; no display
+    add_executable(test_ogui_pki test_ogui_pki.c)
+    target_include_directories(test_ogui_pki PRIVATE "${PROJECT_SOURCE_DIR}/tests/unit")
+    target_link_libraries(test_ogui_pki PRIVATE ogui_gtk)
+    add_test(NAME ui_pki COMMAND test_ogui_pki)
+    set_tests_properties(ui_pki PROPERTIES TIMEOUT 120 ENVIRONMENT
+                         "XDG_CONFIG_HOME=${CMAKE_CURRENT_BINARY_DIR}/pki-config")
+
     # The window's keyboard shortcuts and tools, with the first tool of the
     # OpenGDS Manager's pages; it needs a display (below)
     add_executable(test_ogui_shell test_ogui_shell.c)
@@ -129,6 +138,16 @@ if(TARGET ogui_net)
                          sh "${CMAKE_CURRENT_SOURCE_DIR}/run_ogui_signin.sh" "${PROJECT_BINARY_DIR}"
                          "${CMAKE_CURRENT_BINARY_DIR}/close-run" close)
         set_tests_properties(integration_ui_close PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE
+                             ENVIRONMENT "${_ogui_env}"
+                             PASS_REGULAR_EXPRESSION "UI SIGNIN TEST PASSED")
+
+        # a renewed certificate of the trusted server is accepted without a
+        # question, one of another CA is not; the same port
+        add_test(NAME integration_ui_renewed
+                 COMMAND "${XVFB_RUN}" -a -s "-screen 0 1600x1000x24"
+                         sh "${CMAKE_CURRENT_SOURCE_DIR}/run_ogui_signin.sh" "${PROJECT_BINARY_DIR}"
+                         "${CMAKE_CURRENT_BINARY_DIR}/renewed-run" renew)
+        set_tests_properties(integration_ui_renewed PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE
                              ENVIRONMENT "${_ogui_env}"
                              PASS_REGULAR_EXPRESSION "UI SIGNIN TEST PASSED")
 

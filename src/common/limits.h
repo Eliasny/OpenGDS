@@ -5,6 +5,7 @@
 #define OPENGDS_COMMON_LIMITS_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #define GDS_MAX_CSR_SIZE          ((size_t)16 * 1024)
 #define GDS_MAX_CERT_SIZE         ((size_t)16 * 1024)
@@ -38,5 +39,18 @@
 #define GDS_MAX_PUSH_TARGETS      ((size_t)100000)
 /* Encoded ApplicationRecordDataType: URI + names + 32 URLs + capabilities */
 #define GDS_MAX_RECORD_SIZE       ((size_t)256 * 1024)
+
+/* One message on a connection, the same for the server and every client of
+ * OpenGDS (common/ua_limits.h): what one sends the other takes. The library
+ * holds what it sends against these too, so an answer that can grow is cut to
+ * GDS_MAX_PAGE_BYTES; the rest of a message stands in the quarter above. */
+#define GDS_MSG_CHUNK_SIZE        ((uint32_t)64 * 1024)
+#define GDS_MAX_PAGE_BYTES        ((size_t)1024 * 1024)
+#define GDS_MSG_MAX_SIZE          ((uint32_t)1280 * 1024)
+/* a full message in chunks of 4096 bytes, half the smallest buffer the
+ * library takes (8192) */
+#define GDS_MSG_MAX_CHUNKS        ((uint32_t)320)
+/* a Publish answer: 16 events of the largest audit record are within a page */
+#define GDS_MAX_NOTIFICATIONS     ((uint32_t)16)
 
 #endif

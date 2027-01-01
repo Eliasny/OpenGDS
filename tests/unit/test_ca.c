@@ -3,8 +3,10 @@
  * record; the CSR's subject and SAN are ignored.
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/nodeids.h>
+#include <openssl/bn.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <openssl/pkcs12.h>
 #include <openssl/x509v3.h>
 
 #include <stdlib.h>
@@ -527,97 +529,298 @@ static void test_one_day_crl(const gds_ca_config *cfg, const char *base) {
     }
 }
 
-/* ECC (docs/ca.md "ECC: one issuing CA per curve"): a P-256 or P-384 CSR is
- * signed by the CA on its own curve with ECDSA, keyUsage digitalSignature
- * only (OPC 10000-6 §6.2.2), and verifies against that issuer and its CRL.
- * A key on the wrong curve, or RSA for an ECC type, is refused. */
-static void check_ecc_leaf(X509 *leaf, X509 *issuerCert, X509_CRL *crl, const char *curve,
-                           int mdNid) {
-    CHECK(X509_get_signature_nid(leaf) == mdNid);
-    CHECK(X509_get_signature_nid(issuerCert) == mdNid);
-    EVP_PKEY *ip = X509_get0_pubkey(issuerCert);
+/* The ECC types (docs/ca.md "One issuing CA per key algorithm"): each has
+ * a CA on its own curve that signs the certificate, itself and its CRL. */
+typedef struct {
+    UA_UInt32 type;
+    gds_ca_issuer issuer;
+    const char *kind, *group; /* EVP_PKEY_is_a, and the group of "EC" */
+    int sigNid;
+    const char *suffix; /* of the CA's commonName */
+} ecc_type;
+
+static const ecc_type ECC[] = {
+    {UA_NS0ID_ECCNISTP256APPLICATIONCERTIFICATETYPE, GDS_CA_ISSUER_P256, "EC", "prime256v1",
+     NID_ecdsa_with_SHA256, " P-256"},
+    {UA_NS0ID_ECCNISTP384APPLICATIONCERTIFICATETYPE, GDS_CA_ISSUER_P384, "EC", "secp384r1",
+     NID_ecdsa_with_SHA384, " P-384"},
+    {UA_NS0ID_ECCBRAINPOOLP256R1APPLICATIONCERTIFICATETYPE, GDS_CA_ISSUER_BP256, "EC",
+     "brainpoolP256r1", NID_ecdsa_with_SHA256, " brainpoolP256r1"},
+    {UA_NS0ID_ECCBRAINPOOLP384R1APPLICATIONCERTIFICATETYPE, GDS_CA_ISSUER_BP384, "EC",
+     "brainpoolP384r1", NID_ecdsa_with_SHA384, " brainpoolP384r1"},
+    {UA_NS0ID_ECCCURVE25519APPLICATIONCERTIFICATETYPE, GDS_CA_ISSUER_ED25519, "ED25519", NULL,
+     NID_ED25519, " curve25519"},
+    {UA_NS0ID_ECCCURVE448APPLICATIONCERTIFICATETYPE, GDS_CA_ISSUER_ED448, "ED448", NULL,
+     NID_ED448, " curve448"},
+};
+#define N_ECC (sizeof(ECC) / sizeof(ECC[0]))
+
+static EVP_PKEY *key_of(const ecc_type *t) {
+    return t->group ? EVP_PKEY_Q_keygen(NULL, NULL, t->kind, t->group)
+                    : EVP_PKEY_Q_keygen(NULL, NULL, t->kind);
+}
+
+static bool is_key_of(EVP_PKEY *k, const ecc_type *t) {
     char group[32] = {0};
-    size_t gl = 0;
-    CHECK(ip && EVP_PKEY_get_group_name(ip, group, sizeof(group), &gl) == 1);
-    CHECK(strcmp(group, strcmp(curve, "P-256") == 0 ? "prime256v1" : "secp384r1") == 0);
-    CHECK(X509_verify(leaf, ip) == 1 && X509_CRL_verify(crl, ip) == 1);
-    CHECK(X509_get_key_usage(leaf) == KU_DIGITAL_SIGNATURE);
+    size_t len = 0;
+    return k && EVP_PKEY_is_a(k, t->kind) &&
+           (!t->group || (EVP_PKEY_get_group_name(k, group, sizeof(group), &len) == 1 &&
+                          strcmp(group, t->group) == 0));
+}
+
+static X509_CRL *issuer_crl(gds_ca *ca, gds_ca_issuer issuer) {
+    gds_buf der = {0};
+    CHECK(gds_ca_get_issuer_crl(ca, issuer, &der) == GDS_OK);
+    const unsigned char *p = der.data;
+    X509_CRL *crl = d2i_X509_CRL(NULL, &p, (long)der.len);
+    gds_buf_free(&der);
+    return crl;
+}
+
+static X509 *issuer_cert(gds_ca *ca, gds_ca_issuer issuer) {
+    gds_buf der = {0};
+    CHECK(gds_ca_get_issuer_cert(ca, issuer, &der) == GDS_OK);
+    X509 *x = parse_cert(&der);
+    gds_buf_free(&der);
+    return x;
+}
+
+static void check_ecc_leaf(const ecc_type *t, X509 *leaf, X509 *issuerCert, X509_CRL *crl) {
+    CHECK_EQ_INT(X509_get_signature_nid(leaf), t->sigNid);
+    CHECK_EQ_INT(X509_get_signature_nid(issuerCert), t->sigNid);
+    CHECK_EQ_INT(X509_CRL_get_signature_nid(crl), t->sigNid);
+    EVP_PKEY *ip = X509_get0_pubkey(issuerCert);
+    CHECK(is_key_of(ip, t) && is_key_of(X509_get0_pubkey(leaf), t));
+    CHECK(ip && X509_verify(leaf, ip) == 1 && X509_CRL_verify(crl, ip) == 1);
+    CHECK_EQ_INT(X509_get_key_usage(leaf), KU_DIGITAL_SIGNATURE);
     CHECK(X509_check_issued(issuerCert, leaf) == X509_V_OK);
     check_subject(leaf);
+    char cn[128] = {0};
+    X509_NAME_get_text_by_NID(X509_get_subject_name(issuerCert), NID_commonName, cn, sizeof(cn));
+    size_t n = strlen(cn), m = strlen(t->suffix);
+    CHECK(n > m && strcmp(cn + n - m, t->suffix) == 0);
 }
 
-/* Revocation lands on this issuer's CRL, not on the RSA one. */
+static bool listed(X509_CRL *crl, const gds_buf *serial) {
+    BIGNUM *bn = BN_bin2bn(serial->data, (int)serial->len, NULL);
+    ASN1_INTEGER *n = bn ? BN_to_ASN1_INTEGER(bn, NULL) : NULL;
+    X509_REVOKED *entry = NULL;
+    bool yes = crl && n && X509_CRL_get0_by_serial(crl, &entry, n) == 1;
+    ASN1_INTEGER_free(n);
+    BN_free(bn);
+    return yes;
+}
+
+/* Revocation lands on this issuer's CRL only. */
 static void check_ecc_revoke(gds_ca *ca, gds_ca_issuer issuer, const gds_buf *serial) {
-    gds_buf crlDer = {0}, rsaCrl = {0};
     CHECK(gds_ca_revoke_issuer(ca, issuer, serial) == GDS_OK);
-    CHECK(gds_ca_get_issuer_crl(ca, issuer, &crlDer) == GDS_OK);
-    CHECK(gds_ca_get_crl(ca, &rsaCrl) == GDS_OK);
-    const unsigned char *p = crlDer.data;
-    X509_CRL *after = d2i_X509_CRL(NULL, &p, (long)crlDer.len);
-    p = rsaCrl.data;
-    X509_CRL *rsaAfter = d2i_X509_CRL(NULL, &p, (long)rsaCrl.len);
-    CHECK(after && crl_count(after) >= 1 && rsaAfter);
-    X509_CRL_free(after);
-    X509_CRL_free(rsaAfter);
-    gds_buf_free(&crlDer);
-    gds_buf_free(&rsaCrl);
+    for(unsigned i = 0; i < GDS_CA_ISSUERS; i++) {
+        X509_CRL *crl = issuer_crl(ca, (gds_ca_issuer)i);
+        CHECK(crl && listed(crl, serial) == (i == (unsigned)issuer));
+        X509_CRL_free(crl);
+    }
 }
 
-static void check_ecc(gds_ca *ca, const UA_ApplicationRecordDataType *rec, UA_UInt32 type,
-                      gds_ca_issuer issuer, const char *curve, const char *otherCurve, int mdNid) {
-    gds_ca_subject subj = {&reqId, rec, 615, type};
-    EVP_PKEY *k = EVP_PKEY_Q_keygen(NULL, NULL, "EC", curve);
-    EVP_PKEY *wrong = EVP_PKEY_Q_keygen(NULL, NULL, "EC", otherCurve);
-    EVP_PKEY *rsa = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)2048);
-    gds_buf csr = {0}, bad = {0}, badRsa = {0}, caDer = {0}, crlDer = {0};
-    CHECK(k && wrong && rsa && make_csr(k, &csr) == GDS_OK && make_csr(wrong, &bad) == GDS_OK &&
-          make_csr(rsa, &badRsa) == GDS_OK);
+/* A key of another algorithm or curve is refused. */
+static void check_wrong_keys(gds_ca *ca, const gds_ca_subject *subj, const ecc_type *t) {
+    static const size_t rsaBits = 2048;
+    for(size_t i = 0; i <= N_ECC; i++) {
+        if(i < N_ECC && ECC[i].issuer == t->issuer)
+            continue;
+        EVP_PKEY *k = i < N_ECC ? key_of(&ECC[i]) : EVP_PKEY_Q_keygen(NULL, NULL, "RSA", rsaBits);
+        CHECK_EQ_INT(sign_key(ca, subj, k), GDS_EUNSUPPORTED);
+        EVP_PKEY_free(k);
+    }
+}
+
+static void check_ecc(gds_ca *ca, const UA_ApplicationRecordDataType *rec, const ecc_type *t) {
+    gds_ca_subject subj = {&reqId, rec, 615, t->type};
+    EVP_PKEY *k = key_of(t);
+    gds_buf csr = {0};
+    CHECK(k && csr_make(k, NULL, &csr) == GDS_OK);
     gds_ca_issued out;
-    CHECK(gds_ca_sign_csr(ca, &subj, &bad, &out) == GDS_EUNSUPPORTED);
-    CHECK(gds_ca_sign_csr(ca, &subj, &badRsa, &out) == GDS_EUNSUPPORTED);
+    memset(&out, 0, sizeof(out));
+    check_wrong_keys(ca, &subj, t);
     CHECK(gds_ca_sign_csr(ca, &subj, &csr, &out) == GDS_OK);
-    CHECK(gds_ca_get_issuer_cert(ca, issuer, &caDer) == GDS_OK);
-    CHECK(gds_ca_get_issuer_crl(ca, issuer, &crlDer) == GDS_OK);
-    X509 *leaf = parse_cert(&out.der), *issuerCert = parse_cert(&caDer);
-    const unsigned char *p = crlDer.data;
-    X509_CRL *crl = d2i_X509_CRL(NULL, &p, (long)crlDer.len);
+    X509 *leaf = parse_cert(&out.der), *issuerCert = issuer_cert(ca, t->issuer);
+    X509_CRL *crl = issuer_crl(ca, t->issuer);
     CHECK(leaf && issuerCert && crl);
     if(leaf && issuerCert && crl)
-        check_ecc_leaf(leaf, issuerCert, crl, curve, mdNid);
-    gds_buf_free(&crlDer);
-    check_ecc_revoke(ca, issuer, &out.serial);
+        check_ecc_leaf(t, leaf, issuerCert, crl);
+    check_ecc_revoke(ca, t->issuer, &out.serial);
     X509_CRL_free(crl);
     X509_free(issuerCert);
     X509_free(leaf);
     gds_ca_issued_clear(&out);
-    gds_buf_free(&caDer);
-    gds_buf_free(&crlDer);
+    /* a signature that does not verify is not the same as an unknown key */
+    if(csr.data) {
+        csr.data[csr.len - 3] ^= 0x55u;
+        CHECK_EQ_INT(gds_ca_sign_csr(ca, &subj, &csr, &out), GDS_EINVAL);
+    }
     gds_buf_free(&csr);
-    gds_buf_free(&bad);
-    gds_buf_free(&badRsa);
     EVP_PKEY_free(k);
-    EVP_PKEY_free(wrong);
-    EVP_PKEY_free(rsa);
 }
 
-/* StartNewKeyPairRequest for an ECC type: an EC key on the curve. */
-static void check_ecc_key_pair(gds_ca *ca, const UA_ApplicationRecordDataType *rec) {
-    gds_ca_subject subj = {&reqId, rec, 615, UA_NS0ID_ECCNISTP384APPLICATIONCERTIFICATETYPE};
+static EVP_PKEY *read_pem(const gds_buf *pem, const char *pw) {
+    BIO *b = pem->data ? BIO_new_mem_buf(pem->data, (int)pem->len) : NULL;
+    EVP_PKEY *k = b ? PEM_read_bio_PrivateKey(b, NULL, NULL, (void *)(uintptr_t)pw) : NULL;
+    BIO_free(b);
+    return k;
+}
+
+static EVP_PKEY *read_pfx(const gds_buf *pfx, const char *pw) {
+    const unsigned char *p = pfx->data;
+    PKCS12 *p12 = d2i_PKCS12(NULL, &p, (long)pfx->len);
+    EVP_PKEY *k = NULL;
+    X509 *x = NULL;
+    if(!p12 || PKCS12_parse(p12, pw, &k, &x, NULL) != 1)
+        k = NULL;
+    X509_free(x);
+    PKCS12_free(p12);
+    return k;
+}
+
+/* StartNewKeyPairRequest for an ECC type: a key of the type, which the
+ * certificate holds, as PEM and PFX, with and without a password. */
+static void check_ecc_key_pair(gds_ca *ca, const UA_ApplicationRecordDataType *rec,
+                               const ecc_type *t) {
+    gds_ca_subject subj = {&reqId, rec, 615, t->type};
+    static uint8_t word[] = "pair-password";
+    gds_buf pw = {word, sizeof(word) - 1};
+    for(int i = 0; i < 4; i++) {
+        gds_ca_keyreq kr = {i < 2 ? GDS_CA_KEY_PEM : GDS_CA_KEY_PFX, i % 2 ? &pw : NULL};
+        const char *text = i % 2 ? "pair-password" : "";
+        gds_ca_issued out;
+        memset(&out, 0, sizeof(out));
+        gds_buf key = {0};
+        CHECK_EQ_INT(gds_ca_new_key_pair(ca, &subj, &kr, &out, &key), GDS_OK);
+        EVP_PKEY *k = i < 2 ? read_pem(&key, text) : read_pfx(&key, text);
+        X509 *leaf = parse_cert(&out.der);
+        CHECK(is_key_of(k, t) && leaf && X509_check_private_key(leaf, k) == 1);
+        X509_free(leaf);
+        EVP_PKEY_free(k);
+        gds_buf_free_secret(&key);
+        gds_ca_issued_clear(&out);
+    }
+}
+
+/* Remove an issuer's directory, so that a run starts without it. */
+static void remove_dir(const char *ca, const char *sub) {
+    static const char *const files[] = {"ca.key.pem", "ca.der", "ca.crl"};
+    char dir[1100], f[1200];
+    CHECK(gds_path(dir, sizeof(dir), "%s/%s", ca, sub) == GDS_OK);
+    for(size_t i = 0; i < 3; i++) {
+        CHECK(gds_path(f, sizeof(f), "%s/%s", dir, files[i]) == GDS_OK);
+        (void)unlink(f);
+    }
+    (void)unlink(dir); /* a link or a file of an earlier run */
+    (void)rmdir(dir);
+}
+
+static void base_certs(gds_ca *ca, gds_buf out[GDS_CA_ISSUERS_BASE]) {
+    for(unsigned i = 0; i < GDS_CA_ISSUERS_BASE; i++)
+        CHECK(gds_ca_get_issuer_cert(ca, (gds_ca_issuer)i, &out[i]) == GDS_OK);
+}
+
+/* Without its directory a CA after P-384 is not there. */
+static void check_absent(gds_ca *ca, const UA_ApplicationRecordDataType *rec) {
+    for(size_t i = 0; i < N_ECC; i++) {
+        if(ECC[i].issuer <= GDS_CA_ISSUER_P384)
+            continue;
+        gds_ca_subject subj = {&reqId, rec, 615, ECC[i].type};
+        gds_ca_keyreq kr = {GDS_CA_KEY_PEM, NULL};
+        gds_buf der = {0}, key = {0};
+        gds_ca_issued out;
+        memset(&out, 0, sizeof(out));
+        CHECK_EQ_INT(gds_ca_get_issuer_cert(ca, ECC[i].issuer, &der), GDS_ENOTFOUND);
+        EVP_PKEY *k = key_of(&ECC[i]);
+        CHECK_EQ_INT(sign_key(ca, &subj, k), GDS_EUNSUPPORTED);
+        EVP_PKEY_free(k);
+        CHECK_EQ_INT(gds_ca_new_key_pair(ca, &subj, &kr, &out, &key), GDS_EUNSUPPORTED);
+    }
+}
+
+/* A link or a file with one of the four names stops the CA; so does a name
+ * too long to take the suffix, and another CA's key. */
+static void check_refused_dirs(const gds_ca_config *cfg, const char *base) {
+    gds_ca *ca = NULL;
+    char path[1200], target[1200];
+    CHECK(gds_path(path, sizeof(path), "%s/curve448", cfg->dir) == GDS_OK);
+    CHECK(gds_path(target, sizeof(target), "%s/elsewhere", base) == GDS_OK);
+    CHECK(gds_mkdirs(target, 0700) == GDS_OK);
+    CHECK(symlink(target, path) == 0);
+    CHECK_EQ_INT(gds_ca_openssl_open(cfg, &ca), GDS_ESTATE);
+    CHECK(ca == NULL);
+    CHECK(unlink(path) == 0);
+    CHECK(gds_file_write_atomic(path, "x", 1, 0600) == GDS_OK);
+    CHECK_EQ_INT(gds_ca_openssl_open(cfg, &ca), GDS_ESTATE);
+    CHECK(ca == NULL);
+    CHECK(unlink(path) == 0);
+
+    CHECK(gds_mkdirs(path, 0700) == GDS_OK);
+    gds_ca_config lng = *cfg;
+    lng.caSubjectCN = "A CA name of sixty bytes, too long to take the curve's name.";
+    CHECK_EQ_INT(strlen(lng.caSubjectCN), 60);
+    CHECK_EQ_INT(gds_ca_openssl_open(&lng, &ca), GDS_EINVAL);
+    CHECK(ca == NULL);
+    CHECK(rmdir(path) == 0); /* nothing was written into it */
+
+    gds_buf key = {0};
+    CHECK(gds_path(path, sizeof(path), "%s/brainpoolP256r1", cfg->dir) == GDS_OK);
+    CHECK(gds_mkdirs(path, 0700) == GDS_OK);
+    CHECK(gds_path(path, sizeof(path), "%s/nistP256/ca.key.pem", cfg->dir) == GDS_OK);
+    CHECK(gds_file_read(path, GDS_MAX_KEY_SIZE, &key) == GDS_OK);
+    CHECK(gds_path(path, sizeof(path), "%s/brainpoolP256r1/ca.key.pem", cfg->dir) == GDS_OK);
+    CHECK(gds_file_write_atomic(path, key.data, key.len, 0600) == GDS_OK);
+    CHECK_EQ_INT(gds_ca_openssl_open(cfg, &ca), GDS_ESTATE);
+    CHECK(ca == NULL);
+    gds_buf_free_secret(&key);
+    remove_dir(cfg->dir, "brainpoolP256r1");
+}
+
+static void test_more_curves(const gds_ca_config *cfg, const char *base,
+                             const UA_ApplicationRecordDataType *rec) {
+    char dir[1100];
+    CHECK(gds_path(dir, sizeof(dir), "%s/more", base) == GDS_OK);
+    gds_ca_config c = *cfg;
+    c.dir = dir;
+    for(size_t i = 0; i < N_ECC; i++)
+        if(ECC[i].issuer > GDS_CA_ISSUER_P384)
+            remove_dir(dir, gds_ca_issuer_dir(ECC[i].issuer));
+    gds_ca *ca = NULL;
+    if(!CHECK(gds_ca_openssl_open(&c, &ca) == GDS_OK) || !ca)
+        return;
+    check_absent(ca, rec);
+    gds_buf before[GDS_CA_ISSUERS_BASE] = {0}, after[GDS_CA_ISSUERS_BASE] = {0};
+    base_certs(ca, before);
+    gds_ca_close(ca);
+    check_refused_dirs(&c, base);
+    for(size_t i = 0; i < N_ECC; i++) {
+        char sub[1200];
+        const char *name = gds_ca_issuer_dir(ECC[i].issuer);
+        CHECK(gds_path(sub, sizeof(sub), "%s/%s", dir, name) == GDS_OK);
+        CHECK(gds_mkdirs(sub, 0700) == GDS_OK);
+    }
+    if(!CHECK(gds_ca_openssl_open(&c, &ca) == GDS_OK) || !ca)
+        return;
+    base_certs(ca, after);
+    for(size_t i = 0; i < GDS_CA_ISSUERS_BASE; i++) {
+        CHECK(before[i].len == after[i].len &&
+              memcmp(before[i].data, after[i].data, after[i].len) == 0);
+        gds_buf_free(&before[i]);
+        gds_buf_free(&after[i]);
+    }
+    for(size_t i = 0; i < N_ECC; i++) {
+        check_ecc(ca, rec, &ECC[i]);
+        check_ecc_key_pair(ca, rec, &ECC[i]);
+    }
+    /* RsaMin stays unsupported */
+    gds_ca_subject subj = {&reqId, rec, 615, UA_NS0ID_RSAMINAPPLICATIONCERTIFICATETYPE};
     gds_ca_keyreq kr = {GDS_CA_KEY_PEM, NULL};
     gds_ca_issued out;
     gds_buf key = {0};
-    CHECK(gds_ca_new_key_pair(ca, &subj, &kr, &out, &key) == GDS_OK);
-    BIO *b = key.data ? BIO_new_mem_buf(key.data, (int)key.len) : NULL;
-    EVP_PKEY *k = b ? PEM_read_bio_PrivateKey(b, NULL, NULL, NULL) : NULL;
-    X509 *leaf = parse_cert(&out.der);
-    CHECK(k && EVP_PKEY_is_a(k, "EC") && leaf && X509_check_private_key(leaf, k) == 1);
-    X509_free(leaf);
-    EVP_PKEY_free(k);
-    BIO_free(b);
-    gds_buf_free_secret(&key);
-    gds_ca_issued_clear(&out);
-    subj.certificateType = UA_NS0ID_ECCBRAINPOOLP256R1APPLICATIONCERTIFICATETYPE;
-    CHECK(gds_ca_new_key_pair(ca, &subj, &kr, &out, &key) == GDS_EUNSUPPORTED);
+    CHECK_EQ_INT(gds_ca_new_key_pair(ca, &subj, &kr, &out, &key), GDS_EUNSUPPORTED);
+    gds_ca_close(ca);
 }
 
 /* A certificate that names what rec does, with clientAuth and perhaps
@@ -707,11 +910,6 @@ int main(int argc, char **argv) {
     test_rsa_keys(ca, &subj);
     test_unknown_signature_algorithm(ca, &subj, &csr);
     test_pre_sign(&subj, &csr);
-    check_ecc(ca, &rec, UA_NS0ID_ECCNISTP256APPLICATIONCERTIFICATETYPE, GDS_CA_ISSUER_P256, "P-256",
-              "P-384", NID_ecdsa_with_SHA256);
-    check_ecc(ca, &rec, UA_NS0ID_ECCNISTP384APPLICATIONCERTIFICATETYPE, GDS_CA_ISSUER_P384, "P-384",
-              "P-256", NID_ecdsa_with_SHA384);
-    check_ecc_key_pair(ca, &rec);
     gds_buf first = {0};
     CHECK(gds_ca_get_ca_cert(ca, &first) == GDS_OK);
     gds_ca_close(ca);
@@ -719,6 +917,7 @@ int main(int argc, char **argv) {
     test_reopen(&cfg, &first);
     test_new_ca_cert(&cfg, argv[1]);
     test_one_day_crl(&cfg, argv[1]);
+    test_more_curves(&cfg, argv[1], &rec);
 
     gds_buf_free(&first);
     gds_buf_free(&csr);

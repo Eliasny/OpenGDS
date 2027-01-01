@@ -27,7 +27,8 @@
 typedef enum {
     OGUI_KEY_UNKNOWN = 0,
     OGUI_KEY_RSA,
-    OGUI_KEY_EC
+    OGUI_KEY_EC,
+    OGUI_KEY_EDDSA /* Ed25519, Ed448 */
 } ogui_key_kind;
 
 typedef struct {
@@ -38,7 +39,7 @@ typedef struct {
     time_t notBefore, notAfter;          /* UTC */
     ogui_key_kind keyKind;
     int keyBits;                     /* RSA modulus bits, or EC field bits */
-    char key[OGUI_SHORT_MAX];        /* "RSA 2048", "P-256", "P-384" */
+    char key[OGUI_SHORT_MAX];        /* "RSA 2048", "P-256", "Brainpool 384", "Ed25519" */
     char signature[OGUI_SHORT_MAX];  /* "SHA-256", "SHA-384", ... */
     char applicationUri[OGUI_NAME_MAX]; /* first URI SubjectAltName */
     char dns[OGUI_MAX_SAN][OGUI_SHORT_MAX * 2];
@@ -68,6 +69,12 @@ typedef struct {
  * *out zeroed if it is not a certificate. */
 bool ogui_cert_parse(const unsigned char *data, size_t len, ogui_cert_info *out);
 bool ogui_crl_parse(const unsigned char *data, size_t len, ogui_crl_info *out);
+
+/* The key of a certificate request (PKCS #10, DER), named as a certificate's
+ * is. false: not a request. A key that cannot be read: true with "",
+ * OGUI_KEY_UNKNOWN and 0. */
+bool ogui_csr_key(const unsigned char *der, size_t len, char key[OGUI_SHORT_MAX],
+                  ogui_key_kind *kind, int *bits);
 
 /* The library takes the certificate for a CA's (open62541 openSSLCheckCA):
  * basicConstraints cA, and a keyUsage with keyCertSign and cRLSign. */

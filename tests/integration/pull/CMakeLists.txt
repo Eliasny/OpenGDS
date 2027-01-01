@@ -10,6 +10,14 @@ add_test(NAME integration_pull_vs_opengdsd
                  "${CMAKE_CURRENT_BINARY_DIR}/run" "${CMAKE_CURRENT_SOURCE_DIR}/expected/opengds.csv")
 set_tests_properties(integration_pull_vs_opengdsd PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE)
 
+# The Brainpool, Ed25519 and Ed448 certificate types over the wire
+add_executable(test_cert_types test_cert_types.c)
+target_link_libraries(test_cert_types PRIVATE gds_client)
+add_test(NAME integration_types_vs_opengdsd
+         COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_types_vs_opengdsd.sh" "${PROJECT_BINARY_DIR}"
+                 "${CMAKE_CURRENT_BINARY_DIR}/types-run")
+set_tests_properties(integration_types_vs_opengdsd PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE)
+
 # The pull agent (examples/pull_agent, built with OPENGDS_BUILD_TESTS) under
 # the Auditor's client profile
 if(TARGET pull_agent)

@@ -6,7 +6,8 @@
  *      certificate it sends after it in its OpenSecureChannel answer;
  *      ogui_fetch_server_cert still gives the certificate alone; a server
  *      of this test with a CA certificate after its own in the endpoint,
- *      which does not open the channel, gives the certificate alone too
+ *      which does not open the channel, gives the certificate alone too;
+ *      the Hello of that fetch says the limits of OpenGDS's messages
  *      The same from a server that lists no endpoint without security
  *      (tests/sdk/sdk_server.c): its certificate
  *   3. a wrong password is refused with a sign-in code
@@ -210,6 +211,49 @@ static void test_shutdown_fetch(OguiSession *s) {
     g_object_unref(quiet);
 }
 
+/* The buffers, MaxMessageSize and MaxChunkCount of the Hello of a
+ * connection (OPC 10000-6 §7.1.2.3) */
+static uint32_t helloSays[4];
+
+static gpointer read_hello(gpointer data) {
+    GSocketConnection *c = g_socket_listener_accept(data, NULL, NULL, NULL);
+    if(!c)
+        return NULL;
+    guint8 h[28]; /* header, ProtocolVersion and the four numbers */
+    gsize n = 0;
+    if(g_input_stream_read_all(g_io_stream_get_input_stream(G_IO_STREAM(c)), h, sizeof(h), &n,
+                               NULL, NULL) &&
+       n == sizeof(h) && memcmp(h, "HELF", 4) == 0)
+        for(size_t i = 0; i < 4; i++) {
+            guint32 v;
+            memcpy(&v, h + 12 + 4 * i, 4);
+            helloSays[i] = GUINT32_FROM_LE(v);
+        }
+    g_object_unref(c);
+    return NULL;
+}
+
+static void test_hello(void) {
+    GSocketListener *sink = g_socket_listener_new();
+    guint16 port = g_socket_listener_add_any_inet_port(sink, NULL, NULL);
+    char *url = g_strdup_printf("opc.tcp://127.0.0.1:%u", port);
+    CHECK(port != 0);
+    GThread *t = g_thread_new("hello", read_hello, sink);
+    GBytes *kept = fetched;
+    fetched = NULL;
+    ogui_fetch_server_cert(url, 5000, on_fetched, NULL);
+    wait_loop(30);
+    CHECK(lastStatus != UA_STATUSCODE_GOOD && !fetched);
+    fetched = kept;
+    g_thread_join(t);
+    CHECK_EQ_INT(helloSays[0], 65536);
+    CHECK_EQ_INT(helloSays[1], 65536);
+    CHECK_EQ_INT(helloSays[2], 1310720);
+    CHECK_EQ_INT(helloSays[3], 320);
+    g_free(url);
+    g_object_unref(sink);
+}
+
 /* CA certificates are not taken from the endpoint's field */
 static void test_chain_in_endpoint(OguiSession *s) {
     if(!CHECK(plain_start(TRUE)))
@@ -328,6 +372,7 @@ int main(int argc, char **argv) {
     CHECK(sd && ogui_cert_parse(sd, sl, &sc) && strcmp(sc.applicationUri, "urn:opengds:ui-session:gds") == 0);
 
     test_chain_in_endpoint(s);
+    test_hello();
     test_no_none_endpoint(s, argv[5], argv[6]);
 
     printf("=== 3. a wrong password\n");

@@ -1,0 +1,4 @@
+# push_test_server --variant rejected-too-large (run_variants.sh)
+# Behaviour that OPC 10000-12 allows: no Fail (to omit older entries is a should).
+SRV-REJ-03,warn
+SRV-REJ-04,warn

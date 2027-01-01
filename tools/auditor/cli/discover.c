@@ -21,6 +21,7 @@
 #include "uaclient.h"
 #include "x509util.h"
 
+#include "common/ua_limits.h"
 #include "common/banned.h"
 
 typedef struct {
@@ -68,6 +69,7 @@ static UA_Client *new_client(void) {
         return NULL;
     }
     cfg.timeout = 5000; /* ms per request */
+    gds_ua_limits_client(&cfg);
     UA_Client *c = UA_Client_newWithConfig(&cfg);
     if(!c)
         UA_ClientConfig_clear(&cfg);

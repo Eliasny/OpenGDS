@@ -335,6 +335,7 @@ gives the same verdicts, with these differences:
 | A test warns after 30 s | The target took longer than 30 s to put a change in use; it fails only past `--settle-timeout` |
 | Tests Not tested with `no answer on the Auditor's own connection (...)` | In a test that changes the target, a call got no answer, the connection was lost or no Session was free. The evidence line `without the loss:` keeps what the verdict would have been |
 | `Bad_TooManySessions` | The target allows few Sessions. The Auditor's old ones go after 2 minutes; close other clients and repeat |
+| `Processing the message returned the error code BadTcpMessageTooLarge`, then Bad_SecureChannelClosed | The target answered with a message of more than 1,310,720 bytes or 320 chunks, which the Auditor does not take |
 | The run ends with `restore FAILED` | Check and fix the target's trust list and certificate by hand before reuse |
 
 To check the Auditor itself, run it against its self-test targets:

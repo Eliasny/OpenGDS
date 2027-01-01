@@ -54,7 +54,7 @@ The `opengds-signer: sandbox:` and `opengdsd: sandbox:` log lines (`Landlock ABI
 3. Write `opengds.conf`. Every key is listed in `src/daemon/config.h`, and `packaging/opengds.conf.example` is an example.
 
 On first start:
-- the signer creates its CAs in `ca_dir`: the RSA CA (RSA 3072, SHA-256, 10 years, decision G6), and one each for P-256 and P-384 in subdirectories (docs/ca.md);
+- the signer creates its CAs in `ca_dir`: the RSA CA (RSA 3072, SHA-256, 10 years, decision G6), and one each for P-256 and P-384 in subdirectories (docs/ca.md; for Brainpool, Curve25519 and Curve448 see below);
 - `opengdsd` registers itself in its own store and gets its certificate through the normal request path, stored in `data_dir/own/`.
 
 ## The GDS's own certificate
@@ -86,7 +86,7 @@ The certificate also carries `application_uri`, the GDS's ApplicationUri (OPC 10
 
 `opengdsd` renews its certificate itself, when it starts and while it runs. The certificate is due by the rule for applications (`renew_before_days`, see "When an application renews"): with the default, in the last 30 days. Then `opengdsd` makes a new key, has the CA sign a certificate for it, writes `data_dir/own/key.der` and `cert.der`, and serves the new pair without a restart. The push engine presents it from its next job on. A change of the computer's clock is noticed within an hour.
 
-**What clients see:** the SecureChannels that use the old certificate are closed (OPC 10000-12 §7.10.9), so every client loses its connection for a moment and has to connect again, with the default about once in eleven months. A client that trusts the CA needs nothing else. One that pinned the old certificate itself has to be given the new one.
+**What clients see:** the SecureChannels that use the old certificate are closed (OPC 10000-12 §7.10.9), so every client loses its connection for a moment and has to connect again, with the default about once in eleven months. A client that trusts the CA needs nothing else. One that pinned the old certificate itself has to be given the new one; the sign-in dialog of the OpenGDS Manager takes a renewed certificate of the same CA by itself (docs/opengds-manager.md).
 
 A renewal is logged as
 
@@ -150,6 +150,33 @@ Sessions run only over SignAndEncrypt. SecurityPolicy None is open only for Find
 
 `opengdsd` takes RegisterServer and RegisterServer2 from any server whose channel certificate names its ServerUri. The entry is kept in memory, is listed by FindServers, is dropped an hour after the last registration and is announced by mDNS when `mdns = true`; nothing of it reaches the Directory or the audit log.
 
+A message on a connection has a limit, the same in `opengdsd` and in the clients of OpenGDS: the Acknowledge and the Hello say buffers of 65,536 bytes (less when the peer's are smaller), MaxMessageSize 1,310,720 and MaxChunkCount 320.
+
+- A chunk above the buffer: `opengdsd` sends an Error message with Bad_TcpMessageTooLarge (OPC 10000-6 §7.1.5) and closes the connection.
+- A request above MaxMessageSize or MaxChunkCount, which a client must not send (§7.1.2.4): the same Error at the chunk that passes the limit, and the connection is closed. The standard names no status for this; it is what open62541 answers.
+- An answer of `opengdsd` to a request above the limit: an Error message with Bad_ResponseTooLarge, and the connection is closed. `opengdsd` cuts the answers in the table below so that they fit. A caller's own request can still get there: thousands of nodes in one Read, a HistoryRead that names several nodes (the first event of every node is kept, also when the answer has no bytes left), or several large calls in one Call request, such as two QueryApplications (each call has the whole budget for itself). The Error and the closed connection are on that caller's own connection.
+- A Publish answer above the limit is not delivered. No Error message follows and the connection stays: the notifications in it are lost for that subscription. A subscription's own filter gets there, such as one field of an event selected many times; `opengdsd` keeps its Publish answers to 16 notifications.
+- The FindServers list is not cut. It is the library's own answer, made from what servers registered with RegisterServer. When it does not fit into one message, the call is answered with Bad_ResponseTooLarge and the connection is closed, until entries have expired. A call that names the servers it asks for (serverUris) gets only those.
+- A server's answer above the limit of an OpenGDS client: the client closes the SecureChannel, the call returns Bad_SecureChannelClosed, and standard error has `Processing the message returned the error code BadTcpMessageTooLarge`.
+
+The sizes a client announces in its Hello do not change what `opengdsd` sends: the library holds an answer against the limit of `opengdsd` only. A page can be up to 1 MiB, so a client needs a MaxMessageSize of at least 1,310,720 (or none), or asks for less (maxRecordsToReturn, the length of a Read, the number of events). OPC 10000-6 §7.1.2.3 says "the Server shall return an Error Message with a Bad_ResponseTooLarge error if a response Message exceeds this value"; `opengdsd` does not do that for a client's smaller size today.
+
+`gdsadm push` and the Manager pages read a server's Roles in parts of at most 1,000 references, and take at most 10,000. The Auditor's programs are not part of this: their Browse requests are as before.
+
+What `opengdsd` cuts so that an answer fits, to at most 1 MiB, Publish by a count:
+
+| Answer | How the rest comes |
+|---|---|
+| Read of a TrustList file | shorter than asked for (OPC 10000-20 §4.2.4); Read on |
+| QueryApplications | fewer records than maxRecordsToReturn, and NextRecordId says where to go on |
+| HistoryRead of events | fewer events, and a continuation point |
+| GetRejectedList | the older entries are left out (OPC 10000-12, GetRejectedList) |
+| Publish | at most 16 notifications; MoreNotifications says there are more |
+
+QueryServers has no way to say that there is more, so it answers Bad_ResponseTooLarge instead (Application records). The FindServers list is not cut (above).
+
+An embedding program changes the server's limits as `gds_server.h` says.
+
 `opengdsd` holds up to `max_sessions` Sessions at once (default 500, at most 1000), and a tenth more SecureChannels. When a table is full, the oldest SecureChannel without an activated Session, or the oldest Session that has not been activated, is closed to make room. A client that has not authenticated cannot hold a slot that an authenticated client needs. When every Session is activated, a new client gets Bad_TooManySessions.
 
 ## Announcing the GDS on the network (mDNS)
@@ -181,7 +208,7 @@ The certificate the GDS issues is built from the record (docs/ca.md), so an appl
 
 QueryApplications and QueryServers take LIKE patterns (OPC 10000-4 §7.7.3): `%`, `_`, `\`, `[abc]`, `[a-f]` and `[^abc]`, compared case-sensitively. A pattern with a list that does not end, or with `\` as its last character, matches nothing. An empty filter matches everything.
 
-QueryServers has no NextRecordId; a client continues with the recordId of the last entry (§6.5.11). One answer therefore never splits the URLs of a record: it can hold more entries than maxRecordsToReturn when the first record alone has more. An answer that would have more than 1000 entries is refused with Bad_ResponseTooLarge, so ask for at most 1000. QueryApplications returns at most 1000 records and sets NextRecordId when there are more.
+QueryServers has no NextRecordId; a client continues with the recordId of the last entry (§6.5.11). One answer therefore never splits the URLs of a record: it can hold more entries than maxRecordsToReturn when the first record alone has more. An answer that would have more than 1000 entries, or take more than 1 MiB, is refused with Bad_ResponseTooLarge: ask for fewer with maxRecordsToReturn (100 entries fit whatever the records are like), and go on from the last recordId. QueryApplications returns at most 1000 records and 1 MiB, and sets NextRecordId when there are more, also when it returned fewer than maxRecordsToReturn.
 
 Both queries give the application name that fits the session's locales best: the same locale, else the same language, else the record's first name.
 
@@ -248,7 +275,7 @@ gdsadm approvals reject ...same options... REQUEST_ID
 
 ## Key pairs generated by the GDS
 
-StartNewKeyPairRequest (OPC 10000-12 §7.9.4) is for applications that cannot make their own key. The signer generates the key for the requested CertificateType (RSA 2048 for RsaSha256ApplicationCertificateType, the default; a P-256 or P-384 key for EccNistP256 and EccNistP384) and the CA on that curve signs its certificate (docs/ca.md, "ECC: one issuing CA per curve"). A type outside the group's CertificateTypes is Bad_InvalidArgument. PrivateKeyFormat is `PFX` or `PEM` (PKCS #8); any other value is Bad_InvalidArgument. With a PrivateKeyPassword (at most 256 bytes) the key is encrypted with AES-256 (the PFX also uses PBKDF2 with 600,000 iterations and a SHA-256 MAC); without one it is delivered unencrypted, over the encrypted session only. SubjectName and DomainNames are ignored: the application record decides both, as for StartSigningRequest. An entry of DomainNames longer than a DNS name can be (253 characters) is Bad_InvalidArgument.
+StartNewKeyPairRequest (OPC 10000-12 §7.9.4) is for applications that cannot make their own key. The signer generates the key for the requested CertificateType (RSA 2048 for RsaSha256ApplicationCertificateType, the default; for an ECC type a key on its curve, Ed25519 for EccCurve25519 and Ed448 for EccCurve448) and the CA of that key algorithm signs its certificate (docs/ca.md, "One issuing CA per key algorithm"). A type outside the group's CertificateTypes is Bad_InvalidArgument. PrivateKeyFormat is `PFX` or `PEM` (PKCS #8); any other value is Bad_InvalidArgument. With a PrivateKeyPassword (at most 256 bytes) the key is encrypted with AES-256 (the PFX also uses PBKDF2 with 600,000 iterations and a SHA-256 MAC); without one it is delivered unencrypted, over the encrypted session only. SubjectName and DomainNames are ignored: the application record decides both, as for StartSigningRequest. An entry of DomainNames longer than a DNS name can be (253 characters) is Bad_InvalidArgument.
 
 These requests go through the same approval policy as signing requests. The password and the key are never written to disk. `opengdsd` keeps them in memory, the password until the key is generated and the key until FinishRequest returns it once. If `opengdsd` restarts, the node switches to standby, or nobody calls FinishRequest within a day, the request fails with Bad_RequestNotAllowed and the application starts again. At most 64 key pair requests are open at once; beyond that the method answers Bad_ServerTooBusy.
 
@@ -291,6 +318,23 @@ authorization_service = true
 - **RefreshToken:** it works once, for the client certificate and ResourceId it was issued for, until its own end (`refresh_token_lifetime`), and decides the Roles again, never more than the first token had. No new token comes from it once that client certificate is revoked or expired, the user is no longer in the users file, the user's certificate has ended, or the ResourceId is no longer a registered Server; and of more than 1024 RefreshTokens the one closest to its end is dropped. Roles taken away do not end it: the new token has fewer. A changed password of a users-file user does not end it either, and nor does a user certificate that is revoked or taken out of the trust list. opengdsd reads the users file at start only, and a restart forgets every RefreshToken, so there a changed users file ends them all.
 - **Audit:** AccessTokenRequestedAuditEventType for each FinishRequestToken that names a live request, with the outcome as its Status, and AccessTokenIssuedAuditEventType for each token. A call that is refused for its arguments before the request is looked at (for instance more than 64 RequestedRoles) raises none and leaves the request usable. ClientUserId is null for a Session without a user, and the message names the application. Both are visible to SecurityAdmin and AuthorizationServiceAdmin. Passwords, tokens and signatures never appear in the events.
 
+## Brainpool, Curve25519 and Curve448 certificates
+
+`opengdsd` issues for EccBrainpoolP256r1, EccBrainpoolP384r1, EccCurve25519 and EccCurve448 (OPC 10000-12 §7.8.4.13 to §7.8.4.16) where the CA of the type exists. To turn one on, make its directory (`brainpoolP256r1`, `brainpoolP384r1`, `curve25519` or `curve448`) in `ca_dir` and restart. With the packaged services:
+
+```sh
+sudo install -d -o opengds-ca -g opengds-ca -m 0700 /var/lib/opengds-signer/ca/brainpoolP256r1
+sudo systemctl restart opengds
+```
+
+With `signer =` make it as the user `opengdsd` runs as and restart `opengdsd`; with `opengds-signer --listen`, make it as the signer's user and restart the signer, then `opengdsd`. The signer's log then names the CA in its line `opengds-signer: issuing CAs: ...`. A directory that the signer's user cannot write keeps the signer from opening its CA, and its line `opengds-signer: CA in ...` says so: as a service of its own or as the child of `signer =` it then does not start; with `--listen` it opens the CA at the first connection, so it runs and closes each connection.
+
+- Without the directory nothing changes: the type is not in CertificateTypes, and a request for it is Bad_InvalidArgument.
+- Every trust list then carries that CA and its CRL, for every application.
+- The type cannot be turned off again. A directory that is removed or made anew after certificates were issued makes revoking them fail (docs/ca.md).
+- An older OpenGDS does not see these directories: it does not offer the types, its trust lists lose these CAs, and it puts the serial of such a certificate on the RSA CRL, where it revokes nothing. Revoke these certificates before going back to an older version.
+- An application cannot connect to the GDS with such a certificate yet.
+
 ## Revoking certificates
 
 A session with the CertificateAuthorityAdmin role calls RevokeCertificate (OPC 10000-12 §7.9.6) on the Directory object with the ApplicationId and the certificate. Bad_NotFound means the application is not registered; Bad_InvalidArgument means this GDS did not issue that certificate to that application. UnregisterApplication revokes every certificate of the application before it deletes the record (§6.5.8), also one that the signer finishes in the meantime.
@@ -328,7 +372,7 @@ Every application that pulls its trust list from the GDS (GetTrustList, OPC 1000
 
 A CA belongs in TrustedCertificates only when everything it issues is to be trusted. IssuerCertificates are there to complete chains and are not trusted themselves (§7.8.2.8); the push engine keeps to that when it connects to a device ([push.md](push.md)).
 
-Every change is validated first (structure, signatures, validity period, revocation) and refused as a whole if one entry fails. A certificate that this GDS revoked is refused with Bad_CertificateRevoked. Copies of the GDS issuing CA certificates (RSA, P-256, P-384) and their CRLs in a written list are ignored, and those certificates cannot be removed. The entries are kept in the store, so they survive a restart and replicate with it. Each change moves `LastUpdateTime` and raises a TrustListUpdatedAuditEventType. Only one client can have the list open for writing, and a file handle unused for 60 seconds (`ActivityTimeout`) is closed. A store backend without trust list support (before store ABI minor 5) answers Bad_NotSupported.
+Every change is validated first (structure, signatures, validity period, revocation) and refused as a whole if one entry fails. A certificate that this GDS revoked is refused with Bad_CertificateRevoked. Copies of the GDS issuing CA certificates and their CRLs in a written list are ignored, and those certificates cannot be removed. The entries are kept in the store, so they survive a restart and replicate with it. Each change moves `LastUpdateTime` and raises a TrustListUpdatedAuditEventType. Only one client can have the list open for writing, and a file handle unused for 60 seconds (`ActivityTimeout`) is closed. A store backend without trust list support (before store ABI minor 5) answers Bad_NotSupported.
 
 `LastUpdateTime` also moves when the list changes in another way (§7.8.2.1): with every new CRL, whether from a revocation, an unregistered application or the CA's regular renewal, and with a new CA certificate. No TrustListUpdatedAuditEventType reports these, because that event belongs to the TrustList's own Methods. The time is worked out from what the store and the CA hold, so every node of the same store and CA gives the same value, also after a restart, and two CRLs of the same second give different ones. It is DateTime.MinValue only while the store or the signer has not answered since the start. After an update from an earlier version, every client that follows `LastUpdateTime` downloads the list once, because the time is worked out in a new way.
 
@@ -572,7 +616,7 @@ gdsadm apps list --store /var/lib/opengds/opengds.db
 gdsadm certs status --store /var/lib/opengds/opengds.db
 ```
 
-`gdsadm` opens the store read-only and can be used while `opengdsd` runs. `apps list` prints one record per line, tab-separated: the record number, the id's GUID, the type, the ApplicationUri, and the ApplicationId as `apps unregister --id` takes it.
+`gdsadm` opens the store read-only and can be used while `opengdsd` runs. `apps list` prints one record per line, tab-separated: the record number, the id's GUID, the type, the ApplicationUri, and the ApplicationId as `apps unregister --id` takes it. `certs status` prints a line for each application's RsaSha256 certificate, and one more for each ECC type the application has a certificate of, ending with a tab and `EccNistP256`, `EccNistP384`, `EccBrainpoolP256r1`, `EccBrainpoolP384r1`, `EccCurve25519` or `EccCurve448`.
 
 ### Watching events live
 
@@ -600,7 +644,7 @@ gdsctl verify-audit --store /var/lib/opengds/opengds.db \
 
 With several signers for one store, give `--journal` once for each of them.
 
-A certificate in a journal that is not in the store is a finding, "signed, not committed": the signer answered, and the store does not know the certificate. UnregisterApplication also removes certificates from the store, after it has revoked them (OPC 10000-12 §6.5.8). `verify-audit` recognises those by the CA's CRLs: it takes `ca.crl` and `ca.der` from the directory of each journal and from its `nistP256/` and `nistP384/`. A certificate that is on a CRL and no longer in the store is counted as "revoked, record removed" and is no finding. The age of a CRL does not matter for this.
+A certificate in a journal that is not in the store is a finding, "signed, not committed": the signer answered, and the store does not know the certificate. UnregisterApplication also removes certificates from the store, after it has revoked them (OPC 10000-12 §6.5.8). `verify-audit` recognises those by the CA's CRLs: it takes `ca.crl` and `ca.der` from the directory of each journal and from the CA directories below it (`nistP256/`, `nistP384/`, `brainpoolP256r1/`, `brainpoolP384r1/`, `curve25519/`, `curve448/`). A certificate that is on a CRL and no longer in the store is counted as "revoked, record removed" and is no finding. The age of a CRL does not matter for this.
 
 For a journal that was copied without them, give the CRLs with `--crl FILE` (DER, once per file). A CRL counts only when a CA certificate verifies it: the `ca.der` beside a journal, or one given with `--ca-cert FILE`. It has to be a CA certificate that may sign CRLs. `verify-audit` believes these certificates as they are, since nothing ties them to the store: keep a copied journal in a directory that only the administrator can write, or somebody else could put a CRL and a CA certificate of their own beside it and hide a finding. Without any CRL, `verify-audit` says so, and reports removed certificates as "signed, not committed".
 
@@ -617,7 +661,7 @@ gdsctl backup --store /var/lib/opengds/opengds.db --ca-dir /var/lib/opengds-sign
 
 The passphrase file holds the backup passphrase on one line. It is not the CA key passphrase. Nobody can open the archive without it.
 
-The archive holds the store and every file of the CA directory (docs/ca.md): the key, certificate and CRL of the RSA, P-256 and P-384 CAs, the AccessToken key and the issuance journal. The keys in it stay encrypted under the CA key passphrase.
+The archive holds the store and every file of the CA directory (docs/ca.md): the key, certificate and CRL of every issuing CA, the AccessToken key and the issuance journal. The keys in it stay encrypted under the CA key passphrase.
 
 It does not hold:
 
@@ -639,7 +683,8 @@ mv /var/lib/opengds/* /var/lib/opengds-signer/ca /root/opengds-old/
 gdsctl restore --archive /root/opengds.ogdsbak --passphrase-file /root/backup-passphrase \
     --store /var/lib/opengds/opengds.db --ca-dir /var/lib/opengds-signer/ca
 
-for d in . nistP256 nistP384; do                         # the newest CRLs, see below
+for d in . nistP256 nistP384 brainpoolP256r1 brainpoolP384r1 curve25519 curve448; do
+    [ -f /root/opengds-old/ca/$d/ca.crl ] &&             # the newest CRLs, see below
     cp /root/opengds-old/ca/$d/ca.crl /var/lib/opengds-signer/ca/$d/ca.crl
 done
 

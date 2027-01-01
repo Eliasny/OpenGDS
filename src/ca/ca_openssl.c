@@ -1,5 +1,5 @@
 /* OpenGDS - the built-in CA backend: one issuing CA per key algorithm (RSA
- * in the directory, ECC P-256 and P-384 in subdirectories; docs/ca.md),
+ * in the directory, each ECC curve in a subdirectory; docs/ca.md),
  * OpenSSL 3.5 (decision G2). Runs inside opengds-signer (G1), or
  * in process for tests and embedding.
  *
@@ -16,6 +16,8 @@
 #include <openssl/pkcs12.h>
 #include <openssl/x509v3.h>
 
+#include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -163,14 +165,10 @@ static bool file_exists(const char *path) {
  * refused rather than silently replaced. */
 /* A new key for the issuer: RSA caKeyBits, or the issuer's curve. */
 static gds_status new_ca_key(const gds_ca_config *cfg, gds_ca_issuer issuer, EVP_PKEY **out) {
-    if(issuer == GDS_CA_ISSUER_RSA) {
-        if(cfg->caKeyBits < 2048 || cfg->caKeyBits > 4096)
-            return GDS_EINVAL; /* RsaSha256ApplicationCertificateType range (OPC 10000-12) */
-        *out = EVP_PKEY_Q_keygen(NULL, NULL, "RSA", (size_t)cfg->caKeyBits);
-    } else {
-        *out = EVP_PKEY_Q_keygen(NULL, NULL, "EC", issuer == GDS_CA_ISSUER_P256 ? "P-256" : "P-384");
-    }
-    return *out ? GDS_OK : GDS_ECRYPTO;
+    /* RsaSha256ApplicationCertificateType range (OPC 10000-12) */
+    if(issuer == GDS_CA_ISSUER_RSA && (cfg->caKeyBits < 2048 || cfg->caKeyBits > 4096))
+        return GDS_EINVAL;
+    return cax_new_key(issuer, cfg->caKeyBits, out);
 }
 
 /* *newCert: ca.der was missing and is new. */
@@ -331,8 +329,8 @@ static ossl_ca *pick(void *ctx, gds_ca_issuer issuer) {
 static gds_status ossl_sign_csr(void *ctx, const gds_ca_subject *subj, const gds_buf *csrDer,
                                 gds_ca_issued *out) {
     gds_ca_issuer issuer;
-    /* RsaMin (deprecated with the Basic128Rsa15/Basic256 profiles) and the
-     * ECC types other than NIST P-256/P-384 are not issued */
+    /* RsaMin (deprecated with the Basic128Rsa15/Basic256 profiles) is not
+     * issued; a type whose CA is not there is refused the same way */
     if(!gds_ca_issuer_of(subj->certificateType, &issuer))
         return GDS_EUNSUPPORTED;
     ossl_ca *c = pick(ctx, issuer);
@@ -623,21 +621,46 @@ static const gds_ca_backend ossl_backend = {
     .export_keys = ossl_export_keys,
 };
 
-/* Each issuer: its directory, CN suffix and digest. The CA signs with the
- * hash that fits its curve (ECC-nistP384: SHA-384 above 256 bits). */
-static const struct {
-    const char *subdir; /* NULL: cfg->dir itself */
-    const char *cnSuffix;
-} issuerDirs[GDS_CA_ISSUERS] = {{NULL, ""}, {"nistP256", " P-256"}, {"nistP384", " P-384"}};
+/* The issuer's directory and its CA's commonName. */
+static gds_status issuer_names(const gds_ca_config *cfg, gds_ca_issuer issuer,
+                               char dir[GDS_MAX_PATH], char cn[GDS_MAX_PATH]) {
+    const char *sub = gds_ca_issuer_dir(issuer);
+    gds_status r = sub ? gds_path(dir, GDS_MAX_PATH, "%s/%s", cfg->dir, sub)
+                       : gds_path(dir, GDS_MAX_PATH, "%s", cfg->dir);
+    if(r != GDS_OK)
+        return r;
+    return sub ? gds_path(cn, GDS_MAX_PATH, "%s %s", cfg->caSubjectCN, gds_ca_issuer_name(issuer))
+               : gds_path(cn, GDS_MAX_PATH, "%s", cfg->caSubjectCN);
+}
+
+/* Is the CA of an issuer after P-384 wanted: did someone make its directory?
+ * Asked for all of them before anything is written. */
+static gds_status wanted(const gds_ca_config *cfg, gds_ca_issuer issuer, bool *is) {
+    *is = false;
+    char dir[GDS_MAX_PATH], cn[GDS_MAX_PATH];
+    gds_status r = issuer_names(cfg, issuer, dir, cn);
+    if(r != GDS_OK)
+        return r;
+    struct stat st;
+    if(lstat(dir, &st) != 0)
+        return errno == ENOENT ? GDS_OK : GDS_EIO;
+    /* not through a link: gdsctl backup and the sandbox would not follow it */
+    if(!S_ISDIR(st.st_mode)) {
+        fprintf(stderr, "opengds: CA: %s is not a directory\n", dir);
+        return GDS_ESTATE;
+    }
+    /* a cut name would give two CAs one name, and the GDS finds an issuer by
+     * its name */
+    if(strlen(cn) > CAX_MAX_CN)
+        return GDS_EINVAL;
+    *is = true;
+    return GDS_OK;
+}
 
 static gds_status open_issuer(const gds_ca_config *cfg, gds_ca_issuer issuer, ossl_ca **out) {
     *out = NULL;
     char dir[GDS_MAX_PATH], cn[GDS_MAX_PATH];
-    gds_status r = issuerDirs[issuer].subdir
-                       ? gds_path(dir, sizeof(dir), "%s/%s", cfg->dir, issuerDirs[issuer].subdir)
-                       : gds_path(dir, sizeof(dir), "%s", cfg->dir);
-    if(r == GDS_OK)
-        r = gds_path(cn, sizeof(cn), "%s%s", cfg->caSubjectCN, issuerDirs[issuer].cnSuffix);
+    gds_status r = issuer_names(cfg, issuer, dir, cn);
     if(r == GDS_OK)
         r = gds_mkdirs(dir, 0700);
     if(r != GDS_OK)
@@ -648,7 +671,7 @@ static gds_status open_issuer(const gds_ca_config *cfg, gds_ca_issuer issuer, os
         return GDS_ENOMEM;
     }
     c->issuer = issuer;
-    c->md = issuer == GDS_CA_ISSUER_P384 ? EVP_sha384() : EVP_sha256();
+    c->md = cax_issuer_md(issuer);
     c->leafDays = cfg->leafLifetimeDays;
     c->crlDays = cfg->crlLifetimeDays;
     if(cfg->organization && !(c->org = strdup(cfg->organization)))
@@ -680,8 +703,12 @@ gds_status gds_ca_openssl_open(const gds_ca_config *cfg, gds_ca **out) {
         r = gds_buf_dup(cfg->keyPassphrase->data, cfg->keyPassphrase->len, &m->pass);
     if(r == GDS_OK && !(m->caCN = strdup(cfg->caSubjectCN)))
         r = GDS_ENOMEM;
+    bool want[GDS_CA_ISSUERS] = {true, true, true};
+    for(unsigned i = GDS_CA_ISSUERS_BASE; r == GDS_OK && i < GDS_CA_ISSUERS; i++)
+        r = wanted(cfg, (gds_ca_issuer)i, &want[i]);
     for(unsigned i = 0; r == GDS_OK && i < GDS_CA_ISSUERS; i++)
-        r = open_issuer(cfg, (gds_ca_issuer)i, &m->ca[i]);
+        if(want[i])
+            r = open_issuer(cfg, (gds_ca_issuer)i, &m->ca[i]);
     if(r != GDS_OK) {
         ossl_destroy(m);
         return r;

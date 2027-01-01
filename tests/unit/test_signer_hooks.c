@@ -1,11 +1,15 @@
 /* OpenGDS unit test: gds_signer_main with an embedder's store (UASM ask
  * A21). A child process runs the signer program with hooks and no --store;
- * it can sign only if the hook's store was used.
+ * it can sign only if the hook's store was used. A second child seals the
+ * keys of all seven CAs, which is the largest reply and uses the signer's
+ * secure heap.
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/nodeids.h>
 #include <openssl/evp.h>
+#include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -14,6 +18,7 @@
 
 #include "ca.h"
 #include "ca_ipc.h"
+#include "ca_seal.h"
 #include "check.h"
 #include "common/buf.h"
 #include "common/ids.h"
@@ -293,6 +298,98 @@ static void test_signs(const UA_Guid *reqId, const UA_Guid *reqId2) {
     (void)unlink(deadFile);
 }
 
+/* The signer takes its recipients only from a file of root's, and tests do
+ * not run as root: the link puts this in the reader's place
+ * (-Wl,--wrap=gds_seal_recipients_read). */
+static uint8_t sealPub[32], sealPriv[32];
+
+gds_status __wrap_gds_seal_recipients_read(const char *path, uint8_t (*out)[32], size_t cap,
+                                           size_t *n);
+gds_status __wrap_gds_seal_recipients_read(const char *path, uint8_t (*out)[32], size_t cap,
+                                           size_t *n) {
+    (void)path;
+    if(cap < 1)
+        return GDS_ETOOBIG;
+    memcpy(out[0], sealPub, sizeof(sealPub));
+    *n = 1;
+    return GDS_OK;
+}
+
+static bool seal_keys(void) {
+    EVP_PKEY *k = EVP_PKEY_Q_keygen(NULL, NULL, "X25519");
+    size_t a = sizeof(sealPriv), b = sizeof(sealPub);
+    bool ok = k && EVP_PKEY_get_raw_private_key(k, sealPriv, &a) == 1 &&
+              EVP_PKEY_get_raw_public_key(k, sealPub, &b) == 1;
+    EVP_PKEY_free(k);
+    return ok;
+}
+
+/* The sealed copy opens with all seven CAs in it, each key the one of its
+ * certificate. */
+static void check_sealed(const gds_buf *blob) {
+    gds_seal_contents o;
+    memset(&o, 0, sizeof(o));
+    CHECK(blob->data && gds_seal_open(blob->data, blob->len, sealPriv, &o) == GDS_OK);
+    CHECK_EQ_INT(o.n, GDS_CA_ISSUERS);
+    for(size_t i = 0; i < o.n; i++) {
+        const unsigned char *p = o.items[i].cert.data;
+        X509 *x = d2i_X509(NULL, &p, (long)o.items[i].cert.len);
+        p = o.items[i].key.data;
+        PKCS8_PRIV_KEY_INFO *p8 = d2i_PKCS8_PRIV_KEY_INFO(NULL, &p, (long)o.items[i].key.len);
+        EVP_PKEY *k = p8 ? EVP_PKCS82PKEY(p8) : NULL;
+        CHECK(x && k && X509_check_private_key(x, k) == 1);
+        CHECK(o.items[i].crl.len > 0);
+        EVP_PKEY_free(k);
+        PKCS8_PRIV_KEY_INFO_free(p8);
+        X509_free(x);
+    }
+    gds_seal_contents_clear(&o);
+}
+
+/* EXPORT_KEYS through a signer process with all seven CAs, the RSA one with
+ * the default key length. */
+static void test_export(const char *dir) {
+    char all[1100], sub[1200];
+    if(!CHECK(gds_path(all, sizeof(all), "%s/ca-all", dir) == GDS_OK))
+        return;
+    for(unsigned i = GDS_CA_ISSUER_P256; i < GDS_CA_ISSUERS; i++)
+        CHECK(gds_path(sub, sizeof(sub), "%s/%s", all,
+                       gds_ca_issuer_dir((gds_ca_issuer)i)) == GDS_OK &&
+              gds_mkdirs(sub, 0700) == GDS_OK);
+    gds_buf pass = {(uint8_t *)(uintptr_t)PASSPHRASE, strlen(PASSPHRASE)};
+    gds_ca_config cfg;
+    gds_ca_config_init(&cfg);
+    cfg.dir = all;
+    cfg.keyPassphrase = &pass;
+    gds_ca *ca = NULL;
+    if(!CHECK(gds_ca_openssl_open(&cfg, &ca) == GDS_OK))
+        return;
+    gds_ca_close(ca);
+    int sv[2];
+    if(!CHECK(seal_keys()) || !CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) == 0))
+        return;
+    char fd[16];
+    CHECK(snprintf(fd, sizeof(fd), "%d", sv[1]) > 0);
+    char *args[] = {"signer", "--fd", fd, "--ca-dir", all, "--passphrase-file", passFile,
+                    "--export-recipients", "wrapped", NULL};
+    gds_signer_hooks h = hooks_of(hook_open);
+    pid_t pid = run_child(args, &h, sv[0]);
+    (void)close(sv[1]);
+    gds_ca *ipc = NULL;
+    CHECK(gds_ca_ipc_open(sv[0], 20000, &ipc) == GDS_OK);
+    if(ipc) {
+        gds_buf blob = {0};
+        CHECK_EQ_INT(gds_ca_export_keys(ipc, NULL, 0, &blob), GDS_OK);
+        printf("sealed copy of %u CAs for 1 recipient: %zu bytes\n", GDS_CA_ISSUERS, blob.len);
+        check_sealed(&blob);
+        gds_buf_free(&blob);
+        gds_ca_close(ipc);
+    } else {
+        (void)close(sv[0]);
+    }
+    CHECK_EQ_INT(wait_child(pid), 0);
+}
+
 int main(int argc, char **argv) {
     if(argc < 2) {
         fprintf(stderr, "usage: %s <dir>\n", argv[0]);
@@ -331,6 +428,7 @@ int main(int argc, char **argv) {
     test_refusals();
     test_hook_fails();
     test_signs(&reqId, &reqId2);
+    test_export(argv[1]);
     gds_store_close(w);
     return CHECK_DONE();
 }

@@ -13,6 +13,7 @@
 #include "srv_target.h"
 #include "srv_tests.h"
 #include "x509util.h"
+#include "common/limits.h"
 #include "common/banned.h"
 
 #define PEER_UNKNOWN_URI "urn:opengds:auditor:peer-unknown"
@@ -49,6 +50,14 @@ static UA_StatusCode rejected_list(UA_Client *c, UA_UInt32 obj, UA_UInt32 method
 static bool absent(UA_StatusCode r) {
     return r == UA_STATUSCODE_BADMETHODINVALID || r == UA_STATUSCODE_BADNODEIDUNKNOWN ||
            r == UA_STATUSCODE_BADNOTIMPLEMENTED || r == UA_STATUSCODE_BADNOTSUPPORTED;
+}
+
+/* The list does not fit into the message the Auditor takes. Leaving out older
+ * entries then is a "should": a Warn */
+static void too_large(ga_ctx *ctx, const char *what, UA_StatusCode r) {
+    ga_warn(ctx, "%s -> %s: the list does not fit into the %u bytes of a message that the "
+                 "Auditor announces; the server should omit older entries then (12 §7.10.12)",
+            what, UA_StatusCode_name(r), (unsigned)GDS_MSG_MAX_SIZE);
 }
 
 /* Does an entry hold cert (its first certificate, so a chain also counts)? */
@@ -233,6 +242,8 @@ static void t_rej_decode(ga_ctx *ctx, void *p) {
     if(r != UA_STATUSCODE_GOOD && absent(r))
         ga_not_tested(ctx, "GetRejectedList -> %s (SRV-REJ-01 reports it)",
                       UA_StatusCode_name(r));
+    else if(r == UA_STATUSCODE_BADRESPONSETOOLARGE)
+        too_large(ctx, "GetRejectedList", r);
     else if(r != UA_STATUSCODE_GOOD)
         ga_fail(ctx, "GetRejectedList as SecurityAdmin -> %s", UA_StatusCode_name(r));
     else if(bad < n)
@@ -260,6 +271,8 @@ static void t_rej_group(ga_ctx *ctx, void *p) {
     if(r != UA_STATUSCODE_GOOD && absent(r))
         ga_not_supported(ctx, "DefaultApplicationGroup GetRejectedList -> %s",
                          UA_StatusCode_name(r));
+    else if(r == UA_STATUSCODE_BADRESPONSETOOLARGE)
+        too_large(ctx, "DefaultApplicationGroup GetRejectedList", r);
     else if(r != UA_STATUSCODE_GOOD)
         ga_fail(ctx, "DefaultApplicationGroup GetRejectedList as SecurityAdmin -> %s",
                 UA_StatusCode_name(r));

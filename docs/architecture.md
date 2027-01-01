@@ -149,7 +149,7 @@ Every value from the network is untrusted until checked, even after open62541 ha
 
 - Method callbacks check every input's type, scalar/array shape and array length before touching `.data`, through one helper: `gds_arg_scalar(&input[i], &UA_TYPES[...], &out)` / `gds_arg_array(...)`. open62541 already checks argument types against the InputArguments property; we check again because a mistake in a nodeset or a library change would otherwise become a memory bug.
 - Every method output from a remote server (client side, push engine, Auditor) is checked the same way before use.
-- Every input has an upper bound in `src/common/limits.h`, configurable down but not up past a compiled maximum:
+- Every input has an upper bound in `src/common/limits.h`. The limits are compiled in; `max_sessions` is the one that a setting changes, and a program that embeds the server changes the message limits through the library's configuration:
 
 | Input | Default limit |
 | --- | --- |
@@ -164,7 +164,7 @@ Every value from the network is untrusted until checked, even after open62541 ha
 | Open file handles per session (TrustList) | 4 |
 | Pending requests per application | 4 |
 | Sessions, sessions per client certificate | 500, 8 |
-| Message size, chunk count | open62541 limits set explicitly (not left at defaults) |
+| Message size, chunk count | 1,310,720 bytes in at most 320 chunks of 64 KiB, set in `opengdsd` and in every client that `libgdsclient` makes (`src/common/ua_limits.c`); the Auditor's clients too, its own servers not. TrustList Read, QueryApplications, HistoryRead and GetRejectedList answers are cut to 1 MiB and a Publish answer has at most 16 notifications; the FindServers list is not cut (`docs/opengdsd.md`) |
 
 - All certificates and CSRs are parsed by OpenSSL only, with the size checked first. After parsing, the DER is re-encoded and compared with the input, so two parsers can never disagree about what was signed.
 - Text that reaches logs is escaped (control characters, newlines), so a peer cannot forge log lines.
@@ -203,12 +203,12 @@ What a fresh `opengdsd` does with an empty config:
 | User tokens | X.509 user certificates; UserName only if a password user exists, and never over a None channel; Anonymous never | Config |
 | Approval | Manual for new applications; auto-approve only for renewals by the holder of the prior certificate that name nothing new | Policy properties (SecurityAdmin) |
 | Admin roles | No role has an identity until `gdsctl init`; `init` refuses one identity for all three admin roles without `--single-admin` | `gdsctl`, Part 18 methods |
-| Key sizes | RSA at least 2048 (3072 for new CAs), ECC P-256 or stronger | Config can raise, not lower |
+| Key sizes | RSA at least 2048 (3072 for new CAs); ECC NIST or Brainpool P-256 and P-384, Ed25519, Ed448 | Config can raise, not lower |
 | Validity | 1 year application certificates, ±10% jitter | Policy |
 | Clock | Refuses to issue while the system clock is not synchronised | `--allow-unsynchronised-clock` for labs, logged on every issuance |
 | Files | State directory 0700, keys 0600, refuses to start if permissions are looser or the owner is wrong | Not configurable |
 | Plugins | Built-in only; `dlopen` only from a root-owned directory not writable by others, file checked the same way | Config lists plugins by name |
-| Limits | Every limit in the limits table set | Config can lower |
+| Limits | Every limit in the limits table set | Compiled in; `max_sessions` is a setting |
 | Telemetry | None | — |
 
 ## Build hardening

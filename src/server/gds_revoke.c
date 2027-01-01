@@ -14,6 +14,12 @@
  * certificate was stored while the CA worked. The requests that still wait
  * are deleted with it; each gets a "rejected" audit event (§7.9.12, §8.5.9),
  * and the dialogs of those that waited for an administrator end.
+ *
+ * A serial goes on the CRL of the CA whose key signed its certificate and
+ * on no other. When this server does not have that CA (its directory is
+ * gone, or was made anew), the call fails. Only a store without cert_scan
+ * cannot say which CA that is: then every CA here gets the serial, and a
+ * certificate of none of them is not noticed (the start says so).
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/server.h>
 #include <openssl/x509.h>
@@ -22,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "ca_x509.h"
 #include "common/limits.h"
 #include "common/ua_args.h"
 #include "gds_internal.h"
@@ -33,12 +40,19 @@
 /* and how many waiting requests of each kind get an audit event */
 #define UNREGISTER_EVENTS 64
 
+/* Certificates no CA here issued: bit i for the CA of issuer i, which is not
+ * there, and NO_CA for none that can be named */
+#define NO_CA (1u << GDS_CA_ISSUERS)
+
 typedef struct {
     gds_buf *serials;
     gds_ca_issuer *issuers; /* the CA that issued serials[i] */
     size_t n, cap;
     gds_status err;
-    UA_Guid app; /* the scan's filter */
+    unsigned orphans;    /* NO_CA and the bits of the CAs that are not there */
+    bool everyCa;        /* issuers[] says nothing: each serial goes to every CA */
+    X509 *const *ca;     /* the scan's: the CAs' certificates */
+    UA_Guid app;         /* the scan's filter */
 } serial_list;
 
 static bool add_serial(serial_list *l, const gds_buf *serial, gds_ca_issuer issuer) {
@@ -62,21 +76,59 @@ static bool add_serial(serial_list *l, const gds_buf *serial, gds_ca_issuer issu
     return true;
 }
 
-/* revoke_app's visit: the serials alone, for a store without cert_scan;
- * every certificate issued then was RSA. */
+/* revoke_app's visit: the serials alone. The issuer is a placeholder until
+ * the scan, or everyCa without one. */
 static bool collect_serial(void *ctx, const gds_buf *serial) {
     return add_serial(ctx, serial, GDS_CA_ISSUER_RSA);
 }
 
+/* The orphan bit of a certificate that no CA here signed: a curve's CA has a
+ * key of that curve (docs/ca.md), so the key names the one that is gone or
+ * was made anew. */
+static unsigned orphan_of(X509 *x) {
+    EVP_PKEY *k = x ? X509_get0_pubkey(x) : NULL;
+    for(unsigned i = GDS_CA_ISSUER_P256; k && i < GDS_CA_ISSUERS; i++)
+        if(cax_key_fits(k, (gds_ca_issuer)i)) // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange): i < GDS_CA_ISSUERS
+            return 1u << i;
+    return NO_CA;
+}
+
+/* The CA that signed `der` in *out and 0; else the orphan bit. *out comes
+ * in as the CA to try first. */
+static unsigned issuer_of_cert(X509 *const *ca, const gds_buf *der, gds_ca_issuer *out) {
+    const unsigned char *p = der->data;
+    X509 *x = der->len ? d2i_X509(NULL, &p, (long)der->len) : NULL;
+    unsigned orphan = gds_signed_by(ca, x, out) ? 0 : orphan_of(x);
+    X509_free(x);
+    return orphan;
+}
+
+static unsigned issuer_of_row(X509 *const *ca, const gds_cert_row *row, gds_ca_issuer *out) {
+    gds_ca_issuer type = GDS_CA_ISSUER_RSA;
+    if(gds_ca_issuer_of(row->certType, &type))
+        *out = type;
+    return issuer_of_cert(ca, &row->der, out);
+}
+
 /* With cert_scan: the revoked certificates of the application and the CA
- * of each one's CertificateType. */
+ * that signed each. */
 static bool collect_row(void *ctx, const gds_cert_row *row) {
     serial_list *l = ctx;
     gds_ca_issuer issuer = GDS_CA_ISSUER_RSA;
     if(!row->revoked || !UA_Guid_equal(&row->appId, &l->app))
         return true;
-    (void)gds_ca_issuer_of(row->certType, &issuer);
-    return add_serial(l, &row->serial, issuer);
+    unsigned orphan = issuer_of_row(l->ca, row, &issuer);
+    l->orphans |= orphan;
+    return orphan || add_serial(l, &row->serial, issuer);
+}
+
+/* One line for each CA in bits */
+static void log_orphans(unsigned bits) {
+    if(bits & NO_CA)
+        gds_ca_missing(GDS_CA_ISSUER_RSA);
+    for(unsigned i = 0; i < GDS_CA_ISSUERS; i++)
+        if(bits & (1u << i))
+            gds_ca_missing((gds_ca_issuer)i); // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange): i < GDS_CA_ISSUERS
 }
 
 static void serial_list_clear(serial_list *l) {
@@ -96,9 +148,12 @@ static gds_status revoked_of(gds_server *s, const UA_Guid *appId, serial_list *l
         st = l->err;
     *n = l->n;
     if(st == GDS_OK) {
+        X509 *ca[GDS_CA_ISSUERS];
+        gds_cas_parse(s, ca);
         serial_list scan;
         memset(&scan, 0, sizeof(scan));
         scan.app = *appId;
+        scan.ca = ca;
         gds_status sc = gds_store_cert_scan(s->store, collect_row, &scan);
         if(sc == GDS_OK)
             sc = scan.err;
@@ -107,28 +162,17 @@ static gds_status revoked_of(gds_server *s, const UA_Guid *appId, serial_list *l
             *l = scan;
         } else {
             serial_list_clear(&scan);
-            if(sc != GDS_EUNSUPPORTED)
+            if(sc == GDS_EUNSUPPORTED) {
+                /* as for a serial with neither certificate nor type (serial_cas) */
+                l->everyCa = true;
+            } else {
                 st = sc;
+            }
         }
+        gds_cas_free(ca);
     }
     gds_unlock(s);
     return st;
-}
-
-/* The CA that issued `der`, by its issuer name; RSA if none matches. */
-static gds_ca_issuer issuer_of_cert(const gds_server *s, const gds_buf *der) {
-    const unsigned char *p = der->data;
-    X509 *x = d2i_X509(NULL, &p, (long)der->len);
-    gds_ca_issuer r = GDS_CA_ISSUER_RSA;
-    for(unsigned i = 0; x && i < GDS_CA_ISSUERS; i++) {
-        const unsigned char *q = s->issuerCert[i].data;
-        X509 *ca = s->issuerCert[i].len ? d2i_X509(NULL, &q, (long)s->issuerCert[i].len) : NULL;
-        if(ca && X509_NAME_cmp(X509_get_issuer_name(x), X509_get_subject_name(ca)) == 0)
-            r = (gds_ca_issuer)i; // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange): i < GDS_CA_ISSUERS
-        X509_free(ca);
-    }
-    X509_free(x);
-    return r;
 }
 
 /* A CA refusal is never the caller's fault: the store has already checked
@@ -141,19 +185,31 @@ static UA_StatusCode ca_status(gds_status st) {
     return UA_STATUSCODE_BADINTERNALERROR;
 }
 
-/* The CA's part, and what follows from it once it is done. */
-static gds_status revoke_at_ca(gds_server *s, const serial_list *l) {
-    if(l->n == 0)
-        return GDS_OK;
-    UA_DateTime before = gds_trustlist_time(s);
+static gds_status revoke_one(gds_server *s, const serial_list *l, size_t i) {
+    if(!l->everyCa)
+        return gds_ca_revoke_issuer(s->ca, l->issuers[i], &l->serials[i]);
     gds_status st = GDS_OK;
-    /* outside storeLock: the signer reads the store */
-    for(size_t i = 0; st == GDS_OK && i < l->n; i++)
-        st = gds_ca_revoke_issuer(s->ca, l->issuers[i], &l->serials[i]);
-    gds_crl_changed(s); /* also when it failed: it may have got half way */
-    if(st == GDS_OK)
-        gds_trustlists_clean(s, before);
+    for(unsigned c = 0; st == GDS_OK && c < GDS_CA_ISSUERS; c++)
+        if(s->issuerCert[c].len)
+            st = gds_ca_revoke_issuer(s->ca, (gds_ca_issuer)c, &l->serials[i]); // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange): c < GDS_CA_ISSUERS
     return st;
+}
+
+/* The CA's part, and what follows from it once it is done. GDS_ENOTFOUND,
+ * after the others have been revoked, when a certificate's CA is not here
+ * (l->orphans; the caller logs it). */
+static gds_status revoke_at_ca(gds_server *s, const serial_list *l) {
+    gds_status st = GDS_OK;
+    if(l->n > 0) {
+        UA_DateTime before = gds_trustlist_time(s);
+        /* outside storeLock: the signer reads the store */
+        for(size_t i = 0; st == GDS_OK && i < l->n; i++)
+            st = revoke_one(s, l, i);
+        gds_crl_changed(s); /* also when it failed: it may have got half way */
+        if(st == GDS_OK)
+            gds_trustlists_clean(s, before);
+    }
+    return st == GDS_OK && l->orphans ? GDS_ENOTFOUND : st;
 }
 
 static UA_StatusCode revoke_app_certs(gds_server *s, const UA_Guid *appId, size_t *n) {
@@ -165,6 +221,7 @@ static UA_StatusCode revoke_app_certs(gds_server *s, const UA_Guid *appId, size_
         return gds_status_to_ua(st);
     }
     st = revoke_at_ca(s, &l);
+    log_orphans(l.orphans);
     serial_list_clear(&l);
     if(st != GDS_OK) {
         fprintf(stderr, "opengds: revoking the certificates of an application: %s\n",
@@ -394,9 +451,15 @@ static UA_StatusCode revoke_impl(gds_server *s, void *sessionContext, size_t inp
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     if(st != GDS_OK)
         return gds_status_to_ua(st);
-    gds_ca_issuer issuer = issuer_of_cert(s, &der);
-    const serial_list one = {.serials = &serial, .issuers = &issuer, .n = 1};
+    gds_ca_issuer issuer = GDS_CA_ISSUER_RSA;
+    X509 *ca[GDS_CA_ISSUERS];
+    gds_cas_parse(s, ca);
+    unsigned orphan = issuer_of_cert(ca, &der, &issuer);
+    gds_cas_free(ca);
+    const serial_list one = {.serials = &serial, .issuers = &issuer, .n = orphan ? 0 : 1,
+                             .orphans = orphan};
     st = revoke_at_ca(s, &one);
+    log_orphans(orphan);
     gds_buf_free(&serial);
     if(st != GDS_OK) {
         fprintf(stderr, "opengds: RevokeCertificate: %s\n", gds_status_name(st));
@@ -429,6 +492,89 @@ static GDS_METHOD(revoke_certificate) {
     return r;
 }
 
+/* serial_cas's visit: the stored certificate with this serial */
+typedef struct {
+    X509 *const *ca;
+    const gds_buf *serial;
+    bool found;
+    unsigned orphan;
+    gds_ca_issuer issuer;
+} one_serial;
+
+static bool row_of_serial(void *ctx, const gds_cert_row *row) {
+    one_serial *o = ctx;
+    if(row->serial.len != o->serial->len ||
+       memcmp(row->serial.data, o->serial->data, o->serial->len) != 0)
+        return true;
+    o->found = true;
+    o->orphan = issuer_of_row(o->ca, row, &o->issuer);
+    return false;
+}
+
+/* Which CAs gds_server_revoke_serial's serial goes to: the one that signed
+ * the certificate, given or else stored under the serial (a certificate that
+ * no CA here signed is an orphan, and the call fails); where the store has no
+ * row for the serial, or no cert_scan, the type's; with neither certificate
+ * nor type, every one. l->issuers has room for all. */
+static gds_status serial_cas(gds_server *s, const UA_ByteString *certificate,
+                             const UA_NodeId *certificateType, serial_list *l) {
+    gds_ca_issuer type = GDS_CA_ISSUER_RSA;
+    if(!certificate && certificateType &&
+       (certificateType->namespaceIndex != 0 ||
+        certificateType->identifierType != UA_NODEIDTYPE_NUMERIC ||
+        !gds_ca_issuer_of(certificateType->identifier.numeric, &type)))
+        return GDS_EINVAL;
+    if(!certificate && !certificateType) {
+        for(unsigned i = 0; i < GDS_CA_ISSUERS; i++)
+            if(s->issuerCert[i].len)
+                l->issuers[l->n++] = (gds_ca_issuer)i; // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange): i < GDS_CA_ISSUERS
+        if(l->n == 0)
+            l->n = 1; /* a CA slot that names no issuer: the RSA one */
+        return GDS_OK;
+    }
+    X509 *ca[GDS_CA_ISSUERS];
+    gds_cas_parse(s, ca);
+    gds_status st = GDS_OK;
+    if(certificate) {
+        gds_buf der = {certificate->data, certificate->length};
+        l->orphans = issuer_of_cert(ca, &der, &l->issuers[0]);
+    } else {
+        one_serial o = {.ca = ca, .serial = &l->serials[0]};
+        gds_lock(s);
+        st = gds_store_cert_scan(s->store, row_of_serial, &o);
+        gds_unlock(s);
+        if(st == GDS_EUNSUPPORTED)
+            st = GDS_OK;
+        if(o.found) {
+            l->issuers[0] = o.issuer;
+            l->orphans = o.orphan;
+        } else {
+            l->issuers[0] = type;
+            if(type != GDS_CA_ISSUER_RSA && s->issuerCert[type].len == 0)
+                l->orphans = 1u << type;
+        }
+    }
+    gds_cas_free(ca);
+    l->n = l->orphans ? 0 : 1;
+    return st;
+}
+
+/* gds_server_revoke_serial's own line: its caller named the certificate or
+ * the type, nothing says the store holds any of it. */
+static void log_no_ca(const UA_ByteString *certificate, const UA_NodeId *certificateType) {
+    gds_ca_issuer type = GDS_CA_ISSUER_RSA;
+    const char *dir = !certificate && certificateType &&
+                              gds_ca_issuer_of(certificateType->identifier.numeric, &type)
+                          ? gds_ca_issuer_dir(type)
+                          : NULL;
+    if(dir)
+        fprintf(stderr, "opengds: gds_server_revoke_serial: this server has no CA for "
+                        "ca_dir/%s, which the certificate type needs\n", dir);
+    else
+        fprintf(stderr, "opengds: gds_server_revoke_serial: this server has no CA for the "
+                        "certificate\n");
+}
+
 gds_status gds_server_revoke_serial(gds_server *s, const UA_ByteString *serial,
                                     const UA_ByteString *certificate,
                                     const UA_NodeId *certificateType) {
@@ -447,24 +593,41 @@ gds_status gds_server_revoke_serial(gds_server *s, const UA_ByteString *serial,
         sn[i].data = serial->data;
         sn[i].len = serial->length;
     }
-    if(certificate) {
-        gds_buf der = {certificate->data, certificate->length};
-        issuers[0] = issuer_of_cert(s, &der);
-        l.n = 1;
-    } else if(certificateType) {
-        if(certificateType->namespaceIndex != 0 ||
-           certificateType->identifierType != UA_NODEIDTYPE_NUMERIC ||
-           !gds_ca_issuer_of(certificateType->identifier.numeric, &issuers[0]))
-            return GDS_EINVAL;
-        l.n = 1;
-    } else {
-        for(unsigned i = 0; i < GDS_CA_ISSUERS; i++)
-            if(s->issuerCert[i].len)
-                issuers[l.n++] = (gds_ca_issuer)i; // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange): i < GDS_CA_ISSUERS
-        if(l.n == 0)
-            l.n = 1; /* a CA slot that names no issuer: the RSA one */
-    }
-    return revoke_at_ca(s, &l);
+    gds_status st = serial_cas(s, certificate, certificateType, &l);
+    if(st != GDS_OK)
+        return st;
+    st = revoke_at_ca(s, &l);
+    if(l.orphans)
+        log_no_ca(certificate, certificateType);
+    return st;
+}
+
+/* gds_report_missing_cas's visit */
+static bool note_row(void *ctx, const gds_cert_row *row) {
+    serial_list *l = ctx;
+    gds_ca_issuer issuer = GDS_CA_ISSUER_RSA;
+    l->orphans |= issuer_of_row(l->ca, row, &issuer);
+    return true;
+}
+
+void gds_report_missing_cas(gds_server *s) {
+    X509 *ca[GDS_CA_ISSUERS];
+    gds_cas_parse(s, ca);
+    serial_list l = {.ca = ca};
+    gds_lock(s);
+    gds_status st = gds_store_cert_scan(s->store, note_row, &l);
+    gds_unlock(s);
+    gds_cas_free(ca);
+    if(st == GDS_OK)
+        log_orphans(l.orphans);
+    else if(st == GDS_EUNSUPPORTED)
+        fprintf(stderr, "opengds: the store (no cert_scan) cannot say which CA issued a "
+                        "certificate: an application's certificates are put on the revocation "
+                        "lists of all CAs of this server, and a certificate of a CA that is no "
+                        "longer here, or that was made anew, is not noticed\n");
+    else
+        fprintf(stderr, "opengds: checking the store's certificates against the CAs: %s\n",
+                gds_status_name(st));
 }
 
 UA_StatusCode gds_revoke_install(gds_server *s) {

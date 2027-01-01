@@ -17,6 +17,8 @@
 #include <open62541/nodeids.h>
 #include <open62541/plugin/certificategroup_default.h>
 
+#include <string.h>
+
 #include "gds_internal.h"
 #include "common/limits.h"
 #include "common/banned.h"
@@ -96,10 +98,55 @@ static UA_StatusCode leave_out(UA_Server *ua, UA_UInt32 parent) {
     return r;
 }
 
+/* OPC 10000-12, GetRejectedList of the ServerConfiguration: "Servers should
+ * omit older entries from the list returned if the maximum message size is not
+ * large enough to allow the entire list to be returned." The library returns
+ * all it holds, the oldest first. */
+static GDS_METHOD(rejected_list) {
+    gds_server *s = gds_ctx(methodContext);
+    UA_StatusCode r = s->libraryRejectedList(server, sessionId, sessionContext, methodId,
+                                             methodContext, objectId, objectContext, inputSize,
+                                             input, outputSize, output);
+    if(r != UA_STATUSCODE_GOOD || outputSize != 1 ||
+       output[0].type != &UA_TYPES[UA_TYPES_BYTESTRING] || output[0].arrayLength == 0)
+        return r;
+    UA_ByteString *a = output[0].data;
+    const size_t n = output[0].arrayLength, budget = gds_page_bytes(s);
+    size_t keep = 0, bytes = 0;
+    while(keep < n && a[n - 1 - keep].length + 4 <= budget - bytes)
+        bytes += a[n - 1 - keep++].length + 4; /* 4: its length on the wire */
+    if(keep == n)
+        return r;
+    for(size_t i = 0; i < n - keep; i++)
+        UA_ByteString_clear(&a[i]);
+    memmove(a, a + (n - keep), keep * sizeof(*a));
+    output[0].arrayLength = keep;
+    if(keep == 0) {
+        UA_free(a);
+        output[0].data = UA_EMPTY_ARRAY_SENTINEL;
+    }
+    return r;
+}
+
+static UA_StatusCode bound_rejected_list(gds_server *s) {
+    const UA_NodeId m =
+        UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERCONFIGURATION_GETREJECTEDLIST);
+    UA_StatusCode r = UA_Server_getMethodNodeCallback(s->ua, m, &s->libraryRejectedList);
+    if(r == UA_STATUSCODE_GOOD && !s->libraryRejectedList)
+        r = UA_STATUSCODE_BADINTERNALERROR;
+    if(r == UA_STATUSCODE_GOOD)
+        r = UA_Server_setNodeContext(s->ua, m, s);
+    if(r == UA_STATUSCODE_GOOD)
+        r = UA_Server_setMethodNodeCallback(s->ua, m, rejected_list);
+    return r;
+}
+
 UA_StatusCode gds_own_config_install(gds_server *s) {
     UA_StatusCode r = leave_out(s->ua, UA_NS0ID_SERVERCONFIGURATION);
     if(r == UA_STATUSCODE_GOOD && gds_access_x509_users())
         r = leave_out(s->ua, UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS);
+    if(r == UA_STATUSCODE_GOOD && gds_access_x509_users())
+        r = bound_rejected_list(s);
     if(r != UA_STATUSCODE_GOOD)
         return r;
     /* §7.10.3: "The array is empty if the Server does not allow external
