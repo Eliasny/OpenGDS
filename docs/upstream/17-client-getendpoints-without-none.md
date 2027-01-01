@@ -12,4 +12,4 @@ GetEndpoints needs no endpoint of the server (the server answers it on a None ch
 
 ## In OpenGDS
 
-A client that first sets `endpoint.securityMode = None` and the None policy URI in its configuration gets the answer. `gdsadm` and the push engine do that when they check what a device presents (`src/client/gdsc_session.c`), and `sdk_client endpoints` does (`tests/sdk/sdk_client.c`).
+A client that first sets `endpoint.securityMode = None` and the None policy URI in its configuration gets the answer. Every client of OpenGDS that asks a server only for a discovery service does that: `gdsc_discovery_config()` (`src/client/gdsc_session.c`) for `gdsadm`, the push engine and the sign-in of the frontends, `uac_discovery_config()` (`tools/auditor/core/uaclient.c`) for the Auditor. `sdk_client endpoints` does it too (`tests/sdk/sdk_client.c`). FindServers and FindServersOnNetwork fail in the same way without it.

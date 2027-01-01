@@ -2,7 +2,8 @@
 # The frontends' session (src/ui/ogui_session.c) against opengdsd: see
 # test_ogui_session.c for the steps. A pull client asks for a certificate
 # first (approval = manual), so a request waits; the test approves it
-# through the session, and the pull client must then finish.
+# through the session, and the pull client must then finish. sdk_server
+# (tests/sdk) is a second server, one without an endpoint without security.
 # Usage: run_ogui_session.sh <build-dir> <work-dir>
 # SPDX-License-Identifier: MPL-2.0
 set -u
@@ -15,6 +16,9 @@ SIGNER="$B/src/signer/opengds-signer"
 GDSADM="$B/src/daemon/gdsadm"
 PULL="$B/tools/auditor/pull_test_client"
 TEST="$B/tests/ui/test_ogui_session"
+SDKS="$B/tests/sdk/sdk_server"
+SDK_PORT=${OPENGDS_SDK_PORT:-6440}
+SDK_URL="opc.tcp://127.0.0.1:$SDK_PORT"
 URL="opc.tcp://127.0.0.1:$PORT"
 
 rm -rf "$W"
@@ -23,7 +27,9 @@ chmod 700 "$W"
 W=$(cd "$W" && pwd)
 PID=""
 PC=""
+SPID=""
 cleanup() {
+    [ -n "$SPID" ] && kill "$SPID" 2>/dev/null
     [ -n "$PID" ] && kill "$PID" 2>/dev/null
     [ -n "$PC" ] && kill "$PC" 2>/dev/null
     true
@@ -65,6 +71,16 @@ until listening "$W/gds.log"; do
     sleep 0.1
 done
 
+"$SDKS" --port "$SDK_PORT" --pki "$W/sdk" > "$W/sdk.log" 2>&1 &
+SPID=$!
+i=0
+until listening "$W/sdk.log"; do
+    i=$((i + 1))
+    kill -0 "$SPID" 2>/dev/null || fail "sdk_server exited during start"
+    [ $i -gt 300 ] && fail "sdk_server did not start in 30 s"
+    sleep 0.1
+done
+
 # a request that waits for approval before the session subscribes
 "$PULL" --gds "$URL" --pki "$W/pki" --trust "$W/ca/ca.der" --crl "$W/ca/ca.crl" \
     --user registrar --password-file "$W/admin.pw" --app-uri "urn:opengds:ui-session:device" \
@@ -79,7 +95,7 @@ until "$GDSADM" approvals list --store "$W/data/opengds.db" 2>/dev/null | grep -
 done
 
 XDG_CONFIG_HOME="$W/config" "$TEST" "$URL" "$W/ca/ca.der" "$W/ca/ca.crl" "$W/admin.pw" \
-    > "$W/test.log" 2>&1
+    "$SDK_URL" "$W/sdk/ApplCerts/own/certs/selfsigned.der" > "$W/test.log" 2>&1
 RC=$?
 cat "$W/test.log"
 [ $RC = 0 ] || fail "test_ogui_session"
