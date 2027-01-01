@@ -630,7 +630,8 @@ GDS_MUST_CHECK UA_StatusCode gds_revoke_install(gds_server *s);
 /* UnregisterApplication: revoke every certificate of appId (store first,
  * then the CA's CRL), then delete its record. If the CA fails, the
  * application stays registered. Once it is deleted, each request that
- * waited gets its "rejected" event; actor: the ClientUserId, or NULL.
+ * waited gets its "rejected" event and its approval dialog ends; actor: the
+ * ClientUserId, or NULL.
  * Server thread; takes storeLock for the store parts only. */
 GDS_MUST_CHECK UA_StatusCode gds_revoke_and_delete_app(gds_server *s, const UA_Guid *appId,
                                                        const char *actor);

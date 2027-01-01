@@ -12,7 +12,8 @@
  * and the next revocation, start or promotion makes up for it.
  * UnregisterApplication deletes the record last, and only when no
  * certificate was stored while the CA worked. The requests that still wait
- * are deleted with it; each gets a "rejected" audit event (§7.9.12, §8.5.9).
+ * are deleted with it; each gets a "rejected" audit event (§7.9.12, §8.5.9),
+ * and the dialogs of those that waited for an administrator end.
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/server.h>
 #include <openssl/x509.h>
@@ -180,19 +181,31 @@ static bool count_serial(void *ctx, const gds_buf *serial) {
 }
 
 /* The application's requests that wait when its record is deleted, as far
- * as their audit events need them. */
+ * as their audit events and their approval dialogs need them. */
 typedef struct {
     UA_Guid app;
     gds_request cert[UNREGISTER_EVENTS];
     gds_kc_request kc[UNREGISTER_EVENTS];
     size_t nCert, nKc, missed; /* missed: waiting, but not copied */
     UA_String uri;             /* the ApplicationUri, for the KeyCredential events */
+    /* every request with a dialog, not only those with an event */
+    UA_Guid dialog[GDS_MAX_PENDING_APPROVALS];
+    size_t nDialogs, dialogsLeft;
 } waiting;
+
+static void collect_dialog(waiting *w, const UA_Guid *reqId) {
+    if(w->nDialogs < GDS_MAX_PENDING_APPROVALS)
+        w->dialog[w->nDialogs++] = *reqId;
+    else
+        w->dialogsLeft++;
+}
 
 static bool collect_request(void *ctx, const gds_request *r) {
     waiting *w = ctx;
     if(!UA_Guid_equal(&r->appId, &w->app))
         return true;
+    if(r->state == GDS_REQ_PENDING)
+        collect_dialog(w, &r->id);
     if(w->nCert == UNREGISTER_EVENTS || r->csr.len > GDS_MAX_CSR_SIZE) {
         w->missed++;
         return true;
@@ -212,6 +225,8 @@ static bool collect_kc_request(void *ctx, const gds_kc_request *r) {
     waiting *w = ctx;
     if(!UA_Guid_equal(&r->appId, &w->app))
         return true;
+    if(r->state == GDS_KC_PENDING)
+        collect_dialog(w, &r->id);
     if(w->nKc == UNREGISTER_EVENTS || r->publicKey.len > GDS_MAX_CERT_SIZE) {
         w->missed++;
         return true;
@@ -276,6 +291,16 @@ static void collect_waiting(gds_server *s, waiting *w) {
     UA_ApplicationRecordDataType_clear(&rec);
 }
 
+/* Their requests are gone: no answer is recorded, the events say what
+ * happened. Server thread, not under storeLock. */
+static void end_dialogs(gds_server *s, const waiting *w) {
+    for(size_t i = 0; i < w->nDialogs; i++)
+        gds_approvals_drop(s, &w->dialog[i]);
+    if(w->dialogsLeft > 0)
+        fprintf(stderr, "opengds: UnregisterApplication: %zu approval dialogs remain\n",
+                w->dialogsLeft);
+}
+
 /* Not under storeLock. */
 static void audit_waiting(gds_server *s, const char *actor, const waiting *w) {
     static const char reason[] = "the application was unregistered";
@@ -321,12 +346,14 @@ UA_StatusCode gds_revoke_and_delete_app(gds_server *s, const UA_Guid *appId, con
     if(w)
         w->app = *appId;
     else
-        fprintf(stderr, "opengds: UnregisterApplication: no memory for the audit events of "
-                        "waiting requests\n");
+        fprintf(stderr, "opengds: UnregisterApplication: no memory for the audit events and "
+                        "dialogs of waiting requests\n");
     UA_StatusCode r = revoke_and_delete(s, appId, w);
     if(w) {
-        if(r == UA_STATUSCODE_GOOD)
+        if(r == UA_STATUSCODE_GOOD) {
+            end_dialogs(s, w);
             audit_waiting(s, actor, w);
+        }
         drop_requests(w);
         drop_kc_requests(w);
         UA_String_clear(&w->uri);

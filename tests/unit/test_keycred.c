@@ -569,6 +569,7 @@ static void test_unregister(gds_server *s) {
     UA_String uri = UA_STRING((char *)(uintptr_t)leaving);
     UA_ApplicationRecordDataType *recs = NULL;
     size_t nRecs = 0;
+    const size_t before = s->pendingApprovals;
     if(!register_app(s, leaving) ||
        !CHECK_EQ_INT(start_full(s, &admin, leaving, &reqCert, GDS_POLICY_BASIC256SHA256, &waiting),
                      UA_STATUSCODE_GOOD) ||
@@ -609,6 +610,11 @@ static void test_unregister(gds_server *s) {
         CHECK_EQ_INT(e.keyLen[1], 0);
         CHECK_EQ_INT(e.type[2], UA_GDSID_APPLICATIONREGISTRATIONCHANGEDAUDITEVENTTYPE);
     }
+    /* the waiting request's dialog is gone, the other's is still there */
+    CHECK(!dialog_exists(s, &waiting));
+    CHECK(dialog_exists(s, &theirs));
+    CHECK_EQ_INT(s->pendingApprovals, before + 1);
+    CHECK_EQ_INT(respond2(s, &waiting, 0), UA_STATUSCODE_BADNODEIDUNKNOWN);
     CHECK_EQ_INT(finish(s, &approved, &d), UA_STATUSCODE_BADINVALIDARGUMENT);
     /* the other application's request still waits */
     CHECK_EQ_INT(finish(s, &theirs, &d), UA_STATUSCODE_BADREQUESTNOTCOMPLETE);

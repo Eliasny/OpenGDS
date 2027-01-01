@@ -1146,6 +1146,13 @@ static UA_StatusCode approve(gds_server *s, const UA_NodeId *reqId) {
     return r;
 }
 
+/* Is the request's approval dialog offered? */
+static bool dialog_exists(gds_server *s, const UA_NodeId *reqId) {
+    UA_NodeClass nc;
+    return UA_Server_readNodeClass(gds_server_ua(s), UA_NODEID_GUID(1, reqId->identifier.guid),
+                                   &nc) == UA_STATUSCODE_GOOD;
+}
+
 /* The store refuses to delete a record while this trigger is there. */
 static bool keep_records(const char *dir, bool keep) {
     char path[1024];
@@ -1170,6 +1177,7 @@ static void test_unregister_waiting(gds_server *s, const char *dir) {
        !register_app(s, TEST_URI ":staying", &other))
         return;
     s->approval = GDS_APPROVE_MANUAL;
+    const size_t waiting = s->pendingApprovals;
     CHECK_EQ_INT(start_key_pair(s, &admin, &app, NULL, 0, &pending), UA_STATUSCODE_GOOD);
     CHECK_EQ_INT(start(s, &admin, &other, TEST_URI ":staying", &theirs), UA_STATUSCODE_GOOD);
     s->approval = GDS_APPROVE_ALL;
@@ -1183,6 +1191,8 @@ static void test_unregister_waiting(gds_server *s, const char *dir) {
     CHECK(unregister_as(s, &discovery, &app) != UA_STATUSCODE_GOOD);
     CHECK_EQ_INT(count_records(s, seq, REQUESTED, false, NULL), 0);
     CHECK(keep_records(dir, false));
+    CHECK(dialog_exists(s, &pending));
+    CHECK_EQ_INT(s->pendingApprovals, waiting + 2);
 
     seq = newest_record(s);
     CHECK_EQ_INT(unregister_as(s, &discovery, &app), UA_STATUSCODE_GOOD);
@@ -1194,6 +1204,12 @@ static void test_unregister_waiting(gds_server *s, const char *dir) {
         CHECK_EQ_INT(l.r[2].method, UA_GDSID_DIRECTORY_UNREGISTERAPPLICATION);
         CHECK(l.r[2].ok);
     }
+    /* its dialog is gone, the other's waits on; an answer to the gone one is
+     * one to a node that is not there */
+    CHECK(!dialog_exists(s, &pending));
+    CHECK(dialog_exists(s, &theirs));
+    CHECK_EQ_INT(s->pendingApprovals, waiting + 1);
+    CHECK_EQ_INT(approve(s, &pending), UA_STATUSCODE_BADNODEIDUNKNOWN);
     CHECK_EQ_INT(finish(s, &admin, &app, &held, NULL, NULL), UA_STATUSCODE_BADNOTFOUND);
     CHECK_EQ_INT(finish(s, &admin, &other, &held, NULL, NULL), UA_STATUSCODE_BADINVALIDARGUMENT);
 
@@ -1205,20 +1221,26 @@ static void test_unregister_waiting(gds_server *s, const char *dir) {
     CHECK_EQ_INT(count_records(s, seq, REQUESTED, false, NULL), 2);
 }
 
-/* 64 events at most; the rest are counted on stderr. */
+/* 64 events at most; the rest are counted on stderr. Every dialog goes. */
 static void test_unregister_many(gds_server *s) {
-    UA_NodeId app, req;
+    UA_NodeId app;
     gds_buf csr = {0};
     if(!register_app(s, TEST_URI ":many", &app) ||
        !CHECK(csr_rsa(TEST_URI ":many", &csr) == GDS_OK))
         return;
     s->approval = GDS_APPROVE_MANUAL;
+    const size_t waiting = s->pendingApprovals;
+    UA_NodeId ids[65];
     for(int i = 0; i < 65; i++)
-        CHECK_EQ_INT(start_raw(s, &admin, &app, RSA_TYPE, &csr, &req), UA_STATUSCODE_GOOD);
+        CHECK_EQ_INT(start_raw(s, &admin, &app, RSA_TYPE, &csr, &ids[i]), UA_STATUSCODE_GOOD);
+    CHECK_EQ_INT(s->pendingApprovals, waiting + 65);
     s->approval = GDS_APPROVE_ALL;
     int64_t seq = newest_record(s);
     CHECK_EQ_INT(unregister(s, &app), UA_STATUSCODE_GOOD);
     CHECK_EQ_INT(count_records(s, seq, REQUESTED, false, NULL), 64);
+    CHECK_EQ_INT(s->pendingApprovals, waiting);
+    for(int i = 0; i < 65; i++)
+        CHECK(!dialog_exists(s, &ids[i]));
     gds_buf_free(&csr);
 }
 
