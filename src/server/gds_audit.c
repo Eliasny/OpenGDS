@@ -18,7 +18,8 @@
  * Namespace URIs, not indexes, so the log reads the same after a restart.
  * A record has a limit (GDS_MAX_AUDIT_BODY), a call's arguments may not:
  * the largest InputArguments of an event that would not fit are replaced,
- * in the log and in the event, by a String that says so (shorten()).
+ * in the log and in the event, by a String that says so (shorten()). So are
+ * those of a refused request, over a smaller limit (gds_refused.c).
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/nodeids.h>
 
@@ -249,9 +250,9 @@ static size_t largest_arg(const short_event *o, size_t *size) {
 }
 
 /* o becomes ev with its largest InputArguments replaced by notes, as many
- * as it takes for a body of `size` bytes to fit. A call must leave its
- * record however long the arguments were. */
-static gds_status shorten(const gds_audit_event *ev, size_t size, short_event *o) {
+ * as it takes to bring `size` bytes, which hold them, down to max. A call
+ * must leave its record however long the arguments were. */
+static gds_status shorten(const gds_audit_event *ev, size_t size, size_t max, short_event *o) {
     size_t at = 0;
     while(at < ev->fieldsSize && !is_input_arguments(&ev->fields[at]))
         at++;
@@ -268,7 +269,7 @@ static gds_status shorten(const gds_audit_event *ev, size_t size, short_event *o
         return GDS_ENOMEM;
     memcpy(o->args, in->data, o->nArgs * sizeof(*o->args));
     UA_Variant_setArray(&o->fields[at].value, o->args, o->nArgs, &UA_TYPES[UA_TYPES_VARIANT]);
-    while(size > GDS_MAX_AUDIT_BODY) {
+    while(size > max) {
         size_t was = 0, i = largest_arg(o, &was);
         if(i == o->nArgs)
             return GDS_ETOOBIG;
@@ -280,15 +281,33 @@ static gds_status shorten(const gds_audit_event *ev, size_t size, short_event *o
     return GDS_OK;
 }
 
-/* The log body of *ev. If it would be too large, *ev is from now on the
- * shortened event in o. */
+/* The encoded size of the InputArguments of ev, 0 if it has none */
+static size_t input_size(const gds_audit_event *ev) {
+    for(size_t i = 0; i < ev->fieldsSize; i++)
+        if(is_input_arguments(&ev->fields[i]))
+            return UA_calcSizeBinary(&ev->fields[i].value, &UA_TYPES[UA_TYPES_VARIANT], NULL);
+    return 0;
+}
+
+/* The log body of *ev. With argsMax not 0, its InputArguments take at most
+ * so many bytes; a body is never too large for the log. *ev is the shortened
+ * event in o from the time something was replaced. */
 static gds_status make_body(gds_server *s, const gds_audit_event **ev, const UA_NodeId *source,
-                            const UA_String *clientUser, short_event *o, UA_ByteString *body) {
+                            const UA_String *clientUser, size_t argsMax, short_event *o,
+                            UA_ByteString *body) {
+    size_t args = argsMax ? input_size(*ev) : 0;
+    if(args > argsMax) {
+        gds_status st = shorten(*ev, args, argsMax, o);
+        if(st != GDS_OK)
+            return st;
+        *ev = &o->ev;
+    }
     if(encode_body(s, *ev, source, clientUser, body) != UA_STATUSCODE_GOOD)
         return GDS_EINVAL;
     if(body->length <= GDS_MAX_AUDIT_BODY)
         return GDS_OK;
-    gds_status st = shorten(*ev, body->length, o);
+    gds_status st = o->args ? GDS_ETOOBIG
+                            : shorten(*ev, body->length, GDS_MAX_AUDIT_BODY, o);
     UA_ByteString_clear(body);
     if(st != GDS_OK)
         return st;
@@ -367,8 +386,8 @@ gds_status gds_server_raise_audit_event(gds_server *s, const gds_caller *caller,
     return gds_audit_raise(s, caller ? caller->userName : NULL, ev, seq);
 }
 
-gds_status gds_audit_raise(gds_server *s, const char *user, const gds_audit_event *ev,
-                           int64_t *seq) {
+static gds_status append_and_raise(gds_server *s, const char *user, const gds_audit_event *ev,
+                                   size_t argsMax, int64_t *seq) {
     if(!s || !ev || ev->abi_major != GDS_PLUGIN_ABI_MAJOR ||
        ev->struct_size < offsetof(gds_audit_event, visibleToSize) + sizeof(size_t) ||
        ev->severity < 1 || ev->severity > 1000 || ev->visibleToSize == 0 || !fields_ok(ev) ||
@@ -386,7 +405,7 @@ gds_status gds_audit_raise(gds_server *s, const char *user, const gds_audit_even
     UA_ByteString body = UA_BYTESTRING_NULL;
     short_event cut;
     memset(&cut, 0, sizeof(cut));
-    st = make_body(s, &ev, &source, &clientUser, &cut, &body);
+    st = make_body(s, &ev, &source, &clientUser, argsMax, &cut, &body);
     UA_DateTime now = UA_DateTime_now();
     int64_t got = 0;
     if(st == GDS_OK) {
@@ -416,6 +435,18 @@ gds_status gds_audit_raise(gds_server *s, const char *user, const gds_audit_even
         fprintf(stderr, "opengds: audit event %lld logged but not raised: %s\n", (long long)got,
                 gds_status_name(st));
     return GDS_OK; /* the log is the record; delivery is best effort */
+}
+
+gds_status gds_audit_raise(gds_server *s, const char *user, const gds_audit_event *ev,
+                           int64_t *seq) {
+    if(s)
+        gds_refused_flush(s); /* what was left out stands before this record */
+    return append_and_raise(s, user, ev, 0, seq);
+}
+
+gds_status gds_audit_write(gds_server *s, const char *user, const gds_audit_event *ev,
+                           size_t argsMax) {
+    return append_and_raise(s, user, ev, argsMax, NULL);
 }
 
 const char *gds_session_actor(const void *sessionContext) {

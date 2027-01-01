@@ -26,6 +26,7 @@ add_library(gds_server STATIC
     gds_policy.c
     gds_properties.c
     gds_push_slot.c
+    gds_refused.c
     gds_registrar.c
     gds_revoke.c
     gds_server.c
