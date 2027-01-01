@@ -7,6 +7,8 @@
 #   4. --renew: approved on arrival, with a new key
 #   5. client B, whose key the GDS makes (§7.9.4), approved while it polls
 #   6. A's certificate revoked: A is refused, B gets the new CRL
+#   7. client C loses the answer that holds its key: it gets one with the
+#      second pull after that
 # Usage: run_sdk_pull.sh <build-dir> <work-dir>
 # SPDX-License-Identifier: MPL-2.0
 set -u
@@ -20,6 +22,7 @@ GDSADM="$B/src/daemon/gdsadm"
 SDKC="$B/tests/sdk/sdk_client"
 URI_A=urn:sdk-apps:pull:a
 URI_B=urn:sdk-apps:pull:b
+URI_C=urn:sdk-apps:pull:c
 
 rm -rf "$W"
 mkdir -p "$W"
@@ -181,5 +184,47 @@ for f in "$W"/b/ApplCerts/trusted/crl/*; do
     cmp -s "$f" "$W/ca/ca.crl" && found=1
 done
 [ "$found" = 1 ] || fail "B does not have the CA's new CRL"
+
+echo "=============== 7. client C loses the answer with its key ==============="
+# shellcheck disable=SC2086
+pull c "$URI_C" pullc1.log $AS_REGISTRAR --key-from-gds --poll-seconds 4
+rc=$?
+[ $rc -eq 3 ] || { cat "$W/pullc1.log"; fail "first pull of C: exit $rc, not 3"; }
+approve "$(waiting_id "$URI_C")"
+# the GDS hands the key over and the run ends before anything is stored
+# shellcheck disable=SC2086
+(
+    export SDK_CLIENT_TEST_STOP_AFTER_FINISH=1
+    pull c "$URI_C" pullc2.log $AS_REGISTRAR --key-from-gds --poll-seconds 30
+)
+rc=$?
+[ $rc -eq 1 ] || { cat "$W/pullc2.log"; fail "stopped pull of C: exit $rc, not 1"; }
+expect "^sdk_client: stopped after FinishRequest" "$W/pullc2.log"
+cp "$W/c/own/cert.der" "$W/c-self-signed.der"
+# the GDS hands a generated key over once: the request is of no use now
+# shellcheck disable=SC2086
+pull c "$URI_C" pullc3.log $AS_REGISTRAR --key-from-gds --poll-seconds 30
+rc=$?
+[ $rc -eq 1 ] || { cat "$W/pullc3.log"; fail "pull after the lost answer: exit $rc, not 1"; }
+expect "^sdk_client: FinishRequest: BadInvalidArgument" "$W/pullc3.log"
+# the GDS holds a certificate for C, C has none of it: a new request, which
+# waits like the first one
+# shellcheck disable=SC2086
+pull c "$URI_C" pullc4.log $AS_REGISTRAR --key-from-gds --poll-seconds 60 &
+CPID=$!
+RID=""
+i=0
+until [ -n "$RID" ]; do
+    i=$((i + 1)); [ $i -gt 300 ] && { cat "$W/pullc4.log"; fail "no request of C waits"; }
+    sleep 0.1
+    RID=$(waiting_id "$URI_C")
+done
+approve "$RID"
+wait "$CPID" || { cat "$W/pullc4.log"; fail "pull of C"; }
+CPID=""
+expect "^sdk_client: updateRequired = false" "$W/pullc4.log"
+expect "^sdk_client: certificate installed " "$W/pullc4.log"
+cmp -s "$W/c-self-signed.der" "$W/c/own/cert.der" && fail "C is still self-signed"
+verified "$W/c/own/cert.der" || { cat "$W/verify.txt"; fail "the GDS's CA does not vouch for C"; }
 
 echo "SDK PULL PASSED"

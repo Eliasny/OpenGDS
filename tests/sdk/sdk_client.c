@@ -484,6 +484,15 @@ typedef struct {
     UA_DataTypeArray types;
 } Gds;
 
+/* The second output is the private key in a FinishRequest answer, and wiped
+ * here; no other Method has one */
+static void
+free_outputs(UA_Variant *out, size_t n) {
+    if(n > 1 && UA_Variant_hasScalarType(&out[1], &UA_TYPES[UA_TYPES_BYTESTRING]))
+        UA_ByteString_memZero((UA_ByteString *)out[1].data);
+    UA_Array_delete(out, n, &UA_TYPES[UA_TYPES_VARIANT]);
+}
+
 /* A Method of the Directory. NULL in *out unless Good with nout outputs. */
 static UA_StatusCode
 gds_call(Gds *g, UA_UInt32 method, size_t nin, const UA_Variant *in, size_t nout,
@@ -495,15 +504,10 @@ gds_call(Gds *g, UA_UInt32 method, size_t nin, const UA_Variant *in, size_t nout
     if(res == UA_STATUSCODE_GOOD && size != nout)
         res = UA_STATUSCODE_BADUNKNOWNRESPONSE;
     if(res != UA_STATUSCODE_GOOD) {
-        UA_Array_delete(*out, size, &UA_TYPES[UA_TYPES_VARIANT]);
+        free_outputs(*out, size);
         *out = NULL;
     }
     return res;
-}
-
-static void
-free_outputs(UA_Variant *out, size_t n) {
-    UA_Array_delete(out, n, &UA_TYPES[UA_TYPES_VARIANT]);
 }
 
 /* The one scalar output of a Method, moved into dst */
@@ -1047,7 +1051,9 @@ new_request(Gds *g, const Options *o, const Pair *own, const UA_NodeId *appId, R
     if(res != UA_STATUSCODE_GOOD)
         return failed("GetCertificateStatus", res);
     printf("sdk_client: updateRequired = %s\n", required ? "true" : "false");
-    if(!required && !o->renew)
+    /* With a self-signed certificate this client has none of the GDS, whatever
+     * the GDS holds for its record */
+    if(!required && !o->renew && !self_signed(&own->cert))
         return EXIT_DONE;
 
     memset(r, 0, sizeof(*r));
@@ -1082,6 +1088,13 @@ collect(Gds *g, const Options *o, const Pair *own, const UA_NodeId *appId, const
            remove_in(o->pki, KEY_NEW) != UA_STATUSCODE_GOOD)
             fprintf(stderr, "sdk_client: the request stays on disk\n");
         return failed("FinishRequest", res);
+    }
+    /* A test switch (README): the run ends with the answer lost */
+    const char *lose = getenv("SDK_CLIENT_TEST_STOP_AFTER_FINISH");
+    if(lose && strcmp(lose, "1") == 0) {
+        free_outputs(answer, 3);
+        fprintf(stderr, "sdk_client: stopped after FinishRequest\n");
+        return EXIT_FAILED;
     }
     res = take_certificate(o, r, own, answer, p);
     free_outputs(answer, 3);
