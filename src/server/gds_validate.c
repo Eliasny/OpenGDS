@@ -6,6 +6,7 @@
 
 #include "ca_x509.h"
 #include "common/limits.h"
+#include "common/url_host.h"
 #include "gds_internal.h"
 #include "common/banned.h"
 
@@ -51,14 +52,8 @@ static bool string_ok(const UA_String *s, size_t min, size_t max) {
     return s->length >= min && s->length <= max && (s->length == 0 || !memchr(s->data, 0, s->length));
 }
 
-/* The URI goes into an IA5String SAN: printable ASCII without spaces. */
 bool gds_uri_ok(const UA_String *u) {
-    if(u->length == 0 || u->length > GDS_MAX_APPLICATION_URI)
-        return false;
-    for(size_t i = 0; i < u->length; i++)
-        if(u->data[i] < 0x21 || u->data[i] > 0x7e)
-            return false;
-    return memchr(u->data, ':', u->length) != NULL;
+    return gds_uri_text_ok((const char *)u->data, u->length);
 }
 
 static bool names_ok(const UA_ApplicationRecordDataType *rec) {

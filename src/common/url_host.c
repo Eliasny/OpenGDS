@@ -12,6 +12,15 @@
 #include "limits.h"
 #include "banned.h"
 
+bool gds_uri_text_ok(const char *s, size_t n) {
+    if(n == 0 || n > GDS_MAX_APPLICATION_URI)
+        return false;
+    for(size_t i = 0; i < n; i++)
+        if((unsigned char)s[i] < 0x21 || (unsigned char)s[i] > 0x7e)
+            return false;
+    return memchr(s, ':', n) != NULL;
+}
+
 static bool is_host_char(unsigned char c, bool bracketed) {
     if(bracketed)
         return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') ||
