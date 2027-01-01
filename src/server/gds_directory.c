@@ -232,7 +232,9 @@ static UA_StatusCode unregister_impl(gds_server *s, void *sessionContext, size_t
     UA_StatusCode r = gds_in_guid(s, inputSize, input, 0, &id);
     if(!admin && !(r == UA_STATUSCODE_GOOD && own_record(s, sessionContext, &id)))
         return UA_STATUSCODE_BADUSERACCESSDENIED;
-    return r == UA_STATUSCODE_GOOD ? gds_revoke_and_delete_app(s, &id) : r;
+    return r == UA_STATUSCODE_GOOD
+               ? gds_revoke_and_delete_app(s, &id, gds_session_actor(sessionContext))
+               : r;
 }
 
 static GDS_METHOD(register_application) {
