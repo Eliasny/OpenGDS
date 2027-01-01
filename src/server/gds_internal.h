@@ -163,7 +163,6 @@ typedef struct gds_sign_waiter {
 
 struct gds_server {
     UA_Server *ua;
-    UA_UInt16 ns;
     gds_store *store;
     /* The store is single-writer: the server thread and the signing worker
      * take this lock around store calls only, never across a CA call. */
@@ -182,13 +181,12 @@ struct gds_server {
     pthread_mutex_t roleLock;
     gds_node_role role;
     UA_Byte serviceLevel;
+    UA_UInt16 ns;
     UA_DateTime estimatedReturnTime;
     /* signing worker (decision G7) */
     pthread_t worker;
-    bool workerStarted;
     pthread_mutex_t workLock;
     pthread_cond_t workCond;
-    bool workPending, workStop;
     /* The server's threads (gds_threads_start): the timer that tries again,
      * and, under plugLock, whether they are up and whether the pool for a
      * provider's calls is wanted */
@@ -201,6 +199,8 @@ struct gds_server {
                     * must not touch the server's nodes or namespaces */
     bool ptlBound;            /* ptlLock; here for packing */
     bool alarmDrainScheduled; /* alarmLock; here for packing */
+    bool workerStarted;
+    bool workPending, workStop;
     /* plugin privilege providers, fixed before the server runs */
     gds_privilege_provider privProviders[GDS_MAX_PRIVILEGE_PROVIDERS];
     size_t nPrivProviders;
@@ -301,13 +301,13 @@ struct gds_server {
      * whether the access control plugin was asked in it (gds_access.c); the
      * server thread only */
     size_t signinRejections;
+    /* the SecureChannel of the ActivateSession in work; 0: none known
+     * (gds_access.c); the server thread only */
+    uint32_t signinChannel;
     /* OPC 10000-18 (gds_roles.c, gds_users.c); fixed at gds_server_new */
     unsigned passwordMinLength;
     bool singleAdmin;
     bool signinAsked;
-    /* the SecureChannel of the ActivateSession in work; 0: none known
-     * (gds_access.c); the server thread only */
-    uint32_t signinChannel;
     /* the GDS methods that not every session may call, for the UserExecutable
      * attribute (gds_bind_method); fixed before the server runs */
     gds_role_method roleMethods[GDS_MAX_ROLE_METHODS];
