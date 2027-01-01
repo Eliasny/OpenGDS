@@ -47,7 +47,7 @@
  * whole process sleeps SECONDS, as a busy device may.
  * --apply-delay: ApplyChanges answers at once and the change is put in use
  * SECONDS later; the server answers meanwhile.
- * --session-events: also an audit event for every SecureChannel and Session
+ * --session-events: also audit events for every SecureChannel and Session
  * that is opened, activated or closed. Correct behaviour, not a fault.
  * --session-timeout: a Session idle longer than MS is closed.
  * --away: a restart takes SECONDS (3 without it).

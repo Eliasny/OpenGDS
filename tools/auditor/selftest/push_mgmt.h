@@ -40,7 +40,7 @@ void pm_slow_csr(unsigned seconds);
 /* --apply-delay: ApplyChanges answers at once, and what was queued is put in
  * use this long after, while the server goes on answering. */
 void pm_apply_delay(unsigned seconds);
-/* --session-events: an audit event for every SecureChannel and Session that
+/* --session-events: audit events for every SecureChannel and Session that
  * is opened, activated or closed, as a Server with Auditing TRUE raises them
  * (OPC 10000-5). Call after pm_install. */
 void pm_session_events(UA_Server *server);

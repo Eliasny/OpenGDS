@@ -20,7 +20,7 @@
 #                        limit: SRV-TXN-10 never applies it
 #   late-wrong-key-upd   the same at SRV-UPD-02: nothing that builds on that
 #                        Session is applied
-#   slow-apply           a change is in use 22 s after its ApplyChanges, and
+#   slow-apply           a change is in use 18 s after its ApplyChanges, and
 #                        each channel and Session of the Auditor raises audit
 #                        events meanwhile: SRV-AUD-01 and -02 pass
 #   kept-crl-session     a revoked certificate's session stays, and idle
@@ -183,7 +183,7 @@ for name in late-wrong-key late-wrong-key-upd; do
     fi
 done
 fault slow-apply 0 "SRV-TL-02,SRV-UPD-01,SRV-TXN-03,SRV-AUD-01,SRV-AUD-02" \
-    "--settle-timeout 60" --apply-delay 22 --session-events
+    "--settle-timeout 60" --apply-delay 18 --session-events
 
 [ $RC -eq 0 ] && echo "the pinned verdicts"
 exit $RC

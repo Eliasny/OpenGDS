@@ -2427,8 +2427,9 @@ static void connection_event(UA_Server *server, UA_ApplicationNotificationType t
          "Session closed"},
     };
     for(size_t i = 0; i < GDS_ARRAY_SIZE(events); i++)
-        if(events[i].what == type)
-            audit_event(ns0(events[i].event), UA_NS0ID_SERVER, events[i].name, NULL, 0);
+        if(events[i].what == type) /* a talkative Server: two of each */
+            for(int k = 0; k < 2; k++)
+                audit_event(ns0(events[i].event), UA_NS0ID_SERVER, events[i].name, NULL, 0);
 }
 
 void pm_session_events(UA_Server *server) {
