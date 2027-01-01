@@ -13,6 +13,7 @@
 
 #include "ca.h"
 #include "common/ua_args.h"
+#include "common/url_host.h"
 #include "gds_access.h"
 #include "gds_plugin.h"
 #include "gds_server.h"
@@ -124,12 +125,17 @@ void gds_lockout_failed(gds_lockout *l, const uint8_t client[32], bool unknown,
 void gds_lockout_succeeded(gds_lockout *l, const uint8_t client[32], bool unknown,
                            const uint8_t mark[GDS_MARK_LEN]);
 /* The client certificate of each open SecureChannel, for the failures that
- * open62541 finds itself (gds_access.c). When the table is full the oldest
- * goes. The server thread only, so no lock; the certificate is valid until
- * the next opened or closed, NULL for a channel that is not there. */
-void gds_lockout_channel_opened(gds_lockout *l, uint32_t channel, const UA_ByteString *cert);
+ * open62541 finds itself, and the Endpoint URL its Hello named (as
+ * gds_endpoint_url spells it, "" for none), for the Sessions on it
+ * (gds_access.c). A channel without a certificate is not kept. When the table
+ * is full the oldest goes. The server thread only, so no lock; what is
+ * returned is valid until the next opened or closed. For a channel that is not
+ * there the certificate is NULL and the URL "". */
+void gds_lockout_channel_opened(gds_lockout *l, uint32_t channel, const UA_ByteString *cert,
+                                const char *endpointUrl);
 void gds_lockout_channel_closed(gds_lockout *l, uint32_t channel);
 const UA_ByteString *gds_lockout_channel_cert(const gds_lockout *l, uint32_t channel);
+const char *gds_lockout_channel_url(const gds_lockout *l, uint32_t channel);
 /* The same for a SecureChannel's client certificate; id is the user name as
  * it was sent, or the user certificate. GDS_ID_NONE, with an empty id: a
  * failure with no identity, which no success forgets. refused: do not look
@@ -297,6 +303,9 @@ struct gds_server {
     unsigned passwordMinLength;
     bool singleAdmin;
     bool signinAsked;
+    /* the SecureChannel of the ActivateSession in work; 0: none known
+     * (gds_access.c); the server thread only */
+    uint32_t signinChannel;
     /* the GDS methods that not every session may call, for the UserExecutable
      * attribute (gds_bind_method); fixed before the server runs */
     gds_role_method roleMethods[GDS_MAX_ROLE_METHODS];
