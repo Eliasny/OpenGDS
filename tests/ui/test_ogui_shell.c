@@ -981,6 +981,11 @@ static void test_known_application(void) {
     test_pki_empty();
     known(&P.leaf1, &P.ca, FALSE, OGUI_CA_UNKNOWN, FALSE, NULL);
     question_says(&P.leaf1, &P.ca, "Nothing vouches for the server at");
+    /* what "Trust" will accept later: a renewal, where the CA can be told */
+    question_says(&P.leaf1, &P.ca,
+                  "and a newer one that the same CA issues for this server, without asking again.");
+    question_says(&P.self, NULL, "this certificate, and only this one, from now on.");
+    question_says(&P.leaf1, &P.ca2, "this certificate, and only this one, from now on.");
     trust(&P.leaf1, &P.ca);
     known(&P.leaf1, &P.ca, FALSE, OGUI_CA_UNKNOWN, FALSE, NULL); /* the pinned one itself */
     known(&P.leaf2, &P.ca, TRUE, OGUI_CA_SAME, TRUE, &P.leaf1);
