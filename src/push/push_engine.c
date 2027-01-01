@@ -258,18 +258,6 @@ static bool harvest(push_engine *e, UA_Client *c, const job_in *in,
     return true;
 }
 
-/* A lost connection leaves the Session unactivated, and closing it then sends
- * no CloseSession: the Server would hold it until its timeout. The library
- * dials again and activates the same Session for one small call */
-static void activate_again(UA_Client *c) {
-    UA_Variant v;
-    UA_Variant_init(&v);
-    /* whatever it says, nothing else is to be done */
-    (void)UA_Client_readValueAttribute(
-        c, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_STATE), &v);
-    UA_Variant_clear(&v);
-}
-
 static void run_push(push_engine *e, UA_Client *c, const job_in *in, UA_TrustListDataType *tl,
                      const uint8_t cur[PUSH_HASH_LEN], bool needTl, bool needCert,
                      job_out *out) {
@@ -554,7 +542,7 @@ static void run_job(push_engine *e, const job_in *in, job_out *out) {
     if(needTl || needCert)
         run_push(e, cl, in, &tl, cur, needTl, needCert, out);
     else if(cut)
-        activate_again(cl);
+        (void)gdsc_session_rejoin(dev); /* whatever it says, only the close is left */
     gdsc_session_close(dev);
     UA_TrustListDataType_clear(&tl);
 }

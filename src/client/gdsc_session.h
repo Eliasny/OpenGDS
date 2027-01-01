@@ -185,6 +185,15 @@ GDS_MUST_CHECK gds_status gdsc_session_server_cert(const gdsc_session *s, gds_bu
 GDS_MUST_CHECK UA_StatusCode gdsc_session_server_description(gdsc_session *s,
                                                              UA_ApplicationDescription *out);
 void gdsc_session_close(gdsc_session *s);
+/* After the Server closed the SecureChannel (OPC 10000-12 §7.10.9): one small
+ * Read, so that the library dials again and activates the same Session; then
+ * gdsc_session_close sends CloseSession. The Server's endpoints are asked for
+ * again, so a new Server certificate is checked as on any connect. Good when
+ * the Session is activated again. One attempt, bounded by the client's
+ * timeouts; the channel stays as it is when a Read over it still answers.
+ * Bad_NotConnected over Reverse Connect, where only the Server can open a
+ * connection. */
+UA_StatusCode gdsc_session_rejoin(gdsc_session *s);
 
 /* Every reference that d asks for, in parts of at most 1,000 so that an
  * answer stays within our message limit (common/limits.h): Browse, then
