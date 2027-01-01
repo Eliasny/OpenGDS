@@ -25,7 +25,8 @@
 #include <time.h>
 #include <unistd.h>
 
-#define MAX_LIST 16
+#define MAX_LIST 16 /* --admin-cert, --user */
+#define MAX_TRUST 8 /* --trust, --crl */
 #define MAX_FILE 1048576 /* 1 MiB */
 #define MAX_NAME 64
 #define MAX_URI 255
@@ -78,8 +79,8 @@ usage(FILE *f) {
 }
 
 static bool
-add_to(const char **list, size_t *n, const char *value) {
-    if(*n >= MAX_LIST)
+add_to(const char **list, size_t *n, size_t max, const char *value) {
+    if(*n >= max)
         return false;
     list[(*n)++] = value;
     return true;
@@ -114,11 +115,11 @@ take_option(Options *o, const char *a, char *v) {
         return within(v, MAX_URI);
     }
     if(strcmp(a, "--trust") == 0)
-        return add_to(o->trust, &o->trusts, v);
+        return add_to(o->trust, &o->trusts, MAX_TRUST, v);
     if(strcmp(a, "--crl") == 0)
-        return add_to(o->crl, &o->crls, v);
+        return add_to(o->crl, &o->crls, MAX_TRUST, v);
     if(strcmp(a, "--admin-cert") == 0)
-        return add_to(o->admin, &o->admins, v);
+        return add_to(o->admin, &o->admins, MAX_LIST, v);
     if(strcmp(a, "--user") != 0)
         return false;
     const char *colon = strchr(v, ':');
