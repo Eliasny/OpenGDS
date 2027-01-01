@@ -35,6 +35,12 @@ UA_Client *uac_new_secure_mode(const gds_buf *cert, const gds_buf *key,
                                const char *applicationUri, const char *policyUri,
                                UA_MessageSecurityMode mode);
 
+/* For a client that asks for the discovery services only (GetEndpoints,
+ * FindServers), after UA_ClientConfig_setDefault: names the channel without
+ * security. A target need not list an endpoint without security; open62541's
+ * client would then choose none and give up before it sends the request. */
+GDS_MUST_CHECK UA_StatusCode uac_discovery_config(UA_ClientConfig *cc);
+
 /* One GetEndpoints: does anything answer at url? Good and a Bad code the
  * target sent are answers. *status is the call's result. */
 GDS_MUST_CHECK bool uac_answers(const char *url, UA_StatusCode *status);

@@ -112,6 +112,14 @@ UA_Client *uac_new_secure_mode(const gds_buf *cert, const gds_buf *key, const gd
     return c;
 }
 
+UA_StatusCode uac_discovery_config(UA_ClientConfig *cc) {
+    cc->endpoint.securityMode = UA_MESSAGESECURITYMODE_NONE;
+    UA_String_clear(&cc->endpoint.securityPolicyUri);
+    cc->endpoint.securityPolicyUri =
+        UA_STRING_ALLOC("http://opcfoundation.org/UA/SecurityPolicy#None");
+    return cc->endpoint.securityPolicyUri.data ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADOUTOFMEMORY;
+}
+
 /* GetEndpoints on a client of its own; the caller frees *eps */
 static UA_StatusCode get_endpoints(const char *url, size_t *n, UA_EndpointDescription **eps) {
     *n = 0;
@@ -119,7 +127,8 @@ static UA_StatusCode get_endpoints(const char *url, size_t *n, UA_EndpointDescri
     UA_ClientConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.logging = UA_Log_Stdout_new(uac_log_level());
-    if(!cfg.logging || UA_ClientConfig_setDefault(&cfg) != UA_STATUSCODE_GOOD) {
+    if(!cfg.logging || UA_ClientConfig_setDefault(&cfg) != UA_STATUSCODE_GOOD ||
+       uac_discovery_config(&cfg) != UA_STATUSCODE_GOOD) {
         UA_ClientConfig_clear(&cfg);
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }
