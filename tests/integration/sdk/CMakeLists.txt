@@ -5,3 +5,8 @@ add_test(NAME integration_sdk_pull
          COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_sdk_pull.sh" "${CMAKE_BINARY_DIR}"
                  "${CMAKE_CURRENT_BINARY_DIR}/pull-run")
 set_tests_properties(integration_sdk_pull PROPERTIES TIMEOUT 300)
+
+add_test(NAME integration_sdk_push
+         COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_sdk_push.sh" "${CMAKE_BINARY_DIR}"
+                 "${CMAKE_CURRENT_BINARY_DIR}/push-run")
+set_tests_properties(integration_sdk_push PROPERTIES TIMEOUT 300)
