@@ -17,6 +17,7 @@
 
 #define PEER_UNKNOWN_URI "urn:opengds:auditor:peer-unknown"
 #define PEER_BADSIG_URI "urn:opengds:auditor:peer-badsig"
+#define PEER_EXPIRED_URI "urn:opengds:auditor:peer-expired"
 #define DAG UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP
 
 /* GetRejectedList on obj (ServerConfiguration or a CertificateGroup) on c,
@@ -65,18 +66,21 @@ static bool listed(const UA_ByteString *l, size_t n, const gds_buf *cert) {
     return found;
 }
 
-/* A self-signed client identity (cert, key DER); broken: one bit of the
- * signature flipped. */
-static gds_status make_peer(const char *cn, const char *uri, bool broken, gds_buf *cert,
+typedef enum { PEER_GOOD, PEER_BADSIG, PEER_EXPIRED } peer_kind;
+
+/* A self-signed client identity (cert, key DER). PEER_BADSIG: one bit of the
+ * signature flipped. PEER_EXPIRED: valid until yesterday. */
+static gds_status make_peer(const char *cn, const char *uri, peer_kind kind, gds_buf *cert,
                             gds_buf *key) {
     EVP_PKEY *k = EVP_RSA_gen(2048);
-    gds_status gs = k ? st_make_leaf(NULL, k, cn, uri, -3600, 7 * 86400L, false, 0, cert)
-                      : GDS_ECRYPTO;
+    long from = kind == PEER_EXPIRED ? -10 * 86400L : -3600;
+    long to = kind == PEER_EXPIRED ? -86400L : 7 * 86400L;
+    gds_status gs = k ? st_make_leaf(NULL, k, cn, uri, from, to, false, 0, cert) : GDS_ECRYPTO;
     if(gs == GDS_OK)
         gs = x509_key_to_der(k, key);
     EVP_PKEY_free(k);
     ERR_clear_error();
-    if(gs == GDS_OK && broken)
+    if(gs == GDS_OK && kind == PEER_BADSIG)
         cert->data[cert->len - 1] ^= 0x01; /* the signature's last byte */
     if(gs != GDS_OK) {
         gds_buf_free(cert);
@@ -89,11 +93,11 @@ static gds_status make_peer(const char *cn, const char *uri, bool broken, gds_bu
  * read the rejected list on the open admin session. *refused: the
  * connection was refused. */
 static UA_StatusCode refused_then_list(srv_target *t, const char *cn, const char *uri,
-                                       bool broken, bool *refused, gds_buf *cert,
+                                       peer_kind kind, bool *refused, gds_buf *cert,
                                        UA_ByteString **l, size_t *n, ga_ctx *ctx) {
     gds_buf key = {0};
     *refused = false;
-    gds_status gs = make_peer(cn, uri, broken, cert, &key);
+    gds_status gs = make_peer(cn, uri, kind, cert, &key);
     if(gs != GDS_OK)
         return gds_status_to_ua(gs);
     UA_Client *c = NULL;
@@ -101,7 +105,10 @@ static UA_StatusCode refused_then_list(srv_target *t, const char *cn, const char
     st_client_free(c);
     gds_buf_free_secret(&key);
     ga_note(ctx, "session as %s -> %s", cn, UA_StatusCode_name(r));
-    *refused = r != UA_STATUSCODE_GOOD && st_cert_refusal(r);
+    /* an expired certificate may also be refused for its time */
+    *refused = r != UA_STATUSCODE_GOOD &&
+               (st_cert_refusal(r) ||
+                (kind == PEER_EXPIRED && r == UA_STATUSCODE_BADCERTIFICATETIMEINVALID));
     if(!*refused)
         return UA_STATUSCODE_GOOD;
     r = rejected_list(t->client, UA_NS0ID_SERVERCONFIGURATION,
@@ -120,10 +127,10 @@ static void t_rej_untrusted(ga_ctx *ctx, void *p) {
     UA_ByteString *l = NULL;
     size_t n = 0;
     bool refused = false;
-    UA_StatusCode r = refused_then_list(t, "peer-unknown", PEER_UNKNOWN_URI, false, &refused,
+    UA_StatusCode r = refused_then_list(t, "peer-unknown", PEER_UNKNOWN_URI, PEER_GOOD, &refused,
                                         &cert, &l, &n, ctx);
-    if(r != UA_STATUSCODE_GOOD && absent(r))
-        ga_not_supported(ctx, "GetRejectedList -> %s", UA_StatusCode_name(r));
+    if(r != UA_STATUSCODE_GOOD && absent(r)) /* Mandatory (§7.10.3): this test says so */
+        ga_fail(ctx, "GetRejectedList, a Mandatory Method, -> %s", UA_StatusCode_name(r));
     else if(r != UA_STATUSCODE_GOOD)
         ga_not_tested(ctx, "setup: peer-unknown and GetRejectedList -> %s", UA_StatusCode_name(r));
     else if(!refused)
@@ -136,8 +143,30 @@ static void t_rej_untrusted(ga_ctx *ctx, void *p) {
     gds_buf_free(&cert);
 }
 
-/* SRV-REJ-02 (12 §7.8.3.2): only certificates with no unsuppressed
- * validation error are added; a broken signature is one (4 §6.1.3). */
+typedef enum { EXPIRED_LISTED, EXPIRED_ABSENT, EXPIRED_UNCHECKED } expired_case;
+
+/* Is an expired, self-signed client certificate that was refused in the
+ * list? Unchecked: it was not refused, or the list was not read. */
+static expired_case expired_listed(ga_ctx *ctx, srv_target *t) {
+    gds_buf cert = {0};
+    UA_ByteString *l = NULL;
+    size_t n = 0;
+    bool refused = false;
+    UA_StatusCode r = refused_then_list(t, "peer-expired", PEER_EXPIRED_URI, PEER_EXPIRED,
+                                        &refused, &cert, &l, &n, ctx);
+    expired_case found = EXPIRED_UNCHECKED;
+    if(r == UA_STATUSCODE_GOOD && refused)
+        found = listed(l, n, &cert) ? EXPIRED_LISTED : EXPIRED_ABSENT;
+    UA_Array_delete(l, n, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    gds_buf_free(&cert);
+    return found;
+}
+
+/* SRV-REJ-02 (12 §7.8.3.2): "Servers only add Certificates to this list that
+ * have no unsuppressed validation errors but are not trusted". A broken
+ * signature cannot be suppressed (4 §6.1.3): Fail. Validity Period can, and
+ * the sentence has no "shall": a refused expired certificate in the list is
+ * a Warn. */
 static void t_rej_invalid(ga_ctx *ctx, void *p) {
     srv_target *t = p;
     if(!st_admin_or_not_tested(ctx, t))
@@ -146,18 +175,32 @@ static void t_rej_invalid(ga_ctx *ctx, void *p) {
     UA_ByteString *l = NULL;
     size_t n = 0;
     bool refused = false;
-    UA_StatusCode r = refused_then_list(t, "peer-badsig", PEER_BADSIG_URI, true, &refused, &cert,
-                                        &l, &n, ctx);
+    UA_StatusCode r = refused_then_list(t, "peer-badsig", PEER_BADSIG_URI, PEER_BADSIG, &refused,
+                                        &cert, &l, &n, ctx);
     if(r != UA_STATUSCODE_GOOD && absent(r))
-        ga_not_supported(ctx, "GetRejectedList -> %s", UA_StatusCode_name(r));
+        ga_not_tested(ctx, "GetRejectedList -> %s (SRV-REJ-01 reports it)",
+                      UA_StatusCode_name(r));
     else if(r != UA_STATUSCODE_GOOD)
         ga_not_tested(ctx, "setup: peer-badsig and GetRejectedList -> %s", UA_StatusCode_name(r));
     else if(!refused)
         ga_not_tested(ctx, "peer-badsig (signature broken) was not refused");
     else if(listed(l, n, &cert))
         ga_fail(ctx, "peer-badsig, whose signature is broken, is in the rejected list");
-    else
-        ga_pass(ctx, "peer-badsig refused and not in the rejected list (%zu entries)", n);
+    else {
+        size_t entries = n;
+        expired_case e = expired_listed(ctx, t);
+        if(e == EXPIRED_LISTED)
+            ga_warn(ctx, "peer-expired, refused and valid only until yesterday, is in the "
+                         "rejected list");
+        else if(e == EXPIRED_ABSENT)
+            ga_pass(ctx, "peer-badsig and peer-expired not in the rejected list (%zu entries)",
+                    entries);
+        else
+            ga_pass(ctx, "peer-badsig not in the rejected list (%zu entries); the expired case "
+                         "was not checked: peer-expired was not refused for its certificate, or "
+                         "the list could not be read",
+                    entries);
+    }
     UA_Array_delete(l, n, &UA_TYPES[UA_TYPES_BYTESTRING]);
     gds_buf_free(&cert);
 }
@@ -188,7 +231,8 @@ static void t_rej_decode(ga_ctx *ctx, void *p) {
         return;
     size_t bad = r == UA_STATUSCODE_GOOD ? first_undecodable(l, n) : n;
     if(r != UA_STATUSCODE_GOOD && absent(r))
-        ga_not_supported(ctx, "GetRejectedList -> %s", UA_StatusCode_name(r));
+        ga_not_tested(ctx, "GetRejectedList -> %s (SRV-REJ-01 reports it)",
+                      UA_StatusCode_name(r));
     else if(r != UA_STATUSCODE_GOOD)
         ga_fail(ctx, "GetRejectedList as SecurityAdmin -> %s", UA_StatusCode_name(r));
     else if(bad < n)
@@ -231,7 +275,7 @@ const ga_test srv_rejected_tests[] = {
     {"SRV-REJ-01", "12 §7.10.12", "A refused untrusted client certificate is in the rejected list",
      false, false, t_rej_untrusted},
     {"SRV-REJ-02", "12 §7.8.3.2, §7.10.12",
-     "A client certificate with a broken signature is not in the rejected list", false, false,
+     "A client certificate with a validation error is not in the rejected list", false, false,
      t_rej_invalid},
     {"SRV-REJ-03", "12 §7.10.12", "Every rejected list entry is a DER certificate", false, false,
      t_rej_decode},

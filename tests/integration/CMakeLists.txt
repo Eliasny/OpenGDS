@@ -47,3 +47,8 @@ add_subdirectory(roles)
 
 # every thread of opengdsd is inside its sandbox
 add_subdirectory(sandbox)
+
+# test peers on the SDK alone (tests/sdk) against opengdsd and gdsadm
+if(TARGET sdk_server)
+    add_subdirectory(sdk)
+endif()

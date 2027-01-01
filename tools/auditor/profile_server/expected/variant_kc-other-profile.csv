@@ -1,0 +1,4 @@
+# push_test_server --variant kc-other-profile (run_variants.sh)
+# Behaviour that OPC 10000-12 allows: no Fail.
+SRV-KC-01,not_tested
+SRV-KC-02,not_tested

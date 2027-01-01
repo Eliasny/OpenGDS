@@ -539,6 +539,7 @@ static int server_main(int argc, char **argv) {
                "a server may refuse it\n");
     printf("# target %s%s%s\n", t.url, tofu ? " (trusted on first use: test setups only)" : "",
            opt.allowChanges ? "" : " (read-only: tests that change the target are Not tested)");
+    opt.unanswered = st_unanswered;
     rc = ga_run(all, nTests, &t, &opt);
     /* --only can leave SRV-RESTORE out: never leave the target changed */
     if(t.snapTaken && !t.restored) {
@@ -550,6 +551,12 @@ static int server_main(int argc, char **argv) {
             rc = 1;
         }
     }
+    const char *calls = NULL;
+    size_t lost = st_lost(&calls);
+    if(lost)
+        printf("# %zu test(s) Not tested because the connection was lost or a call was not "
+               "answered: %s\n",
+               lost, calls);
 cleanup:
     st_clear(&t);
     return rc;
