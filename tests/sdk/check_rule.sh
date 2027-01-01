@@ -24,6 +24,9 @@ for t in "$@"; do
     link=$(sed -n 's/^link=//p' "$f")
     inc=$(sed -n 's/^include=//p' "$f")
     sources=$(sed -n 's/^sources=//p' "$f")
+    options=$(sed -n 's/^options=//p' "$f")
+    definitions=$(sed -n 's/^definitions=//p' "$f")
+    sanitize=$(sed -n 's/^sanitize=//p' "$f")
     [ "$link" = "open62541::open62541" ] || fail "$t" "links '$link', not open62541::open62541 alone"
     [ "$sources" = "$t.c" ] || fail "$t" "its sources are '$sources', not $t.c alone"
     ifs=$IFS
@@ -31,9 +34,28 @@ for t in "$@"; do
     for d in $inc; do
         [ "$d" = "$O6" ] || [ "$d" = "$SSL" ] || fail "$t" "include directory $d"
     done
+    # what CMakeLists.txt sets for the two, and what the project sets for every
+    # target (cmake/sanitizers.cmake, OPENGDS_FUZZ); anything else, and so any
+    # -include, -imacros, -I or -isystem, fails
+    for o in $options; do
+        case $o in
+        -Wall | -Wextra | -Werror | -g) ;;
+        -fno-sanitize-recover=all | -fno-omit-frame-pointer | -fno-sanitize=function) ;;
+        -fsanitize=fuzzer-no-link) ;;
+        "-fsanitize=$sanitize") [ -n "$sanitize" ] || fail "$t" "compile option $o" ;;
+        *) fail "$t" "compile option $o" ;;
+        esac
+    done
+    for o in $definitions; do
+        [ "$o" = "_DEFAULT_SOURCE" ] || fail "$t" "compile definition $o"
+    done
     IFS=$ifs
     c="$SRC/$t.c"
     [ -f "$c" ] || { fail "$c" "no such file"; continue; }
+    # a quoted file name, wherever on the line the '#' stands, also as "%:"
+    gap='([[:space:]]|/[*]([^*]|[*]+[^*/])*[*]+/)*'
+    quoted=$(grep -E "(#|%:)${gap}include(_next)?${gap}\"" "$c")
+    [ -z "$quoted" ] || fail "$c" "includes a quoted file name: $quoted"
     # every #include line, also one written as "# include"
     while IFS= read -r line; do
         name=$(printf '%s\n' "$line" | sed -n 's/^[[:space:]]*#[[:space:]]*include[[:space:]]*<\([^>]*\)>.*/\1/p')

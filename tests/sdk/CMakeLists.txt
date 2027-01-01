@@ -13,7 +13,7 @@ foreach(t sdk_server sdk_client)
     target_compile_definitions(${t} PRIVATE _DEFAULT_SOURCE)
     target_compile_options(${t} PRIVATE -Wall -Wextra $<$<BOOL:${OPENGDS_WERROR}>:-Werror>)
     file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/rule/${t}.txt" CONTENT
-"link=$<TARGET_PROPERTY:${t},LINK_LIBRARIES>\ninclude=$<TARGET_PROPERTY:${t},INCLUDE_DIRECTORIES>\nsources=$<TARGET_PROPERTY:${t},SOURCES>\n")
+"link=$<TARGET_PROPERTY:${t},LINK_LIBRARIES>\ninclude=$<TARGET_PROPERTY:${t},INCLUDE_DIRECTORIES>\nsources=$<TARGET_PROPERTY:${t},SOURCES>\noptions=$<TARGET_PROPERTY:${t},COMPILE_OPTIONS>\ndefinitions=$<TARGET_PROPERTY:${t},COMPILE_DEFINITIONS>\nsanitize=${OPENGDS_SANITIZE}\n")
 endforeach()
 add_test(NAME sdk_apps_rule
          COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/check_rule.sh" "${CMAKE_CURRENT_SOURCE_DIR}"
