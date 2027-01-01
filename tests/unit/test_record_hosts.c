@@ -1,6 +1,7 @@
-/* OpenGDS unit test: gds_endpoint_url, and gds_record_names_host (both
- * src/common/url_host.c), which the push engine asks before a renewal, against what it stands for: the CA issues
- * a certificate from the record (src/ca/ca_x509.c) and gds_cert_names_host
+/* OpenGDS unit test: gds_uri_text_ok, gds_endpoint_url, and
+ * gds_record_names_host (all src/common/url_host.c). The last one the push
+ * engine asks before a renewal; it is held against what it stands for: the CA
+ * issues a certificate from the record (src/ca/ca_x509.c) and gds_cert_names_host
  * looks at it. Both have to answer the same for every host.
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/nodeids.h>
@@ -15,6 +16,7 @@
 #include "check.h"
 #include "common/buf.h"
 #include "common/ids.h"
+#include "common/limits.h"
 #include "common/url_host.h"
 #include "common/banned.h"
 
@@ -178,11 +180,31 @@ static void check_endpoint_urls(void) {
     CHECK(gds_endpoint_url(&url, out, sizeof(out), &path) == GDS_EINVAL);
 }
 
+static void check_uri_texts(void) {
+    static const char *const good[] = {"urn:plant:gds", "https://gds.example/ua", "a:", "!:~"};
+    static const char *const bad[] = {"", "mygds", "urn:a b", "urn:a\tb", "urn:a\x7f",
+                                      "urn:\xc3\xa4"};
+    for(size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++)
+        CHECK(gds_uri_text_ok(good[i], strlen(good[i])));
+    for(size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        CHECK(!gds_uri_text_ok(bad[i], strlen(bad[i])));
+    /* only the n bytes count */
+    CHECK(!gds_uri_text_ok("urn:a", 3));
+    CHECK(!gds_uri_text_ok("urn:a\0b", 7));
+    CHECK(!gds_uri_text_ok(NULL, 0));
+    char longest[GDS_MAX_APPLICATION_URI + 1];
+    memset(longest, 'a', sizeof(longest));
+    longest[1] = ':';
+    CHECK(gds_uri_text_ok(longest, GDS_MAX_APPLICATION_URI));
+    CHECK(!gds_uri_text_ok(longest, GDS_MAX_APPLICATION_URI + 1));
+}
+
 int main(int argc, char **argv) {
     if(argc < 2) {
         fprintf(stderr, "usage: %s <dir>\n", argv[0]);
         return 2;
     }
+    check_uri_texts();
     check_endpoint_urls();
     static const char *const files[] = {"ca.key.pem", "ca.der", "ca.crl"};
     for(size_t i = 0; i < 3; i++) {

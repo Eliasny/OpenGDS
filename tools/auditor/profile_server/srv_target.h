@@ -5,6 +5,8 @@
 #ifndef GDSAUDIT_SRV_TARGET_H
 #define GDSAUDIT_SRV_TARGET_H
 
+#include <time.h>
+
 #include <open62541/client.h>
 
 #include "common/limits.h"
@@ -20,6 +22,13 @@
 
 #define ST_MAX_TARGET_TRUST 8
 
+/* The session timeout the Auditor asks for: a Session it loses without
+ * closing it, for example when ApplyChanges closes the channel, stops
+ * counting against the target's limit after this time. */
+#define ST_SESSION_MS 120000u
+/* Decision D7: a change in use only after this many seconds is a Warn */
+#define ST_SLOW_SEC 30
+
 typedef struct {
     /* configuration */
     const char *url;
@@ -27,6 +36,8 @@ typedef struct {
     const char *userName;      /* the `user` fixture: authenticated, no SecurityAdmin (NULL: none) */
     const char *appUri;        /* announced when the certificate names none */
     UA_Client *client;         /* the admin session; it holds the transaction across tests */
+    void (*onWait)(void *ctx); /* st_on_wait */
+    void *onWaitCtx;
     gds_buf cert, key;         /* the Auditor's plain application identity (no SecurityAdmin) */
     gds_buf adminCert, adminKey; /* the application identity the target maps to SecurityAdmin */
     gds_buf pinned;            /* the target's certificate, trusted at the start of the run */
@@ -41,6 +52,8 @@ typedef struct {
     gds_buf caIntDer, caIntCrl, peerInt; /* ca-int, its CRL, peer-int (from ca-int) */
     gds_buf snapCert;          /* snapshot: the certificate the endpoint presented */
     gds_buf tGood;             /* t-good, queued by SRV-UPD-01 */
+    gds_buf tExpired;          /* t-expired, pushed by SRV-UPD-08 */
+    gds_buf before;            /* the certificate presented before a call to be refused */
     UA_NodeId certType;        /* the DefaultApplicationGroup CertificateType under test */
     UA_TrustListDataType snap;   /* snapshot before the first write (README, "Safety") */
     UA_TrustListDataType pushed; /* applied by SRV-TL-02 */
@@ -58,6 +71,7 @@ typedef struct {
     long requestSec;           /* --request-timeout, default 30 */
     bool roleKnown;            /* asked whether the admin identity has SecurityAdmin */
     bool noRole;               /* it has not: st_admin fails */
+    bool inRestore;            /* st_restore runs: its reconnects are st_admin_recover */
     const char *restartCmd;    /* --restart-cmd: restarts the target (SRV-PER-*) */
     bool restarted;            /* SRV-PER-01 restarted the target */
     bool lutKnown;             /* lutBefore/lutAfter read around that restart */
@@ -101,6 +115,9 @@ GDS_MUST_CHECK UA_StatusCode st_open(const srv_target *t, st_role role, const ch
 /* Connect as SecurityAdmin over SignAndEncrypt, or reuse the open session.
  * Bad_UserAccessDenied for an identity found to lack the Role. */
 GDS_MUST_CHECK UA_StatusCode st_admin(srv_target *t);
+/* st_admin for putting back and restoring: a new session also connects when
+ * the target presents the expired certificate of this run (t->tExpired) */
+GDS_MUST_CHECK UA_StatusCode st_admin_recover(srv_target *t);
 /* st_admin as the first step of a test. When the session does not open, the
  * test is decided Not tested ("setup: admin session -> <status>") and false
  * is returned: a session the Auditor could not open says nothing about the
@@ -111,11 +128,35 @@ GDS_MUST_CHECK bool st_admin_or_not_tested(ga_ctx *ctx, srv_target *t);
  * gone or no response came in time? A Bad code the target sent and a response
  * the client cannot decode are answers. */
 GDS_MUST_CHECK bool st_no_answer(UA_Client *c, UA_StatusCode r);
+/* For a call that sent something the target had to refuse: why the target
+ * may have accepted r all the same, or NULL (r is Good, or a refusal). No
+ * answer, one that is neither Good nor Bad, or one the Auditor cannot read:
+ * Good without the expected outputs, or a response that does not decode.
+ * Call it while c is still open. */
+const char *st_unclear(UA_Client *c, UA_StatusCode r);
+/* Then: the admin session is closed, which discards what it queued (12
+ * §7.10.2), so no ApplyChanges of the Auditor puts it in use. */
+void st_drop_queued(srv_target *t);
 /* The same as a second gate, after the call `what` that gave r: without an
  * answer the test is decided Not tested ("<what> -> <status> (no answer:
  * ...)") and false is returned. */
 GDS_MUST_CHECK bool st_answered_or_not_tested(ga_ctx *ctx, UA_Client *c, UA_StatusCode r,
                                               const char *what);
+/* The status of the call `what` on a connection of the Auditor's own:
+ * without an answer a test that writes gets no verdict (st_unanswered). r is
+ * passed through. */
+UA_StatusCode st_seen(UA_Client *c, UA_StatusCode r, const char *what);
+/* How many tests of the run are Not tested because the connection was lost or
+ * a call got no answer; *calls names the calls. */
+size_t st_lost(const char **calls);
+/* After a test: why its verdict cannot stand, or NULL. A call of the test
+ * got no answer, or the admin session no longer answers. */
+const char *st_unanswered(void *profile, bool writes);
+/* Around calls that are expected to go unanswered, so that they do not count
+ * as that: kept = st_poll_begin(); ... st_poll_end(kept); */
+UA_StatusCode st_poll_begin(void);
+void st_poll_end(UA_StatusCode kept);
+
 /* A second admin session on its own connection (fresh read-back). */
 GDS_MUST_CHECK UA_StatusCode st_admin_fresh(const srv_target *t, bool withPinned, UA_Client **out);
 void st_close(srv_target *t);
@@ -181,6 +222,39 @@ GDS_MUST_CHECK UA_StatusCode st_update_cert_key(const srv_target *t, UA_Client *
 /* UpdateCertificate(DefaultApplicationGroup, type, cert), no issuers or key. */
 GDS_MUST_CHECK UA_StatusCode st_update_cert_as(UA_Client *c, UA_NodeId type, const gds_buf *cert,
                                                bool *applyRequired);
+/* CancelChanges on c; what it queued is gone. */
+GDS_MUST_CHECK UA_StatusCode st_cancel(UA_Client *c);
+
+/* A change counts as applied as follows (12 §7.10.3, §7.10.9):
+ * ApplyChangesRequired FALSE: it is in use when the response arrives.
+ * TRUE: nothing has effect until ApplyChanges, after which the Server may
+ * close the channels or restart, with no time given.
+ * Has a change on c returned TRUE that no ApplyChanges or CancelChanges
+ * followed? */
+bool st_apply_pending(UA_Client *c);
+/* Finish the changes of c: ApplyChanges if st_apply_pending, else nothing
+ * (Good). After a Good ApplyChanges the admin session is closed and the
+ * target is waited for. The status is that of ApplyChanges. */
+GDS_MUST_CHECK UA_StatusCode st_finish(srv_target *t, ga_ctx *ctx, UA_Client *c);
+/* While the Auditor waits for the target, fn(ctx) is called once per poll
+ * round, for what must be serviced meanwhile. NULL clears it. */
+void st_on_wait(srv_target *t, void (*fn)(void *ctx), void *ctx);
+/* Wait for GetEndpoints to answer, up to --settle-timeout. */
+void st_wait_server(const srv_target *t);
+/* When the response of the last change arrived (now, if none did), and the
+ * same for a change made without one of the st_* helpers. */
+time_t st_changed_at(void);
+void st_mark_changed(void);
+/* The same on the monotonic clock */
+UA_DateTime st_changed_mono(void);
+/* Wait until the endpoint presents want, or the settle timeout. Both waits
+ * count from st_changed_at(). *sec: the seconds it took. */
+GDS_MUST_CHECK bool st_wait_presented(const srv_target *t, const gds_buf *want, long *sec);
+/* Wait until a new admin session reads the trust list want, or the settle
+ * timeout. why says what differed at the last read, or why none worked. */
+GDS_MUST_CHECK bool st_wait_trustlist(srv_target *t, const UA_TrustListDataType *want,
+                                      long *sec, char *why, size_t whyLen);
+
 /* Read ServerConfiguration.SupportsTransactions; *present false if absent. */
 void st_supports_transactions(UA_Client *c, bool *present, bool *value);
 
@@ -228,8 +302,8 @@ GDS_MUST_CHECK gds_status st_make_leaf(const testca_t *issuer, EVP_PKEY *key, co
  * certificate. *out is NULL unless the session is activated. */
 GDS_MUST_CHECK UA_StatusCode st_peer_connect(const srv_target *t, const gds_buf *cert,
                                              const gds_buf *key, UA_Client **out);
-/* A refusal that names the certificate or hides it (Part 4 §6.1.3, Part 6
- * §6.7.5), or a closed connection. */
+/* A refusal of the target that names the certificate or hides it (Part 4
+ * §6.1.3, Part 6 §6.7.5). */
 bool st_cert_refusal(UA_StatusCode r);
 /* Restart the target: run --restart-cmd (sh -c), or ask the operator when
  * stdin is a terminal; then wait for GetEndpoints within the settle

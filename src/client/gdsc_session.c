@@ -859,6 +859,13 @@ void gdsc_session_close(gdsc_session *s) {
     free(s);
 }
 
+UA_StatusCode gdsc_discovery_config(UA_ClientConfig *cc) {
+    cc->endpoint.securityMode = UA_MESSAGESECURITYMODE_NONE;
+    UA_String_clear(&cc->endpoint.securityPolicyUri);
+    cc->endpoint.securityPolicyUri = UA_STRING_ALLOC(POLICY_PREFIX "None");
+    return cc->endpoint.securityPolicyUri.data ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADOUTOFMEMORY;
+}
+
 /* Every SignAndEncrypt endpoint of `certType`'s policies has a certificate
  * that starts with `cert` (the field may carry the chain after the leaf,
  * OPC 10000-4 §7.10) */
@@ -872,7 +879,8 @@ static UA_StatusCode endpoints_present(const char *url, const UA_NodeId *certTyp
         UA_ClientConfig_clear(&cfg);
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }
-    UA_Client *c = UA_Client_newWithConfig(&cfg);
+    UA_Client *c =
+        gdsc_discovery_config(&cfg) == UA_STATUSCODE_GOOD ? UA_Client_newWithConfig(&cfg) : NULL;
     if(!c) {
         UA_ClientConfig_clear(&cfg);
         return UA_STATUSCODE_BADOUTOFMEMORY;

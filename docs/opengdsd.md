@@ -68,6 +68,18 @@ hostname = gds.example.com, gds, 192.0.2.10
 The first entry is the one that is announced and listened on: `opengdsd` listens on the addresses that name resolves to, and does not start if it cannot. The other entries are names and addresses that lead there; they do not open further listen sockets. Every entry goes into the certificate and into the DiscoveryUrls of the GDS's own record. A name is one host name or IP address, without scheme or port; an IPv6 address may stand in brackets. No label of a name is empty or begins or ends with a hyphen; one dot at the end is allowed and dropped. Without `hostname` the machine's host name is used. With `loopback_only = true` the certificate names `localhost` and `127.0.0.1`. When the certificate in `data_dir/own/` does not name all of them, for instance after `hostname` changed, `opengdsd` gets a new one at its next start. A client that pinned the old certificate itself, rather than the CA, has to be given the new one. At that start the DiscoveryUrls of the GDS's own record are set to what `opengds.conf` says.
 A changed `port` changes those DiscoveryUrls and not the certificate. On a machine whose address comes from DHCP, set `hostname` to a name, not to the address.
 
+`application_uri` has to be a URI, for example `urn:plant:gds`: printable ASCII without spaces, with a `:`, at most 1023 characters. An application that registers is held to the same rule. With any other value `opengdsd` does not start: it names the line and the value, and creates nothing.
+
+```
+opengdsd: /etc/opengds/opengds.conf:2: application_uri 'mygds' refused: it must be a URI, for example urn:plant:gds: printable ASCII without spaces, with a ':', at most 1023 characters
+```
+
+Earlier versions took any text. An installation with such a value does not start after the update until the value is corrected. The next start then gets a new certificate for the new name, as after any change of `application_uri` (below), and every client that was given the old name, or pinned the old certificate, has to be given the new one. The record of the former name stays registered with its certificate. As its name is no URI, FindApplications answers Bad_InvalidArgument for it (OPC 10000-12 §6.5.4): the record cannot be named by URI, and OpenGDS Manager does not list it. The line that `opengdsd` logs about the former record therefore names it by its ApplicationId, and a DiscoveryAdmin removes it with that command:
+
+```
+opengdsd: application_uri has changed. The record of the former name, mygds, stays registered with its certificate. When no client needs it any more, remove it: gdsadm apps unregister --id 'nsu=http://opcfoundation.org/UA/GDS/;g=0f8c2a4e-1d5b-4c3a-9a57-2b6f0e1d9c11' CONNECTION
+```
+
 The certificate also carries `application_uri`, the GDS's ApplicationUri (OPC 10000-6 §6.2.2), and a client that checks it refuses a certificate with another one (OPC 10000-4 §6.1.3). After `application_uri` changed, `opengdsd` gets a new certificate at its next start and registers a second record, for the new URI. URIs are compared byte for byte: a change of case is a change. A client that pinned the old certificate itself, rather than the CA, has to be given the new one. The record of the former name stays registered, with its certificate. `opengdsd` says so when it writes the new certificate at its start; when that start could not get one and `opengdsd` gets it later while it runs, the log has no line about the former record. When no client needs that record any more, a DiscoveryAdmin removes it: `gdsadm apps unregister '<old URI>' CONNECTION`. Unregistering revokes the certificates of that record, so do it only after `opengdsd` runs with its new certificate.
 
 ### Renewal
@@ -135,6 +147,8 @@ Clients of other libraries were tried against opengdsd before and after it began
 | Python asyncua 3.0.1 | connects, once its certificate validator accepts the ApplicationType DiscoveryServer; as it comes, that validator refuses every DiscoveryServer | not tried |
 
 Sessions run only over SignAndEncrypt. SecurityPolicy None is open only for FindServers and GetEndpoints.
+
+`opengdsd` takes RegisterServer and RegisterServer2 from any server whose channel certificate names its ServerUri. The entry is kept in memory, is listed by FindServers, is dropped an hour after the last registration and is announced by mDNS when `mdns = true`; nothing of it reaches the Directory or the audit log.
 
 `opengdsd` holds up to `max_sessions` Sessions at once (default 500, at most 1000), and a tenth more SecureChannels. When a table is full, the oldest SecureChannel without an activated Session, or the oldest Session that has not been activated, is closed to make room. A client that has not authenticated cannot hold a slot that an authenticated client needs. When every Session is activated, a new client gets Bad_TooManySessions.
 
@@ -252,7 +266,7 @@ An application asks with StartRequest (§8.5.5), for itself over its own channel
 
 Requests follow `approval` exactly as certificate requests do: `auto` approves every request, `renewals` approves a repeat request from the application itself for a service where it already holds a credential, and `manual` approves none. A waiting request is a DialogCondition named KeyCredentialRequest under `Approvals`, answered the same way (Respond2, RegistrationAuthorityAdmin). Until then FinishRequest (§8.5.6) answers Bad_RequestNotComplete, and after a rejection Bad_RequestNotAllowed. FinishRequest must come over the same certificate as StartRequest. With CancelRequest TRUE it ends the request without a credential.
 
-On an approved request FinishRequest generates the credential: the CredentialId `opengds-` followed by 32 hex digits, and a secret of 32 random bytes in base64url (43 characters). The secret is returned once and never stored: the store keeps only a salted hash in the format of `mosquitto_passwd` (`$7$`, PBKDF2-SHA512), so a broker can check it. A new credential for the same application and service replaces the earlier one. An application that embeds OpenGDS (UASM) can supply the credentials itself instead, through `gds_server_set_keycred_source` in `gds_plugin.h`: its source makes the CredentialId and secret on a plugin worker and is asked first on Revoke, and the store then keeps only the CredentialId. Revoke (§8.5.7) deletes a credential; KeyCredentialAdmin or the application itself may call it. Unregistering an application deletes its credentials and requests.
+On an approved request FinishRequest generates the credential: the CredentialId `opengds-` followed by 32 hex digits, and a secret of 32 random bytes in base64url (43 characters). The secret is returned once and never stored: the store keeps only a salted hash in the format of `mosquitto_passwd` (`$7$`, PBKDF2-SHA512), so a broker can check it. A new credential for the same application and service replaces the earlier one. An application that embeds OpenGDS (UASM) can supply the credentials itself instead, through `gds_server_set_keycred_source` in `gds_plugin.h`: its source makes the CredentialId and secret on a plugin worker and is asked first on Revoke, and the store then keeps only the CredentialId. Revoke (§8.5.7) deletes a credential; KeyCredentialAdmin or the application itself may call it. Unregistering an application deletes its credentials and requests (see "Audit events").
 
 The requests and credentials are in the store (schema 5), so they survive a restart and replicate with it. A store backend without them (before store ABI minor 8) cannot start with a `keycred_service` line.
 
@@ -294,6 +308,14 @@ gdsadm certs revoke urn:example:device --revoke-cert device-cert.der CONNECTION
 gdsadm apps unregister urn:example:device CONNECTION
 ```
 
+`apps unregister` also takes the record's ApplicationId in place of the URI, for a record whose name FindApplications refuses:
+
+```sh
+gdsadm apps unregister --id 'nsu=http://opcfoundation.org/UA/GDS/;g=0f8c2a4e-1d5b-4c3a-9a57-2b6f0e1d9c11' CONNECTION
+```
+
+The id is the last column of `gdsadm apps list --store PATH`. It is a NodeId in its text form (OPC 10000-6 §5.1.12): the namespace is named by its URI, as the store does not hold the GDS's namespace index. The form with the index, which `apps register` and `apps import` print (`ns=2;g=...`), works too. Quote it, as it contains `;`.
+
 CONNECTION is the same as for `gdsadm push now`: `--gds URL --cert DER --key DER --trust DER [--crl DER] --user NAME --password-file FILE`.
 
 ## The application trust list
@@ -317,16 +339,25 @@ Every change is validated first (structure, signatures, validity period, revocat
 | Event | Raised by |
 |---|---|
 | ApplicationRegistrationChangedAuditEventType (§6.5.12) | RegisterApplication, UpdateApplication, UnregisterApplication |
-| CertificateRequestedAuditEventType (§7.9.12) | StartSigningRequest, StartNewKeyPairRequest, accepted or refused; never with the PrivateKeyPassword. A second one, with Status FALSE, when a request that was accepted is rejected later: by the signer, an issuance hold or an administrator, because the GDS's own certificate was not signed in time, or because the password or the private key of a key pair request is gone. It names the administrator who rejected it, or the actor of a program that embeds OpenGDS and waits for the request, and otherwise no user |
+| CertificateRequestedAuditEventType (§7.9.12) | StartSigningRequest, StartNewKeyPairRequest, accepted or refused; never with the PrivateKeyPassword. A second one, with Status FALSE, when a request that was accepted is rejected later: by the signer, an issuance hold or an administrator, because the GDS's own certificate was not signed in time, because the password or the private key of a key pair request is gone, or because the application was unregistered while it waited (see below). It names the administrator who rejected it, the user who unregistered the application, or the actor of a program that embeds OpenGDS and waits for the request, and otherwise no user |
 | CertificateDeliveredAuditEventType (§7.9.13) | FinishRequest that returns a certificate |
 | CertificateRevokedAuditEventType (§7.9.14) | RevokeCertificate that succeeded; a failed call is recorded as a plain AuditUpdateMethodEventType |
 | TrustListUpdatedAuditEventType (§7.8.2.1) | CloseAndUpdate, AddCertificate, RemoveCertificate |
-| KeyCredentialRequestedAuditEventType (§8.5.9) | StartRequest of a KeyCredentialService, accepted or refused |
+| KeyCredentialRequestedAuditEventType (§8.5.9) | StartRequest of a KeyCredentialService, accepted or refused. A second one, with Status FALSE, when an administrator rejects the request, or when the application is unregistered while it waits |
 | KeyCredentialDeliveredAuditEventType (§8.5.10) | FinishRequest that returns a credential (never the secret) |
 | KeyCredentialRevokedAuditEventType (§8.5.11) | Revoke |
+| AuditUpdateMethodEventType (OPC 10000-5) | FinishRequest of a KeyCredentialService with CancelRequest TRUE that cancels a waiting request |
 | AuditConditionRespondEventType (OPC 10000-9 §5.10.5) | Respond, Respond2 on a dialog |
 
 Each event is written to the store's hash-chained audit log before it is raised, so every event a client sees is in the log. Only calls the session was allowed to make are audited, apart from the requests below ("Refused requests"): a call refused for its roles or security mode, or on a standby, leaves no record, so an unauthorised client cannot fill the log. Events are visible to SecurityAdmin and to the GDS role of the method (DiscoveryAdmin for the directory, CertificateAuthorityAdmin for certificates, KeyCredentialAdmin for KeyCredentials, RegistrationAuthorityAdmin for approvals). The answer to a plugin's dialog goes to the sessions that receive the dialog: its `visibleTo` Roles, or every session when it names none; once the dialog's callback was called, the answer is recorded whatever it returns. KeyCredential events carry the service's ResourceUri. A store backend without the audit log (before store ABI minor 1) raises none and `Server.Auditing` reads FALSE.
+
+**Unregistering with requests that wait.** UnregisterApplication deletes the application's requests with its record. Each certificate request that still waits for an administrator or for the signer, and each KeyCredential request that waits for an administrator or for FinishRequest, gets its "requested" event with Status FALSE and the Message `rejected: the application was unregistered`. These events come after the record is deleted and before the ApplicationRegistrationChangedAuditEventType of the call. A call that does not delete the record writes none. At most 64 certificate requests and 64 KeyCredential requests get one; how many did not is written to the server's log. A store backend that cannot list requests gives none.
+
+The approval dialogs of the deleted requests end too, so nobody is asked about them: each sends one last event with DialogState Inactive, Retain FALSE and the Message `Request withdrawn: the application was unregistered`, and no answer is recorded. Respond on such a dialog then answers Bad_NodeIdUnknown.
+
+**Cancelled KeyCredential requests.** §8.5.9 names its event for a request that the server accepts or rejects, so a FinishRequest that cancels a request that waits for an administrator, or an approved one that was not collected, has the plain record of a Method call instead: an AuditUpdateMethodEventType with Status TRUE, the MethodId of FinishRequest, the user if there is one, and a Message that names the application the request was for: `cancelled by the application <ApplicationUri>`, or `cancelled, for the application <ApplicationUri>` when the caller is not the application itself. Its InputArguments are the two that FinishRequest takes, the RequestId and CancelRequest. SecurityAdmin and KeyCredentialAdmin receive it. A call that cancels nothing leaves no record.
+
+A rejected certificate request is described as one that the signer rejected: ApplicationId, CertificateGroupId, CertificateTypeId and, for a signing request, the CSR. The event of a rejected KeyCredential request has as InputArguments the ApplicationUri, the PublicKey and the SecurityPolicyUri; the RequestedRoles of StartRequest are not kept, and the ResourceUri is left out if the service is no longer configured.
 
 A record holds at most 64 KiB. When the arguments of a call are larger, the largest ones are replaced, in the log and in the event, by a text that says so, for example `[shortened: ByteString, 70000 bytes]`; for a text, a list of texts or an application record its beginning or the ApplicationUri follows.
 
@@ -530,7 +561,7 @@ gdsadm apps list --store /var/lib/opengds/opengds.db
 gdsadm certs status --store /var/lib/opengds/opengds.db
 ```
 
-`gdsadm` opens the store read-only and can be used while `opengdsd` runs.
+`gdsadm` opens the store read-only and can be used while `opengdsd` runs. `apps list` prints one record per line, tab-separated: the record number, the id's GUID, the type, the ApplicationUri, and the ApplicationId as `apps unregister --id` takes it.
 
 ### Watching events live
 

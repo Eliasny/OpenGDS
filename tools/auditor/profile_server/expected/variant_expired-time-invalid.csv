@@ -1,0 +1,3 @@
+# push_test_server --variant expired-time-invalid --break rejected-records-expired (run_variants.sh)
+# Behaviour that OPC 10000-12 allows: no Fail (the fault is a Warn).
+SRV-REJ-02,warn

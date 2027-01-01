@@ -41,7 +41,7 @@ static UA_StatusCode last_update(UA_Client *c, UA_DateTime *out) {
     *out = 0;
     UA_Variant v;
     UA_Variant_init(&v);
-    UA_StatusCode r = UA_Client_readValueAttribute(c, ns0(TLM(LASTUPDATETIME)), &v);
+    UA_StatusCode r = st_seen(c, UA_Client_readValueAttribute(c, ns0(TLM(LASTUPDATETIME)), &v), "Read LASTUPDATETIME");
     if(r == UA_STATUSCODE_GOOD && UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_DATETIME]))
         *out = *(UA_DateTime *)v.data;
     else if(r == UA_STATUSCODE_GOOD)
@@ -52,18 +52,25 @@ static UA_StatusCode last_update(UA_Client *c, UA_DateTime *out) {
 
 /* The applied list as the persistent admin session reads it. */
 static UA_StatusCode applied(srv_target *t, UA_TrustListDataType *out) {
+    UA_TrustListDataType_init(out);
     UA_StatusCode r = st_admin(t);
     return r == UA_STATUSCODE_GOOD ? st_read_trustlist(t->client, ST_MASK_ALL, out) : r;
 }
 
-/* Write `tl` with CloseAndUpdate and apply it if required. */
-static UA_StatusCode write_apply(UA_Client *c, const UA_TrustListDataType *tl, ga_ctx *ctx) {
-    if(!c) /* the admin session was lost (st_admin failed) */
-        return UA_STATUSCODE_BADSESSIONCLOSED;
+/* Write `tl` with CloseAndUpdate and finish the change. A list with every
+ * mask is then waited for, so that the next read finds it. */
+static UA_StatusCode write_apply(srv_target *t, const UA_TrustListDataType *tl, ga_ctx *ctx) {
+    UA_StatusCode r = st_admin(t);
     bool acr = false;
-    UA_StatusCode r = st_write_trustlist(c, tl, 512, &acr, ctx);
-    if(r == UA_STATUSCODE_GOOD && acr)
-        r = st_apply(c);
+    if(r == UA_STATUSCODE_GOOD)
+        r = st_write_trustlist(t->client, tl, 512, &acr, ctx);
+    if(r == UA_STATUSCODE_GOOD)
+        r = st_finish(t, ctx, t->client);
+    long sec = 0;
+    char why[160] = "";
+    if(r == UA_STATUSCODE_GOOD && tl->specifiedLists == ST_MASK_ALL &&
+       !st_wait_trustlist(t, tl, &sec, why, sizeof(why)))
+        ga_note(ctx, "the written list is not in use after %ld s: %s", sec, why);
     return r;
 }
 
@@ -86,7 +93,7 @@ static void t_tl_open_modes(ga_ctx *ctx, void *p) {
         UA_Variant_setScalar(&in, &m, &UA_TYPES[UA_TYPES_BYTE]);
         size_t outN = 0;
         UA_Variant *out = NULL;
-        r = UA_Client_call(c, ns0(TLOBJ), ns0(TLM(OPEN)), 1, &in, &outN, &out);
+        r = st_seen(c, UA_Client_call(c, ns0(TLOBJ), ns0(TLM(OPEN)), 1, &in, &outN, &out), "Open");
         const UA_UInt32 *h = uac_out_scalar(out, outN, 0, &UA_TYPES[UA_TYPES_UINT32]);
         ga_note(ctx, "Open(0x%02x) -> %s%s", m, UA_StatusCode_name(r),
                 r == UA_STATUSCODE_GOOD && h ? " with a handle" : "");
@@ -97,7 +104,7 @@ static void t_tl_open_modes(ga_ctx *ctx, void *p) {
             UA_Variant_setScalar(&cin, &hv, &UA_TYPES[UA_TYPES_UINT32]);
             size_t coN = 0;
             UA_Variant *co = NULL;
-            (void)UA_Client_call(c, ns0(TLOBJ), ns0(TLM(CLOSE)), 1, &cin, &coN, &co);
+            (void)st_seen(c, UA_Client_call(c, ns0(TLOBJ), ns0(TLM(CLOSE)), 1, &cin, &coN, &co), "Close");
             if(co)
                 UA_Array_delete(co, coN, &UA_TYPES[UA_TYPES_VARIANT]);
         } else if(r != UA_STATUSCODE_BADNOTSUPPORTED) {
@@ -139,31 +146,23 @@ static void t_tl_write_readback(ga_ctx *ctx, void *p) {
         ga_fail(ctx, "a valid trust list was not accepted: %s", UA_StatusCode_name(r));
         return;
     }
-    if(acr) {
-        r = st_apply(t->client);
-        ga_note(ctx, "ApplyChangesRequired TRUE; ApplyChanges -> %s", UA_StatusCode_name(r));
-        if(r != UA_STATUSCODE_GOOD) {
-            ga_fail(ctx, "ApplyChanges after CloseAndUpdate -> %s", UA_StatusCode_name(r));
-            return;
-        }
-    }
-    UA_TrustListDataType back;
-    r = st_admin(t);
-    if(r == UA_STATUSCODE_GOOD)
-        r = st_read_trustlist(t->client, ST_MASK_ALL, &back);
-    if(r != UA_STATUSCODE_GOOD) {
-        ga_fail(ctx, "OpenWithMasks(All) read-back -> %s", UA_StatusCode_name(r));
+    ga_note(ctx, "ApplyChangesRequired %s", acr ? "TRUE" : "FALSE");
+    if((r = st_finish(t, ctx, t->client)) != UA_STATUSCODE_GOOD) {
+        ga_fail(ctx, "ApplyChanges after CloseAndUpdate -> %s", UA_StatusCode_name(r));
         return;
     }
-    char why[160];
-    if(st_lists_equal(&t->pushed, &back, why, sizeof(why))) {
-        t->tlPushed = true;
-        ga_pass(ctx, "list read back equals the list written (%zu trusted, %zu CRL)",
-                back.trustedCertificatesSize, back.trustedCrlsSize);
-    } else {
-        ga_fail(ctx, "list read back differs from the list written: %s", why);
+    long sec = 0;
+    char why[160] = "";
+    if(!st_wait_trustlist(t, &t->pushed, &sec, why, sizeof(why))) {
+        ga_fail(ctx, "list read back differs from the list written after %ld s: %s", sec, why);
+        return;
     }
-    UA_TrustListDataType_clear(&back);
+    t->tlPushed = true;
+    if(sec > ST_SLOW_SEC)
+        ga_warn(ctx, "the written list was in use only after %ld s", sec);
+    else
+        ga_pass(ctx, "list read back equals the list written (%zu trusted, %zu CRL)",
+                t->pushed.trustedCertificatesSize, t->pushed.trustedCrlsSize);
 }
 
 
@@ -210,10 +209,9 @@ static void t_tl_mask(ga_ctx *ctx, void *p) {
     srv_target *t = p;
     if(!admin_ready(ctx, t, true))
         return;
-    UA_TrustListDataType cur, want, in, back;
+    UA_TrustListDataType cur, want, in;
     UA_TrustListDataType_init(&want);
     UA_TrustListDataType_init(&in);
-    UA_TrustListDataType_init(&back);
     UA_StatusCode r = applied(t, &cur);
     if(r == UA_STATUSCODE_GOOD)
         r = st_list_copy_add(&cur, &t->peerCert, NULL, &want);
@@ -230,15 +228,13 @@ static void t_tl_mask(ga_ctx *ctx, void *p) {
                  "with SpecifiedLists 1",
             cur.trustedCertificatesSize, cur.trustedCrlsSize, cur.issuerCertificatesSize,
             cur.issuerCrlsSize, in.trustedCertificatesSize);
-    r = write_apply(t->client, &in, ctx);
-    if(r == UA_STATUSCODE_GOOD)
-        r = applied(t, &back);
+    r = write_apply(t, &in, ctx);
     char why[160] = "";
-    bool same = r == UA_STATUSCODE_GOOD && st_lists_equal(&want, &back, why, sizeof(why));
-    UA_TrustListDataType_clear(&back);
+    long sec = 0;
+    bool same = r == UA_STATUSCODE_GOOD && st_wait_trustlist(t, &want, &sec, why, sizeof(why));
     UA_TrustListDataType_clear(&want);
     /* back to the list of SRV-TL-02 */
-    UA_StatusCode rr = write_apply(t->client, &cur, ctx);
+    UA_StatusCode rr = write_apply(t, &cur, ctx);
     UA_TrustListDataType_clear(&cur);
     if(rr != UA_STATUSCODE_GOOD)
         ga_note(ctx, "putting the previous list back -> %s", UA_StatusCode_name(rr));
@@ -247,6 +243,8 @@ static void t_tl_mask(ga_ctx *ctx, void *p) {
     else if(!same)
         ga_fail(ctx, "after a TrustedCertificates-only write the lists are not as expected: %s",
                 why);
+    else if(sec > ST_SLOW_SEC)
+        ga_warn(ctx, "the masked write was in use only after %ld s", sec);
     else
         ga_pass(ctx, "TrustedCertificates replaced; the three unmasked lists unchanged");
 }
@@ -276,16 +274,19 @@ static void t_tl_masks_read(ga_ctx *ctx, void *p) {
 }
 
 /* Write `tl` in a fresh admin session with CloseAndUpdate (or Close), call
- * ApplyChanges there, then close it; *wr is the write's status. */
+ * ApplyChanges there, then close it; *wr is the write's status. *unclear: why
+ * the target may have taken the list all the same (st_unclear), in which case
+ * ApplyChanges is not called. */
 static UA_StatusCode probe_write(const srv_target *t, const UA_TrustListDataType *tl, bool update,
-                                 UA_StatusCode *wr, ga_ctx *ctx) {
+                                 UA_StatusCode *wr, const char **unclear, ga_ctx *ctx) {
     UA_Client *c = NULL;
     UA_StatusCode r = st_admin_fresh(t, true, &c);
     if(r != UA_STATUSCODE_GOOD)
         return r;
     bool acr = false;
     *wr = st_write_trustlist_ex(c, tl, 512, update, &acr, ctx);
-    if(*wr != UA_STATUSCODE_GOOD || !update) {
+    *unclear = st_unclear(c, *wr);
+    if(!*unclear && (*wr != UA_STATUSCODE_GOOD || !update)) {
         /* nothing may be queued now: ApplyChanges must find nothing to do */
         UA_StatusCode a = st_apply(c);
         ga_note(ctx, "ApplyChanges in the same session -> %s", UA_StatusCode_name(a));
@@ -309,8 +310,9 @@ static void t_tl_close(ga_ctx *ctx, void *p) {
     if(r == UA_STATUSCODE_GOOD)
         r = st_list_copy_add(&l0, &t->peerCert, NULL, &other);
     UA_StatusCode w = UA_STATUSCODE_GOOD;
+    const char *unclear = NULL;
     if(r == UA_STATUSCODE_GOOD)
-        r = probe_write(t, &other, false, &w, ctx);
+        r = probe_write(t, &other, false, &w, &unclear, ctx);
     UA_TrustListDataType_clear(&other);
     if(r != UA_STATUSCODE_GOOD) {
         UA_TrustListDataType_clear(&l0);
@@ -336,9 +338,10 @@ static void t_tl_close(ga_ctx *ctx, void *p) {
 }
 
 /* SRV-TL-07 and -08: a list with one bad entry is refused and discarded */
-/* acceptWarns: an accepted list is a Warn, not a Fail (decision D2) */
+/* expired: the bad entry is out of date, a Warn whether the list is accepted
+ * or refused (decision D2) */
 static void refuse_entry(ga_ctx *ctx, srv_target *t, const gds_buf *bad, const char *what,
-                         UA_StatusCode want, bool acceptWarns) {
+                         UA_StatusCode want, bool expired) {
     UA_TrustListDataType l0, l1, in;
     UA_TrustListDataType_init(&l1);
     UA_TrustListDataType_init(&in);
@@ -346,18 +349,26 @@ static void refuse_entry(ga_ctx *ctx, srv_target *t, const gds_buf *bad, const c
     if(r == UA_STATUSCODE_GOOD)
         r = st_list_copy_add(&l0, bad, NULL, &in);
     UA_StatusCode w = UA_STATUSCODE_GOOD;
+    const char *unclear = NULL;
     if(r == UA_STATUSCODE_GOOD)
-        r = probe_write(t, &in, true, &w, ctx);
+        r = probe_write(t, &in, true, &w, &unclear, ctx);
     UA_TrustListDataType_clear(&in);
     if(r == UA_STATUSCODE_GOOD)
         r = applied(t, &l1);
     char why[160] = "";
     bool same = r == UA_STATUSCODE_GOOD && st_lists_equal(&l0, &l1, why, sizeof(why));
+    if(r == UA_STATUSCODE_GOOD && (w == UA_STATUSCODE_GOOD || unclear) && !same) { /* take it back */
+        UA_StatusCode b = write_apply(t, &l0, ctx);
+        ga_note(ctx, "putting the previous list back -> %s", UA_StatusCode_name(b));
+    }
     UA_TrustListDataType_clear(&l0);
     UA_TrustListDataType_clear(&l1);
     if(r != UA_STATUSCODE_GOOD)
         ga_not_tested(ctx, "setup -> %s", UA_StatusCode_name(r));
-    else if(w == UA_STATUSCODE_GOOD && acceptWarns)
+    else if(unclear)
+        ga_not_tested(ctx, "writing a list with %s -> %s: %s", what, UA_StatusCode_name(w),
+                      unclear);
+    else if(w == UA_STATUSCODE_GOOD && expired)
         ga_warn(ctx, "CloseAndUpdate accepted a list with %s: Validity Period is a suppressible "
                      "error (4 §6.1.3 Table 100), which §7.8.2.5 lets a server ignore",
                 what);
@@ -366,7 +377,12 @@ static void refuse_entry(ga_ctx *ctx, srv_target *t, const gds_buf *bad, const c
     else if(!same)
         ga_fail(ctx, "refused with %s, but part of the list was applied: %s",
                 UA_StatusCode_name(w), why);
-    else if(w == want || want == UA_STATUSCODE_GOOD)
+    else if(expired)
+        ga_warn(ctx, "a list with %s refused with %s; nothing applied: §7.8.2.5 says "
+                     "suppressible errors, as Validity Period is (4 §6.1.3 Table 100), shall be "
+                     "ignored",
+                what, UA_StatusCode_name(w));
+    else if(w == want)
         ga_pass(ctx, "a list with %s refused with %s; nothing applied", what,
                 UA_StatusCode_name(w));
     else
@@ -404,7 +420,7 @@ static void t_tl_expired(ga_ctx *ctx, void *p) {
         ga_not_tested(ctx, "setup: expired CA certificate -> %s", gds_status_name(s));
         return;
     }
-    /* decision D2: any refusal passes, an accepted expired certificate warns */
+    /* decision D2: a Warn either way */
     refuse_entry(ctx, t, &ca, "an expired CA certificate", UA_STATUSCODE_GOOD, true);
     gds_buf_free(&ca);
 }
@@ -421,7 +437,7 @@ static UA_StatusCode add_cert(UA_Client *c, const gds_buf *cert, bool trusted) {
     UA_Variant_setScalar(&in[1], &tr, &UA_TYPES[UA_TYPES_BOOLEAN]);
     size_t outN = 0;
     UA_Variant *out = NULL;
-    UA_StatusCode r = UA_Client_call(c, ns0(TLOBJ), ns0(TLM(ADDCERTIFICATE)), 2, in, &outN, &out);
+    UA_StatusCode r = st_seen(c, UA_Client_call(c, ns0(TLOBJ), ns0(TLM(ADDCERTIFICATE)), 2, in, &outN, &out), "AddCertificate");
     if(out)
         UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
     return r;
@@ -441,7 +457,7 @@ static UA_StatusCode remove_cert(UA_Client *c, const gds_buf *cert, bool trusted
     size_t outN = 0;
     UA_Variant *out = NULL;
     UA_StatusCode r =
-        UA_Client_call(c, ns0(TLOBJ), ns0(TLM(REMOVECERTIFICATE)), 2, in, &outN, &out);
+        st_seen(c, UA_Client_call(c, ns0(TLOBJ), ns0(TLM(REMOVECERTIFICATE)), 2, in, &outN, &out), "RemoveCertificate");
     if(out)
         UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
     return r;
@@ -455,12 +471,13 @@ static bool has(const UA_ByteString *l, size_t n, const gds_buf *x) {
     return false;
 }
 
-/* After a direct change: ApplyChanges (nothing should be queued), then the
- * list in use. */
+/* After a direct change (AddCertificate and RemoveCertificate take effect at
+ * once, §7.8.2.6, §7.8.2.7): the list in use. */
 static UA_StatusCode settle_read(srv_target *t, UA_TrustListDataType *back, ga_ctx *ctx) {
     UA_TrustListDataType_init(back);
-    UA_StatusCode a = st_apply(t->client);
-    ga_note(ctx, "ApplyChanges -> %s", UA_StatusCode_name(a));
+    UA_StatusCode a = st_finish(t, ctx, t->client);
+    if(a != UA_STATUSCODE_GOOD)
+        return a;
     return applied(t, back);
 }
 
@@ -488,11 +505,26 @@ static void t_tl_add(ga_ctx *ctx, void *p) {
                 UA_StatusCode_name(r));
 }
 
+/* The answer to an Add that should be refused does not say that it was: the
+ * certificate may be in the list, so it is taken out on a new session */
+static void add_unclear(ga_ctx *ctx, srv_target *t, const gds_buf *cert, bool trusted,
+                        const char *what, UA_StatusCode r, const char *unclear) {
+    st_close(t);
+    UA_StatusCode u = st_admin(t);
+    if(u == UA_STATUSCODE_GOOD)
+        u = remove_cert(t->client, cert, trusted);
+    ga_note(ctx, "undo: RemoveCertificate -> %s", UA_StatusCode_name(u));
+    ga_not_tested(ctx, "AddCertificate of %s -> %s: %s", what, UA_StatusCode_name(r), unclear);
+}
+
 /* An Add that should be refused; a Good is undone. */
 static void add_refused(ga_ctx *ctx, srv_target *t, const gds_buf *cert, bool trusted,
                         const char *what, UA_StatusCode want, UA_StatusCode alsoOk) {
     UA_StatusCode r = add_cert(t->client, cert, trusted);
-    if(r == UA_STATUSCODE_GOOD) {
+    const char *unclear = st_unclear(t->client, r);
+    if(unclear) {
+        add_unclear(ctx, t, cert, trusted, what, r, unclear);
+    } else if(r == UA_STATUSCODE_GOOD) {
         UA_StatusCode u = remove_cert(t->client, cert, trusted);
         ga_note(ctx, "undo: RemoveCertificate -> %s", UA_StatusCode_name(u));
         ga_fail(ctx, "AddCertificate accepted %s", what);
@@ -527,6 +559,54 @@ static void t_tl_add_nochain(ga_ctx *ctx, void *p) {
                 UA_STATUSCODE_BADCERTIFICATECHAININCOMPLETE, UA_STATUSCODE_BADCERTIFICATEINVALID);
 }
 
+static UA_StatusCode call_h(UA_Client *c, const char *name, UA_UInt32 method, UA_UInt32 h,
+                            const UA_ByteString *data) {
+    UA_Variant in[2];
+    UA_Variant_setScalar(&in[0], &h, &UA_TYPES[UA_TYPES_UINT32]);
+    if(data)
+        UA_Variant_setScalar(&in[1], (void *)(uintptr_t)data, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    size_t outN = 0;
+    UA_Variant *out = NULL;
+    UA_StatusCode r = st_seen(c, UA_Client_call(c, ns0(TLOBJ), ns0(method), data ? 2 : 1, in, &outN, &out), name);
+    if(out)
+        UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
+    return r;
+}
+
+/* "This Method cannot be called if the containing TrustList Object is open"
+ * (§7.8.2.6), for reading too. A Good is a Warn. False: the test is decided. */
+static bool add_while_reading(ga_ctx *ctx, srv_target *t, const gds_buf *extra) {
+    UA_Byte mode = ST_OPEN_READ;
+    UA_Variant in;
+    UA_Variant_setScalar(&in, &mode, &UA_TYPES[UA_TYPES_BYTE]);
+    size_t outN = 0;
+    UA_Variant *out = NULL;
+    UA_StatusCode r = st_seen(t->client, UA_Client_call(t->client, ns0(TLOBJ), ns0(TLM(OPEN)), 1,
+                                                        &in, &outN, &out), "Open");
+    const UA_UInt32 *hp = uac_out_scalar(out, outN, 0, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_UInt32 h = hp ? *hp : 0;
+    if(out)
+        UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
+    if(r != UA_STATUSCODE_GOOD || !hp) {
+        ga_not_tested(ctx, "setup: Open(Read) -> %s", UA_StatusCode_name(r));
+        return false;
+    }
+    UA_StatusCode a = add_cert(t->client, extra, true);
+    const char *unclear = st_unclear(t->client, a);
+    (void)call_h(t->client, "Close", TLM(CLOSE), h, NULL);
+    ga_note(ctx, "AddCertificate while open for reading -> %s", UA_StatusCode_name(a));
+    if(unclear) {
+        add_unclear(ctx, t, extra, true, "peer-extra while open for reading", a, unclear);
+        return false;
+    }
+    if(a != UA_STATUSCODE_GOOD)
+        return true;
+    UA_StatusCode u = remove_cert(t->client, extra, true);
+    ga_note(ctx, "undo: RemoveCertificate -> %s", UA_StatusCode_name(u));
+    ga_warn(ctx, "AddCertificate succeeded while the TrustList was open for reading (§7.8.2.6)");
+    return false;
+}
+
 /* SRV-TL-12 */
 static void t_tl_add_open(ga_ctx *ctx, void *p) {
     srv_target *t = p;
@@ -547,7 +627,7 @@ static void t_tl_add_open(ga_ctx *ctx, void *p) {
     UA_Variant_setScalar(&in, &mode, &UA_TYPES[UA_TYPES_BYTE]);
     size_t outN = 0;
     UA_Variant *out = NULL;
-    UA_StatusCode r = UA_Client_call(t->client, ns0(TLOBJ), ns0(TLM(OPEN)), 1, &in, &outN, &out);
+    UA_StatusCode r = st_seen(t->client, UA_Client_call(t->client, ns0(TLOBJ), ns0(TLM(OPEN)), 1, &in, &outN, &out), "Open");
     const UA_UInt32 *hp = uac_out_scalar(out, outN, 0, &UA_TYPES[UA_TYPES_UINT32]);
     UA_UInt32 h = hp ? *hp : 0;
     if(out)
@@ -558,19 +638,27 @@ static void t_tl_add_open(ga_ctx *ctx, void *p) {
         return;
     }
     r = add_cert(t->client, &extra, true);
+    const char *unclear = st_unclear(t->client, r);
     UA_Variant_setScalar(&in, &h, &UA_TYPES[UA_TYPES_UINT32]);
-    UA_StatusCode cr = UA_Client_call(t->client, ns0(TLOBJ), ns0(TLM(CLOSE)), 1, &in, &outN, &out);
+    out = NULL; /* freed above, and a Close that fails leaves it as it is */
+    outN = 0;
+    UA_StatusCode cr = st_seen(t->client, UA_Client_call(t->client, ns0(TLOBJ), ns0(TLM(CLOSE)), 1, &in, &outN, &out), "Close");
     if(out)
         UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
     ga_note(ctx, "Close -> %s", UA_StatusCode_name(cr));
-    if(r == UA_STATUSCODE_GOOD) {
+    if(unclear) {
+        add_unclear(ctx, t, &extra, true, "peer-extra while open for writing", r, unclear);
+    } else if(r == UA_STATUSCODE_GOOD) {
         UA_StatusCode u = remove_cert(t->client, &extra, true);
         ga_note(ctx, "undo: RemoveCertificate -> %s", UA_StatusCode_name(u));
         ga_fail(ctx, "AddCertificate succeeded while the TrustList was open for writing");
-    } else if(r == UA_STATUSCODE_BADINVALIDSTATE) {
-        ga_pass(ctx, "AddCertificate while open for writing -> Bad_InvalidState");
-    } else {
+    } else if(r != UA_STATUSCODE_BADINVALIDSTATE && r != UA_STATUSCODE_BADTRANSACTIONPENDING) {
         ga_warn(ctx, "AddCertificate while open for writing -> %s, not Bad_InvalidState",
+                UA_StatusCode_name(r));
+    } else if(add_while_reading(ctx, t, &extra)) {
+        /* Bad_TransactionPending: an open write may be a transaction */
+        ga_pass(ctx, "AddCertificate while open for writing -> %s, and refused while open for "
+                     "reading",
                 UA_StatusCode_name(r));
     }
     gds_buf_free(&extra);
@@ -657,14 +745,14 @@ static UA_StatusCode remove_ca_int(srv_target *t, bool withPeer, UA_StatusCode *
         return r;
     r = with_ca_int(t, &cur, withPeer, &in);
     if(r == UA_STATUSCODE_GOOD)
-        r = write_apply(t->client, &in, ctx);
+        r = write_apply(t, &in, ctx);
     UA_TrustListDataType_clear(&in);
     if(r == UA_STATUSCODE_GOOD) {
         *rr = remove_cert(t->client, &t->caIntDer, false);
         ga_note(ctx, "RemoveCertificate(ca-int, FALSE) -> %s", UA_StatusCode_name(*rr));
         r = settle_read(t, back, ctx);
     }
-    UA_StatusCode b = write_apply(t->client, &cur, ctx);
+    UA_StatusCode b = write_apply(t, &cur, ctx);
     if(b != UA_STATUSCODE_GOOD)
         ga_note(ctx, "putting the previous list back -> %s", UA_StatusCode_name(b));
     UA_TrustListDataType_clear(&cur);
@@ -719,10 +807,10 @@ static void t_tl_remove_crl(ga_ctx *ctx, void *p) {
 static double activity_timeout(UA_Client *c) {
     UA_NodeId n;
     double ms = 60000.0; /* the default of §7.8.2.1 */
-    if(uac_find_child(c, ns0(TLOBJ), "ActivityTimeout", &n) == UA_STATUSCODE_GOOD) {
+    if(st_seen(c, uac_find_child(c, ns0(TLOBJ), "ActivityTimeout", &n), "Browse for ActivityTimeout") == UA_STATUSCODE_GOOD) {
         UA_Variant v;
         UA_Variant_init(&v);
-        if(UA_Client_readValueAttribute(c, n, &v) == UA_STATUSCODE_GOOD &&
+        if(st_seen(c, UA_Client_readValueAttribute(c, n, &v), "Read ActivityTimeout") == UA_STATUSCODE_GOOD &&
            UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_DOUBLE])) {
             double d = *(UA_Double *)v.data;
             if(d > 0 && d < 3600000.0)
@@ -732,19 +820,6 @@ static double activity_timeout(UA_Client *c) {
     }
     UA_NodeId_clear(&n);
     return ms;
-}
-
-static UA_StatusCode call_h(UA_Client *c, UA_UInt32 method, UA_UInt32 h, const UA_ByteString *data) {
-    UA_Variant in[2];
-    UA_Variant_setScalar(&in[0], &h, &UA_TYPES[UA_TYPES_UINT32]);
-    if(data)
-        UA_Variant_setScalar(&in[1], (void *)(uintptr_t)data, &UA_TYPES[UA_TYPES_BYTESTRING]);
-    size_t outN = 0;
-    UA_Variant *out = NULL;
-    UA_StatusCode r = UA_Client_call(c, ns0(TLOBJ), ns0(method), data ? 2 : 1, in, &outN, &out);
-    if(out)
-        UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
-    return r;
 }
 
 static void t_tl_idle(ga_ctx *ctx, void *p) {
@@ -775,7 +850,7 @@ static void t_tl_idle(ga_ctx *ctx, void *p) {
     size_t outN = 0;
     UA_Variant *out = NULL;
     if(r == UA_STATUSCODE_GOOD)
-        r = UA_Client_call(c, ns0(TLOBJ), ns0(TLM(OPEN)), 1, &in, &outN, &out);
+        r = st_seen(c, UA_Client_call(c, ns0(TLOBJ), ns0(TLM(OPEN)), 1, &in, &outN, &out), "Open");
     const UA_UInt32 *hp = uac_out_scalar(out, outN, 0, &UA_TYPES[UA_TYPES_UINT32]);
     UA_UInt32 h = hp ? *hp : 0;
     if(out)
@@ -783,7 +858,7 @@ static void t_tl_idle(ga_ctx *ctx, void *p) {
     if(r == UA_STATUSCODE_GOOD && !hp)
         r = UA_STATUSCODE_BADUNEXPECTEDERROR;
     if(r == UA_STATUSCODE_GOOD)
-        r = call_h(c, TLM(WRITE), h, &file);
+        r = call_h(c, "Write", TLM(WRITE), h, &file);
     UA_ByteString_clear(&file);
     if(r != UA_STATUSCODE_GOOD) {
         if(c)
@@ -796,9 +871,20 @@ static void t_tl_idle(ga_ctx *ctx, void *p) {
     UA_DateTime end = UA_DateTime_nowMonotonic() + (UA_DateTime)((ms + 10000.0) * UA_DATETIME_MSEC);
     while(UA_DateTime_nowMonotonic() < end) {
         (void)UA_Client_run_iterate(c, 200);
-        (void)UA_Client_run_iterate(t->client, 0);
+        /* a Read on each keeps both sessions from timing out, the one that
+         * holds the handle above all: the handle is idle, not the session */
+        UA_Client *const keep[2] = {t->client, c};
+        for(size_t i = 0; i < 2; i++) {
+            UA_Variant v;
+            UA_Variant_init(&v);
+            (void)st_seen(keep[i],
+                          UA_Client_readValueAttribute(keep[i],
+                                                       ns0(UA_NS0ID_SERVER_SERVERSTATUS_STATE), &v),
+                          "Read ServerState");
+            UA_Variant_clear(&v);
+        }
     }
-    UA_StatusCode cu = call_h(c, TLM(CLOSEANDUPDATE), h, NULL);
+    UA_StatusCode cu = call_h(c, "CloseAndUpdate", TLM(CLOSEANDUPDATE), h, NULL);
     ga_note(ctx, "CloseAndUpdate after the idle time -> %s", UA_StatusCode_name(cu));
     st_discard(c);
     r = applied(t, &l1);
@@ -806,7 +892,11 @@ static void t_tl_idle(ga_ctx *ctx, void *p) {
     bool same = r == UA_STATUSCODE_GOOD && st_lists_equal(&l0, &l1, why, sizeof(why));
     UA_TrustListDataType_clear(&l0);
     UA_TrustListDataType_clear(&l1);
-    if(cu == UA_STATUSCODE_GOOD)
+    if(cu == UA_STATUSCODE_BADSESSIONIDINVALID || cu == UA_STATUSCODE_BADSESSIONCLOSED)
+        ga_not_tested(ctx, "the session that held the handle was gone before CloseAndUpdate (%s), "
+                           "so this says nothing about the handle",
+                      UA_StatusCode_name(cu));
+    else if(cu == UA_STATUSCODE_GOOD)
         ga_fail(ctx, "CloseAndUpdate succeeded on a handle idle longer than ActivityTimeout");
     else if(!same)
         ga_fail(ctx, "CloseAndUpdate failed but the list changed: %s", why);
@@ -820,8 +910,8 @@ static UA_StatusCode cancelled_txn(UA_Client *c, const UA_TrustListDataType *tl,
     UA_NodeId cancel = UA_NODEID_NULL;
     bool present = false, txn = false; /* CancelChanges belongs to transactions (12 §7.10.3) */
     st_supports_transactions(c, &present, &txn);
-    *has = txn && uac_find_child(c, ns0(UA_NS0ID_SERVERCONFIGURATION), "CancelChanges",
-                                 &cancel) == UA_STATUSCODE_GOOD;
+    *has = txn && st_seen(c, uac_find_child(c, ns0(UA_NS0ID_SERVERCONFIGURATION), "CancelChanges",
+                                 &cancel), "Browse for CancelChanges") == UA_STATUSCODE_GOOD;
     if(!*has) {
         UA_NodeId_clear(&cancel);
         ga_note(ctx, "no CancelChanges or SupportsTransactions not TRUE: the cancelled "
@@ -833,7 +923,7 @@ static UA_StatusCode cancelled_txn(UA_Client *c, const UA_TrustListDataType *tl,
     size_t outN = 0;
     UA_Variant *out = NULL;
     if(r == UA_STATUSCODE_GOOD)
-        r = UA_Client_call(c, ns0(UA_NS0ID_SERVERCONFIGURATION), cancel, 0, NULL, &outN, &out);
+        r = st_seen(c, UA_Client_call(c, ns0(UA_NS0ID_SERVERCONFIGURATION), cancel, 0, NULL, &outN, &out), "CancelChanges");
     if(out)
         UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
     UA_NodeId_clear(&cancel);
@@ -845,24 +935,23 @@ static UA_StatusCode cancelled_txn(UA_Client *c, const UA_TrustListDataType *tl,
 static UA_StatusCode lastupdate_steps(srv_target *t, const UA_TrustListDataType *l0,
                                       const UA_TrustListDataType *more, UA_DateTime ts[5],
                                       bool *hasCancel, ga_ctx *ctx) {
-    UA_Client *c = t->client;
     bool acr = false;
-    UA_StatusCode r = last_update(c, &ts[0]);
+    UA_StatusCode r = last_update(t->client, &ts[0]);
     if(r == UA_STATUSCODE_GOOD)
-        r = write_apply(c, more, ctx); /* 1: an applied change */
-    if(r == UA_STATUSCODE_GOOD)
-        r = last_update(c, &ts[1]);
+        r = write_apply(t, more, ctx); /* 1: an applied change */
+    if(r == UA_STATUSCODE_GOOD && (r = st_admin(t)) == UA_STATUSCODE_GOOD)
+        r = last_update(t->client, &ts[1]);
     if(r == UA_STATUSCODE_GOOD) /* 2: Open, Write, Close */
-        r = st_write_trustlist_ex(c, l0, 512, false, &acr, ctx);
+        r = st_write_trustlist_ex(t->client, l0, 512, false, &acr, ctx);
     if(r == UA_STATUSCODE_GOOD)
-        r = last_update(c, &ts[2]);
+        r = last_update(t->client, &ts[2]);
     if(r == UA_STATUSCODE_GOOD) /* 3: a cancelled transaction */
-        r = cancelled_txn(c, l0, hasCancel, ctx);
+        r = cancelled_txn(t->client, l0, hasCancel, ctx);
     if(r == UA_STATUSCODE_GOOD)
-        r = last_update(c, &ts[3]);
-    UA_StatusCode rr = write_apply(c, l0, ctx); /* 4: back to the list, always */
-    if(rr == UA_STATUSCODE_GOOD)
-        rr = last_update(c, &ts[4]);
+        r = last_update(t->client, &ts[3]);
+    UA_StatusCode rr = write_apply(t, l0, ctx); /* 4: back to the list, always */
+    if(rr == UA_STATUSCODE_GOOD && (rr = st_admin(t)) == UA_STATUSCODE_GOOD)
+        rr = last_update(t->client, &ts[4]);
     return r != UA_STATUSCODE_GOOD ? r : rr;
 }
 
@@ -902,7 +991,7 @@ static void t_tl_size(ga_ctx *ctx, void *p) {
     if(!st_admin_or_not_tested(ctx, t))
         return;
     UA_NodeId size;
-    UA_StatusCode r = uac_find_child(t->client, ns0(TLOBJ), "Size", &size);
+    UA_StatusCode r = st_seen(t->client, uac_find_child(t->client, ns0(TLOBJ), "Size", &size), "Browse for Size");
     if(!st_answered_or_not_tested(ctx, t->client, r, "Size"))
         return;
     if(r != UA_STATUSCODE_GOOD) {
@@ -911,7 +1000,7 @@ static void t_tl_size(ga_ctx *ctx, void *p) {
     }
     UA_Variant v;
     UA_Variant_init(&v);
-    r = UA_Client_readValueAttribute(t->client, size, &v);
+    r = st_seen(t->client, UA_Client_readValueAttribute(t->client, size, &v), "Read Size");
     UA_NodeId_clear(&size);
     bool num = UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_UINT64]);
     unsigned long long n = num ? (unsigned long long)*(UA_UInt64 *)v.data : 0;
@@ -932,7 +1021,7 @@ static void t_tl_updatefreq(ga_ctx *ctx, void *p) {
     if(!st_admin_or_not_tested(ctx, t))
         return;
     UA_NodeId uf;
-    UA_StatusCode r = uac_find_child(t->client, ns0(TLOBJ), "UpdateFrequency", &uf);
+    UA_StatusCode r = st_seen(t->client, uac_find_child(t->client, ns0(TLOBJ), "UpdateFrequency", &uf), "Browse for UpdateFrequency");
     if(!st_answered_or_not_tested(ctx, t->client, r, "UpdateFrequency"))
         return;
     if(r != UA_STATUSCODE_GOOD) {
@@ -941,7 +1030,7 @@ static void t_tl_updatefreq(ga_ctx *ctx, void *p) {
         return;
     }
     UA_Byte ual = 0;
-    r = UA_Client_readUserAccessLevelAttribute(t->client, uf, &ual);
+    r = st_seen(t->client, UA_Client_readUserAccessLevelAttribute(t->client, uf, &ual), "Read UserAccessLevel");
     UA_NodeId_clear(&uf);
     if(!st_answered_or_not_tested(ctx, t->client, r, "UserAccessLevel of UpdateFrequency"))
         return;

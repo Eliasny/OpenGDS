@@ -37,6 +37,18 @@ void pm_accept_keys(bool on);
 /* --slow-csr: CreateSigningRequest takes this long before it answers, like a
  * device that makes a key pair slowly. */
 void pm_slow_csr(unsigned seconds);
+/* --apply-delay: ApplyChanges answers at once, and what was queued is put in
+ * use this long after, while the server goes on answering. */
+void pm_apply_delay(unsigned seconds);
+/* --session-events: audit events for every SecureChannel and Session that
+ * is opened, activated or closed, as a Server with Auditing TRUE raises them
+ * (OPC 10000-5). Call after pm_install. */
+void pm_session_events(UA_Server *server);
+/* How many of them were raised */
+size_t pm_session_events_raised(void);
+/* A second mutant next to pm_install's; call it before pm_install. */
+void pm_also_break(const char *name);
+
 /* True if mutant `name` is active (push_test_server's own mutants). */
 bool pm_breaking(const char *name);
 /* A Session ended: its transaction and file handles are discarded (§7.10.2). */
@@ -50,10 +62,19 @@ void pm_on_removed(void (*fn)(void));
 /* Called after an ApplyChanges that applied a transaction, with the server
  * lock held. */
 void pm_on_applied(void (*fn)(void));
+/* Called after an ApplyChanges whose new certificate the server restarts
+ * for (variant restarts, mutant wire-no-shutdown-notice), with the server
+ * lock held. */
+void pm_on_restart(void (*fn)(void));
 void pm_clear(void);
 /* The private key of the certificate in use (DER), for KeyCredential
  * secrets encrypted to it (push_kc.c). Borrowed. */
 const UA_ByteString *pm_own_key(void);
+
+/* --variant: behaviour the spec allows that differs from this target's own.
+ * The Auditor must not Fail it. Call pm_variant_set before pm_install. */
+bool pm_variant_set(const char *name);
+bool pm_variant(const char *name);
 
 bool pm_mutant_known(const char *name);
 void pm_mutant_list(void);

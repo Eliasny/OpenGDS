@@ -42,7 +42,7 @@ the service Object, which is itself Optional.
 | GetTrustList | Method | M | §7.9.9 | `gds.tl.get_trustlist` (pass) |
 | GetCertificateStatus | Method | M | §7.9.10 | `gds.cm.status_after_issue` (pass), `gds.cm.status_new` (pass) |
 | CheckRevocationStatus | Method | O | §7.9.11 | `gds.cm.check_bad_signature` (pass), `gds.cm.check_good` (pass), `gds.cm.check_revoked` (pass) |
-| CertificateRequestedAuditEventType | Event | M | §7.9.12 | `gds.ev.certificate_requested_delivered` (pass) |
+| CertificateRequestedAuditEventType | Event | M | §7.9.12 | `gds.ev.certificate_requested_delivered` (pass); a waiting request that is deleted with its application: `unit_cert_requests` (pass) |
 | CertificateDeliveredAuditEventType | Event | M | §7.9.13 | `gds.ev.certificate_requested_delivered` (pass) |
 | CertificateRevokedAuditEventType | Event | O | §7.9.14 | `gds.ev.certificate_revoked` (pass) |
 | CertificateManager roles | CertificateAuthorityAdmin, self-admin | M | §7.2 | `gds.acc.get_certificates_other` (pass), `gds.acc.revoke_needs_ca_admin` (pass), `gds.acc.sign_other` (pass), `gds.acc.tl_add_needs_ca_admin` (pass), `gds.sec.none_session` (pass); self-admin ends when the certificate is revoked: `unit_revoked_app` (pass) |
@@ -59,7 +59,7 @@ the service Object, which is itself Optional.
 | StartRequest (KeyCredential) | Method | M if service | §8.5.5 | `gds.kc.policy_without_key` (pass), `gds.kc.request_flow` (pass), `gds.kc.sign_only` (pass), `gds.kc.start_unknown_uri` (pass) |
 | FinishRequest (KeyCredential) | Method | M if service | §8.5.6 | `gds.kc.cancel` (pass), `gds.kc.finish_unknown` (pass), `gds.kc.request_flow` (pass) |
 | Revoke (KeyCredential) | Method | O | §8.5.7 | `gds.ev.keycred_revoked` (pass), `gds.kc.revoke` (pass), `gds.kc.revoke_unknown` (pass) |
-| KeyCredential audit events | Events | M if service | §8.5.8 - §8.5.11 | `gds.ev.keycred_requested_delivered` (pass), `gds.ev.keycred_revoked` (pass) |
+| KeyCredential audit events | Events | M if service | §8.5.8 - §8.5.11 | `gds.ev.keycred_requested_delivered` (pass), `gds.ev.keycred_revoked` (pass); an administrator's rejection: `unit_refused_audit` (pass); a waiting request that is deleted with its application: `unit_keycred` (pass) |
 | AuthorizationServices / AuthorizationServiceType | Object | O | §9.6.4 | `gds.az.service` (pass); the ServiceCertificate check before a token, SupportedRoles and the GeneratesEvent references: `unit_authz` |
 | RequestAccessToken | Method (deprecated) | O | §9.6.5 | **none** (not offered: deprecated) |
 | StartRequestToken | Method | O | §9.6.6 | `gds.az.sign_only` (pass), `gds.az.start_unknown_resource` (pass), `gds.az.token_flow` (pass); the AccessTokenRequestor Privilege (§9.2) ends when the certificate is revoked: `unit_revoked_app` (pass) |
@@ -177,6 +177,17 @@ end with opengdsd by `tests/spec/run_annex_g_vs_opengdsd.sh`.
 | Pull: a certificate that the application cannot use (other key or ApplicationUri, not valid now, no path of valid CA certificates to the TrustList) is not installed; IssuerCertificates are taken in any order | 12 §7.9.5; 4 §6.1.3 (Table 100); 6 §6.2.2 | `unit_pull_agent`, `client_profile_vs_pull_agent` (CLI-FLT-03 to -06) |
 | Pull: an existing record that does not match is used and reported, not changed | 12 §6.4 (Table 3, FindApplications) | `unit_pull_agent` |
 | Pull: a LastUpdateTime that is not known (DateTime.MinValue) does not stop the download, and the same list is no change | 12 §7.6 (Table 21, GetTrustList), §7.8.2.1 | `annexg.g1.list-unknown-time` (pass) |
+
+## Peers on the SDK alone (`tests/sdk/`)
+
+A Server and a Client that share no code with OpenGDS, against `opengdsd` and `gdsadm`. The OPC Foundation's Compliance Test Tool was not run.
+
+| Test | What it shows | Clauses |
+|---|---|---|
+| `integration_sdk_pull` | registration, signing request, approval, renewal, a key from the GDS, revocation, trust list | §6.4, §7.6, §7.9.3 to §7.9.10 |
+| `integration_sdk_push` | push to the library's ServerConfiguration: first push, removal of a CA, renewal, restart, a Client that may not push | §7.7.2 to §7.7.4 |
+| `integration_sdk_pair` | the two trust each other through the GDS; a revoked certificate is refused on both sides; RegisterServer2 leaves no record | §6.4, §7.6, §7.7.2 to §7.7.4, §7.9.6 |
+| `integration_sdk_auditor` | `gdsaudit` against a server that lists no endpoint without security: discovery, the server profile's snapshot, CLI-REG-03 | §6.5.5, §7.10 |
 
 ## UASM (Part 14 SKS, Part 21 onboarding, Part 100)
 
