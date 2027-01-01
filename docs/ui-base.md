@@ -198,7 +198,8 @@ The server's certificate is checked against an explicit trust list (OPC
 its certificate and SHA-1 thumbprint and asks whether to trust it
 ("Trust this server"; Cancel is the default). A trusted certificate is
 saved in the program's store (below) and trusted from then on. The
-dialog trusts that one certificate, not its CA:
+dialog trusts that one certificate, and its CA only for one thing, a
+renewal of it (below):
 
 - A CA certificate (basicConstraints cA, and a keyUsage with keyCertSign and
   cRLSign) cannot be trusted as a server's certificate: every certificate the
@@ -232,8 +233,29 @@ the dialog says so; it does not try again by itself. Clearing the field
 ends all revocation checks. Without the CA's revocation list the program
 cannot see that a trusted certificate was revoked.
 
-When the program trusts another certificate with the same ApplicationUri,
-the question says so. Whether the same CA issued both is checked with the CA
+A renewal of a trusted certificate by the same CA is accepted without a
+question (`ogui_pki_is_renewal`): the dialog stores the new certificate as
+"Trust this server" would, removes the older one and connects. Whoever
+trusted the server's certificate has in effect trusted its CA to issue the
+next one. All of this must hold:
+
+- the new certificate has the ApplicationUri of a trusted one, was issued
+  later and is no CA certificate;
+- the CA certificate that the server sends after it verifies both the new
+  and the trusted certificate (a CA with the same name and another key does
+  not);
+- the new certificate and that CA certificate are valid now;
+- the new certificate names the host of the address.
+
+Once connected, the status bar of the window the dialog is for says which
+certificate was taken (fingerprint, valid until) until the next sign-in.
+A window that is not of the shell (`ogui_shell_new`) shows nothing. Whether
+the CA has revoked the new certificate is not known here, so a program that
+has to know that is given the CA certificate and its revocation list, which
+check the server by the CA and never lead to this.
+
+In every other case where the program trusts another certificate with the
+same ApplicationUri, the question says so. Whether the same CA issued both is checked with the CA
 certificate the server sends after the new one:
 
 | The new certificate | What the question says |

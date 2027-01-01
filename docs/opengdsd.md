@@ -71,7 +71,7 @@ The first entry is the one that is announced and listened on: `opengdsd` listens
 
 `opengdsd` renews its certificate itself, when it starts and while it runs. The certificate is due by the rule for applications (`renew_before_days`, see "When an application renews"): with the default, in the last 30 days. Then `opengdsd` makes a new key, has the CA sign a certificate for it, writes `data_dir/own/key.der` and `cert.der`, and serves the new pair without a restart. The push engine presents it from its next job on. A change of the computer's clock is noticed within an hour.
 
-**What clients see:** the SecureChannels that use the old certificate are closed (OPC 10000-12 §7.10.9), so every client loses its connection for a moment and has to connect again, with the default about once in eleven months. A client that trusts the CA needs nothing else. One that pinned the old certificate itself has to be given the new one.
+**What clients see:** the SecureChannels that use the old certificate are closed (OPC 10000-12 §7.10.9), so every client loses its connection for a moment and has to connect again, with the default about once in eleven months. A client that trusts the CA needs nothing else. One that pinned the old certificate itself has to be given the new one; the sign-in dialog of the OpenGDS Manager takes a renewed certificate of the same CA by itself (docs/opengds-manager.md).
 
 A renewal is logged as
 

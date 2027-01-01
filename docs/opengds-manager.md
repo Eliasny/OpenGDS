@@ -22,7 +22,22 @@ does not let it be trusted for that address. Without a CA file the dialog
 asks about the server's certificate, and "Trust this server" is enough to
 connect when the server sends its CA certificate, as `opengdsd` does
 (`docs/ui-base.md`, "Connection and sign-in"). A CA certificate cannot be
-trusted as a server's; it goes into the field Trust. `--connect` is for tests and
+trusted as a server's; it goes into the field Trust.
+
+When the server's certificate has been renewed since, the dialog accepts the
+new one without a question if the same CA issued it: it is of the same
+ApplicationUri, issued later, valid now, names the host of the address, and
+the CA certificate the server sends (valid now) verifies both the old and
+the new one. The operator who trusted the server's certificate has so in
+effect trusted that CA for its renewals. The status bar then names the new
+certificate. Everything else still asks: a certificate of another CA, of
+which no CA certificate can be had, an older, expired or not yet valid one,
+and one that does not name the address. Whether the CA has revoked the new
+certificate is not checked on this way; give the CA certificate and its
+revocation list (the fields Trust and Revocation list, or `--trust` and
+`--crl`) to check the server by its CA instead.
+
+`--connect` is for tests and
 scripts: it uses the trusted certificates stored before, never asks whether
 to trust a server, and reports a failure by its status code only. For
 screenshots and test set-ups, `--suppress-hostname-invalid` on the command line lets
