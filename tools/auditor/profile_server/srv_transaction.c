@@ -3,9 +3,7 @@
  * Model for Global Certificate and TrustList Management.
  * Catalogue: docs/auditor/server-profile.md, "Transactions".
  * SPDX-License-Identifier: MPL-2.0 */
-#define _POSIX_C_SOURCE 200809L
 #include <string.h>
-#include <time.h>
 
 #include <open62541/client_highlevel.h>
 
@@ -13,15 +11,8 @@
 #include "srv_tests.h"
 #include "common/banned.h"
 
-#define APPLY_WAIT_MS 10000
-
 static bool same(const gds_buf *a, const gds_buf *b) {
     return a->len == b->len && a->len && memcmp(a->data, b->data, a->len) == 0;
-}
-
-static void nap_ms(long ms) {
-    struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
-    nanosleep(&ts, NULL);
 }
 
 #define LUT_NODE UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_LASTUPDATETIME
@@ -56,11 +47,8 @@ static bool session_live(UA_Client *c) {
 
 /* SupportsTransactions TRUE, else Not supported (the Transactions CU) */
 static bool transactions(ga_ctx *ctx, srv_target *t) {
-    UA_StatusCode r = st_admin(t);
-    if(r != UA_STATUSCODE_GOOD) {
-        ga_not_tested(ctx, "setup: admin session -> %s", UA_StatusCode_name(r));
+    if(!st_admin_or_not_tested(ctx, t))
         return false;
-    }
     bool present = false, value = false;
     st_supports_transactions(t->client, &present, &value);
     if(!present || !value)
@@ -83,7 +71,7 @@ static UA_StatusCode last_update(UA_Client *c, UA_DateTime *out) {
     *out = 0;
     UA_Variant v;
     UA_Variant_init(&v);
-    UA_StatusCode r = UA_Client_readValueAttribute(c, ns0(LUT_NODE), &v);
+    UA_StatusCode r = st_seen(c, UA_Client_readValueAttribute(c, ns0(LUT_NODE), &v), "Read LastUpdateTime");
     if(r == UA_STATUSCODE_GOOD && UA_Variant_hasScalarType(&v, &UA_TYPES[UA_TYPES_DATETIME]))
         *out = *(UA_DateTime *)v.data;
     else if(r == UA_STATUSCODE_GOOD)
@@ -92,17 +80,8 @@ static UA_StatusCode last_update(UA_Client *c, UA_DateTime *out) {
     return r;
 }
 
-static UA_StatusCode cfg_call(UA_Client *c, UA_UInt32 method, size_t inN, const UA_Variant *in) {
-    size_t outN = 0;
-    UA_Variant *out = NULL;
-    UA_StatusCode r =
-        UA_Client_call(c, ns0(UA_NS0ID_SERVERCONFIGURATION), ns0(method), inN, in, &outN, &out);
-    UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
-    return r;
-}
-
 static UA_StatusCode cancel(UA_Client *c) {
-    return cfg_call(c, UA_NS0ID_SERVERCONFIGURATION_CANCELCHANGES, 0, NULL);
+    return st_cancel(c);
 }
 
 /* t-good2: another certificate from the test CA for the active key */
@@ -184,81 +163,82 @@ static void t_not_early(ga_ctx *ctx, void *p) {
                 oldCert ? "" : " (not the snapshot one)");
 }
 
-/* SRV-TXN-03 (12 §7.10.9): with t-good queued by SRV-UPD-01, queue a new
- * trust list in the same session (the applied list plus peer-good), call
- * ApplyChanges, then check on a fresh connection that trusts only the test
- * CA: the endpoint presents t-good and the new list is read back. */
-static void t_apply_both(ga_ctx *ctx, void *p) {
-    srv_target *t = p;
-    if(!t->certQueued || !t->client) {
-        ga_not_tested(ctx, "builds on SRV-UPD-01 (a queued certificate in the admin session)");
+/* The endpoint presents t-good and a new connection reads t->queued; the
+ * verdict of SRV-TXN-03 (decision D7 for the time it took). */
+static void both_in_use(ga_ctx *ctx, srv_target *t, long firstSec) {
+    long certSec = 0, listSec = 0;
+    st_close(t); /* no session idles through the waits; a new one reads */
+    bool cert = st_wait_presented(t, &t->tGood, &certSec);
+    char tp[X509_THUMBPRINT_LEN] = "?";
+    if(x509_thumbprint(&t->tGood, tp) != GDS_OK)
+        tp[0] = '\0';
+    if(!cert) {
+        ga_fail(ctx, "after ApplyChanges the endpoint does not present t-good after %ld s",
+                certSec);
         return;
     }
-    UA_SecureChannelState cs;
-    UA_SessionState ss;
-    UA_StatusCode st;
-    UA_Client_getState(t->client, &cs, &ss, &st);
-    if(ss != UA_SESSIONSTATE_ACTIVATED) {
+    char why[160] = "";
+    bool list = st_wait_trustlist(t, &t->queued, &listSec, why, sizeof(why));
+    long sec = certSec > listSec ? certSec : listSec;
+    sec = firstSec > sec ? firstSec : sec;
+    if(!list) {
+        ga_fail(ctx, "t-good presented, but the trust list is not the one queued after %ld s: %s",
+                listSec, why);
+        return;
+    }
+    t->applied = true;
+    if(sec > ST_SLOW_SEC)
+        ga_warn(ctx, "t-good and the new trust list were in use only after %ld s", sec);
+    else
+        ga_pass(ctx, "t-good presented (%s) and the new trust list in use", tp);
+}
+
+/* SRV-TXN-03 (12 §7.10.9): t-good of SRV-UPD-01 and a new trust list (the
+ * applied list plus peer-good). With SupportsTransactions TRUE both are
+ * queued in one transaction and applied together; otherwise one change after
+ * the other, each finished on its own, since §7.10.9 leaves several changes
+ * in one ApplyChanges undefined then. */
+static void t_apply_both(ga_ctx *ctx, void *p) {
+    srv_target *t = p;
+    if(!t->certQueued || st_admin(t) != UA_STATUSCODE_GOOD) {
+        ga_not_tested(ctx, "builds on SRV-UPD-01 (t-good)");
+        return;
+    }
+    bool present = false, txn = false;
+    st_supports_transactions(t->client, &present, &txn);
+    txn = present && txn;
+    UA_StatusCode r = UA_STATUSCODE_GOOD;
+    long firstSec = 0; /* without transactions: t-good, finished on its own */
+    if(txn && !st_apply_pending(t->client)) {
         ga_not_tested(ctx, "the admin session that queued t-good was lost");
         return;
     }
-    UA_StatusCode r = t->listQueued ? UA_STATUSCODE_GOOD : queue_new_list(t, ctx);
+    if(!txn) {
+        if((r = st_finish(t, ctx, t->client)) != UA_STATUSCODE_GOOD) {
+            ga_fail(ctx, "ApplyChanges for t-good -> %s", UA_StatusCode_name(r));
+            return;
+        }
+        st_close(t);
+        if(!st_wait_presented(t, &t->tGood, &firstSec)) {
+            ga_fail(ctx, "the endpoint does not present t-good after %ld s", firstSec);
+            return;
+        }
+        r = st_admin(t);
+    }
+    if(r == UA_STATUSCODE_GOOD && !t->listQueued)
+        r = queue_new_list(t, ctx);
     if(r != UA_STATUSCODE_GOOD) {
         ga_not_tested(ctx, "setup: queueing the new trust list -> %s (SRV-TL-02 checks it)",
                       UA_StatusCode_name(r));
         return;
     }
-    r = st_apply(t->client);
-    ga_note(ctx, "ApplyChanges -> %s", UA_StatusCode_name(r));
-    /* the server closes channels after a certificate change (§7.10.9) */
-    st_close(t);
+    r = st_finish(t, ctx, t->client);
     if(r != UA_STATUSCODE_GOOD) {
         ga_fail(ctx, "ApplyChanges with a queued certificate and trust list -> %s",
                 UA_StatusCode_name(r));
         return;
     }
-    gds_buf now = {0};
-    long waited = 0;
-    for(;;) {
-        gds_buf_free(&now);
-        r = st_presented(t, &now);
-        if((r == UA_STATUSCODE_GOOD && same(&now, &t->tGood)) || waited >= APPLY_WAIT_MS)
-            break;
-        nap_ms(200);
-        waited += 200;
-    }
-    bool certInUse = r == UA_STATUSCODE_GOOD && same(&now, &t->tGood);
-    char tp[X509_THUMBPRINT_LEN] = "?";
-    if(now.len && x509_thumbprint(&now, tp) != GDS_OK)
-        tp[0] = '\0';
-    gds_buf_free(&now);
-    if(!certInUse) {
-        ga_fail(ctx, "after ApplyChanges the endpoint presents %s, not t-good (waited %ld ms)", tp,
-                waited);
-        return;
-    }
-    UA_Client *c = NULL;
-    r = st_admin_fresh(t, false, &c);
-    if(r != UA_STATUSCODE_GOOD) {
-        ga_fail(ctx, "a fresh connection trusting only the test CA failed: %s",
-                UA_StatusCode_name(r));
-        return;
-    }
-    UA_TrustListDataType back;
-    r = st_read_trustlist(c, ST_MASK_ALL, &back);
-    st_client_free(c);
-    if(r != UA_STATUSCODE_GOOD) {
-        ga_fail(ctx, "trust list read-back on the fresh connection -> %s", UA_StatusCode_name(r));
-        return;
-    }
-    char why[160];
-    if(st_lists_equal(&t->queued, &back, why, sizeof(why))) {
-        t->applied = true;
-        ga_pass(ctx, "t-good presented (%s) and the new trust list in use", tp);
-    } else {
-        ga_fail(ctx, "t-good presented, but the trust list is not the one queued: %s", why);
-    }
-    UA_TrustListDataType_clear(&back);
+    both_in_use(ctx, t, firstSec);
 }
 
 /* ---------------- SRV-TXN-04: CancelChanges ---------------- */
@@ -278,7 +258,7 @@ static void t_cancel(ga_ctx *ctx, void *p) {
     if(!after_apply(ctx, t))
         return;
     UA_NodeId m;
-    if(uac_find_child(t->client, ns0(UA_NS0ID_SERVERCONFIGURATION), "CancelChanges", &m) !=
+    if(st_seen(t->client, uac_find_child(t->client, ns0(UA_NS0ID_SERVERCONFIGURATION), "CancelChanges", &m), "Browse for CancelChanges") !=
        UA_STATUSCODE_GOOD) {
         UA_NodeId_clear(&m);
         ga_not_supported(ctx, "ServerConfiguration has no CancelChanges");
@@ -394,7 +374,7 @@ static void t_interleave(ga_ctx *ctx, void *p) {
     UA_Variant_setScalar(&in[0], &mode, &UA_TYPES[UA_TYPES_BYTE]);
     size_t outN = 0;
     UA_Variant *out = NULL;
-    UA_StatusCode r = UA_Client_call(b, ns0(TL_OBJ), ns0(TL_M(OPEN)), 1, in, &outN, &out);
+    UA_StatusCode r = st_seen(b, UA_Client_call(b, ns0(TL_OBJ), ns0(TL_M(OPEN)), 1, in, &outN, &out), "Open");
     UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
     pending(ctx, "Open(Write|EraseExisting)", r, &good, &other);
     UA_ByteString pc = {t->peerCert.len, t->peerCert.data};
@@ -403,7 +383,7 @@ static void t_interleave(ga_ctx *ctx, void *p) {
     UA_Variant_setScalar(&in[1], &tr, &UA_TYPES[UA_TYPES_BOOLEAN]);
     out = NULL;
     outN = 0;
-    r = UA_Client_call(b, ns0(TL_OBJ), ns0(TL_M(ADDCERTIFICATE)), 2, in, &outN, &out);
+    r = st_seen(b, UA_Client_call(b, ns0(TL_OBJ), ns0(TL_M(ADDCERTIFICATE)), 2, in, &outN, &out), "AddCertificate");
     UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
     pending(ctx, "AddCertificate(peer-good)", r, &good, &other);
     st_discard(b);
@@ -452,10 +432,21 @@ static void t_apply_open(ga_ctx *ctx, void *p) {
         ga_not_tested(ctx, "builds on SRV-TXN-03 (%s)", UA_StatusCode_name(r));
         return;
     }
+    bool present = false, txn = false;
+    st_supports_transactions(t->client, &present, &txn);
+    if(!(present && txn)) {
+        ga_not_tested(ctx, "SupportsTransactions is not TRUE: §7.10.2 leaves a second change "
+                           "before ApplyChanges undefined, so none is queued");
+        return;
+    }
     /* a transaction (t->pushed queued), then a second list written, still open */
     bool acr = false;
     UA_UInt32 h = 0;
     r = st_write_trustlist(t->client, &t->pushed, 4096, &acr, ctx);
+    if(r == UA_STATUSCODE_GOOD && !acr) {
+        ga_not_tested(ctx, "ApplyChangesRequired FALSE: no change waits for ApplyChanges");
+        return;
+    }
     if(r == UA_STATUSCODE_GOOD)
         r = st_tl_open_write(t->client, &t->queued, 4096, &h, ctx);
     if(r != UA_STATUSCODE_GOOD) {
@@ -466,11 +457,17 @@ static void t_apply_open(ga_ctx *ctx, void *p) {
     }
     UA_StatusCode first = st_apply(t->client);
     bool unused = false, untouched = false;
-    observe(t, &t->tGood, &t->queued, &unused, &untouched);
+    if(first != UA_STATUSCODE_GOOD)
+        observe(t, &t->tGood, &t->queued, &unused, &untouched);
     UA_StatusCode cu = st_tl_finish(t->client, h, true, &acr, ctx);
     UA_StatusCode second = cu == UA_STATUSCODE_GOOD ? st_apply(t->client) : cu;
     bool applied = false;
-    observe(t, &t->tGood, &t->queued, &unused, &applied);
+    long sec = 0;
+    char why[160] = "";
+    if(second == UA_STATUSCODE_GOOD) {
+        st_close(t);
+        applied = st_wait_trustlist(t, &t->queued, &sec, why, sizeof(why));
+    }
     ga_note(ctx, "ApplyChanges with the handle open -> %s; CloseAndUpdate -> %s; ApplyChanges -> %s",
             UA_StatusCode_name(first), UA_StatusCode_name(cu), UA_StatusCode_name(second));
     if(first == UA_STATUSCODE_GOOD || !untouched)
@@ -482,6 +479,8 @@ static void t_apply_open(ga_ctx *ctx, void *p) {
     else if(first != UA_STATUSCODE_BADINVALIDSTATE)
         ga_warn(ctx, "first ApplyChanges refused with %s (Bad_InvalidState expected)",
                 UA_StatusCode_name(first));
+    else if(sec > ST_SLOW_SEC)
+        ga_warn(ctx, "the list was in use only %ld s after ApplyChanges", sec);
     else
         ga_pass(ctx, "Bad_InvalidState with nothing applied, then applied after CloseAndUpdate");
 }
@@ -525,30 +524,50 @@ static void t_fail_keeps(ga_ctx *ctx, void *p) {
         r = st_write_trustlist(t->client, &t->pushed, 4096, &acr, ctx);
     if(r != UA_STATUSCODE_GOOD) {
         gds_buf_free(&wk);
-        (void)cancel(t->client);
+        st_close(t); /* what is queued goes with the Session (§7.10.2) */
         ga_not_tested(ctx, "setup: t-wrongkey and a queued trust list -> %s", UA_StatusCode_name(r));
         return;
     }
     UA_StatusCode bad = st_update_cert(t, t->client, &wk, &t->caDer, 1, &acr);
     gds_buf_free(&wk);
     if(bad == UA_STATUSCODE_GOOD) {
-        (void)cancel(t->client);
+        ga_note(ctx, "CancelChanges -> %s", UA_StatusCode_name(cancel(t->client)));
+        /* CancelChanges may be missing or refused: a later ApplyChanges on
+         * this Session would put the wrong certificate in use (§7.10.2) */
+        st_close(t);
         ga_not_tested(ctx, "UpdateCertificate(t-wrongkey) was accepted (SRV-UPD-02 reports it)");
         return;
     }
+    const char *unclear = st_unclear(t->client, bad);
+    if(unclear) { /* ApplyChanges only after a refusal of the target */
+        st_drop_queued(t);
+        ga_not_tested(ctx, "UpdateCertificate(t-wrongkey) -> %s: %s, so it may have been accepted; "
+                           "ApplyChanges not called",
+                      UA_StatusCode_name(bad), unclear);
+        return;
+    }
     r = st_apply(t->client);
-    bool unused = false, applied = false;
-    observe(t, &t->tGood, &t->pushed, &unused, &applied);
+    bool applied = false;
+    long sec = 0;
+    char why[160] = "";
+    if(r == UA_STATUSCODE_GOOD) {
+        st_close(t);
+        st_wait_server(t);
+        applied = st_wait_trustlist(t, &t->pushed, &sec, why, sizeof(why));
+    }
     if(r == UA_STATUSCODE_GOOD && applied) {
         UA_TrustListDataType_clear(&t->queued); /* t->pushed is now in use */
         if(UA_TrustListDataType_copy(&t->pushed, &t->queued) != UA_STATUSCODE_GOOD)
             t->applied = false;
-        ga_pass(ctx, "UpdateCertificate(t-wrongkey) -> %s; ApplyChanges applied the trust list",
-                UA_StatusCode_name(bad));
+        if(sec > ST_SLOW_SEC)
+            ga_warn(ctx, "the trust list was in use only %ld s after ApplyChanges", sec);
+        else
+            ga_pass(ctx, "UpdateCertificate(t-wrongkey) -> %s; ApplyChanges applied the trust list",
+                    UA_StatusCode_name(bad));
     } else
-        ga_fail(ctx, "after a failed UpdateCertificate (%s), ApplyChanges -> %s and the trust list "
-                     "is %sin use: the failed call discarded the transaction",
-                UA_StatusCode_name(bad), UA_StatusCode_name(r), applied ? "" : "not ");
+        ga_fail(ctx, "after a failed UpdateCertificate (%s), ApplyChanges -> %s and the queued "
+                     "trust list is not in use",
+                UA_StatusCode_name(bad), UA_StatusCode_name(r));
 }
 
 static void t_partial(ga_ctx *ctx, void *p) {
@@ -572,15 +591,27 @@ static void t_partial(ga_ctx *ctx, void *p) {
     }
     UA_StatusCode ru = st_update_cert(t, c, &g2, &t->caDer, 1, &acr);
     if(ru != UA_STATUSCODE_GOOD) {
+        const char *unclear = st_unclear(c, ru);
         st_discard(c); /* the queued list goes with the session */
         gds_buf_free(&g2);
-        ga_pass(ctx, "UpdateCertificate(t-good2) refused (%s): its issuer is not in the queued "
-                     "trust list",
-                UA_StatusCode_name(ru));
+        if(unclear)
+            ga_not_tested(ctx, "UpdateCertificate(t-good2) -> %s: %s", UA_StatusCode_name(ru),
+                          unclear);
+        else
+            ga_pass(ctx, "UpdateCertificate(t-good2) refused (%s): its issuer is not in the "
+                         "queued trust list",
+                    UA_StatusCode_name(ru));
         return;
     }
     UA_StatusCode ra = st_apply(c);
     st_client_free(c);
+    if(ra == UA_STATUSCODE_GOOD) {
+        st_close(t);
+        st_wait_server(t);
+        long sec = 0;
+        if(!st_wait_presented(t, &g2, &sec))
+            ga_note(ctx, "t-good2 not presented after %ld s", sec);
+    }
     bool g2Seen = false, newList = false, oldCert = false, oldList = false;
     observe(t, &g2, &t->snap, &g2Seen, &newList);
     observe(t, &t->tGood, &t->queued, &oldCert, &oldList);
@@ -613,7 +644,7 @@ static UA_StatusCode diag_one(UA_Client *c, const UA_NodeId *diag, const char *n
                               UA_DataValue *out) {
     UA_DataValue_init(out);
     UA_NodeId n;
-    UA_StatusCode r = uac_find_child(c, *diag, name, &n);
+    UA_StatusCode r = st_seen(c, uac_find_child(c, *diag, name, &n), "Browse for a member");
     if(r != UA_STATUSCODE_GOOD)
         return r;
     UA_ReadValueId rv;
@@ -625,7 +656,7 @@ static UA_StatusCode diag_one(UA_Client *c, const UA_NodeId *diag, const char *n
     req.nodesToRead = &rv;
     req.nodesToReadSize = 1;
     UA_ReadResponse resp = UA_Client_Service_read(c, req);
-    r = resp.responseHeader.serviceResult;
+    r = st_seen(c, resp.responseHeader.serviceResult, "Read TransactionDiagnostics");
     if(r == UA_STATUSCODE_GOOD && resp.resultsSize != 1)
         r = UA_STATUSCODE_BADUNEXPECTEDERROR;
     if(r == UA_STATUSCODE_GOOD)
@@ -687,8 +718,8 @@ static bool diag_node(ga_ctx *ctx, srv_target *t, UA_NodeId *diag) {
     *diag = UA_NODEID_NULL;
     if(!transactions(ctx, t))
         return false;
-    if(uac_find_child(t->client, ns0(UA_NS0ID_SERVERCONFIGURATION), "TransactionDiagnostics",
-                      diag) != UA_STATUSCODE_GOOD) {
+    if(st_seen(t->client, uac_find_child(t->client, ns0(UA_NS0ID_SERVERCONFIGURATION), "TransactionDiagnostics",
+                      diag), "Browse for TransactionDiagnostics") != UA_STATUSCODE_GOOD) {
         UA_NodeId_clear(diag);
         ga_not_supported(ctx, "ServerConfiguration has no TransactionDiagnostics");
         return false;
@@ -724,8 +755,11 @@ static const char *diag_after(const diag_values *d, UA_StatusCode applied) {
         return "Result is not the code ApplyChanges returned";
     if(!dv_time(&d->start, &st) || !dv_time(&d->end, &et) || et == 0 || st > et)
         return "StartTime is not before EndTime";
-    if(!dv_ok(&d->errors) || (!UA_Variant_isEmpty(&d->errors.value) &&
-                              (UA_Variant_isScalar(&d->errors.value) || d->errors.value.arrayLength)))
+    /* "Empty if no errors occurred" (§7.10.17); a null array is empty */
+    if(applied == UA_STATUSCODE_GOOD &&
+       (!dv_ok(&d->errors) || (!UA_Variant_isEmpty(&d->errors.value) &&
+                               (UA_Variant_isScalar(&d->errors.value) ||
+                                d->errors.value.arrayLength))))
         return "Errors is not empty";
     return NULL;
 }
@@ -738,15 +772,21 @@ static void t_diag(ga_ctx *ctx, void *p) {
     bool acr = false; /* the list in use again: nothing changes */
     UA_StatusCode r = st_write_trustlist(t->client, &t->queued, 4096, &acr, ctx);
     diag_values during, after;
+    memset(&during, 0, sizeof(during));
     memset(&after, 0, sizeof(after));
     if(r == UA_STATUSCODE_GOOD)
         r = diag_read(t->client, &diag, &during);
     UA_StatusCode applied = r == UA_STATUSCODE_GOOD ? st_apply(t->client) : r;
-    if(r == UA_STATUSCODE_GOOD)
+    if(r == UA_STATUSCODE_GOOD && applied == UA_STATUSCODE_GOOD) {
+        st_close(t);
+        st_wait_server(t);
+    }
+    if(r == UA_STATUSCODE_GOOD && (r = st_admin(t)) == UA_STATUSCODE_GOOD)
         r = diag_read(t->client, &diag, &after);
     UA_NodeId_clear(&diag);
     if(r != UA_STATUSCODE_GOOD) {
-        (void)cancel(t->client);
+        if(t->client)
+            (void)cancel(t->client);
         ga_not_tested(ctx, "setup: queue the trust list in use and read the diagnostics -> %s",
                       UA_StatusCode_name(r));
     } else {
@@ -771,7 +811,7 @@ static void t_diag_cancel(ga_ctx *ctx, void *p) {
     UA_NodeId diag, m;
     if(!diag_node(ctx, t, &diag))
         return;
-    if(uac_find_child(t->client, ns0(UA_NS0ID_SERVERCONFIGURATION), "CancelChanges", &m) !=
+    if(st_seen(t->client, uac_find_child(t->client, ns0(UA_NS0ID_SERVERCONFIGURATION), "CancelChanges", &m), "Browse for CancelChanges") !=
        UA_STATUSCODE_GOOD) {
         UA_NodeId_clear(&diag);
         ga_not_supported(ctx, "ServerConfiguration has no CancelChanges");

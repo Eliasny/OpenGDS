@@ -1,7 +1,8 @@
 /* gdsadm: OpenGDS administration on the GDS host.
  *
  *   gdsadm hash-password [--iterations N]   password on stdin -> users-file credential
- *   gdsadm apps list --store PATH           registered applications (read-only)
+ *   gdsadm apps list --store PATH           registered applications (read-only);
+ *                                           the last column is the ApplicationId
  *   gdsadm certs status --store PATH        latest certificate of each application
  *   gdsadm approvals list --store PATH      certificate requests waiting for approval
  *   gdsadm approvals approve|reject --url URL --user NAME --password-file F
@@ -12,6 +13,7 @@
  *   gdsadm apps register ...                register an application on the GDS
  *   gdsadm apps import FILE ...             register each CSV/JSON record
  *   gdsadm apps unregister URI ...          UnregisterApplication (revokes its certificates)
+ *   gdsadm apps unregister --id APPLICATIONID ...  the same, by the record's id
  *   gdsadm certs revoke URI ...             RevokeCertificate
  *   gdsadm push now URI ...                 push trust list + certificate to a device
  *   gdsadm push setup ...                   Annex G.2 setup of a device in setup state
@@ -47,6 +49,7 @@
 #include "common/no_prompt.h"
 #include "common/safeint.h"
 #include "client/gdsc_connect.h"
+#include "client/gdsc_gds.h"
 #include "gds_access.h"
 #include "gdsadm_push.h"
 #include "gdsadm_watch.h"
@@ -67,7 +70,7 @@ static void print_usage(FILE *stream) {
                     "       gdsadm apps register --uri URI --name NAME --type TYPE [--product-uri URI]\n"
                     "                       [--discovery-url URL]... CONNECTION\n"
                     "       gdsadm apps import FILE --dry-run | CONNECTION\n"
-                    "       gdsadm apps unregister URI CONNECTION\n"
+                    "       gdsadm apps unregister URI | --id APPLICATIONID CONNECTION\n"
                     "       gdsadm certs revoke URI --revoke-cert DER CONNECTION\n"
                     "       gdsadm push now URI [--server-url URL | --reverse-port PORT] [--server-cert DER]\n"
                     "                       [--device-user NAME --device-password-file FILE] CONNECTION\n"
@@ -91,6 +94,7 @@ static void print_usage(FILE *stream) {
                     "              [--suppress-hostname-invalid]\n"
                     "  The certificate of the server has to name the host of its URL;\n"
                     "  push commands take --suppress-device-hostname-invalid for the device.\n"
+                    "  APPLICATIONID: the last column of `gdsadm apps list --store PATH`.\n"
                     "  MODE: any (default) None Sign SignAndEncrypt. NUMBER: the entry's place in\n"
                     "  `gdsadm roles list` as the list is now; run it again right before if\n"
                     "  somebody else may be changing the list.\n");
@@ -152,8 +156,12 @@ static bool list_cb(void *ctx, int64_t recordId, const UA_ApplicationRecordDataT
     (void)ctx;
     printf("%lld\t", (long long)recordId);
     print_guid(&rec->applicationId.identifier.guid);
-    printf("\t%s\t%.*s\n", gdsadm_app_type_name(rec->applicationType),
+    printf("\t%s\t%.*s\tnsu=" GDSC_GDS_NS_URI ";g=", gdsadm_app_type_name(rec->applicationType),
            (int)rec->applicationUri.length, (const char *)rec->applicationUri.data);
+    /* the ApplicationId as `apps unregister --id` takes it; the store does not
+     * hold the GDS's namespace index, so the namespace goes by its URI */
+    print_guid(&rec->applicationId.identifier.guid);
+    printf("\n");
     return true;
 }
 

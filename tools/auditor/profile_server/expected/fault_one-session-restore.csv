@@ -1,0 +1,5 @@
+# push_test_server --max-sessions 1 --session-timeout 10000 (run_faults.sh)
+SRV-TL-02,pass
+SRV-UPD-01,pass
+SRV-TXN-03,pass
+SRV-RESTORE,pass

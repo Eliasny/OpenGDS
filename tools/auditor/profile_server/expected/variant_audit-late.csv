@@ -1,0 +1,7 @@
+# push_test_server --variant audit-late (run_variants.sh)
+# Behaviour that OPC 10000-12 allows: no Fail.
+SRV-TL-02,pass
+SRV-UPD-01,pass
+SRV-TXN-03,pass
+SRV-AUD-01,pass
+SRV-AUD-02,pass

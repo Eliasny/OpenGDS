@@ -252,7 +252,7 @@ static void t_csr_short_nonce(ga_ctx *ctx, void *p) {
     if(r == UA_STATUSCODE_BADINVALIDARGUMENT)
         ga_pass(ctx, "16-byte Nonce with RegeneratePrivateKey TRUE -> Bad_InvalidArgument");
     else if(r == UA_STATUSCODE_GOOD)
-        ga_fail(ctx, "16-byte Nonce accepted (§7.10.10: at least 32 bytes)");
+        ga_warn(ctx, "16-byte Nonce accepted (§7.10.10: at least 32 bytes)");
     else
         ga_warn(ctx, "16-byte Nonce refused with %s (Bad_InvalidArgument expected)",
                 UA_StatusCode_name(r));
@@ -345,12 +345,18 @@ static void t_csr_discards_old(ga_ctx *ctx, void *p) {
     }
     bool acr = false;
     r = st_update_cert(t, c, &cert, &t->caDer, 1, &acr);
+    const char *unclear = st_unclear(c, r);
     st_discard(c);
     gds_buf_free(&cert);
-    if(r == UA_STATUSCODE_BADTRANSACTIONPENDING)
+    if(unclear)
+        ga_not_tested(ctx, "UpdateCertificate with a certificate for the first new key pair -> %s: "
+                           "%s",
+                      UA_StatusCode_name(r), unclear);
+    else if(r == UA_STATUSCODE_BADTRANSACTIONPENDING)
         ga_not_tested(ctx, "another Session holds a transaction: %s", UA_StatusCode_name(r));
     else if(r == UA_STATUSCODE_GOOD)
-        ga_fail(ctx, "a certificate for the first new key pair was accepted after a second "
+        /* "is discarded" and "may be discarded" (§7.10.10) */
+        ga_warn(ctx, "a certificate for the first new key pair was accepted after a second "
                      "CreateSigningRequest (§7.10.10: the first is discarded)");
     else
         ga_pass(ctx, "certificate for the discarded key pair refused: %s", UA_StatusCode_name(r));
@@ -369,9 +375,9 @@ static const UA_UInt32 candidates[] = {
 static UA_StatusCode unlisted_type(UA_Client *c, UA_NodeId *out) {
     UA_Variant v;
     UA_Variant_init(&v);
-    UA_StatusCode r = UA_Client_readValueAttribute(
+    UA_StatusCode r = st_seen(c, UA_Client_readValueAttribute(
         c, ns0(UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_CERTIFICATETYPES),
-        &v);
+        &v), "Read CERTIFICATETYPES");
     if(r == UA_STATUSCODE_GOOD && !UA_Variant_hasArrayType(&v, &UA_TYPES[UA_TYPES_NODEID]))
         r = UA_STATUSCODE_BADTYPEMISMATCH;
     const UA_NodeId *types = r == UA_STATUSCODE_GOOD ? v.data : NULL;

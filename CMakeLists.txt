@@ -170,6 +170,8 @@ if(OPENGDS_BUILD_TESTS)
     endif()
     add_subdirectory(tests/fuzz)
     add_subdirectory(examples)
+    # Test peers on the SDK alone; before the Auditor and the integration tests
+    add_subdirectory(tests/sdk)
 endif()
 
 if(OPENGDS_BUILD_AUDITOR)

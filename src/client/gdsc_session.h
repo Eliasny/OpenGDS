@@ -158,6 +158,13 @@ GDS_MUST_CHECK UA_StatusCode gdsc_fetch_server_chain(const char *endpointUrl,
                                                      const gds_buf *cert, const gds_buf *key,
                                                      UA_UInt32 timeoutMs, gds_buf *out);
 
+/* For a client that asks for the discovery services only (GetEndpoints,
+ * FindServers), after UA_ClientConfig_setDefault: names the channel without
+ * security. A Server need not list an endpoint without security; the
+ * library's client would then choose none and give up before it sends the
+ * request (docs/upstream/17-client-getendpoints-without-none.md). */
+GDS_MUST_CHECK UA_StatusCode gdsc_discovery_config(UA_ClientConfig *cc);
+
 /* GetEndpoints, select, check the Server's ApplicationUri, connect and
  * activate the session. *out is freed with gdsc_session_close. An empty trust
  * list (trustN 0) is Bad_CertificateUntrusted before any connection is made:

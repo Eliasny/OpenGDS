@@ -1,0 +1,6 @@
+# push_test_server --apply-delay 18 --session-events (run_faults.sh)
+SRV-TL-02,pass
+SRV-UPD-01,pass
+SRV-TXN-03,pass
+SRV-AUD-01,pass
+SRV-AUD-02,pass

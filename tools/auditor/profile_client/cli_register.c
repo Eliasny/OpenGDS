@@ -13,6 +13,7 @@
 #include "client_profile.h"
 #include "csr_check.h"
 #include "disc_url.h"
+#include "uaclient.h"
 #include "common/buf.h"
 #include "common/limits.h"
 #include "common/ua_limits.h"
@@ -184,7 +185,8 @@ static UA_StatusCode endpoints_uri(const char *url, char *uri, size_t uriLen, si
     UA_ClientConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.logging = UA_Log_Stdout_new(UA_LOGLEVEL_FATAL);
-    if(!cfg.logging || UA_ClientConfig_setDefault(&cfg) != UA_STATUSCODE_GOOD) {
+    if(!cfg.logging || UA_ClientConfig_setDefault(&cfg) != UA_STATUSCODE_GOOD ||
+       uac_discovery_config(&cfg) != UA_STATUSCODE_GOOD) {
         UA_ClientConfig_clear(&cfg);
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }

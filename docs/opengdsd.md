@@ -68,6 +68,18 @@ hostname = gds.example.com, gds, 192.0.2.10
 The first entry is the one that is announced and listened on: `opengdsd` listens on the addresses that name resolves to, and does not start if it cannot. The other entries are names and addresses that lead there; they do not open further listen sockets. Every entry goes into the certificate and into the DiscoveryUrls of the GDS's own record. A name is one host name or IP address, without scheme or port; an IPv6 address may stand in brackets. No label of a name is empty or begins or ends with a hyphen; one dot at the end is allowed and dropped. Without `hostname` the machine's host name is used. With `loopback_only = true` the certificate names `localhost` and `127.0.0.1`. When the certificate in `data_dir/own/` does not name all of them, for instance after `hostname` changed, `opengdsd` gets a new one at its next start. A client that pinned the old certificate itself, rather than the CA, has to be given the new one. At that start the DiscoveryUrls of the GDS's own record are set to what `opengds.conf` says.
 A changed `port` changes those DiscoveryUrls and not the certificate. On a machine whose address comes from DHCP, set `hostname` to a name, not to the address.
 
+`application_uri` has to be a URI, for example `urn:plant:gds`: printable ASCII without spaces, with a `:`, at most 1023 characters. An application that registers is held to the same rule. With any other value `opengdsd` does not start: it names the line and the value, and creates nothing.
+
+```
+opengdsd: /etc/opengds/opengds.conf:2: application_uri 'mygds' refused: it must be a URI, for example urn:plant:gds: printable ASCII without spaces, with a ':', at most 1023 characters
+```
+
+Earlier versions took any text. An installation with such a value does not start after the update until the value is corrected. The next start then gets a new certificate for the new name, as after any change of `application_uri` (below), and every client that was given the old name, or pinned the old certificate, has to be given the new one. The record of the former name stays registered with its certificate. As its name is no URI, FindApplications answers Bad_InvalidArgument for it (OPC 10000-12 §6.5.4): the record cannot be named by URI, and OpenGDS Manager does not list it. The line that `opengdsd` logs about the former record therefore names it by its ApplicationId, and a DiscoveryAdmin removes it with that command:
+
+```
+opengdsd: application_uri has changed. The record of the former name, mygds, stays registered with its certificate. When no client needs it any more, remove it: gdsadm apps unregister --id 'nsu=http://opcfoundation.org/UA/GDS/;g=0f8c2a4e-1d5b-4c3a-9a57-2b6f0e1d9c11' CONNECTION
+```
+
 The certificate also carries `application_uri`, the GDS's ApplicationUri (OPC 10000-6 §6.2.2), and a client that checks it refuses a certificate with another one (OPC 10000-4 §6.1.3). After `application_uri` changed, `opengdsd` gets a new certificate at its next start and registers a second record, for the new URI. URIs are compared byte for byte: a change of case is a change. A client that pinned the old certificate itself, rather than the CA, has to be given the new one. The record of the former name stays registered, with its certificate. `opengdsd` says so when it writes the new certificate at its start; when that start could not get one and `opengdsd` gets it later while it runs, the log has no line about the former record. When no client needs that record any more, a DiscoveryAdmin removes it: `gdsadm apps unregister '<old URI>' CONNECTION`. Unregistering revokes the certificates of that record, so do it only after `opengdsd` runs with its new certificate.
 
 ### Renewal
@@ -135,6 +147,8 @@ Clients of other libraries were tried against opengdsd before and after it began
 | Python asyncua 3.0.1 | connects, once its certificate validator accepts the ApplicationType DiscoveryServer; as it comes, that validator refuses every DiscoveryServer | not tried |
 
 Sessions run only over SignAndEncrypt. SecurityPolicy None is open only for FindServers and GetEndpoints.
+
+`opengdsd` takes RegisterServer and RegisterServer2 from any server whose channel certificate names its ServerUri. The entry is kept in memory, is listed by FindServers, is dropped an hour after the last registration and is announced by mDNS when `mdns = true`; nothing of it reaches the Directory or the audit log.
 
 A message on a connection has a limit, the same in `opengdsd` and in the clients of OpenGDS: the Acknowledge and the Hello say buffers of 65,536 bytes (less when the peer's are smaller), MaxMessageSize 1,310,720 and MaxChunkCount 320.
 
@@ -314,6 +328,14 @@ With gdsadm, as a user with CertificateAuthorityAdmin (revoke) or DiscoveryAdmin
 gdsadm certs revoke urn:example:device --revoke-cert device-cert.der CONNECTION
 gdsadm apps unregister urn:example:device CONNECTION
 ```
+
+`apps unregister` also takes the record's ApplicationId in place of the URI, for a record whose name FindApplications refuses:
+
+```sh
+gdsadm apps unregister --id 'nsu=http://opcfoundation.org/UA/GDS/;g=0f8c2a4e-1d5b-4c3a-9a57-2b6f0e1d9c11' CONNECTION
+```
+
+The id is the last column of `gdsadm apps list --store PATH`. It is a NodeId in its text form (OPC 10000-6 §5.1.12): the namespace is named by its URI, as the store does not hold the GDS's namespace index. The form with the index, which `apps register` and `apps import` print (`ns=2;g=...`), works too. Quote it, as it contains `;`.
 
 CONNECTION is the same as for `gdsadm push now`: `--gds URL --cert DER --key DER --trust DER [--crl DER] --user NAME --password-file FILE`.
 
@@ -551,7 +573,7 @@ gdsadm apps list --store /var/lib/opengds/opengds.db
 gdsadm certs status --store /var/lib/opengds/opengds.db
 ```
 
-`gdsadm` opens the store read-only and can be used while `opengdsd` runs.
+`gdsadm` opens the store read-only and can be used while `opengdsd` runs. `apps list` prints one record per line, tab-separated: the record number, the id's GUID, the type, the ApplicationUri, and the ApplicationId as `apps unregister --id` takes it.
 
 ### Watching events live
 

@@ -55,6 +55,11 @@ typedef struct {
      * the target cannot give the test what it needs, and the verdict that
      * says so is recorded. */
     bool (*ready)(ga_ctx *ctx, const ga_test *test, void *profile);
+    /* Asked after each test (NULL: none). writes: the test changes the
+     * target; then it may return a reason why the verdict cannot stand, which
+     * makes the test Not tested. A test that only reads judges its own calls,
+     * and the answer for it is NULL. */
+    const char *(*unanswered)(void *profile, bool writes);
 } ga_run_options;
 /* Every run also emits its events to the sinks of include/gdsaudit/engine.h;
  * after ga_request_abort() the remaining tests are Not tested. */

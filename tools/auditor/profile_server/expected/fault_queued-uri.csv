@@ -1,0 +1,6 @@
+# push_test_server --variant no-transactions --break update-no-uri-check
+SRV-TL-02,pass
+SRV-UPD-01,pass
+SRV-UPD-03,fail
+SRV-TXN-03,pass
+SRV-RESTORE,pass

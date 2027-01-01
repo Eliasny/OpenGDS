@@ -8,6 +8,8 @@
  *      of this test with a CA certificate after its own in the endpoint,
  *      which does not open the channel, gives the certificate alone too;
  *      the Hello of that fetch says the limits of OpenGDS's messages
+ *      The same from a server that lists no endpoint without security
+ *      (tests/sdk/sdk_server.c): its certificate
  *   3. a wrong password is refused with a sign-in code
  *   4. the approver connects over SignAndEncrypt; the session reports the
  *      URL, user, policy and the server certificate seen in step 2
@@ -25,7 +27,7 @@
  *      no main loop runs, and ogui_session_shutdown ends the worker while
  *      the session is still referenced, and says so while a server's
  *      certificate is being read
- * Usage: test_ogui_session URL CA_DER CRL_DER PASSWORD_FILE
+ * Usage: test_ogui_session URL CA_DER CRL_DER PASSWORD_FILE SDK_URL SDK_CERT_DER
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/client_highlevel.h>
 #include <open62541/nodeids_gds.h>
@@ -270,6 +272,27 @@ static void test_chain_in_endpoint(OguiSession *s) {
     plain_stop();
 }
 
+/* A server that lists secured endpoints only: its certificate is still read,
+ * and the one fetched before stays */
+static void test_no_none_endpoint(OguiSession *s, const char *url, const char *certFile) {
+    GBytes *own = load(certFile), *kept = fetched;
+    if(!CHECK(own))
+        return;
+    fetched = NULL;
+    ogui_fetch_server_cert(url, 10000, on_fetched, NULL);
+    wait_loop(30);
+    CHECK_EQ_INT(lastStatus, UA_STATUSCODE_GOOD);
+    CHECK(fetched && g_bytes_equal(fetched, own));
+    g_clear_pointer(&fetched, g_bytes_unref);
+    ogui_session_fetch_server_cert(s, url, 10000, on_fetched, NULL);
+    wait_loop(30);
+    CHECK_EQ_INT(lastStatus, UA_STATUSCODE_GOOD);
+    CHECK(fetched && g_bytes_equal(fetched, own));
+    g_clear_pointer(&fetched, g_bytes_unref);
+    fetched = kept;
+    g_bytes_unref(own);
+}
+
 static void test_shutdown(OguiSession *s) {
     printf("=== 11. the end of a program\n");
     while(g_main_context_iteration(NULL, FALSE)) {
@@ -297,8 +320,9 @@ static void test_shutdown(OguiSession *s) {
 }
 
 int main(int argc, char **argv) {
-    if(argc != 5) {
-        fprintf(stderr, "usage: test_ogui_session URL CA_DER CRL_DER PASSWORD_FILE\n");
+    if(argc != 7) {
+        fprintf(stderr, "usage: test_ogui_session URL CA_DER CRL_DER PASSWORD_FILE SDK_URL "
+                        "SDK_CERT_DER\n");
         return 2;
     }
     const char *url = argv[1];
@@ -349,6 +373,7 @@ int main(int argc, char **argv) {
 
     test_chain_in_endpoint(s);
     test_hello();
+    test_no_none_endpoint(s, argv[5], argv[6]);
 
     printf("=== 3. a wrong password\n");
     p = params(url, "approver", "wrong password", ca, crl);

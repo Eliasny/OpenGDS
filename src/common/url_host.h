@@ -17,6 +17,11 @@
 /* The longest host name as text (RFC 1035 §2.3.4) */
 #define GDS_MAX_HOST 253
 
+/* What the GDS takes as a URI: 1 to GDS_MAX_APPLICATION_URI bytes of printable
+ * ASCII without spaces, since an ApplicationUri goes into an IA5String
+ * subjectAltName (OPC 10000-6 §6.2.2), and a ':' */
+GDS_MUST_CHECK bool gds_uri_text_ok(const char *s, size_t n);
+
 /* Host of an opc.tcp, opc.https, https or opc.wss URL, without port and path.
  * IPv6 literals lose their brackets and their zone. A '_' is taken in a name:
  * container names have it. GDS_EINVAL for anything that is not a DNS name or

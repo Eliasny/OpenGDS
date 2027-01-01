@@ -903,6 +903,8 @@ static void fetch_thread(GTask *t, gpointer src, gpointer data, GCancellable *ca
     memset(&cfg, 0, sizeof(cfg));
     cfg.logging = gdsc_log_stderr();
     UA_StatusCode r = UA_ClientConfig_setDefault(&cfg);
+    if(r == UA_STATUSCODE_GOOD)
+        r = gdsc_discovery_config(&cfg);
     UA_Client *c = NULL;
     if(r == UA_STATUSCODE_GOOD) {
         cfg.timeout = j->timeoutMs ? j->timeoutMs : DEFAULT_TIMEOUT_MS;
