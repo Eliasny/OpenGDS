@@ -74,7 +74,11 @@ A changed `port` changes those DiscoveryUrls and not the certificate. On a machi
 opengdsd: /etc/opengds/opengds.conf:2: application_uri 'mygds' refused: it must be a URI, for example urn:plant:gds: printable ASCII without spaces, with a ':', at most 1023 characters
 ```
 
-Earlier versions took any text. An installation with such a value does not start after the update until the value is corrected. The next start then gets a new certificate for the new name, as after any change of `application_uri` (below), and every client that was given the old name, or pinned the old certificate, has to be given the new one. The record of the former name stays registered with its certificate. As its name is no URI, `gdsadm apps unregister` cannot remove it, also where the log shows that command: FindApplications answers Bad_InvalidArgument (OPC 10000-12 §6.5.4), and for the same reason OpenGDS Manager does not list the record. A DiscoveryAdmin removes it with an OPC UA client that calls UnregisterApplication (§6.5.8) on the Directory object with the record's ApplicationId, which `gdsadm apps list --store PATH` shows.
+Earlier versions took any text. An installation with such a value does not start after the update until the value is corrected. The next start then gets a new certificate for the new name, as after any change of `application_uri` (below), and every client that was given the old name, or pinned the old certificate, has to be given the new one. The record of the former name stays registered with its certificate. As its name is no URI, FindApplications answers Bad_InvalidArgument for it (OPC 10000-12 §6.5.4): the record cannot be named by URI, and OpenGDS Manager does not list it. The line that `opengdsd` logs about the former record therefore names it by its ApplicationId, and a DiscoveryAdmin removes it with that command:
+
+```
+opengdsd: application_uri has changed. The record of the former name, mygds, stays registered with its certificate. When no client needs it any more, remove it: gdsadm apps unregister --id 'nsu=http://opcfoundation.org/UA/GDS/;g=0f8c2a4e-1d5b-4c3a-9a57-2b6f0e1d9c11' CONNECTION
+```
 
 The certificate also carries `application_uri`, the GDS's ApplicationUri (OPC 10000-6 §6.2.2), and a client that checks it refuses a certificate with another one (OPC 10000-4 §6.1.3). After `application_uri` changed, `opengdsd` gets a new certificate at its next start and registers a second record, for the new URI. URIs are compared byte for byte: a change of case is a change. A client that pinned the old certificate itself, rather than the CA, has to be given the new one. The record of the former name stays registered, with its certificate. `opengdsd` says so when it writes the new certificate at its start; when that start could not get one and `opengdsd` gets it later while it runs, the log has no line about the former record. When no client needs that record any more, a DiscoveryAdmin removes it: `gdsadm apps unregister '<old URI>' CONNECTION`. Unregistering revokes the certificates of that record, so do it only after `opengdsd` runs with its new certificate.
 
@@ -301,6 +305,14 @@ With gdsadm, as a user with CertificateAuthorityAdmin (revoke) or DiscoveryAdmin
 gdsadm certs revoke urn:example:device --revoke-cert device-cert.der CONNECTION
 gdsadm apps unregister urn:example:device CONNECTION
 ```
+
+`apps unregister` also takes the record's ApplicationId in place of the URI, for a record whose name FindApplications refuses:
+
+```sh
+gdsadm apps unregister --id 'nsu=http://opcfoundation.org/UA/GDS/;g=0f8c2a4e-1d5b-4c3a-9a57-2b6f0e1d9c11' CONNECTION
+```
+
+The id is the last column of `gdsadm apps list --store PATH`. It is a NodeId in its text form (OPC 10000-6 §5.3.1.10): the namespace is named by its URI, as the store does not hold the GDS's namespace index. The form with the index, which `apps register` and `apps import` print (`ns=2;g=...`), works too. Quote it, as it contains `;`.
 
 CONNECTION is the same as for `gdsadm push now`: `--gds URL --cert DER --key DER --trust DER [--crl DER] --user NAME --password-file FILE`.
 
@@ -536,7 +548,7 @@ gdsadm apps list --store /var/lib/opengds/opengds.db
 gdsadm certs status --store /var/lib/opengds/opengds.db
 ```
 
-`gdsadm` opens the store read-only and can be used while `opengdsd` runs.
+`gdsadm` opens the store read-only and can be used while `opengdsd` runs. `apps list` prints one record per line, tab-separated: the record number, the id's GUID, the type, the ApplicationUri, and the ApplicationId as `apps unregister --id` takes it.
 
 ### Watching events live
 
