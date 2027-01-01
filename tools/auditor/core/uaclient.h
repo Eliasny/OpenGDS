@@ -35,6 +35,12 @@ UA_Client *uac_new_secure_mode(const gds_buf *cert, const gds_buf *key,
                                const char *applicationUri, const char *policyUri,
                                UA_MessageSecurityMode mode);
 
+/* For a client that asks for the discovery services only (GetEndpoints,
+ * FindServers), after UA_ClientConfig_setDefault: names the channel without
+ * security. A target need not list an endpoint without security; open62541's
+ * client would then choose none and give up before it sends the request. */
+GDS_MUST_CHECK UA_StatusCode uac_discovery_config(UA_ClientConfig *cc);
+
 /* c accepts Bad_CertificateTimeInvalid for one server certificate, the one
  * with exactly the bytes of cert, which must outlive c: the way back to a
  * server that presents an expired certificate the Auditor pushed. Every other
