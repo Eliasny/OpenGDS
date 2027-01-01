@@ -1193,12 +1193,12 @@ static const char *const realFiles[] = {"ca.crl",
 #define REAL_FILES GDS_ARRAY_SIZE(realFiles)
 
 typedef struct {
-    gds_buf issuer[GDS_CA_ISSUERS]; /* RSA, P-256, P-384 */
+    gds_buf issuer[GDS_CA_ISSUERS_BASE]; /* RSA, P-256, P-384 */
     gds_buf token;                  /* the token certificate and its issuer */
 } ca_ids;
 
 static void ca_ids_free(ca_ids *c) {
-    for(size_t i = 0; i < GDS_CA_ISSUERS; i++)
+    for(size_t i = 0; i < GDS_CA_ISSUERS_BASE; i++)
         gds_buf_free(&c->issuer[i]);
     gds_buf_free(&c->token);
 }
@@ -1223,7 +1223,7 @@ static bool ca_open(const char *dir, ca_ids *out) {
     if(!ca)
         return false;
     bool ok = true;
-    for(unsigned i = 0; i < GDS_CA_ISSUERS; i++)
+    for(unsigned i = 0; i < GDS_CA_ISSUERS_BASE; i++)
         ok = CHECK(gds_ca_get_issuer_cert(ca, (gds_ca_issuer)i, &out->issuer[i]) == GDS_OK) && ok;
     ok = CHECK(gds_ca_token_chain(ca, SERVICE_URI, &out->token) == GDS_OK) && ok;
     gds_ca_close(ca);
@@ -1256,7 +1256,7 @@ static void same_ca(const char *ca, const ca_ids *orig) {
     ca_ids now;
     path f;
     if(ca_open(ca, &now)) {
-        for(size_t i = 0; i < GDS_CA_ISSUERS; i++)
+        for(size_t i = 0; i < GDS_CA_ISSUERS_BASE; i++)
             CHECK(same_buf(&orig->issuer[i], &now.issuer[i]));
         CHECK(same_buf(&orig->token, &now.token));
     }
@@ -1450,7 +1450,7 @@ static void busy_ca(const paths *p, const char *realDb, const char *realCa) {
 static void revoke_in(const char *dir, uint8_t serial, int entries) {
     gds_ca *ca = open_ca(dir);
     gds_buf sn = {&serial, 1};
-    for(unsigned i = 0; ca && i < GDS_CA_ISSUERS; i++) {
+    for(unsigned i = 0; ca && i < GDS_CA_ISSUERS_BASE; i++) {
         gds_buf der = {0};
         CHECK(gds_ca_revoke_issuer(ca, (gds_ca_issuer)i, &sn) == GDS_OK);
         CHECK(gds_ca_get_issuer_crl(ca, (gds_ca_issuer)i, &der) == GDS_OK);
@@ -1543,6 +1543,45 @@ static void test_real_ca(const paths *p) {
         real_failures(p, archive, realDb, realCa, st, &app);
         busy_ca(p, realDb, realCa);
         newest_crls(p, archive, realCa);
+    }
+    gds_store_close(st);
+    ca_ids_free(&orig);
+    (void)unlink(archive);
+}
+
+/* The four CAs that exist where their directory was made: their directories
+ * are backed up and come back like any other. */
+static void test_more_cas(const paths *p) {
+    static const char *const dirs[] = {"brainpoolP256r1", "brainpoolP384r1", "curve25519",
+                                       "curve448"};
+    static const char *const files[] = {"ca.crl", "ca.der", "ca.key.pem"};
+    path realDb, realCa, archive, db, ca, a, b;
+    join(realDb, p->dir, "/more.db");
+    join(realCa, p->dir, "/more-ca");
+    join(archive, p->dest, "/more.ogdsbak");
+    join(db, p->dest, "/more-restored.db");
+    join(ca, p->dest, "/more-restored-ca");
+    CHECK(gds_mkdirs(realCa, 0700) == GDS_OK);
+    for(size_t i = 0; i < GDS_ARRAY_SIZE(dirs); i++)
+        CHECK(gds_path(a, sizeof(a), "%s/%s", realCa, dirs[i]) == GDS_OK &&
+              gds_mkdirs(a, 0700) == GDS_OK);
+    ca_ids orig;
+    gds_store *st = NULL;
+    UA_Guid app;
+    bool made = ca_open(realCa, &orig);
+    seed(realDb, join(a, realCa, "/" GDS_JOURNAL_FILE), &st, &app);
+    gds_restore_summary sum;
+    if(made && st && CHECK(gds_backup_create(realDb, realCa, archive, &pass, COST) == GDS_OK) &&
+       CHECK(gds_backup_restore(archive, &pass, db, ca, NULL, 0, NULL, NULL, &sum) == GDS_OK)) {
+        for(size_t i = 0; i < GDS_ARRAY_SIZE(dirs); i++)
+            for(size_t j = 0; j < GDS_ARRAY_SIZE(files); j++) {
+                CHECK(gds_path(a, sizeof(a), "%s/%s/%s", realCa, dirs[i], files[j]) == GDS_OK &&
+                      gds_path(b, sizeof(b), "%s/%s/%s", ca, dirs[i], files[j]) == GDS_OK);
+                CHECK(same_file(a, b, NULL));
+                CHECK_EQ_INT(mode_of(b), 0600);
+            }
+        same_ca(ca, &orig);
+        clean(db, ca);
     }
     gds_store_close(st);
     ca_ids_free(&orig);
@@ -1700,5 +1739,6 @@ int main(int argc, char **argv) {
     gds_store_close(st);
     (void)unlink(archive);
     test_real_ca(&p);
+    test_more_cas(&p);
     return CHECK_DONE();
 }

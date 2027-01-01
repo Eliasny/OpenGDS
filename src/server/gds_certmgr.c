@@ -14,6 +14,7 @@
  * certificate carries the record's ApplicationUri, §7.2).
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/nodeids.h>
+#include <openssl/err.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
@@ -75,11 +76,15 @@ static UA_StatusCode group_arg(gds_server *s, size_t inputSize, const UA_Variant
 
 /* DefaultApplicationGroup.CertificateTypes (12 §7.8.3.1): the types the CA
  * issues for the group, those whose issuer the CA slot has. RsaMin is
- * deprecated with its SecurityPolicies; Elias chose RSA, P-256 and P-384
- * for 1.0 (2026-11-09). The first entry is the default. */
+ * deprecated with its SecurityPolicies and is not issued. The first entry is
+ * the default. */
 static const UA_UInt32 groupCertTypes[] = {UA_NS0ID_RSASHA256APPLICATIONCERTIFICATETYPE,
                                            UA_NS0ID_ECCNISTP256APPLICATIONCERTIFICATETYPE,
-                                           UA_NS0ID_ECCNISTP384APPLICATIONCERTIFICATETYPE};
+                                           UA_NS0ID_ECCNISTP384APPLICATIONCERTIFICATETYPE,
+                                           UA_NS0ID_ECCBRAINPOOLP256R1APPLICATIONCERTIFICATETYPE,
+                                           UA_NS0ID_ECCBRAINPOOLP384R1APPLICATIONCERTIFICATETYPE,
+                                           UA_NS0ID_ECCCURVE25519APPLICATIONCERTIFICATETYPE,
+                                           UA_NS0ID_ECCCURVE448APPLICATIONCERTIFICATETYPE};
 
 const gds_buf *gds_issuer_cert(const gds_server *s, UA_UInt32 certType) {
     gds_ca_issuer i;
@@ -102,9 +107,63 @@ static bool offered(const gds_server *s, UA_UInt32 type) {
     return gds_issuer_cert(s, type) != NULL;
 }
 
-const gds_buf *gds_issuer_for(const gds_server *s, UA_UInt32 certType) {
-    const gds_buf *b = gds_issuer_cert(s, certType);
-    return b ? b : &s->caCert; /* requests stored before ECC are all RSA */
+void gds_cas_parse(const gds_server *s, X509 *ca[GDS_CA_ISSUERS]) {
+    for(size_t i = 0; i < GDS_CA_ISSUERS; i++) {
+        const unsigned char *p = s->issuerCert[i].data;
+        ca[i] = s->issuerCert[i].len ? d2i_X509(NULL, &p, (long)s->issuerCert[i].len) : NULL;
+    }
+}
+
+void gds_cas_free(X509 *ca[GDS_CA_ISSUERS]) {
+    for(size_t i = 0; i < GDS_CA_ISSUERS; i++) {
+        X509_free(ca[i]);
+        ca[i] = NULL;
+    }
+}
+
+bool gds_signed_by(X509 *const ca[GDS_CA_ISSUERS], X509 *x, gds_ca_issuer *i) {
+    unsigned first = (unsigned)*i;
+    bool found = false;
+    (void)ERR_set_mark(); /* every other CA's key fails, and says so */
+    for(unsigned n = 0; x && !found && n <= GDS_CA_ISSUERS; n++) {
+        unsigned c = n == 0 ? first : n - 1;
+        EVP_PKEY *k = c < GDS_CA_ISSUERS && (n == 0 || c != first) && ca[c]
+                          ? X509_get0_pubkey(ca[c])
+                          : NULL;
+        found = k && X509_verify(x, k) == 1;
+        if(found)
+            *i = (gds_ca_issuer)c; // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange): c < GDS_CA_ISSUERS
+    }
+    (void)ERR_pop_to_mark();
+    return found;
+}
+
+const gds_buf *gds_issuer_for(const gds_server *s, UA_UInt32 certType, const gds_buf *cert) {
+    gds_ca_issuer i = GDS_CA_ISSUER_RSA, type = GDS_CA_ISSUER_RSA;
+    if(gds_ca_issuer_of(certType, &type))
+        i = type; /* tried first */
+    const unsigned char *p = cert->data;
+    X509 *x = cert->len ? d2i_X509(NULL, &p, (long)cert->len) : NULL;
+    X509 *ca[GDS_CA_ISSUERS];
+    gds_cas_parse(s, ca);
+    bool found = gds_signed_by(ca, x, &i);
+    gds_cas_free(ca);
+    X509_free(x);
+    if(!found) {
+        gds_ca_missing(type);
+        return NULL;
+    }
+    return &s->issuerCert[i];
+}
+
+void gds_ca_missing(gds_ca_issuer issuer) {
+    const char *dir = gds_ca_issuer_dir(issuer);
+    if(dir)
+        fprintf(stderr, "opengds: no CA for ca_dir/%s, which issued certificates in the store: "
+                        "the directory is missing or holds another key (or the signer is older "
+                        "than it); restore it from the backup, do not make an empty one\n", dir);
+    else
+        fprintf(stderr, "opengds: no CA of this server issued a certificate in the store\n");
 }
 
 bool gds_group_type(const gds_server *s, const UA_NodeId *t, UA_UInt32 *type) {
@@ -555,10 +614,11 @@ static gds_status deliver(gds_server *s, gds_request *q, gds_buf *key) {
 }
 
 /* key: the generated private key of a key pair request, else empty. */
-static UA_StatusCode finish_outputs(gds_server *s, const gds_request *q, const gds_buf *key,
+static UA_StatusCode finish_outputs(const gds_request *q, const gds_buf *ib, const gds_buf *key,
                                     UA_Variant *output) {
+    if(!ib)
+        return UA_STATUSCODE_BADUNEXPECTEDERROR; /* take_result is Good only with one */
     UA_ByteString cert = {q->cert.len, q->cert.data}, pk = {key->len, key->data};
-    const gds_buf *ib = gds_issuer_for(s, q->certType);
     UA_ByteString issuer = {ib->len, ib->data};
     UA_StatusCode r = UA_Variant_setScalarCopy(&output[0], &cert, &UA_TYPES[UA_TYPES_BYTESTRING]);
     if(r == UA_STATUSCODE_GOOD)
@@ -582,9 +642,10 @@ static bool same_caller(const void *sessionContext, const gds_request *q) {
  * generated key in key, and the request is Delivered from now on. A
  * certificate may be fetched again (a client that lost the answer); a key
  * pair is handed over once, then its request is not valid any more and the
- * client starts a new one (§7.9.5). */
+ * client starts a new one (§7.9.5). *issuer: the CA that signed it. */
 static UA_StatusCode take_result(gds_server *s, const void *sessionContext, const UA_Guid *appId,
-                                 const UA_Guid *reqId, gds_request *q, gds_buf *key) {
+                                 const UA_Guid *reqId, gds_request *q, gds_buf *key,
+                                 const gds_buf **issuer) {
     bool lost = false; /* the key of a signed key pair request is gone */
     gds_lock(s);
     gds_status st = gds_store_req_get(s->store, reqId, q);
@@ -594,6 +655,11 @@ static UA_StatusCode take_result(gds_server *s, const void *sessionContext, cons
         st = GDS_EDENIED;
     if(st == GDS_OK && q->state == GDS_REQ_DELIVERED && q->csr.len == 0)
         st = GDS_ENOTFOUND;
+    /* a certificate whose CA is gone is not handed out with another one's:
+     * it stays Issued until the CA is back */
+    if(st == GDS_OK && (q->state == GDS_REQ_ISSUED || q->state == GDS_REQ_DELIVERED) &&
+       !(*issuer = gds_issuer_for(s, q->certType, &q->cert)))
+        st = GDS_EREMOTE;
     if(st == GDS_OK && q->state == GDS_REQ_ISSUED) {
         st = deliver(s, q, key);
         lost = st == GDS_OK && q->state == GDS_REQ_FAILED;
@@ -643,9 +709,10 @@ static GDS_METHOD(finish_request) {
     gds_request q;
     memset(&q, 0, sizeof(q));
     gds_buf key = {0};
-    r = take_result(s, sessionContext, &appId, &reqId, &q, &key);
+    const gds_buf *issuer = NULL; /* set for every Good answer */
+    r = take_result(s, sessionContext, &appId, &reqId, &q, &key, &issuer);
     if(r == UA_STATUSCODE_GOOD)
-        r = finish_outputs(s, &q, &key, output);
+        r = finish_outputs(&q, issuer, &key, output);
     if(r == UA_STATUSCODE_GOOD)
         audit_delivered(s, sessionContext, q.certType, inputSize, input);
     gds_buf_free_secret(&key);
@@ -892,11 +959,22 @@ static UA_StatusCode revocation(gds_server *s, gds_ca_issuer issuer, X509 *cert,
     return revoked ? UA_STATUSCODE_BADCERTIFICATEREVOKED : UA_STATUSCODE_GOOD;
 }
 
+/* Whether one of the CAs has the name of cert's issuer */
+static bool issuer_named(X509 *const ca[GDS_CA_ISSUERS], const X509 *cert) {
+    bool found = false;
+    for(unsigned i = 0; !found && i < GDS_CA_ISSUERS; i++)
+        found = ca[i] && X509_NAME_cmp(X509_get_issuer_name(cert),
+                                       X509_get_subject_name(ca[i])) == 0;
+    return found;
+}
+
 /* The first error found: Bad_CertificateInvalid for a certificate that does
  * not parse or whose signature does not verify ("The CertificateManager
  * shall check the signature"), Bad_CertificateRevocationUnknown for one
- * this CA did not issue, Bad_CertificateRevoked, else Good. Any session on
- * an authenticated channel may call it; opengdsd has no other kind. */
+ * this CA did not issue, Bad_CertificateRevoked, else Good. The issuing CA
+ * is the one whose key signed the certificate (gds_signed_by); a name alone
+ * tells only the two errors apart. Any session on an authenticated channel
+ * may call it; opengdsd has no other kind. */
 static GDS_METHOD(check_revocation_status) {
     GDS_METHOD_UNUSED;
     (void)sessionContext;
@@ -907,27 +985,19 @@ static GDS_METHOD(check_revocation_status) {
     if(gds_arg_bytes(&input[0], GDS_MAX_CERT_SIZE, &in) != UA_STATUSCODE_GOOD)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     gds_buf der = {in->data, in->length};
-    X509 *cert = parse_der(&der), *ca = NULL;
+    X509 *cert = parse_der(&der), *ca[GDS_CA_ISSUERS];
+    gds_cas_parse(s, ca);
     gds_ca_issuer issuer = GDS_CA_ISSUER_RSA;
-    for(unsigned i = 0; cert && !ca && i < GDS_CA_ISSUERS; i++) { /* the issuer by name */
-        ca = parse_der(&s->issuerCert[i]);
-        issuer = (gds_ca_issuer)i; // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange): i < GDS_CA_ISSUERS
-        if(ca && X509_NAME_cmp(X509_get_issuer_name(cert), X509_get_subject_name(ca)) != 0) {
-            X509_free(ca);
-            ca = NULL;
-        }
-    }
-    EVP_PKEY *caKey = ca ? X509_get0_pubkey(ca) : NULL;
     UA_StatusCode status;
     UA_DateTime validity = 0; /* DateTime.MinValue: unknown */
-    if(cert && !caKey)
-        status = UA_STATUSCODE_BADCERTIFICATEREVOCATIONUNKNOWN; /* not issued by this CA */
-    else if(!cert || X509_verify(cert, caKey) != 1)
-        status = UA_STATUSCODE_BADCERTIFICATEINVALID;
-    else
+    if(cert && gds_signed_by(ca, cert, &issuer))
         status = revocation(s, issuer, cert, &validity);
+    else if(cert && !issuer_named(ca, cert))
+        status = UA_STATUSCODE_BADCERTIFICATEREVOCATIONUNKNOWN; /* not issued by this CA */
+    else
+        status = UA_STATUSCODE_BADCERTIFICATEINVALID;
     X509_free(cert);
-    X509_free(ca);
+    gds_cas_free(ca);
     UA_StatusCode r = UA_Variant_setScalarCopy(&output[0], &status, &UA_TYPES[UA_TYPES_STATUSCODE]);
     if(r == UA_STATUSCODE_GOOD)
         r = UA_Variant_setScalarCopy(&output[1], &validity, &UA_TYPES[UA_TYPES_DATETIME]);

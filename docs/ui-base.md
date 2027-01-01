@@ -200,7 +200,8 @@ The server's certificate is checked against an explicit trust list (OPC
 its certificate and SHA-1 thumbprint and asks whether to trust it
 ("Trust this server"; Cancel is the default). A trusted certificate is
 saved in the program's store (below) and trusted from then on. The
-dialog trusts that one certificate, not its CA:
+dialog trusts that one certificate, and its CA only for one thing, a
+renewal of it (below):
 
 - A CA certificate (basicConstraints cA, and a keyUsage with keyCertSign and
   cRLSign) cannot be trusted as a server's certificate: every certificate the
@@ -234,16 +235,58 @@ the dialog says so; it does not try again by itself. Clearing the field
 ends all revocation checks. Without the CA's revocation list the program
 cannot see that a trusted certificate was revoked.
 
-When the program trusts another certificate with the same ApplicationUri,
-the question says so. Whether the same CA issued both is checked with the CA
-certificate the server sends after the new one:
+A renewal of a trusted certificate by the same CA is accepted without a
+question (`ogui_pki_is_renewal`): the dialog stores the new certificate as
+"Trust this server" would, removes the older one and connects. Whoever
+trusted the server's certificate has in effect trusted its CA to issue the
+next one.
+
+"The same CA" is the CA that the trusted certificate names. A signature
+that verifies does not identify the key that made it, so the CA certificate
+the server sends counts only when all of this holds:
+
+- it is a CA certificate (as above);
+- it issued itself (issuer name equals subject name, signed with its own
+  key), so a CA certificate that another CA issued does not count;
+- the authority key identifier of the trusted certificate is the SHA-1 of
+  its key, computed from the key;
+- that of the new certificate is the same;
+- its key verifies the new and the trusted certificate.
+
+The renewal needs this too:
+
+- the new certificate has the ApplicationUri of a trusted one, was issued
+  later and is no CA certificate;
+- the new certificate and that CA certificate are valid now;
+- every trusted certificate that the renewal would remove is of that CA;
+- the new certificate names the host of the address.
+
+As soon as the new certificate is stored the dialog says so, also beside an
+error that follows, such as a wrong password. Once connected, the status bar
+of the window the dialog is for says which certificate was taken
+(fingerprint, valid until) until the next sign-in. A window that is not of
+the shell (`ogui_shell_new`) shows nothing there. Whether the CA has revoked
+the new certificate is not known here, so a program that has to know that is
+given the CA certificate and its revocation list, which check the server by
+the CA and never lead to this.
+
+The first question about a server says whether such a renewal will be
+accepted (`ogui_pki_can_renew`: the server sent a CA certificate that meets
+the conditions above for its own certificate). A program that shows
+`ogui_cert_trust_dialog` itself is expected to accept renewals with
+`ogui_pki_is_renewal`, as the text says.
+
+In every other case where the program trusts another certificate with the
+same ApplicationUri, the question says so. Whether the same CA issued both
+is checked with the CA certificate the server sends after the new one, by
+the five conditions above:
 
 | The new certificate | What the question says |
 |---|---|
 | of the same CA, issued later | the server shows a new certificate, as after a renewal |
 | of the same CA, issued earlier | the trusted one is the later one |
-| that CA certificate issued only one of the two | it differs and does not come from the same CA |
-| no CA certificate that issued either | it differs, and it cannot be told whether the same CA issued both |
+| that CA certificate issued only one of the two, and its key does not verify the other | it differs and does not come from the same CA |
+| anything else, such as no CA certificate, or one that another CA issued | it differs, and it cannot be told whether the same CA issued both |
 
 The first two inform. The last two warn: a certificate of another CA, and one
 of which nothing can be told, are also what somebody who pretends to be the
@@ -320,12 +363,14 @@ reads a TrustList object with Open, Read and Close (OPC 10000-12 §7.8.2.2).
 
 | Test | What |
 |------|------|
+| `ui_pki` | which new certificate of a trusted server is accepted without a question, on certificates made in the test; no display |
 | `ui_core` | certificate and CRL facts, CRL signer and age, comparison cases, StatusCode names against open62541, priority bands, audit event types; no pass phrase asked at the terminal |
 | `integration_ui_session` | `OguiSession` against a real `opengdsd`: no trust, server certificate fetch, wrong password, sign-in, a waiting request as a DialogCondition with ConditionRefresh, a job, the DefaultApplicationGroup trust list, Respond2 approval (the pull client then finishes), disconnect, the CA certificate the server sends, the pinned certificate with it and without the CA file, and `ogui_session_shutdown` |
 | `ui_trust_list` | `ogui_session_read_trust_list` against a GDS whose Reads return less than asked for (the same list), or more (Bad_UnexpectedError), or whose last one is a Null Variant |
 | `ui_smoke` | every part on a display (xvfb-run) |
 | `ui_screenshots` | the gallery pictures |
 | `integration_ui_signin` | the sign-in dialog in a window with the Manager's pages against a real `opengdsd`, which is stopped for a moment to hold an answer back: a sign-in cancelled while it runs, then a second one; a failed sign-in while the program signs in by itself; the text of the page Applications while and after a reading; the dialog's error texts; trust without a CA file, a revocation list of another CA, and a server that sends no CA certificate (display needed) |
+| `integration_ui_renewed` | the sign-in against a real `opengdsd` that renews its certificate, by an address the certificate does not name and with a wrong password first, then a server of another CA at the address (display needed) |
 | `ui_shell` | the shortcuts and tools of the window, on a display (xvfb-run); the first tool of the OpenGDS Manager's pages in a window of their own and embedded; the trust list's choices, messages and files, the password length range, a file that cannot be written, the order of the event list, the status of an application whose certificates are not given, and that dialogs fit the screen and end at their buttons; what "Trust this server" stores and removes, the question about another certificate of a trusted application, and that a CA certificate is not trusted as a server's |
 | `ui_shell_keys` | real key presses (`xdotool`; left out without it): Ctrl+C in a text field, a property and a table, typing around Ctrl+F, F5 and Ctrl+Q from a text field, the keys in a dialog, Escape in each kind of modal window, Tab out of the Register form's Discovery URLs, and the close button of a tab in the background |
 | `integration_ui_close` | the same window and server: a form that goes with its window; the pages' window and the sign-in dialog destroyed before their answers; a sign-in cancelled, also under the trust question (display needed; the memory faults show under ASan) |

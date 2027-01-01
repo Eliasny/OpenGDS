@@ -52,14 +52,14 @@ static gds_status put_ua(const char *target, const char *name, const void *v,
 
 /* ---- fuzz_csr ---- */
 
-static gds_status ec_csr(gds_buf *out) {
+/* A request for a new key (taken); md NULL for EdDSA. */
+static gds_status key_csr(EVP_PKEY *key, const EVP_MD *md, gds_buf *out) {
     memset(out, 0, sizeof(*out));
-    EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
     X509_REQ *req = X509_REQ_new();
     unsigned char *der = NULL;
     int len = 0;
     if(key && req && X509_REQ_set_pubkey(req, key) == 1 &&
-       X509_REQ_sign(req, key, EVP_sha256()) > 0)
+       X509_REQ_sign(req, key, md) > 0)
         len = i2d_X509_REQ(req, &der);
     gds_status r = len > 0 ? gds_buf_dup(der, (size_t)len, out) : GDS_ECRYPTO;
     OPENSSL_free(der);
@@ -80,11 +80,29 @@ static gds_status seeds_csr(void) {
     if(r == GDS_OK)
         r = put("fuzz_csr", "rsa2048-badsig.der", NULL, 0, rsa.data, rsa.len);
     if(r == GDS_OK)
-        r = ec_csr(&ec);
+        r = key_csr(EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256"), EVP_sha256(), &ec);
     if(r == GDS_OK)
         r = put("fuzz_csr", "p256.der", NULL, 0, ec.data, ec.len);
     gds_buf_free(&rsa);
     gds_buf_free(&ec);
+    static const struct {
+        const char *name, *group; /* of "EC", else the key type */
+        const char *type;
+        bool sha384;
+    } more[] = {{"brainpoolP256r1.der", "brainpoolP256r1", "EC", false},
+                {"brainpoolP384r1.der", "brainpoolP384r1", "EC", true},
+                {"ed25519.der", NULL, "ED25519", false},
+                {"ed448.der", NULL, "ED448", false}};
+    for(size_t i = 0; r == GDS_OK && i < sizeof(more) / sizeof(more[0]); i++) {
+        gds_buf csr = {0};
+        EVP_PKEY *k = more[i].group ? EVP_PKEY_Q_keygen(NULL, NULL, "EC", more[i].group)
+                                    : EVP_PKEY_Q_keygen(NULL, NULL, more[i].type);
+        const EVP_MD *md = !more[i].group ? NULL : more[i].sha384 ? EVP_sha384() : EVP_sha256();
+        r = key_csr(k, md, &csr);
+        if(r == GDS_OK)
+            r = put("fuzz_csr", more[i].name, NULL, 0, csr.data, csr.len);
+        gds_buf_free(&csr);
+    }
     return r;
 }
 

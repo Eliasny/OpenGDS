@@ -6,8 +6,10 @@
  * writable by anyone else), never from opengdsd, so a compromised opengdsd
  * or embedder can ask for an export but cannot choose who can open it.
  *
- * Format "OGKX" version 1, big-endian:
- *   header      magic "OGKX" | version u16 = 1 | nRecipients u16 |
+ * Format "OGKX" version 1 or 2, big-endian. Version 1 holds issuers RSA,
+ * P-256 and P-384, at most those three; version 2 is the same with any
+ * gds_ca_issuer, and is written only when one of the others is in it.
+ *   header      magic "OGKX" | version u16 | nRecipients u16 |
  *               created i64 (Unix seconds)
  *   recipients  nRecipients times: public key (X25519, 32) | enc (32) |
  *               wrapped content key (32 + 16)
@@ -34,6 +36,10 @@
 
 #define GDS_SEAL_KEY_LEN 32u
 #define GDS_SEAL_MAX_RECIPIENTS 16u
+/* Beyond these an export fails: GDS_EINVAL for one DER over GDS_SEAL_MAX_ITEM,
+ * GDS_ETOOBIG for a sealed copy over GDS_SEAL_MAX. The plaintext is put
+ * together in OpenSSL's secure heap: in opengds-signer, whose heap has
+ * 64 KiB, GDS_ENOMEM when it finds no room there. */
 #define GDS_SEAL_MAX_ITEM ((size_t)32 * 1024) /* each DER */
 #define GDS_SEAL_MAX ((size_t)120 * 1024)     /* fits one signer reply */
 

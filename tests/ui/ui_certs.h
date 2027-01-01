@@ -35,8 +35,52 @@ static inline gboolean test_cert_ext(X509 *x, X509 *issuer, int nid, const char 
     return ok;
 }
 
-/* Self-signed for issuer NULL; uri NULL: a CA. Valid from `from` seconds from
- * now; comment: the length of an extension that only makes it big */
+/* Signs c again, by issuer (itself for NULL) */
+static inline gboolean test_cert_sign(test_cert *c, const test_cert *issuer) {
+    unsigned char *der = NULL;
+    const int n = X509_sign(c->x, issuer ? issuer->key : c->key, EVP_sha256()) > 0
+                      ? i2d_X509(c->x, &der)
+                      : -1;
+    if(n > 0) {
+        if(c->der)
+            g_bytes_unref(c->der);
+        c->der = g_bytes_new(der, (gsize)n);
+    }
+    OPENSSL_free(der);
+    return n > 0;
+}
+
+/* Takes the extension nid from x, if it has one */
+static inline void test_cert_drop(X509 *x, int nid) {
+    const int at = X509_get_ext_by_NID(x, nid, -1);
+    if(at >= 0)
+        X509_EXTENSION_free(X509_delete_ext(x, at));
+}
+
+/* The authority key identifier of c is set by hand to the one of the key of
+ * `named`, or c has none (NULL); signed again by issuer */
+static inline gboolean test_cert_set_issuer_id(test_cert *c, const test_cert *issuer,
+                                               const test_cert *named) {
+    test_cert_drop(c->x, NID_authority_key_identifier);
+    gboolean ok = TRUE;
+    if(named) {
+        unsigned char md[EVP_MAX_MD_SIZE];
+        unsigned int n = 0;
+        AUTHORITY_KEYID *id = AUTHORITY_KEYID_new();
+        ok = id && (id->keyid = ASN1_OCTET_STRING_new()) != NULL &&
+             X509_pubkey_digest(named->x, EVP_sha1(), md, &n) == 1 &&
+             ASN1_OCTET_STRING_set(id->keyid, md, (int)n) == 1 &&
+             X509_add1_ext_i2d(c->x, NID_authority_key_identifier, id, 0,
+                               X509V3_ADD_DEFAULT) == 1;
+        AUTHORITY_KEYID_free(id);
+    }
+    return ok && test_cert_sign(c, issuer);
+}
+
+/* Self-signed for issuer NULL; uri NULL: a CA. The authority key identifier
+ * names the issuer's key, as in certificates of opengdsd. Valid from `from`
+ * seconds from now; comment: the length of an extension that only makes it
+ * big */
 static inline gboolean test_cert_make(test_cert *c, const char *cn, const test_cert *issuer,
                                       const char *uri, long from, size_t comment) {
     static long serial = 1;
@@ -56,7 +100,10 @@ static inline gboolean test_cert_make(test_cert *c, const char *cn, const test_c
                   X509_set_pubkey(c->x, c->key) == 1 &&
                   test_cert_ext(c->x, up, NID_basic_constraints,
                                 uri ? "CA:FALSE" : "critical,CA:TRUE") &&
-                  test_cert_ext(c->x, up, NID_subject_key_identifier, "hash");
+                  test_cert_ext(c->x, up, NID_subject_key_identifier, "hash") &&
+                  test_cert_ext(c->x, up, NID_authority_key_identifier, "keyid:always");
+    if(!uri)
+        ok = ok && test_cert_ext(c->x, up, NID_key_usage, "critical,keyCertSign,cRLSign");
     if(uri) {
         char *san = g_strdup_printf("URI:%s,IP:127.0.0.1", uri);
         ok = ok && test_cert_ext(c->x, up, NID_subject_alt_name, san);
@@ -67,28 +114,14 @@ static inline gboolean test_cert_make(test_cert *c, const char *cn, const test_c
         ok = ok && test_cert_ext(c->x, up, NID_netscape_comment, text);
         g_free(text);
     }
-    ok = ok && X509_sign(c->x, issuer ? issuer->key : c->key, EVP_sha256()) > 0;
-    unsigned char *der = NULL;
-    const int n = ok ? i2d_X509(c->x, &der) : -1;
-    if(n > 0)
-        c->der = g_bytes_new(der, (gsize)n);
-    OPENSSL_free(der);
-    return n > 0;
+    return ok && test_cert_sign(c, issuer);
 }
 
-/* Adds a keyUsage and signs the certificate, a self-signed one, again */
+/* Gives the certificate, a self-signed one, this keyUsage and no other, and
+ * signs it again */
 static inline gboolean test_cert_add_usage(test_cert *c, const char *usage) {
-    unsigned char *der = NULL;
-    const int n = test_cert_ext(c->x, c->x, NID_key_usage, usage) &&
-                          X509_sign(c->x, c->key, EVP_sha256()) > 0
-                      ? i2d_X509(c->x, &der)
-                      : -1;
-    if(n > 0) {
-        g_bytes_unref(c->der);
-        c->der = g_bytes_new(der, (gsize)n);
-    }
-    OPENSSL_free(der);
-    return n > 0;
+    test_cert_drop(c->x, NID_key_usage);
+    return test_cert_ext(c->x, c->x, NID_key_usage, usage) && test_cert_sign(c, NULL);
 }
 
 /* An empty revocation list of ca */

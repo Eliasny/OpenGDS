@@ -233,6 +233,11 @@ issued and are never stored.
   application does not have. Only when the trust list cannot be read and the
   stored one does not vouch for the certificate does the request stay pending.
   Revocation lists are not looked at here.
+- **Certificate types.** `certificateType` may be an RSA type, EccNistP256 or
+  EccNistP384. For EccBrainpoolP256r1, EccBrainpoolP384r1, EccCurve25519 and
+  EccCurve448 a run ends with Bad_NotSupported at the connect step, before it
+  connects: no connection to the GDS can use such a certificate yet.
+  (`gdsc_make_csr` makes their keys and requests.)
 - **Names in the CSR.** The CSR of a Server names the hosts of its
   DiscoveryUrls (§7.9.3), that of a Client only the ApplicationUri.
 - **An answer that gets lost.** When FinishRequest fails without an answer
