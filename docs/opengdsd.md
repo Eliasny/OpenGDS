@@ -68,7 +68,7 @@ hostname = gds.example.com, gds, 192.0.2.10
 The first entry is the one that is announced and listened on: `opengdsd` listens on the addresses that name resolves to, and does not start if it cannot. The other entries are names and addresses that lead there; they do not open further listen sockets. Every entry goes into the certificate and into the DiscoveryUrls of the GDS's own record. A name is one host name or IP address, without scheme or port; an IPv6 address may stand in brackets. No label of a name is empty or begins or ends with a hyphen; one dot at the end is allowed and dropped. Without `hostname` the machine's host name is used. With `loopback_only = true` the certificate names `localhost` and `127.0.0.1`. When the certificate in `data_dir/own/` does not name all of them, for instance after `hostname` changed, `opengdsd` gets a new one at its next start. A client that pinned the old certificate itself, rather than the CA, has to be given the new one. At that start the DiscoveryUrls of the GDS's own record are set to what `opengds.conf` says.
 A changed `port` changes those DiscoveryUrls and not the certificate. On a machine whose address comes from DHCP, set `hostname` to a name, not to the address.
 
-The certificate also carries `application_uri`, the GDS's ApplicationUri (OPC 10000-6 §6.2.2), and a client that checks it refuses a certificate with another one (OPC 10000-4 §6.1.3). After `application_uri` changed, `opengdsd` gets a new certificate at its next start and registers a second record, for the new URI. URIs are compared byte for byte: a change of case is a change. The record of the former name stays registered, with its certificate, and `opengdsd` says so. When no client needs it any more, a DiscoveryAdmin removes it: `gdsadm apps unregister <old URI> CONNECTION`.
+The certificate also carries `application_uri`, the GDS's ApplicationUri (OPC 10000-6 §6.2.2), and a client that checks it refuses a certificate with another one (OPC 10000-4 §6.1.3). After `application_uri` changed, `opengdsd` gets a new certificate at its next start and registers a second record, for the new URI. URIs are compared byte for byte: a change of case is a change. A client that pinned the old certificate itself, rather than the CA, has to be given the new one. The record of the former name stays registered, with its certificate. `opengdsd` says so when it writes the new certificate at its start; when that start could not get one and `opengdsd` gets it later while it runs, the log has no line about the former record. When no client needs that record any more, a DiscoveryAdmin removes it: `gdsadm apps unregister '<old URI>' CONNECTION`. Unregistering revokes the certificates of that record, so do it only after `opengdsd` runs with its new certificate.
 
 ### Renewal
 
@@ -80,6 +80,7 @@ A renewal is logged as
 
 ```
 opengdsd: the GDS's own certificate was renewed; valid until 2027-11-24T10:00:00Z
+opengdsd: A client that trusted the old certificate itself, and not the CA, has to trust the new one.
 ```
 
 **If it fails**, the log says at which step and why. What happens then depends on whether the new pair was written.
