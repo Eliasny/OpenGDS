@@ -235,7 +235,8 @@ static void harvest(push_engine *e, UA_Client *c, const job_in *in,
     UA_StatusCode r = gdsc_get_rejected_list(c, &certs, &n);
     out->harvested = true; /* also on an error: try again next period */
     if(r != UA_STATUSCODE_GOOD && !channel_open(c)) {
-        /* so it ends when a device's list is larger than our message limit */
+        /* so it ends when a device's list is larger than our message limit.
+         * The library dials again at the next call: a push still follows */
         fprintf(stderr, "opengds: push: %s: GetRejectedList: %s and the connection is closed, as "
                         "by an answer of more than %u bytes: its rejected list is left out this "
                         "time\n", in->uri, UA_StatusCode_name(r), (unsigned)GDS_MSG_MAX_SIZE);
@@ -533,19 +534,6 @@ static void run_job(push_engine *e, const job_in *in, job_out *out) {
     }
     if(e->rejected && (in->reasons & (GDS_PUSH_REJECTED | GDS_PUSH_CHECK)))
         harvest(e, cl, in, &tl, out);
-    if((needTl || needCert) && !channel_open(cl)) {
-        /* the push of this period goes over a new connection */
-        const UA_StatusCode result = out->result;
-        gdsc_session_close(dev);
-        dev = open_server(e, in, &tl, out);
-        if(!dev || in_setup(dev, in, out)) {
-            gdsc_session_close(dev);
-            UA_TrustListDataType_clear(&tl);
-            return;
-        }
-        out->result = result;
-        cl = gdsc_session_client(dev);
-    }
     if(needTl || needCert)
         run_push(e, cl, in, &tl, cur, needTl, needCert, out);
     gdsc_session_close(dev);

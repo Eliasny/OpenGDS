@@ -1119,8 +1119,8 @@ static void case_setup_state(const char *bin, long port) {
 
 static unsigned long long certPushesBefore, harvestsBefore;
 
-static bool cert_pushed_anew(void) {
-    return status_of(SERVER_URI).certificatePushes > certPushesBefore;
+static bool harvested_anew(void) {
+    return status_of(SERVER_URI).rejectedHarvests > harvestsBefore;
 }
 
 /* The target moves to a device whose rejected list is larger than one
@@ -1137,11 +1137,13 @@ static void case_rejected_too_large(const char *bin, long port) {
     const UA_ByteString cert = {self.len, self.data};
     ok = ok && gds_server_trust_certificate(F.server, "test", &cert, 10000) == GDS_OK &&
          target(SERVER_URI, url);
-    ok = ok && wait_for(cert_pushed_anew, WAIT_S);
+    ok = ok && wait_for(harvested_anew, WAIT_S);
+    /* the job that gave up the harvest is the one that pushed */
     push_target_status st = status_of(SERVER_URI);
-    result("rejected-too-large-push", ok && st.lastResult == UA_STATUSCODE_GOOD,
+    result("rejected-too-large-harvest", ok, NULL);
+    result("rejected-too-large-push",
+           ok && st.certificatePushes > certPushesBefore && st.lastResult == UA_STATUSCODE_GOOD,
            UA_StatusCode_name(st.lastResult));
-    result("rejected-too-large-harvest", st.rejectedHarvests > harvestsBefore, NULL);
     gds_buf_free(&self);
 }
 
