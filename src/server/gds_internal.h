@@ -163,7 +163,6 @@ typedef struct gds_sign_waiter {
 
 struct gds_server {
     UA_Server *ua;
-    UA_UInt16 ns;
     gds_store *store;
     /* The store is single-writer: the server thread and the signing worker
      * take this lock around store calls only, never across a CA call. */
@@ -182,13 +181,12 @@ struct gds_server {
     pthread_mutex_t roleLock;
     gds_node_role role;
     UA_Byte serviceLevel;
+    UA_UInt16 ns;
     UA_DateTime estimatedReturnTime;
     /* signing worker (decision G7) */
     pthread_t worker;
-    bool workerStarted;
     pthread_mutex_t workLock;
     pthread_cond_t workCond;
-    bool workPending, workStop;
     /* The server's threads (gds_threads_start): the timer that tries again,
      * and, under plugLock, whether they are up and whether the pool for a
      * provider's calls is wanted */
@@ -201,6 +199,8 @@ struct gds_server {
                     * must not touch the server's nodes or namespaces */
     bool ptlBound;            /* ptlLock; here for packing */
     bool alarmDrainScheduled; /* alarmLock; here for packing */
+    bool workerStarted;
+    bool workPending, workStop;
     /* plugin privilege providers, fixed before the server runs */
     gds_privilege_provider privProviders[GDS_MAX_PRIVILEGE_PROVIDERS];
     size_t nPrivProviders;
@@ -303,13 +303,13 @@ struct gds_server {
      * whether the access control plugin was asked in it (gds_access.c); the
      * server thread only */
     size_t signinRejections;
+    /* the SecureChannel of the ActivateSession in work; 0: none known
+     * (gds_access.c); the server thread only */
+    uint32_t signinChannel;
     /* OPC 10000-18 (gds_roles.c, gds_users.c); fixed at gds_server_new */
     unsigned passwordMinLength;
     bool singleAdmin;
     bool signinAsked;
-    /* the SecureChannel of the ActivateSession in work; 0: none known
-     * (gds_access.c); the server thread only */
-    uint32_t signinChannel;
     /* the GDS methods that not every session may call, for the UserExecutable
      * attribute (gds_bind_method); fixed before the server runs */
     gds_role_method roleMethods[GDS_MAX_ROLE_METHODS];
@@ -448,6 +448,11 @@ void gds_cert_event_fields(const gds_server *s, UA_UInt32 certType, gds_cert_fie
  * "rejected: <reason>", actor the ClientUserId or NULL. Not under storeLock. */
 void gds_audit_rejected(gds_server *s, const char *actor, const gds_request *q,
                         const char *reason);
+/* The same for a KeyCredential request (gds_keycred.c), with
+ * KeyCredentialRequested (§8.5.9). uri is the application's ApplicationUri,
+ * NULL: that of its record. Not under storeLock. */
+void gds_keycred_audit_rejected(gds_server *s, const char *actor, const gds_kc_request *q,
+                                const UA_String *uri, const char *reason);
 /* A core method that runs part of its work on a plugin worker (A19):
  * run(ctx, caller, inputs) on a worker, then done(s, ctx, run's status,
  * output) on the server thread, whose status completes the call (also
@@ -626,9 +631,12 @@ GDS_MUST_CHECK gds_status gds_audit_raise(gds_server *s, const char *user,
 GDS_MUST_CHECK UA_StatusCode gds_revoke_install(gds_server *s);
 /* UnregisterApplication: revoke every certificate of appId (store first,
  * then the CA's CRL), then delete its record. If the CA fails, the
- * application stays registered. Server thread; takes storeLock for the
- * store parts only. */
-GDS_MUST_CHECK UA_StatusCode gds_revoke_and_delete_app(gds_server *s, const UA_Guid *appId);
+ * application stays registered. Once it is deleted, each request that
+ * waited gets its "rejected" event and its approval dialog ends; actor: the
+ * ClientUserId, or NULL.
+ * Server thread; takes storeLock for the store parts only. */
+GDS_MUST_CHECK UA_StatusCode gds_revoke_and_delete_app(gds_server *s, const UA_Guid *appId,
+                                                       const char *actor);
 /* KeyCredentials (gds_keycred.c, OPC 10000-12 §8.5). copy: the services
  * of the config (GDS_EINVAL for a bad one); install: their Objects and
  * methods, before the server runs; free: after UA_Server_delete. */
@@ -651,6 +659,9 @@ GDS_MUST_CHECK UA_StatusCode gds_approvals_raise(gds_server *s, const gds_reques
 GDS_MUST_CHECK UA_StatusCode gds_approvals_raise_kc(gds_server *s, const gds_kc_request *q,
                                                     const UA_String *appUri);
 void gds_approvals_drop(gds_server *s, const UA_Guid *reqId);
+/* The dialog of a request deleted with its application: its last event
+ * (Retain false), then gone. No answer is recorded. */
+void gds_approvals_withdraw(gds_server *s, const UA_Guid *reqId);
 /* The node role changed: re-synchronise the dialogs with the store on the
  * server thread (none on a STANDBY). Any thread. */
 void gds_approvals_role_changed(gds_server *s);

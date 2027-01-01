@@ -42,7 +42,7 @@ the service Object, which is itself Optional.
 | GetTrustList | Method | M | §7.9.9 | `gds.tl.get_trustlist` (pass) |
 | GetCertificateStatus | Method | M | §7.9.10 | `gds.cm.status_after_issue` (pass), `gds.cm.status_new` (pass) |
 | CheckRevocationStatus | Method | O | §7.9.11 | `gds.cm.check_bad_signature` (pass), `gds.cm.check_good` (pass), `gds.cm.check_revoked` (pass) |
-| CertificateRequestedAuditEventType | Event | M | §7.9.12 | `gds.ev.certificate_requested_delivered` (pass) |
+| CertificateRequestedAuditEventType | Event | M | §7.9.12 | `gds.ev.certificate_requested_delivered` (pass); a waiting request that is deleted with its application: `unit_cert_requests` (pass) |
 | CertificateDeliveredAuditEventType | Event | M | §7.9.13 | `gds.ev.certificate_requested_delivered` (pass) |
 | CertificateRevokedAuditEventType | Event | O | §7.9.14 | `gds.ev.certificate_revoked` (pass) |
 | CertificateManager roles | CertificateAuthorityAdmin, self-admin | M | §7.2 | `gds.acc.get_certificates_other` (pass), `gds.acc.revoke_needs_ca_admin` (pass), `gds.acc.sign_other` (pass), `gds.acc.tl_add_needs_ca_admin` (pass), `gds.sec.none_session` (pass); self-admin ends when the certificate is revoked: `unit_revoked_app` (pass) |
@@ -59,7 +59,7 @@ the service Object, which is itself Optional.
 | StartRequest (KeyCredential) | Method | M if service | §8.5.5 | `gds.kc.policy_without_key` (pass), `gds.kc.request_flow` (pass), `gds.kc.sign_only` (pass), `gds.kc.start_unknown_uri` (pass) |
 | FinishRequest (KeyCredential) | Method | M if service | §8.5.6 | `gds.kc.cancel` (pass), `gds.kc.finish_unknown` (pass), `gds.kc.request_flow` (pass) |
 | Revoke (KeyCredential) | Method | O | §8.5.7 | `gds.ev.keycred_revoked` (pass), `gds.kc.revoke` (pass), `gds.kc.revoke_unknown` (pass) |
-| KeyCredential audit events | Events | M if service | §8.5.8 - §8.5.11 | `gds.ev.keycred_requested_delivered` (pass), `gds.ev.keycred_revoked` (pass) |
+| KeyCredential audit events | Events | M if service | §8.5.8 - §8.5.11 | `gds.ev.keycred_requested_delivered` (pass), `gds.ev.keycred_revoked` (pass); an administrator's rejection: `unit_refused_audit` (pass); a waiting request that is deleted with its application: `unit_keycred` (pass) |
 | AuthorizationServices / AuthorizationServiceType | Object | O | §9.6.4 | `gds.az.service` (pass); the ServiceCertificate check before a token, SupportedRoles and the GeneratesEvent references: `unit_authz` |
 | RequestAccessToken | Method (deprecated) | O | §9.6.5 | **none** (not offered: deprecated) |
 | StartRequestToken | Method | O | §9.6.6 | `gds.az.sign_only` (pass), `gds.az.start_unknown_resource` (pass), `gds.az.token_flow` (pass); the AccessTokenRequestor Privilege (§9.2) ends when the certificate is revoked: `unit_revoked_app` (pass) |
