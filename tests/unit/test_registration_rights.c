@@ -1445,9 +1445,22 @@ static bool new_server(void) {
     return true;
 }
 
-static void *open_later(void *arg) {
-    (void)usleep(500000);
-    set_gate(arg, 0);
+/* Opens gate1 once gds_server_delete of the server has told the plugin
+ * workers to stop. The gate holds them, so the server is there until then. */
+static void *open_at_stop(void *arg) {
+    gds_server *s = arg;
+    bool stop = false;
+    for(int i = 0; i < 3000 && !stop; i++) {
+        pthread_mutex_lock(&s->plugLock);
+        stop = s->plugStop;
+        pthread_mutex_unlock(&s->plugLock);
+        if(!stop)
+            (void)usleep(10000);
+    }
+    if(!stop)
+        (void)fprintf(stderr, "gds_server_delete: no stop for the workers within 30 s\n");
+    CHECK(stop);
+    set_gate(&gate1, 0);
     return NULL;
 }
 
@@ -1464,6 +1477,7 @@ static void delete_cases(void) {
     static record r[GDS_PLUGIN_WORKERS + 2];
     static UA_StatusCode got[GDS_PLUGIN_WORKERS + 2];
     int c0 = hooks(), e0 = __atomic_load_n(&entered1, __ATOMIC_SEQ_CST);
+    bool held = false;
     set_gate(&gate1, 1);
     (void)new_rows();
     if(CHECK(zonea != NULL)) {
@@ -1473,7 +1487,7 @@ static void delete_cases(void) {
             zrec(&r[i], i == GDS_PLUGIN_WORKERS + 1 ? &zoneB : &zoneA, id);
             (void)send_register(zonea, &r[i], &got[i]);
         }
-        (void)reaches(&entered1, e0 + GDS_PLUGIN_WORKERS);
+        held = reaches(&entered1, e0 + GDS_PLUGIN_WORKERS);
         /* the two that no worker has reached yet are on the server */
         bool v = false;
         CHECK_EQ_INT(read_property(zonea, &v), UA_STATUSCODE_GOOD);
@@ -1481,7 +1495,10 @@ static void delete_cases(void) {
     stop_loop();
     CHECK_EQ_INT(hooks(), c0 + GDS_PLUGIN_WORKERS);
     pthread_t opener;
-    bool opening = CHECK(pthread_create(&opener, NULL, open_later, &gate1) == 0);
+    /* with no worker held, the server can be gone before the opener looks */
+    bool opening = held && CHECK(pthread_create(&opener, NULL, open_at_stop, F.s) == 0);
+    if(!opening)
+        set_gate(&gate1, 0);
     delete_server();
     if(opening)
         (void)pthread_join(opener, NULL);
