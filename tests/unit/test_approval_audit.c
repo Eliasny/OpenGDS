@@ -839,6 +839,41 @@ static void test_answers(UA_Client *ca, UA_UInt16 ns, const UA_Guid *app,
     check_no_nodes();
 }
 
+/* Unregistering ends the dialog of the request it deletes: those who see it
+ * get one last event with Retain FALSE, and no answer is on record. */
+static void test_withdrawn(UA_Client *ca, UA_UInt16 ns, const UA_Guid *app) {
+    UA_NodeId d = UA_NODEID_NULL;
+    seen_reset();
+    if(!CHECK_EQ_INT(start(ca, ns, app, &d), UA_STATUSCODE_GOOD))
+        return;
+    CHECK(wait_seen(1));
+    seen_reset();
+    UA_NodeId appId = UA_NODEID_GUID(ns, *app);
+    UA_Variant in;
+    UA_Variant_setScalar(&in, &appId, &UA_TYPES[UA_TYPES_NODEID]);
+    CHECK_EQ_INT(call(W[2].c, UA_NODEID_NUMERIC(ns, UA_GDSID_DIRECTORY),
+                      UA_NODEID_NUMERIC(ns, UA_GDSID_DIRECTORY_UNREGISTERAPPLICATION), &in, 1,
+                      NULL),
+                 UA_STATUSCODE_GOOD);
+    if(CHECK(wait_seen(1))) {
+        for(size_t k = 0; k < 2; k++) {
+            const seen_event *e = &W[k].ev[0];
+            CHECK_EQ_INT(e->type, DIALOG_TYPE);
+            CHECK(bool_is(&e->f[F_RETAIN], false));
+            UA_LocalizedText want = UA_LOCALIZEDTEXT(
+                "", "Request withdrawn: the application was unregistered");
+            CHECK(UA_Variant_hasScalarType(&e->f[F_MESSAGE],
+                                           &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]) &&
+                  UA_String_equal(&((const UA_LocalizedText *)e->f[F_MESSAGE].data)->text,
+                                  &want.text));
+        }
+    }
+    CHECK_EQ_INT(respond(W[1].c, &d, 0, "", NULL), UA_STATUSCODE_BADNODEIDUNKNOWN);
+    seen_reset();
+    CHECK_EQ_INT(refresh(&W[1]), UA_STATUSCODE_GOOD);
+    CHECK(wait_seen(0));
+}
+
 /* ---- the server ---- */
 
 static UA_Boolean running = true;
@@ -874,6 +909,7 @@ static void served(gds_server *s, UA_ByteString *serverCert, UA_UInt16 port,
 #ifdef UA_ENABLE_HISTORIZING
         check_history(W[0].c);
 #endif
+        test_withdrawn(ca, ns, app);
     }
     seen_reset();
     disconnect(ca);
