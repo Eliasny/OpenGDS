@@ -2,7 +2,7 @@
 
 `sdk_server` and `sdk_client` are a Server and a Client written as a device or client maker would write them: on the public API of open62541 (and, in the client, OpenSSL). The other test programs of OpenGDS share code with the GDS, so a shared assumption passes their tests; these two share none, and none with each other.
 
-**The rule: no OpenGDS code inside.** Each program is one C file, links `open62541::open62541` and nothing else, and includes only the SDK, OpenSSL and the C and POSIX headers that `check_rule.sh` lists. The test `sdk_apps_rule` fails otherwise.
+**The rule: no OpenGDS code inside.** Each program is one C file, links `open62541::open62541` and nothing else, is compiled with no options but the project's warnings and sanitizers, and includes only the SDK, OpenSSL and the C and POSIX headers that `check_rule.sh` lists. The test `sdk_apps_rule` fails otherwise.
 
 They are test peers, no product. The OPC Foundation's Compliance Test Tool was not run against them. They are built on Linux only.
 
@@ -25,7 +25,7 @@ What it does that the SDK's example server does not:
 - Node management is off for every session.
 - The push Methods are only for a Client with an administrator's certificate (`--admin-cert`) over SignAndEncrypt, by Object and by Method (§7.4).
 - No session without security: SecurityPolicy None is open for the discovery services only.
-- No deprecated policy is offered in an endpoint (Basic128Rsa15, Basic256).
+- The deprecated policies (Basic128Rsa15, Basic256) are neither offered in an endpoint nor loaded.
 
 It leaves out what the library has no public call for: a setup state, KeyCredentials, CancelChanges.
 
@@ -42,6 +42,8 @@ sdk_client endpoints --url URL
 ```
 
 `pull` is one cycle of the pull model (§7.6): register, request a certificate, fetch it and the trust list. The first run needs `--user`; later runs use the certificate. Exit code 3: the request waits for approval, and the next run asks again. `read` and `call` trust a server only by the list in DIR. `endpoints` prints the security mode and policy of each endpoint.
+
+With `SDK_CLIENT_TEST_STOP_AFTER_FINISH=1` in the environment, a test switch, `pull` exits 1 right after FinishRequest answered Good and stores nothing of the answer. A client that has only its self-signed certificate asks for one at every run, whatever GetCertificateStatus says.
 
 It does not check the server certificate's ApplicationUri or host name (the 1.5 library does not, [gap 5](../../docs/upstream/05-client-server-applicationuri.md)), and it has no schedule of its own.
 
