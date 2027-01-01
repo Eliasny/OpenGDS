@@ -143,7 +143,7 @@ A message on a connection has a limit, the same in `opengdsd` and in the clients
 - An answer of `opengdsd` above the limit: an Error message with Bad_ResponseTooLarge, and the connection is closed. `opengdsd` also applies its own limit when a client accepts more, and cuts the answers that can grow (below), so only a caller that asks for very much in one request gets there: thousands of nodes in one Read, or one field of an event selected many times.
 - A server's answer above the limit of an OpenGDS client: the client closes the SecureChannel, the call returns Bad_SecureChannelClosed, and standard error has `Processing the message returned the error code BadTcpMessageTooLarge`.
 
-What `opengdsd` cuts, to at most 1 MiB in one answer:
+What `opengdsd` cuts so that an answer fits, to at most 1 MiB, Publish by a count:
 
 | Answer | How the rest comes |
 |---|---|
