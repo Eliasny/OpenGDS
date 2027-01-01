@@ -22,6 +22,8 @@
 #                    Bad_CertificateTimeInvalid (with a fault that lists it)
 #   expired-at-once  apply-at-once, and an expired certificate is accepted
 #                    and in use at once
+#   rejected-too-large  GetRejectedList answers Bad_ResponseTooLarge: the list
+#                    does not fit into a message
 # Usage: run_variants.sh <bindir> <workdir> <expected-dir> <port>
 #   ONLY  run only this variant
 # SPDX-License-Identifier: MPL-2.0
@@ -101,7 +103,8 @@ variant restarts "$CHANGE,SRV-UPD-13,SRV-TXN-11,SRV-WIRE-01,SRV-WIRE-03,SRV-AUD-
 variant empty-slot "SRV-CAP-03,SRV-CAP-09,$CHANGE,SRV-UPD-11"
 variant event-subtypes "$CHANGE,SRV-AUD-01,SRV-AUD-02"
 variant kc-delete-keeps "SRV-KC-01,SRV-KC-04,SRV-KC-05,SRV-KC-09,SRV-KC-10"
-PORT=$((PORT + 24)) # 6291 to 6296: 6270 and 6271 belong to another test
+variant rejected-too-large "SRV-REJ-03,SRV-REJ-04"
+PORT=$((PORT + 23)) # 6291 to 6296: 6270 and 6271 belong to another test
 variant lists-at-once "$CHANGE,SRV-PER-04"
 variant no-delete "$CHANGE,SRV-UPD-13,SRV-TXN-02"
 variant audit-late "$CHANGE,SRV-AUD-01,SRV-AUD-02"

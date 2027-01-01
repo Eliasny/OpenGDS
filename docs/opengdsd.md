@@ -150,6 +150,33 @@ Sessions run only over SignAndEncrypt. SecurityPolicy None is open only for Find
 
 `opengdsd` takes RegisterServer and RegisterServer2 from any server whose channel certificate names its ServerUri. The entry is kept in memory, is listed by FindServers, is dropped an hour after the last registration and is announced by mDNS when `mdns = true`; nothing of it reaches the Directory or the audit log.
 
+A message on a connection has a limit, the same in `opengdsd` and in the clients of OpenGDS: the Acknowledge and the Hello say buffers of 65,536 bytes (less when the peer's are smaller), MaxMessageSize 1,310,720 and MaxChunkCount 320.
+
+- A chunk above the buffer: `opengdsd` sends an Error message with Bad_TcpMessageTooLarge (OPC 10000-6 §7.1.5) and closes the connection.
+- A request above MaxMessageSize or MaxChunkCount, which a client must not send (§7.1.2.4): the same Error at the chunk that passes the limit, and the connection is closed. The standard names no status for this; it is what open62541 answers.
+- An answer of `opengdsd` to a request above the limit: an Error message with Bad_ResponseTooLarge, and the connection is closed. `opengdsd` cuts the answers in the table below so that they fit. A caller's own request can still get there: thousands of nodes in one Read, a HistoryRead that names several nodes (the first event of every node is kept, also when the answer has no bytes left), or several large calls in one Call request, such as two QueryApplications (each call has the whole budget for itself). The Error and the closed connection are on that caller's own connection.
+- A Publish answer above the limit is not delivered. No Error message follows and the connection stays: the notifications in it are lost for that subscription. A subscription's own filter gets there, such as one field of an event selected many times; `opengdsd` keeps its Publish answers to 16 notifications.
+- The FindServers list is not cut. It is the library's own answer, made from what servers registered with RegisterServer. When it does not fit into one message, the call is answered with Bad_ResponseTooLarge and the connection is closed, until entries have expired. A call that names the servers it asks for (serverUris) gets only those.
+- A server's answer above the limit of an OpenGDS client: the client closes the SecureChannel, the call returns Bad_SecureChannelClosed, and standard error has `Processing the message returned the error code BadTcpMessageTooLarge`.
+
+The sizes a client announces in its Hello do not change what `opengdsd` sends: the library holds an answer against the limit of `opengdsd` only. A page can be up to 1 MiB, so a client needs a MaxMessageSize of at least 1,310,720 (or none), or asks for less (maxRecordsToReturn, the length of a Read, the number of events). OPC 10000-6 §7.1.2.3 says "the Server shall return an Error Message with a Bad_ResponseTooLarge error if a response Message exceeds this value"; `opengdsd` does not do that for a client's smaller size today.
+
+`gdsadm push` and the Manager pages read a server's Roles in parts of at most 1,000 references, and take at most 10,000. The Auditor's programs are not part of this: their Browse requests are as before.
+
+What `opengdsd` cuts so that an answer fits, to at most 1 MiB, Publish by a count:
+
+| Answer | How the rest comes |
+|---|---|
+| Read of a TrustList file | shorter than asked for (OPC 10000-20 §4.2.4); Read on |
+| QueryApplications | fewer records than maxRecordsToReturn, and NextRecordId says where to go on |
+| HistoryRead of events | fewer events, and a continuation point |
+| GetRejectedList | the older entries are left out (OPC 10000-12, GetRejectedList) |
+| Publish | at most 16 notifications; MoreNotifications says there are more |
+
+QueryServers has no way to say that there is more, so it answers Bad_ResponseTooLarge instead (Application records). The FindServers list is not cut (above).
+
+An embedding program changes the server's limits as `gds_server.h` says.
+
 `opengdsd` holds up to `max_sessions` Sessions at once (default 500, at most 1000), and a tenth more SecureChannels. When a table is full, the oldest SecureChannel without an activated Session, or the oldest Session that has not been activated, is closed to make room. A client that has not authenticated cannot hold a slot that an authenticated client needs. When every Session is activated, a new client gets Bad_TooManySessions.
 
 ## Announcing the GDS on the network (mDNS)
@@ -181,7 +208,7 @@ The certificate the GDS issues is built from the record (docs/ca.md), so an appl
 
 QueryApplications and QueryServers take LIKE patterns (OPC 10000-4 §7.7.3): `%`, `_`, `\`, `[abc]`, `[a-f]` and `[^abc]`, compared case-sensitively. A pattern with a list that does not end, or with `\` as its last character, matches nothing. An empty filter matches everything.
 
-QueryServers has no NextRecordId; a client continues with the recordId of the last entry (§6.5.11). One answer therefore never splits the URLs of a record: it can hold more entries than maxRecordsToReturn when the first record alone has more. An answer that would have more than 1000 entries is refused with Bad_ResponseTooLarge, so ask for at most 1000. QueryApplications returns at most 1000 records and sets NextRecordId when there are more.
+QueryServers has no NextRecordId; a client continues with the recordId of the last entry (§6.5.11). One answer therefore never splits the URLs of a record: it can hold more entries than maxRecordsToReturn when the first record alone has more. An answer that would have more than 1000 entries, or take more than 1 MiB, is refused with Bad_ResponseTooLarge: ask for fewer with maxRecordsToReturn (100 entries fit whatever the records are like), and go on from the last recordId. QueryApplications returns at most 1000 records and 1 MiB, and sets NextRecordId when there are more, also when it returned fewer than maxRecordsToReturn.
 
 Both queries give the application name that fits the session's locales best: the same locale, else the same language, else the record's first name.
 
