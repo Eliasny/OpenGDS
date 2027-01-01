@@ -19,7 +19,10 @@
  *                used for that run only and never persisted (the agent does
  *                not store them; the embedder must not either).
  *   FindApplications, RegisterApplication when the ApplicationUri is not
- *                registered yet (§6.5.4, §6.5.6; Annex G.1).
+ *                registered yet (§6.5.4, §6.5.6; Annex G.1). A record that is
+ *                there is used; where it does not match cfg.record,
+ *                gdsc_pull_result.recordDiffers says so, for a DiscoveryAdmin
+ *                to verify (§6.4 Table 3). The agent does not change it.
  *   GetCertificateGroups (§7.9.7): the DefaultApplicationGroup must be
  *                among them; it is the group this agent manages.
  *   SigningRequestPending: FinishRequest at once for a request left pending
@@ -51,6 +54,35 @@
  * The next run is due after the TrustList's UpdateFrequency (Table 21,
  * option 2); gdsc_pull_result.nextRunMs carries it.
  *
+ * A certificate from FinishRequest (or GetCertificates) replaces the one in
+ * the state only when (OPC 10000-4 §6.1.3 Table 100)
+ *   it parses and has the request's public key   Bad_CertificateInvalid
+ *   its subjectAltName has our ApplicationUri    Bad_CertificateUriInvalid
+ *                                                (10000-6 §6.2.2)
+ *   it is valid now; notBefore may be up to
+ *   5 minutes ahead of our clock                 Bad_CertificateTimeInvalid
+ *   a path of CA certificates, each valid now as
+ *   above, leads from it to one of the TrustList.
+ *   Where there is none:
+ *     the only issuer of a certificate on the way
+ *     is no CA certificate           Bad_CertificateIssuerUseNotAllowed
+ *     or is not valid now            Bad_CertificateIssuerTimeInvalid
+ *     else a chain that ends at a self-signed certificate which the TrustList
+ *     does not hold: Bad_CertificateUntrusted; a chain with an issuer missing,
+ *     also when no IssuerCertificates came: Bad_CertificateChainIncomplete.
+ * The IssuerCertificates may come in any order, and what the path does not
+ * need is ignored (§7.9.5 asks for no order); there may be at most 8 of at
+ * most 16 KiB each, and an answer above that is refused as a whole. The state
+ * keeps the path. The TrustList is that of the run, or the stored one when it
+ * cannot be read.
+ *
+ * A certificate that fails is not installed: the certificate and key stay, the
+ * request is dropped and the step is GDSC_PULL_STEP_SIGN. A later run asks
+ * again when the GDS says that an update is required, or holds a certificate
+ * that we do not have (GetCertificates). When the TrustList cannot be read and
+ * the stored one does not vouch for the certificate, the request stays pending
+ * instead (step GDSC_PULL_STEP_TRUSTLIST).
+ *
  * A run that came with a pending request sends no new one (Table 21: "a new
  * request must be sent in the next cycle"). A request that failed is the run's
  * status, and a later step does not replace it; the run still reads the
@@ -66,8 +98,9 @@
  *                Bad_InvalidArgument then, it may have issued the certificate
  *                in the answer that got lost: the run takes it from
  *                GetCertificates (§7.9.5), with the issuer chain from the
- *                TrustList, and goes on. The run ends too when GetCertificates
- *                or that TrustList cannot be had.
+ *                TrustList, checked as above, and goes on. The run ends too
+ *                when GetCertificates cannot be had, or the TrustList cannot
+ *                be read and the stored one does not vouch for it.
  *   a refusal    any other Bad answer, or no such certificate: the request is
  *                dropped and the next run sends a new one (Table 21).
  *
@@ -85,6 +118,7 @@
 #include "common/buf.h"
 #include "common/compiler.h"
 #include "common/limits.h"
+#include "gdsc_gds.h"
 #include "gdsc_session.h"
 
 /* What the application keeps between runs (the embedder stores it, e.g. in
@@ -159,6 +193,10 @@ typedef struct {
     bool pending;
     bool trustListDownloaded; /* the TrustList was read and its content is new */
     UA_Double nextRunMs;      /* the TrustList's UpdateFrequency; 0 = unknown */
+    /* The GDS's record of this application differs from cfg.record:
+     * GDSC_RECORD_* bits (gdsc_gds.h). 0 as well when this run did not get to
+     * see a record that was there before. */
+    unsigned recordDiffers;
 } gdsc_pull_result;
 
 const char *gdsc_pull_step_name(gdsc_pull_step s);

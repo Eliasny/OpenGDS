@@ -26,6 +26,7 @@
 #include "ca_x509.h"
 #include "common/ids.h"
 #include "common/limits.h"
+#include "common/monotonic.h"
 #include "common/renew.h"
 #include "gds_internal.h"
 #include "common/banned.h"
@@ -1063,9 +1064,8 @@ static void *worker_main(void *p) {
     for(;;) {
         pthread_mutex_lock(&s->workLock);
         if(!s->workPending && !s->workStop) {
-            struct timespec until;
-            clock_gettime(CLOCK_REALTIME, &until);
-            until.tv_sec += WORKER_IDLE_SECONDS; /* also picks up requests from before a restart */
+            struct timespec until; /* also picks up requests from before a restart */
+            gds_deadline_in_ms((uint64_t)WORKER_IDLE_SECONDS * 1000u, &until);
             (void)pthread_cond_timedwait(&s->workCond, &s->workLock, &until);
         }
         bool stop = s->workStop;

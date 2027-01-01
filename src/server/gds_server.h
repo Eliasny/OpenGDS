@@ -85,7 +85,10 @@ typedef struct {
     const char *applicationUri;
     const char *productUri;
     const char *applicationName;
-    gds_buf ownCert; /* DER application instance certificate */
+    /* DER application instance certificate, optionally followed by the DER
+     * certificates of its CAs, issuer first; the CAs are sent after it in the
+     * OpenSecureChannel answer only (OPC 10000-6 6.7.2.3) */
+    gds_buf ownCert;
     gds_buf ownKey;  /* DER private key */
     /* User certificates (UASM ask A11): the PKI folder of the
      * DefaultUserTokenGroup (OPC 10000-12 §7.8.3.3; layout of Annex F.1,
@@ -141,7 +144,22 @@ typedef struct {
 typedef struct gds_server gds_server;
 
 /* OpenSSL asks for no pass phrase at the terminal from this call on
- * (common/no_prompt.h). */
+ * (common/no_prompt.h).
+ * Makes no thread. The signing worker is made by the first turn of the server's
+ * loop: by gds_server_run, or by the first UA_Server_run_iterate of a program
+ * that turns the loop itself. The pool for a provider's calls is made then too
+ * if something wants it by then (a hook, a KeyCredential source, a bound or
+ * added Method, a dialog), else by the call that first wants it, on the thread
+ * that makes that call, and it takes that thread's confinement. So a program
+ * that confines itself (seccomp, Landlock) does so before the loop turns, and
+ * sets its providers before then or confines every thread that may make such a
+ * call.
+ * Before the first turn, a Method call that needs a hook or a KeyCredential
+ * source is refused, and no certificate request is signed:
+ * gds_server_sign_request and gds_server_sign_own_cert wait their whole
+ * timeoutMs, unless the loop starts to turn meanwhile, and return GDS_EREMOTE.
+ * The request of the former stays and is signed once the loop turns; the latter
+ * sets its request to Failed. */
 GDS_MUST_CHECK gds_status gds_server_new(const gds_server_config *cfg, gds_server **out);
 /* Runs until *running is false. */
 GDS_MUST_CHECK gds_status gds_server_run(gds_server *s, volatile UA_Boolean *running);
@@ -200,14 +218,18 @@ GDS_MUST_CHECK gds_status gds_server_add_privilege_provider(gds_server *s,
 
 /* ---- the GDS's own certificate ----
  * Exchanges the application instance certificate and its private key (both
- * DER, the key RSA) while the server runs. Every SecurityPolicy takes the new
+ * DER, the key RSA) while the server runs. cert has the form of
+ * gds_server_config.ownCert: CA certificates may follow the certificate, and
+ * what is sent after the new one is taken from them or else from this GDS's
+ * CA. A certificate of another CA whose certificates do not follow it is sent
+ * alone, with a line on stderr. Every SecurityPolicy takes the new
  * pair, and the SecureChannels that use the old one are closed (OPC 10000-12
  * §7.10.9), so each client has to connect again. The pair is copied.
  * The exchange runs on the server's thread and the caller waits up to 10 s:
  * call this from any thread except that one. A call with the pair that is in
- * place changes nothing and closes no SecureChannel.
- * GDS_EINVAL: not DER, not RSA or the key is not the certificate's (nothing
- * changed); GDS_ESTATE: an embedding program's user list is being changed,
+ * place closes no SecureChannel; the CA certificates are taken all the same.
+ * GDS_EINVAL: not DER, not RSA, the key is not the certificate's or what
+ * follows the certificate is not its CA chain (nothing changed); GDS_ESTATE: an embedding program's user list is being changed,
  * try again; GDS_EREMOTE: the 10 s are over or the server does not run (the
  * exchange may still happen), or an earlier exchange still waits for the
  * server's thread (nothing is queued); GDS_ENOMEM; GDS_EIO: it failed, with

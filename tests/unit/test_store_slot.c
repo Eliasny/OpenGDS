@@ -1010,6 +1010,8 @@ static void test_audit_log(const char *dir, const gds_server_config *base) {
     if(CHECK(gds_server_new(&cfg, &s) == GDS_OK) && s) {
         UA_ByteString der = {cfg.ownCert.len, cfg.ownCert.data};
         UA_Server_setAdminSessionContext(gds_server_ua(s), &admin);
+        /* no loop here, and the signing worker comes with its first turn */
+        CHECK(gds_threads_start(s) == GDS_OK);
         UA_NodeId appId = UA_NODEID_NULL;
         audit_directory(s, &rf, &appId);
         audit_requests(s, &rf, &appId);
@@ -1076,6 +1078,7 @@ int main(int argc, char **argv) {
     admin.securityMode = UA_MESSAGESECURITYMODE_SIGNANDENCRYPT;
     if(CHECK(gds_server_new(&cfg, &s) == GDS_OK) && s) {
         UA_Server_setAdminSessionContext(gds_server_ua(s), &admin);
+        CHECK(gds_threads_start(s) == GDS_OK);
         UA_NodeId appId = UA_NODEID_NULL;
         if(register_app(s, &rf, &appId)) {
             test_signing(s, &rf, &appId);

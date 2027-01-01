@@ -12,11 +12,16 @@
 #include <open62541/plugin/certificategroup_default.h>
 #include <open62541/server_config_default.h>
 
+#include <openssl/err.h>
+#include <openssl/x509v3.h>
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "gds_internal.h"
+#include "common/der_first.h"
+#include "common/monotonic.h"
 #include "common/no_prompt.h"
 #include "common/banned.h"
 
@@ -205,7 +210,170 @@ static UA_StatusCode configure_mdns(UA_ServerConfig *c, const gds_server_config 
     return UA_STATUSCODE_BADCONFIGURATIONERROR;
 }
 
+/* ---- the own certificate and its CA certificates (OPC 10000-6 §6.7.2.3) ---- */
+
+/* The certificate that d is, whole; NULL otherwise */
+static X509 *own_parse(const unsigned char *d, size_t len) {
+    const unsigned char *p = d;
+    X509 *x = len && len <= GDS_MAX_CERT_SIZE ? d2i_X509(NULL, &p, (long)len) : NULL;
+    if(x && p == d + len)
+        return x;
+    X509_free(x);
+    return NULL;
+}
+
+gds_status gds_own_split(const gds_buf *ownCert, gds_buf *leaf, gds_buf *extra) {
+    const size_t n = gds_der_first_len(ownCert->data, ownCert->len);
+    X509 *x = n ? own_parse(ownCert->data, n) : NULL;
+    if(!x)
+        return GDS_EINVAL;
+    X509_free(x);
+    *leaf = (gds_buf){ownCert->data, n};
+    *extra = (gds_buf){ownCert->data + n, ownCert->len - n};
+    return GDS_OK;
+}
+
+typedef struct {
+    X509 *x;
+    gds_buf der; /* borrowed */
+    bool taken;
+} own_ca;
+
+/* A CA that issued x and signed it (RFC 5280 §6.1) */
+static bool own_issued(X509 *ca, X509 *x) {
+    EVP_PKEY *k = X509_get0_pubkey(ca);
+    return k && X509_check_ca(ca) != 0 && X509_check_issued(ca, x) == X509_V_OK &&
+           X509_verify(x, k) == 1;
+}
+
+static own_ca *own_find(own_ca *l, size_t n, X509 *x) {
+    for(size_t i = 0; i < n; i++)
+        if(!l[i].taken && own_issued(l[i].x, x))
+            return &l[i];
+    return NULL;
+}
+
+/* The certificates of extra, one after the other */
+static gds_status own_extra(const gds_buf *extra, own_ca *l, size_t cap, size_t *n) {
+    size_t off = 0;
+    while(off < extra->len) {
+        const size_t len = gds_der_first_len(extra->data + off, extra->len - off);
+        X509 *x = len && *n < cap ? own_parse(extra->data + off, len) : NULL;
+        if(!x)
+            return GDS_EINVAL;
+        l[(*n)++] = (own_ca){x, {extra->data + off, len}, false};
+        off += len;
+    }
+    return GDS_OK;
+}
+
+/* Appends the path while it fits after a certificate of leafLen bytes */
+static gds_status own_append(own_ca *const *path, size_t n, size_t leafLen, gds_buf *out,
+                             bool *complete) {
+    for(size_t i = 0; i < n; i++) {
+        const gds_buf *d = &path[i]->der;
+        if(leafLen > GDS_MAX_SENT_CHAIN_BYTES ||
+           d->len > GDS_MAX_SENT_CHAIN_BYTES - leafLen - out->len) {
+            *complete = false; /* the last whole certificate that can be added */
+            return GDS_OK;
+        }
+        gds_status st = gds_buf_append(out, d->data, d->len, GDS_MAX_SENT_CHAIN_BYTES);
+        if(st != GDS_OK)
+            return st;
+    }
+    return GDS_OK;
+}
+
+gds_status gds_own_issuers(const gds_buf *leaf, const gds_buf *extra, const gds_buf *cas,
+                           size_t nCas, gds_buf *out, bool *complete) {
+    *out = (gds_buf){0};
+    *complete = false;
+    own_ca given[GDS_MAX_CHAIN_LEN - 1], known[GDS_CA_ISSUERS];
+    size_t nGiven = 0, nKnown = 0, n = 0;
+    own_ca *path[GDS_MAX_CHAIN_LEN - 1];
+    X509 *own = own_parse(leaf->data, leaf->len);
+    gds_status st = own ? own_extra(extra, given, GDS_ARRAY_SIZE(given), &nGiven) : GDS_EINVAL;
+    for(size_t i = 0; st == GDS_OK && i < nCas && nKnown < GDS_ARRAY_SIZE(known); i++) {
+        X509 *x = own_parse(cas[i].data, cas[i].len);
+        if(x)
+            known[nKnown++] = (own_ca){x, cas[i], false};
+    }
+    X509 *cur = own;
+    while(st == GDS_OK) {
+        if(X509_self_signed(cur, 1) == 1) {
+            *complete = true;
+            break;
+        }
+        if(n == GDS_ARRAY_SIZE(path))
+            break;
+        own_ca *next = own_find(given, nGiven, cur);
+        if(!next)
+            next = own_find(known, nKnown, cur);
+        if(!next)
+            break;
+        next->taken = true;
+        path[n++] = next;
+        cur = next->x;
+    }
+    for(size_t i = 0; st == GDS_OK && i < nGiven; i++)
+        if(!given[i].taken)
+            st = GDS_EINVAL; /* not above the leaf */
+    if(st == GDS_OK)
+        st = own_append(path, n, leaf->len, out, complete);
+    for(size_t i = 0; i < nGiven; i++)
+        X509_free(given[i].x);
+    for(size_t i = 0; i < nKnown; i++)
+        X509_free(known[i].x);
+    X509_free(own);
+    ERR_clear_error(); /* certificates that did not verify */
+    if(st != GDS_OK)
+        gds_buf_free(out);
+    return st;
+}
+
+/* Gives every policy that opens encrypted channels the CA certificates of its
+ * certificate; extra is what followed leaf in the configuration */
+static UA_StatusCode set_issuers(UA_ServerConfig *c, const gds_buf *leaf, const gds_buf *extra,
+                                 const gds_server *s) {
+    for(size_t i = 0; i < c->securityPoliciesSize; i++) {
+        UA_SecurityPolicy *p = &c->securityPolicies[i];
+        if(UA_String_equal(&p->policyUri, &UA_SECURITY_POLICY_NONE_URI))
+            continue;
+        const gds_buf own = {p->localCertificate.data, p->localCertificate.length};
+        const bool isLeaf = own.len == leaf->len && memcmp(own.data, leaf->data, own.len) == 0;
+        const gds_buf none = {0};
+        gds_buf issuers = {0};
+        bool complete = false;
+        gds_status st = gds_own_issuers(&own, isLeaf ? extra : &none, s->issuerCert,
+                                        GDS_CA_ISSUERS, &issuers, &complete);
+        if(st == GDS_EINVAL) {
+            fprintf(stderr, "opengds: own certificate: the certificates after the first are not "
+                            "its CA chain\n");
+            return UA_STATUSCODE_BADINVALIDARGUMENT;
+        }
+        if(st != GDS_OK)
+            return UA_STATUSCODE_BADOUTOFMEMORY;
+        if(!complete) {
+            const UA_Byte *name = (const UA_Byte *)memchr(p->policyUri.data, '#',
+                                                          p->policyUri.length);
+            const size_t skip = name ? (size_t)(name - p->policyUri.data) + 1 : 0;
+            fprintf(stderr, "opengds: own certificate (%.*s): its CA chain is not complete; "
+                            "clients need the missing CA certificate in their trust list\n",
+                    (int)(p->policyUri.length - skip), (const char *)p->policyUri.data + skip);
+        }
+        const UA_ByteString view = {issuers.len, issuers.data};
+        UA_StatusCode r = issuers.len
+                              ? UA_ByteString_copy(&view, &p->localCertificateIssuers)
+                              : UA_STATUSCODE_GOOD;
+        gds_buf_free(&issuers);
+        if(r != UA_STATUSCODE_GOOD)
+            return r;
+    }
+    return UA_STATUSCODE_GOOD;
+}
+
 static UA_StatusCode configure(UA_ServerConfig *c, const gds_server_config *cfg,
+                               const gds_buf *leaf, const gds_buf *extra,
                                const gds_buf *caCert, gds_server *s) {
     UA_StatusCode r = UA_ServerConfig_setBasics_withPort(c, cfg->port);
     if(r != UA_STATUSCODE_GOOD)
@@ -234,13 +402,14 @@ static UA_StatusCode configure(UA_ServerConfig *c, const gds_server_config *cfg,
         gds_own_accept_all(&c->sessionPKI);
     }
 
-    UA_ByteString cert = {cfg->ownCert.len, cfg->ownCert.data};
+    UA_ByteString cert = {leaf->len, leaf->data};
     UA_ByteString key = {cfg->ownKey.len, cfg->ownKey.data};
     static const add_policy_fn secure[] = {
         UA_ServerConfig_addSecurityPolicyBasic256Sha256,
         UA_ServerConfig_addSecurityPolicyAes128Sha256RsaOaep,
         UA_ServerConfig_addSecurityPolicyAes256Sha256RsaPss,
     };
+    _Static_assert(GDS_ARRAY_SIZE(secure) == GDS_SECURE_POLICIES, "gds_set_cert.c");
     for(size_t i = 0; i < GDS_ARRAY_SIZE(secure) && r == UA_STATUSCODE_GOOD; i++)
         r = secure[i](c, &cert, &key);
     if(r != UA_STATUSCODE_GOOD)
@@ -250,6 +419,9 @@ static UA_StatusCode configure(UA_ServerConfig *c, const gds_server_config *cfg,
     if(gds_access_install(c, cfg->users, caCert, cfg->userPkiDir != NULL) != GDS_OK)
         return UA_STATUSCODE_BADINTERNALERROR;
     r = UA_ServerConfig_addSecurityPolicyNone(c, &cert);
+    if(r != UA_STATUSCODE_GOOD)
+        return r;
+    r = set_issuers(c, leaf, extra, s);
     if(r != UA_STATUSCODE_GOOD)
         return r;
     c->securityPolicyNoneDiscoveryOnly = true;
@@ -417,7 +589,41 @@ static gds_status install(gds_server *s, const gds_authz_config *authz,
         fprintf(stderr, "opengds: installing the GDS methods failed: %s\n", UA_StatusCode_name(r));
         return GDS_ENOTFOUND;
     }
-    return gds_worker_start(s);
+    return GDS_OK;
+}
+
+gds_status gds_threads_start(gds_server *s) {
+    if(!s->workerStarted) {
+        gds_status st = gds_worker_start(s);
+        if(st != GDS_OK)
+            return st;
+        gds_worker_kick(s); /* what waits in the store is signed at once */
+    }
+    pthread_mutex_lock(&s->plugLock);
+    s->threadsUp = true;
+    bool wanted = s->plugWanted;
+    pthread_mutex_unlock(&s->plugLock);
+    return wanted ? gds_embed_pool_start(s) : GDS_OK;
+}
+
+static void say_no_threads(gds_status st) {
+    fprintf(stderr, "opengds: the server's threads could not be started: %s",
+            gds_status_name(st));
+}
+
+/* For a program that turns the loop itself: once with its first turn, and
+ * every second after that until it has worked. */
+static void threads_tick(UA_Server *ua, void *data) {
+    gds_server *s = data;
+    if(__atomic_load_n(&s->stopping, __ATOMIC_ACQUIRE))
+        return;
+    gds_status st = gds_threads_start(s);
+    if(st == GDS_OK) {
+        UA_Server_removeCallback(ua, s->threadsRetry);
+    } else {
+        say_no_threads(st);
+        fprintf(stderr, "; trying again\n");
+    }
 }
 
 gds_status gds_server_new(const gds_server_config *cfg, gds_server **out) {
@@ -431,7 +637,6 @@ gds_status gds_server_new(const gds_server_config *cfg, gds_server **out) {
     pthread_mutex_init(&s->storeLock, NULL);
     pthread_mutex_init(&s->workLock, NULL);
     pthread_mutex_init(&s->roleLock, NULL);
-    pthread_cond_init(&s->workCond, NULL);
     pthread_mutex_init(&s->plugLock, NULL);
     pthread_mutex_init(&s->bindLock, NULL);
     pthread_mutex_init(&s->alarmLock, NULL);
@@ -445,7 +650,7 @@ gds_status gds_server_new(const gds_server_config *cfg, gds_server **out) {
     pthread_mutex_init(&s->tlLock, NULL);
     pthread_cond_init(&s->plugCond, NULL);
     s->lockout = gds_lockout_new();
-    if(!s->lockout) {
+    if(!s->lockout || gds_cond_init_monotonic(&s->workCond) != GDS_OK) {
         gds_server_delete(s);
         return GDS_ENOMEM;
     }
@@ -478,9 +683,15 @@ gds_status gds_server_new(const gds_server_config *cfg, gds_server **out) {
         gds_server_delete(s);
         return st;
     }
+    gds_buf leaf, extra;
+    if(gds_own_split(&cfg->ownCert, &leaf, &extra) != GDS_OK) {
+        fprintf(stderr, "opengds: own certificate: not a DER certificate\n");
+        gds_server_delete(s);
+        return GDS_EINVAL;
+    }
     UA_ServerConfig c;
     memset(&c, 0, sizeof(c));
-    UA_StatusCode r = configure(&c, cfg, &s->caCert, s);
+    UA_StatusCode r = configure(&c, cfg, &leaf, &extra, &s->caCert, s);
     if(r == UA_STATUSCODE_GOOD) {
         s->ua = UA_Server_newWithConfig(&c); /* takes c, also on failure */
         if(!s->ua)
@@ -493,10 +704,19 @@ gds_status gds_server_new(const gds_server_config *cfg, gds_server **out) {
         gds_server_delete(s);
         return GDS_EINVAL;
     }
-    st = install(s, cfg->authz, &cfg->ownCert, cfg->users);
+    st = install(s, cfg->authz, &leaf, cfg->users);
     if(st != GDS_OK) {
         gds_server_delete(s);
         return st;
+    }
+    /* no thread is made here: see gds_server.h */
+    r = UA_Server_addRepeatedCallback(s->ua, threads_tick, s, 1000.0, &s->threadsRetry);
+    if(r == UA_STATUSCODE_GOOD)
+        r = UA_Server_addTimedCallback(s->ua, threads_tick, s, UA_DateTime_nowMonotonic(), NULL);
+    if(r != UA_STATUSCODE_GOOD) {
+        fprintf(stderr, "opengds: server configuration failed: %s\n", UA_StatusCode_name(r));
+        gds_server_delete(s);
+        return GDS_ENOMEM;
     }
     *out = s;
     return GDS_OK;
@@ -560,6 +780,12 @@ gds_status gds_server_run(gds_server *s, volatile UA_Boolean *running) {
     gds_status st = gds_access_check_users();
     if(st != GDS_OK)
         return st;
+    st = gds_threads_start(s); /* before the first request */
+    if(st != GDS_OK) {
+        say_no_threads(st);
+        fprintf(stderr, "\n");
+        return st;
+    }
     UA_StatusCode r = UA_Server_run(s->ua, running);
     if(r != UA_STATUSCODE_GOOD) {
         fprintf(stderr, "opengds: server stopped: %s\n", UA_StatusCode_name(r));

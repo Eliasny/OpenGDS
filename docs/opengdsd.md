@@ -27,7 +27,7 @@ Once its socket, store and CA are open (with `--listen`: at the first connection
 - Landlock: the CA directory read-write, the store's directory read-only (SQLite then maps its shared-memory file read-only), the passphrase file or `$CREDENTIALS_DIRECTORY` read-only, and nothing else. It also allows no TCP bind or connect and, on kernels with Landlock ABI 6, no signals or abstract sockets outside the process. On kernels without Landlock the signer logs a warning and goes on.
 - seccomp: an allowlist of the system calls it uses. Any other call fails with EPERM. `execve`, `ptrace`, `socket`, `connect`, `bind`, `listen`, `bpf`, `keyctl`, `mount` and module loading kill the process, as does new executable memory.
 
-`opengdsd` sandboxes itself the same way once it has started (store, CA or signer connection, own certificate), with a wider profile for the OPC UA server:
+`opengdsd` sandboxes itself the same way once it has started (store, CA or signer connection, own certificate), with a wider profile for the OPC UA server. Every thread of `opengdsd` runs inside it:
 
 - Landlock: `data_dir` read-write, `ca_dir` read-write only with the in-process CA, the configuration and users files read-only, and `/etc/hosts`, `/etc/resolv.conf`, `/etc/nsswitch.conf`, `/etc/host.conf`, `/etc/gai.conf` and `/etc/localtime` read-only. TCP bind is allowed only on `port`. TCP connect is not allowed unless `push = true`, which lets the push engine connect to devices (`docs/push.md`).
 - seccomp: the signer's allowlist plus sockets, epoll, timers and threads. `clone` is allowed only with `CLONE_THREAD`, so `fork` fails, and `clone3` answers ENOSYS so that libc falls back to `clone`. `ioctl` is limited to FIONBIO and FIONREAD. `execve`, `ptrace` and the others kill the process.
@@ -106,9 +106,29 @@ The certificate cannot be managed by push (OPC 10000-12 §7.10): `Server.ServerC
 
 An application that embeds OpenGDS gives the GDS its certificate (`ownCert` and `ownKey` in `gds_server.h`) and renews it with `gds_server_set_own_cert`, which closes the SecureChannels in the same way. It can configure a list of trusted user certificates (`userPkiDir` in `gds_server.h`). The Object then also has CertificateGroups with DefaultUserTokenGroup alone, ApplyChanges and GetRejectedList: a SecurityAdmin reads and changes that list with them, and GetRejectedList returns the user certificates that were refused.
 
+### The CA certificate that is sent with it
+
+The GDS sends its CA certificate after its own in the OpenSecureChannel answer (OPC 10000-6 §6.7.2.3, the SenderCertificate) and nowhere else: GetEndpoints and the CreateSession answer show the GDS's certificate alone. A client that trusts that one certificate, such as the OpenGDS Manager after "Trust this server", can so build the chain without the CA file (OPC 10000-4 §6.1.3). The CA certificate it receives this way only completes the chain; nothing trusts it for that.
+
+Certificate and CA certificates together are at most 6144 bytes, so that they fit into the answer's one chunk; a CA certificate that does not fit is left out, with the ones above it. When the chain that is sent does not end at a self-signed certificate, the start says so, once for each SecurityPolicy:
+
+```
+opengds: own certificate (Basic256Sha256): its CA chain is not complete; clients need the missing CA certificate in their trust list
+```
+
+This is the case behind a CA plugin whose issuing CA is a subordinate CA whose own issuer it does not give. An application that embeds OpenGDS can put the CA certificates after its certificate in `ownCert`, issuer first, DER; certificates that are not the chain of the first one are refused. `ownCert` in PEM form is refused.
+
 ## Clients
 
 Give clients the CA certificate `ca_dir/ca.der` and the CRL `ca_dir/ca.crl` so they can trust the GDS. A GDS client must never trust a GDS on first use.
+
+Clients of other libraries were tried against opengdsd before and after it began to send its CA certificate with its own (24 Dec 2026; the commands are in `tests/compat`). Every result was the same before and after:
+
+| Client | With `ca.der` and `ca.crl` | With only the GDS's certificate trusted |
+|---|---|---|
+| open62541 1.3.24 and 1.4.23 | connects | not tried |
+| OPC Foundation UA-.NETStandard 1.5.378.182 | connects | Bad_CertificateChainIncomplete: it wants the CA certificate in its own store, also when the GDS sends it |
+| Python asyncua 3.0.1 | connects, once its certificate validator accepts the ApplicationType DiscoveryServer; as it comes, that validator refuses every DiscoveryServer | not tried |
 
 Sessions run only over SignAndEncrypt. SecurityPolicy None is open only for FindServers and GetEndpoints.
 

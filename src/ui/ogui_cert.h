@@ -1,6 +1,6 @@
 /* OpenGDS frontends, shared base - what a person needs to see of an X.509
- * certificate or CRL (docs/ui-base.md, "Certificate viewer"). Pure C on
- * OpenSSL, no GTK: the viewer (ogui_certview.h) and the trust list
+ * certificate or CRL (docs/ui-base.md, "Certificate viewer"). C on OpenSSL
+ * and GLib, no GTK: the viewer (ogui_certview.h) and the trust list
  * comparison (ogui_trustdiff.h) are built on it, and the unit tests run
  * without a display.
  *
@@ -11,6 +11,8 @@
  * SPDX-License-Identifier: MPL-2.0 */
 #ifndef OPENGDS_UI_OGUI_CERT_H
 #define OPENGDS_UI_OGUI_CERT_H
+
+#include <glib.h>
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -66,6 +68,10 @@ typedef struct {
  * *out zeroed if it is not a certificate. */
 bool ogui_cert_parse(const unsigned char *data, size_t len, ogui_cert_info *out);
 bool ogui_crl_parse(const unsigned char *data, size_t len, ogui_crl_info *out);
+
+/* The library takes the certificate for a CA's (open62541 openSSLCheckCA):
+ * basicConstraints cA, and a keyUsage with keyCertSign and cRLSign. */
+gboolean ogui_cert_is_ca(GBytes *der);
 
 /* Does this CRL list the certificate's serial number? (The caller checks
  * that the CRL belongs to the certificate's issuer.) */

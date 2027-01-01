@@ -9,15 +9,16 @@
 #
 # The script is its own trigger hook ("hook" as the first argument): one run of
 # pull_agent per cycle. The program keeps all it has in its files, so there is
-# nothing to do for a restart. It has no schedule of its own, and it connects to
-# the GDS only: a test that wants to see it at the profile's probe server fails
-# or is Not tested.
+# nothing to do for a restart. It has no schedule of its own. It connects to the
+# GDS only: for the profile's probe server pull_probe stands for the
+# application, with what pull_agent left in its folder.
 # Usage: run_client_profile_agent.sh <build-dir> <work-dir> [<verdicts.csv>]
 # SPDX-License-Identifier: MPL-2.0
 set -u
 if [ "${1:-}" = hook ]; then
     AGENT=$2
     case ${GDSAUDIT_ACTION:-cycle} in
+    probe) exec "$3" "$GDSAUDIT_CLIENT_DIR" urn:opengds:test:pull-agent "$GDSAUDIT_PROBE_URL" ;;
     cycle) ;;
     restart) exit 0 ;;
     *) echo "pull_agent cannot do this: $GDSAUDIT_ACTION" >&2 && exit 2 ;;
@@ -42,7 +43,8 @@ run() { # run <work-dir> [<gdsaudit option>...]
     d=$1
     shift
     "$B/tools/auditor/gdsaudit" client --listen "${GDS_PORT:-4911}" --work "$d" --cycle-timeout 60 \
-        "$@" -- /bin/sh "$0" hook "$B/examples/pull_agent"
+        "$@" -- /bin/sh "$0" hook "$B/examples/pull_agent" \
+        "$B/tests/integration/pull/pull_probe"
 }
 
 if [ $# -lt 3 ]; then

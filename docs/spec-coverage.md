@@ -174,6 +174,8 @@ end with opengdsd by `tests/spec/run_annex_g_vs_opengdsd.sh`.
 | Pull setup: a pending request continues in the next run | 12 §7.6 (Table 21, SigningRequestPending) | `annexg.g1.pending` (pass) |
 | Pull: an answer of FinishRequest that got lost: asked again, or the certificate from GetCertificates with the key that was kept | 12 §7.6 (Table 21, FinishRequest), §7.9.5, §7.9.8 | `annexg.g1.lost-answer` (pass), `annexg.g1.recover` (pass) |
 | Pull: the GDS holds a certificate that the application never got: one new request | 12 §7.6 (Table 21), §7.9.8, §7.9.10 | `annexg.g1.missed-renewal` (pass) |
+| Pull: a certificate that the application cannot use (other key or ApplicationUri, not valid now, no path of valid CA certificates to the TrustList) is not installed; IssuerCertificates are taken in any order | 12 §7.9.5; 4 §6.1.3 (Table 100); 6 §6.2.2 | `unit_pull_agent`, `client_profile_vs_pull_agent` (CLI-FLT-03 to -06) |
+| Pull: an existing record that does not match is used and reported, not changed | 12 §6.4 (Table 3, FindApplications) | `unit_pull_agent` |
 | Pull: a LastUpdateTime that is not known (DateTime.MinValue) does not stop the download, and the same list is no change | 12 §7.6 (Table 21, GetTrustList), §7.8.2.1 | `annexg.g1.list-unknown-time` (pass) |
 
 ## UASM (Part 14 SKS, Part 21 onboarding, Part 100)
