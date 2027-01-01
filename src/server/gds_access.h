@@ -6,6 +6,7 @@
 #define OPENGDS_GDS_ACCESS_H
 
 #include <open62541/server.h>
+#include <open62541/types_gds_generated.h>
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -213,6 +214,12 @@ typedef struct {
      * asked about a request of approvalApp and approved it or not. */
     bool approvalAsked, approvalGranted;
     UA_Guid approvalApp;
+    /* Set only on a job's copy: the embedder's registration hook allowed
+     * this action (GDS_REGISTRATION_*), and for UPDATE and UNREGISTER it saw
+     * regStored, which points into the job */
+    bool regGranted;
+    uint32_t regAction;
+    const UA_ApplicationRecordDataType *regStored;
     UA_MessageSecurityMode securityMode; /* of the session's endpoint */
     UA_String securityPolicyUri;
     gds_tl_handle tl[GDS_SESSION_TL_HANDLES];

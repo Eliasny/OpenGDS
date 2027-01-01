@@ -18,6 +18,8 @@
  *     privilege providers (below) add others, for example the DCA
  *     privilege of OPC 10000-21;
  *   - the SecureChannel's MessageSecurityMode and SecurityPolicyUri.
+ * Besides privilege providers, gds_server_set_registration_rights_hook
+ * (below) gives a right to change the Directory call by call.
  *
  * Ownership: the view and everything it points to is borrowed and valid
  * only during the callback that receives it. Copy what you keep.
@@ -45,9 +47,10 @@ extern "C" {
 #endif
 
 #define GDS_PLUGIN_ABI_MAJOR 1u
-#define GDS_PLUGIN_ABI_MINOR 5u /* 1: gds_caller.clientCertificate (A14); 2: push scheduling;
+#define GDS_PLUGIN_ABI_MINOR 6u /* 1: gds_caller.clientCertificate (A14); 2: push scheduling;
                                   3: gds_keycred_source; 4: gds_server_export_ca_keys;
-                                  5: Properties, GDS_METHOD_BROWSENAME_NS (#49) */
+                                  5: Properties, GDS_METHOD_BROWSENAME_NS (#49);
+                                  6: gds_server_set_registration_rights_hook */
 
 /* The values of MessageSecurityMode (OPC 10000-4 §7.20). */
 typedef enum {
@@ -701,6 +704,107 @@ typedef bool (*gds_may_manage_fn)(void *ctx, const gds_caller *caller,
                                   const UA_NodeId *applicationId);
 GDS_MUST_CHECK gds_status gds_server_set_application_rights_hook(struct gds_server *s,
                                                                  gds_may_manage_fn fn, void *ctx);
+
+/* ---- registration rights for embedders ----
+ * may_register answers one question: may this caller make this
+ * registration, update or unregistration? It is how a program gives the
+ * ApplicationAdmin Privilege (OPC 10000-12 §6.2 Table 2), for example to an
+ * administrator for the records of one part of a plant.
+ *
+ * When. The core asks only when its own checks found no right (the
+ * DiscoveryAdmin Role; for Update and Unregister the application itself,
+ * §6.5.6 to §6.5.8), so the hook can only add rights. It is not asked for a
+ * caller with the Role, for an application's call on its own record, on a
+ * STANDBY, or for a change that fails a check of the core: it sees a valid
+ * record of at most 256 KiB, for UPDATE an existing record whose
+ * ApplicationUri stays, for UNREGISTER an existing record. Two results can
+ * still follow a true, because they are only found at the write:
+ * Bad_EntryExists (a second record of an ApplicationUri) and
+ * Bad_InvalidState (a waiting certificate request, see Names). false, or any
+ * doubt, refuses; the caller then reads Bad_UserAccessDenied, as for every
+ * check that failed before. A hook that answers true to everybody makes
+ * every holder of a key a DiscoveryAdmin.
+ *
+ * What it sees. caller as every plugin callback; it may decide by the user
+ * too (OPC 10000-12 Annex G.1). For REGISTER proposed->applicationId is
+ * what the caller sent and means nothing: the core gives the new record its
+ * ApplicationId.
+ *
+ * Names. Every field of proposed that the hook does not check is the
+ * caller's free choice, and certificates are built from the record:
+ * ApplicationNames[0] is the subject's CN, ApplicationUri the URI, and for
+ * every ApplicationType but Client the hosts of the DiscoveryUrls are DNS
+ * names and IP addresses. With true the hook approves them: where approval
+ * is "auto", the application is a push target or the approval hook says
+ * yes, the next certificate carries a new name and nobody else is asked.
+ * Check ApplicationUri, ApplicationType, every ApplicationName and every
+ * DiscoveryUrl; for UPDATE check stored too, it says whose record it is.
+ * An UPDATE that adds a name is refused with Bad_InvalidState while a
+ * certificate request of the application waits, except under approval
+ * "auto", where no request waits for a person.
+ *
+ * The certificate. caller->clientCertificate is the channel's certificate
+ * as sent. The core checked only that the caller holds its key:
+ * self-signed, expired and revoked certificates arrive, also one the GDS CA
+ * issued and revoked. A hook that admits by certificate checks issuer,
+ * validity and revocation itself. caller->applicationUri and applicationId
+ * are set only for a certificate the GDS CA issued and has not revoked: a
+ * revoked application reaches the hook as a stranger.
+ *
+ * Thread and time. It runs on a plugin worker, up to GDS_PLUGIN_WORKERS at
+ * once, so it is thread safe; no core lock is held; it may call what a
+ * plugin Method callback may call; everything is borrowed for the call; it
+ * must not block for long. The call completes asynchronously: Bad_Timeout
+ * after GDS_PLUGIN_CALL_TIMEOUT_MS, Bad_ServerTooBusy while
+ * GDS_PLUGIN_QUEUE calls wait (the queue is shared with the other hooks and
+ * Methods).
+ *
+ * Outcome. With true the Method runs with the identity of the call (a
+ * Session that is activated again meanwhile does not change it), and its
+ * audit event (§6.5.12) names the hook and the SHA-256 of the channel's
+ * certificate. A record that was changed or deleted while the hook was
+ * asked is left as it is: the call is refused. With false the call is a
+ * refused request in the audit log, within that log's limits. A call that
+ * was cancelled or timed out, or whose Session was closed meanwhile (OPC
+ * 10000-4 §5.7.4.1), is not carried out even after true and leaves no
+ * record; the hook may still have been asked, so one that wants every
+ * attempt on record writes its own (gds_server_raise_audit_event). During
+ * gds_server_delete the calls that wait are still asked and carried out.
+ * The store has no compare-and-write: another thread or process that writes
+ * the same record between the core's comparison and its write is not seen.
+ *
+ * UserExecutable. While a hook is set the three Methods read TRUE for every
+ * session, and the Directory Object has the Property
+ * 1:RegisterNeedsDiscoveryAdmin (NodeId
+ * ns=1;s=Directory.RegisterNeedsDiscoveryAdmin) with the value FALSE.
+ *
+ * The CertificateManager and KeyCredential Methods ask
+ * gds_server_set_application_rights_hook: a program that gives
+ * ApplicationAdmin sets both.
+ *
+ * Set it before gds_server_run, or before the first turn of the loop, on
+ * the thread that made the server. GDS_ESTATE after; GDS_EEXISTS, and no
+ * hook is set, when the program has a node of the Property's NodeId; after
+ * another error do not run the server. fn NULL removes the hook; a second
+ * call replaces the first. */
+#define GDS_REGISTRATION_REGISTER   1u /* RegisterApplication, OPC 10000-12 §6.5.6 */
+#define GDS_REGISTRATION_UPDATE     2u /* UpdateApplication, §6.5.7 */
+#define GDS_REGISTRATION_UNREGISTER 3u /* UnregisterApplication, §6.5.8 */
+typedef struct {
+    uint32_t abi_major;
+    uint32_t abi_minor;
+    size_t struct_size;
+    uint32_t action; /* GDS_REGISTRATION_*; answer false for a value you do not know */
+    const UA_ApplicationRecordDataType *stored;   /* the record in the store, with its
+                                                     ApplicationId; NULL for REGISTER */
+    const UA_ApplicationRecordDataType *proposed; /* the record sent, after the core's checks;
+                                                     NULL for UNREGISTER */
+} gds_registration_change;
+typedef bool (*gds_may_register_fn)(void *ctx, const gds_caller *caller,
+                                    const gds_registration_change *change);
+GDS_MUST_CHECK gds_status gds_server_set_registration_rights_hook(struct gds_server *s,
+                                                                  gds_may_register_fn fn,
+                                                                  void *ctx);
 
 /* ---- approvals for embedders (UASM ask A22) ----
  * approve answers one question: may this caller's StartSigningRequest

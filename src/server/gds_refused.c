@@ -160,10 +160,10 @@ static void count(struct gds_refused *r, unsigned long long n) {
     pthread_mutex_unlock(&r->lock);
 }
 
-void gds_refused_audit(gds_server *s, const UA_NodeId *sessionId, const void *sessionContext,
-                       UA_UInt32 eventType, UA_UInt32 method, unsigned gdsRole,
-                       const gds_event_field *extra, size_t nExtra, const UA_Variant *args,
-                       size_t nArgs, UA_StatusCode status) {
+void gds_refused_audit_why(gds_server *s, const UA_NodeId *sessionId, const void *sessionContext,
+                           UA_UInt32 eventType, UA_UInt32 method, unsigned gdsRole,
+                           const gds_event_field *extra, size_t nExtra, const UA_Variant *args,
+                           size_t nArgs, UA_StatusCode status, const char *why) {
     struct gds_refused *r = s->refused;
     /* a STANDBY's store is read-only */
     if(!gds_store_has_audit(s->store) || gds_server_role(s) == GDS_NODE_STANDBY)
@@ -185,7 +185,8 @@ void gds_refused_audit(gds_server *s, const UA_NodeId *sessionId, const void *se
                           "not recorded", before, before == 1 ? "" : "s",
                           before == 1 ? "was" : "were") != GDS_OK)
         left[0] = '\0';
-    if(gds_path(msg, sizeof(msg), "%s%s%s%s", UA_StatusCode_name(status),
+    if(gds_path(msg, sizeof(msg), "%s%s%s%s%s%s", UA_StatusCode_name(status),
+                why ? "; " : "", why ? why : "",
                 hasCert ? "; certificate " : "", hasCert ? cert : "", left) != GDS_OK)
         msg[0] = '\0';
     gds_status st = gds_method_audit_unflushed(s, gds_session_actor(sessionContext), eventType,
@@ -195,6 +196,14 @@ void gds_refused_audit(gds_server *s, const UA_NodeId *sessionId, const void *se
         fprintf(stderr, "opengds: audit of a refused request: %s\n", gds_status_name(st));
         count(r, before + 1);
     }
+}
+
+void gds_refused_audit(gds_server *s, const UA_NodeId *sessionId, const void *sessionContext,
+                       UA_UInt32 eventType, UA_UInt32 method, unsigned gdsRole,
+                       const gds_event_field *extra, size_t nExtra, const UA_Variant *args,
+                       size_t nArgs, UA_StatusCode status) {
+    gds_refused_audit_why(s, sessionId, sessionContext, eventType, method, gdsRole, extra, nExtra,
+                          args, nArgs, status, NULL);
 }
 
 /* The count as a record of its own, for SecurityAdmin. It stands for calls of

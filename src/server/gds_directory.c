@@ -3,7 +3,11 @@
  * GetApplication, QueryApplications, QueryServers.
  * Access: RegisterApplication needs DiscoveryAdmin; Update, Unregister and
  * GetApplication need DiscoveryAdmin or the application itself; Find and
- * Query are open to every session on an encrypted channel (§6.2).
+ * Query are open to every session on an encrypted channel (§6.2). An
+ * embedder's registration hook (gds_plugin.h) may allow a Register, Update
+ * or Unregister besides. With one, the record is checked before the right is
+ * known, and until a right is established every refusal and every failed
+ * check answers Bad_UserAccessDenied.
  * SPDX-License-Identifier: MPL-2.0 */
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,11 +56,92 @@ static GDS_METHOD(find_applications) {
 
 /* ---- RegisterApplication / UpdateApplication / UnregisterApplication ---- */
 
+static GDS_METHOD(register_application);
+static GDS_METHOD(update_application);
+static GDS_METHOD(unregister_application);
+
+/* The right a call was made with. REG_STALE: the hook allowed it, but the
+ * record is no longer the one it saw. */
+typedef enum { REG_NONE = 0, REG_ROLE, REG_SELF, REG_HOOK, REG_STALE } reg_how;
+
+/* The arguments of a Method call, for the deferral to the hook */
+typedef struct {
+    const UA_NodeId *sessionId;
+    void *sessionContext;
+    const UA_NodeId *methodId, *objectId;
+    size_t inputSize;
+    const UA_Variant *input;
+    size_t outputSize;
+    UA_Variant *output;
+} dir_call;
+
+/* May the embedder's hook be asked about a call by this session? The
+ * certificate of the SecureChannel identifies the caller (§6.2 Table 2). */
+static bool can_ask(const gds_server *s, const gds_session *ss) {
+    return s->mayRegister && s->plugWorkers > 0 && ss && !ss->regGranted &&
+           ss->clientCert.length > 0 &&
+           (ss->securityMode == UA_MESSAGESECURITYMODE_SIGN ||
+            ss->securityMode == UA_MESSAGESECURITYMODE_SIGNANDENCRYPT);
+}
+
+/* The hook allowed this action, and on the record as it is stored now */
+static bool granted(const gds_session *ss, uint32_t action,
+                    const UA_ApplicationRecordDataType *storedNow) {
+    if(!ss || !ss->regGranted || ss->regAction != action)
+        return false;
+    return action == GDS_REGISTRATION_REGISTER ||
+           (ss->regStored && UA_equal(storedNow, ss->regStored, rec_type()));
+}
+
+/* A job holds a copy of the record; nothing else bounds its ApplicationId */
+static bool record_fits(const UA_ApplicationRecordDataType *rec) {
+    size_t n = UA_calcSizeBinary(rec, rec_type(), NULL);
+    return n > 0 && n <= GDS_MAX_RECORD_SIZE;
+}
+
+static UA_StatusCode ask(gds_server *s, UA_MethodCallback fn, const dir_call *c, uint32_t action,
+                         UA_ApplicationRecordDataType *stored) {
+    return gds_embed_defer_registration(s, fn, c->sessionId, c->sessionContext, c->methodId,
+                                        c->objectId, action, stored, c->inputSize, c->input,
+                                        c->outputSize, c->output);
+}
+
+/* The refused request of a caller without a right, where there is a hook
+ * that could have given one */
+static void refused_registration(gds_server *s, const dir_call *c, UA_UInt32 method,
+                                 UA_StatusCode r, const char *why) {
+    gds_refused_audit_why(s, c->sessionId, c->sessionContext,
+                          UA_GDSID_APPLICATIONREGISTRATIONCHANGEDAUDITEVENTTYPE, method,
+                          UA_GDSID_WELLKNOWNROLE_DISCOVERYADMIN, NULL, 0, c->input,
+                          c->inputSize < 1 ? c->inputSize : 1, r, why);
+}
+
+/* text, and for a call the hook allowed who allowed it and the certificate
+ * of the channel: such a caller is often anonymous. */
+static const char *audit_message(const gds_session *ss, reg_how how, const char *text, char *buf,
+                                 size_t len) {
+    if(how != REG_HOOK)
+        return text;
+    char cert[96] = "";
+    bool has = ss && gds_cert_sha256_text(&ss->clientCert, cert, sizeof(cert));
+    int n = snprintf(buf, len, "%s; allowed by the embedder's registration hook%s%s", text,
+                     has ? "; certificate " : "", has ? cert : "");
+    return n < 0 || (size_t)n >= len ? text : buf;
+}
+
 /* ApplicationRegistrationChangedAuditEventType (§6.5.12) for a Register,
- * Update or Unregister the caller was allowed to make, with its outcome in
- * Status. */
-static void audit_registration(gds_server *s, void *sessionContext, UA_UInt32 method,
-                               size_t inputSize, const UA_Variant *input, UA_StatusCode r) {
+ * Update or Unregister, with its outcome in Status: how says with which
+ * right it was made. */
+static void audit_registration(gds_server *s, const dir_call *c, UA_UInt32 method, reg_how how,
+                               UA_StatusCode r) {
+    if(how == REG_NONE || how == REG_STALE) {
+        if(s->mayRegister && r != UA_STATUSCODE_GOODCOMPLETESASYNCHRONOUSLY &&
+           r != UA_STATUSCODE_BADINVALIDSTATE)
+            refused_registration(s, c, method, r,
+                                 how == REG_STALE ? "the record changed while the hook was asked"
+                                                  : NULL);
+        return;
+    }
     if(!gds_audit_result(r))
         return;
     static const char *const msg[] = {"application registered", "application updated",
@@ -64,13 +149,34 @@ static void audit_registration(gds_server *s, void *sessionContext, UA_UInt32 me
     size_t i = method == UA_GDSID_DIRECTORY_REGISTERAPPLICATION ? 0
                : method == UA_GDSID_DIRECTORY_UPDATEAPPLICATION ? 1
                                                                 : 2;
-    gds_status a = gds_method_audit(s, gds_session_actor(sessionContext),
-                                    UA_GDSID_APPLICATIONREGISTRATIONCHANGEDAUDITEVENTTYPE, method,
-                                    UA_GDSID_WELLKNOWNROLE_DISCOVERYADMIN, NULL, 0, input,
-                                    inputSize < 1 ? inputSize : 1, r == UA_STATUSCODE_GOOD,
-                                    r == UA_STATUSCODE_GOOD ? msg[i] : UA_StatusCode_name(r));
+    char buf[256];
+    gds_status a = gds_method_audit(
+        s, gds_session_actor(c->sessionContext),
+        UA_GDSID_APPLICATIONREGISTRATIONCHANGEDAUDITEVENTTYPE, method,
+        UA_GDSID_WELLKNOWNROLE_DISCOVERYADMIN, NULL, 0, c->input,
+        c->inputSize < 1 ? c->inputSize : 1, r == UA_STATUSCODE_GOOD,
+        audit_message(c->sessionContext, how,
+                      r == UA_STATUSCODE_GOOD ? msg[i] : UA_StatusCode_name(r), buf, sizeof(buf)));
     if(a != GDS_OK && a != GDS_EUNSUPPORTED)
         fprintf(stderr, "opengds: audit of a registration change: %s\n", gds_status_name(a));
+}
+
+void gds_directory_hook_refused(gds_server *s, UA_MethodCallback fn, const UA_NodeId *sessionId,
+                                void *sessionContext, size_t inputSize, const UA_Variant *input) {
+    UA_UInt32 method = 0;
+    if(fn == register_application)
+        method = UA_GDSID_DIRECTORY_REGISTERAPPLICATION;
+    else if(fn == update_application)
+        method = UA_GDSID_DIRECTORY_UPDATEAPPLICATION;
+    else if(fn == unregister_application)
+        method = UA_GDSID_DIRECTORY_UNREGISTERAPPLICATION;
+    else
+        return;
+    dir_call c = {.sessionId = sessionId,
+                  .sessionContext = sessionContext,
+                  .inputSize = inputSize,
+                  .input = input};
+    refused_registration(s, &c, method, UA_STATUSCODE_BADUSERACCESSDENIED, NULL);
 }
 
 /* "If the ApplicationUri already exists the Method returns Bad_EntryExists"
@@ -79,16 +185,23 @@ static UA_StatusCode app_status(gds_status st) {
     return st == GDS_EEXISTS ? UA_STATUSCODE_BADENTRYEXISTS : gds_status_to_ua(st);
 }
 
-static UA_StatusCode register_impl(gds_server *s, void *sessionContext, size_t inputSize,
-                                   const UA_Variant *input, UA_Variant *output) {
+static UA_StatusCode register_impl(gds_server *s, const dir_call *c, reg_how *how) {
     if(gds_refuse_on_standby(s) != UA_STATUSCODE_GOOD)
         return UA_STATUSCODE_BADINVALIDSTATE;
-    if(!gds_session_has(sessionContext, GDS_ROLE_DISCOVERY_ADMIN))
-        return UA_STATUSCODE_BADUSERACCESSDENIED;
+    if(gds_session_has(c->sessionContext, GDS_ROLE_DISCOVERY_ADMIN))
+        *how = REG_ROLE;
+    else if(granted(c->sessionContext, GDS_REGISTRATION_REGISTER, NULL))
+        *how = REG_HOOK;
+    else if(!can_ask(s, c->sessionContext))
+        return UA_STATUSCODE_BADUSERACCESSDENIED; /* before any input is read */
     const UA_ApplicationRecordDataType *rec = NULL;
-    UA_StatusCode r = gds_in_record(inputSize, input, 0, &rec);
+    UA_StatusCode r = gds_in_record(c->inputSize, c->input, 0, &rec);
     if(r == UA_STATUSCODE_GOOD)
         r = gds_validate_record(rec);
+    if(*how == REG_NONE)
+        return r == UA_STATUSCODE_GOOD && record_fits(rec)
+                   ? ask(s, register_application, c, GDS_REGISTRATION_REGISTER, NULL)
+                   : UA_STATUSCODE_BADUSERACCESSDENIED;
     if(r != UA_STATUSCODE_GOOD)
         return r;
     UA_Guid id;
@@ -100,7 +213,7 @@ static UA_StatusCode register_impl(gds_server *s, void *sessionContext, size_t i
     if(st != GDS_OK)
         return app_status(st);
     UA_NodeId nid = UA_NODEID_GUID(s->ns, id);
-    return UA_Variant_setScalarCopy(&output[0], &nid, &UA_TYPES[UA_TYPES_NODEID]);
+    return UA_Variant_setScalarCopy(&c->output[0], &nid, &UA_TYPES[UA_TYPES_NODEID]);
 }
 
 /* Does a certificate built from rec name something that one built from stored
@@ -128,32 +241,42 @@ static bool find_target(void *ctx, const gds_push_target_row *row) {
     return !a->found;
 }
 
+/* Who looks at the names that an update adds */
+typedef enum {
+    ADDS_NOTHING = 0, /* no new name, or a DiscoveryAdmin's, or approval "auto" */
+    ADDS_SEEN,        /* the embedder's registration hook allowed the names */
+    ADDS_UNSEEN       /* the application itself adds them */
+} adds_kind;
+
 /* Stores the record. A certificate is built from the record when it is signed
- * (gds_certmgr.c), which may be after this call. selfAdds: the application
- * itself adds names. That is refused
+ * (gds_certmgr.c), which may be after this call. New names that the
+ * application itself adds (ADDS_UNSEEN) are refused
  * - with Bad_UserAccessDenied (§6.5.7) when the application is a push target
  *   or the embedder has set an approval hook: then a certificate is signed
  *   from the record without anybody looking at its names, since the push
- *   engine asks nobody (push_engine.c) and the hook is told no names. Only a
- *   DiscoveryAdmin may give the application a new name;
- * - with Bad_InvalidState while a request of the application waits to be
- *   signed or for an administrator: the names would get into a certificate
- *   that was approved for the old ones.
+ *   engine asks nobody (push_engine.c) and the hook is told no names. A
+ *   DiscoveryAdmin or the registration hook may give the application a new
+ *   name: the hook is given the names.
+ * New names of either kind (ADDS_UNSEEN, ADDS_SEEN) are refused with
+ * Bad_InvalidState while a request of the application waits to be signed or
+ * for an administrator: the names would get into a certificate that was
+ * approved for the old ones, and the caller may be known by a certificate
+ * alone.
  * storeLock keeps the signing worker from reading the record between the
  * check and the change. */
 static UA_StatusCode write_record(gds_server *s, const UA_ApplicationRecordDataType *rec,
-                                  bool selfAdds) {
+                                  adds_kind adds) {
     const UA_Guid *id = &rec->applicationId.identifier.guid;
-    if(selfAdds && s->approve)
+    if(adds == ADDS_UNSEEN && s->approve)
         return UA_STATUSCODE_BADUSERACCESSDENIED;
     app_search open = {id, false}, pushed = {id, false};
     gds_status st = GDS_OK;
     gds_lock(s);
-    if(selfAdds) {
+    if(adds != ADDS_NOTHING) {
         st = gds_store_req_scan(s->store, GDS_REQ_PENDING, find_request, &open);
         if(st == GDS_OK && !open.found)
             st = gds_store_req_scan(s->store, GDS_REQ_RECEIVED, find_request, &open);
-        if(st == GDS_OK && !open.found) {
+        if(st == GDS_OK && !open.found && adds == ADDS_UNSEEN) {
             st = gds_store_push_target_scan(s->store, find_target, &pushed);
             if(st == GDS_EUNSUPPORTED) /* a store without push targets */
                 st = GDS_OK;
@@ -180,87 +303,130 @@ static UA_StatusCode named_record(gds_server *s, size_t inputSize, const UA_Vari
     return gds_load_app(s, &(*rec)->applicationId.identifier.guid, stored);
 }
 
-static UA_StatusCode update_impl(gds_server *s, void *sessionContext, size_t inputSize,
-                                 const UA_Variant *input) {
+/* For Update and Unregister: the right that the stored record gives. r is
+ * what loading it gave. */
+static reg_how record_right(const gds_session *ss, uint32_t action, UA_StatusCode r,
+                            const UA_ApplicationRecordDataType *stored) {
+    if(r == UA_STATUSCODE_GOOD && gds_session_is_app(ss, &stored->applicationUri))
+        return REG_SELF;
+    if(r == UA_STATUSCODE_GOOD && granted(ss, action, stored))
+        return REG_HOOK;
+    /* the hook allowed it and the record is another one, or gone */
+    if(ss && ss->regGranted && (r == UA_STATUSCODE_GOOD || r == UA_STATUSCODE_BADNOTFOUND))
+        return REG_STALE;
+    return REG_NONE;
+}
+
+/* Without the Role, is there anything that could still give the right? */
+static bool may_have_right(const gds_session *ss, bool canAsk) {
+    return canAsk || gds_session_app_uri(ss) || (ss && ss->regGranted);
+}
+
+/* The names an update with the right how adds, as write_record takes them */
+static adds_kind adds_of(const gds_server *s, reg_how how,
+                         const UA_ApplicationRecordDataType *rec,
+                         const UA_ApplicationRecordDataType *stored) {
+    /* with policy "auto" nothing waits for an administrator anyway */
+    if(how == REG_ROLE || s->approval == GDS_APPROVE_ALL || !adds_names(rec, stored))
+        return ADDS_NOTHING;
+    return how == REG_HOOK ? ADDS_SEEN : ADDS_UNSEEN;
+}
+
+/* The checks of an update that need no right, in this order */
+static UA_StatusCode update_checks(const UA_ApplicationRecordDataType *rec,
+                                   const UA_ApplicationRecordDataType *stored) {
+    /* "the ApplicationUri cannot be changed" (§6.5.7), whatever the new one
+     * is */
+    if(!UA_String_equal(&stored->applicationUri, &rec->applicationUri))
+        return UA_STATUSCODE_BADWRITENOTSUPPORTED;
+    return gds_validate_record(rec);
+}
+
+static UA_StatusCode update_impl(gds_server *s, const dir_call *c, reg_how *how) {
     if(gds_refuse_on_standby(s) != UA_STATUSCODE_GOOD)
         return UA_STATUSCODE_BADINVALIDSTATE;
-    bool admin = gds_session_has(sessionContext, GDS_ROLE_DISCOVERY_ADMIN);
-    if(!admin && !gds_session_app_uri(sessionContext))
+    const gds_session *ss = c->sessionContext;
+    bool admin = gds_session_has(ss, GDS_ROLE_DISCOVERY_ADMIN);
+    bool canAsk = !admin && can_ask(s, ss);
+    if(!admin && !may_have_right(ss, canAsk))
         return UA_STATUSCODE_BADUSERACCESSDENIED;
     const UA_ApplicationRecordDataType *rec = NULL;
     UA_ApplicationRecordDataType stored;
     UA_ApplicationRecordDataType_init(&stored);
-    UA_StatusCode r = named_record(s, inputSize, input, &rec, &stored);
-    /* the application itself: the stored record's ApplicationUri counts, and
-     * whatever does not name its own record is refused alike */
-    if(!admin && !(r == UA_STATUSCODE_GOOD &&
-                   gds_session_is_app(sessionContext, &stored.applicationUri)))
-        r = UA_STATUSCODE_BADUSERACCESSDENIED;
-    /* "the ApplicationUri cannot be changed" (§6.5.7), whatever the new one
-     * is */
-    if(r == UA_STATUSCODE_GOOD &&
-       !UA_String_equal(&stored.applicationUri, &rec->applicationUri))
-        r = UA_STATUSCODE_BADWRITENOTSUPPORTED;
-    if(r == UA_STATUSCODE_GOOD)
-        r = gds_validate_record(rec);
-    /* with policy "auto" nothing waits for an administrator anyway */
-    if(r == UA_STATUSCODE_GOOD)
-        r = write_record(s, rec,
-                         !admin && s->approval != GDS_APPROVE_ALL && adds_names(rec, &stored));
+    UA_StatusCode r = named_record(s, c->inputSize, c->input, &rec, &stored);
+    *how = admin ? REG_ROLE : record_right(ss, GDS_REGISTRATION_UPDATE, r, &stored);
+    bool established = *how != REG_NONE && *how != REG_STALE;
+    if((established || canAsk) && r == UA_STATUSCODE_GOOD)
+        r = update_checks(rec, &stored);
+    if(!established)
+        r = canAsk && r == UA_STATUSCODE_GOOD && record_fits(rec)
+                ? ask(s, update_application, c, GDS_REGISTRATION_UPDATE, &stored)
+                : UA_STATUSCODE_BADUSERACCESSDENIED;
+    else if(r == UA_STATUSCODE_GOOD)
+        r = write_record(s, rec, adds_of(s, *how, rec, &stored));
     UA_ApplicationRecordDataType_clear(&stored);
     return r;
 }
 
-/* The application of the session's certificate is the record's */
-static bool own_record(gds_server *s, const void *sessionContext, const UA_Guid *id) {
-    UA_ApplicationRecordDataType stored;
-    UA_ApplicationRecordDataType_init(&stored);
-    bool own = gds_load_app(s, id, &stored) == UA_STATUSCODE_GOOD &&
-               gds_session_is_app(sessionContext, &stored.applicationUri);
-    UA_ApplicationRecordDataType_clear(&stored);
-    return own;
-}
-
-static UA_StatusCode unregister_impl(gds_server *s, void *sessionContext, size_t inputSize,
-                                     const UA_Variant *input) {
+static UA_StatusCode unregister_impl(gds_server *s, const dir_call *c, reg_how *how) {
     if(gds_refuse_on_standby(s) != UA_STATUSCODE_GOOD)
         return UA_STATUSCODE_BADINVALIDSTATE;
-    bool admin = gds_session_has(sessionContext, GDS_ROLE_DISCOVERY_ADMIN);
-    if(!admin && !gds_session_app_uri(sessionContext))
+    const gds_session *ss = c->sessionContext;
+    bool admin = gds_session_has(ss, GDS_ROLE_DISCOVERY_ADMIN);
+    bool canAsk = !admin && can_ask(s, ss);
+    if(!admin && !may_have_right(ss, canAsk))
         return UA_STATUSCODE_BADUSERACCESSDENIED;
     UA_Guid id;
-    UA_StatusCode r = gds_in_guid(s, inputSize, input, 0, &id);
-    if(!admin && !(r == UA_STATUSCODE_GOOD && own_record(s, sessionContext, &id)))
-        return UA_STATUSCODE_BADUSERACCESSDENIED;
-    return r == UA_STATUSCODE_GOOD
-               ? gds_revoke_and_delete_app(s, &id, gds_session_actor(sessionContext))
-               : r;
+    UA_StatusCode r = gds_in_guid(s, c->inputSize, c->input, 0, &id);
+    UA_ApplicationRecordDataType stored;
+    UA_ApplicationRecordDataType_init(&stored);
+    if(admin) {
+        *how = REG_ROLE;
+    } else {
+        if(r == UA_STATUSCODE_GOOD)
+            r = gds_load_app(s, &id, &stored);
+        *how = record_right(ss, GDS_REGISTRATION_UNREGISTER, r, &stored);
+    }
+    if(*how == REG_NONE || *how == REG_STALE)
+        r = canAsk && r == UA_STATUSCODE_GOOD
+                ? ask(s, unregister_application, c, GDS_REGISTRATION_UNREGISTER, &stored)
+                : UA_STATUSCODE_BADUSERACCESSDENIED;
+    else if(r == UA_STATUSCODE_GOOD)
+        r = gds_revoke_and_delete_app(s, &id, gds_session_actor(ss));
+    UA_ApplicationRecordDataType_clear(&stored);
+    return r;
 }
 
+#define DIR_CALL                                                                               \
+    {sessionId, sessionContext, methodId, objectId, inputSize, input, outputSize, output}
+
 static GDS_METHOD(register_application) {
-    GDS_METHOD_UNUSED;
+    (void)server, (void)objectContext;
     gds_server *s = gds_ctx(methodContext);
-    UA_StatusCode r = register_impl(s, sessionContext, inputSize, input, output);
-    audit_registration(s, sessionContext, UA_GDSID_DIRECTORY_REGISTERAPPLICATION, inputSize, input, r);
+    const dir_call c = DIR_CALL;
+    reg_how how = REG_NONE;
+    UA_StatusCode r = register_impl(s, &c, &how);
+    audit_registration(s, &c, UA_GDSID_DIRECTORY_REGISTERAPPLICATION, how, r);
     return r;
 }
 
 static GDS_METHOD(update_application) {
-    GDS_METHOD_UNUSED;
-    (void)output;
+    (void)server, (void)objectContext;
     gds_server *s = gds_ctx(methodContext);
-    UA_StatusCode r = update_impl(s, sessionContext, inputSize, input);
-    audit_registration(s, sessionContext, UA_GDSID_DIRECTORY_UPDATEAPPLICATION, inputSize, input, r);
+    const dir_call c = DIR_CALL;
+    reg_how how = REG_NONE;
+    UA_StatusCode r = update_impl(s, &c, &how);
+    audit_registration(s, &c, UA_GDSID_DIRECTORY_UPDATEAPPLICATION, how, r);
     return r;
 }
 
 static GDS_METHOD(unregister_application) {
-    GDS_METHOD_UNUSED;
-    (void)output;
+    (void)server, (void)objectContext;
     gds_server *s = gds_ctx(methodContext);
-    UA_StatusCode r = unregister_impl(s, sessionContext, inputSize, input);
-    audit_registration(s, sessionContext, UA_GDSID_DIRECTORY_UNREGISTERAPPLICATION, inputSize,
-                       input, r);
+    const dir_call c = DIR_CALL;
+    reg_how how = REG_NONE;
+    UA_StatusCode r = unregister_impl(s, &c, &how);
+    audit_registration(s, &c, UA_GDSID_DIRECTORY_UNREGISTERAPPLICATION, how, r);
     return r;
 }
 
@@ -577,24 +743,73 @@ static GDS_METHOD(query_servers) {
     return query(server, sessionId, gds_ctx(methodContext), Q_SERVERS, inputSize, input, output);
 }
 
+/* The Methods a registration hook may allow, as a server without one binds
+ * them */
+static const gds_method_entry registration_methods[] = {
+    {UA_GDSID_DIRECTORY_REGISTERAPPLICATION, register_application, GDS_CALLERS_ROLES,
+     GDS_ROLE_DISCOVERY_ADMIN},
+    {UA_GDSID_DIRECTORY_UPDATEAPPLICATION, update_application, GDS_CALLERS_ROLES_OR_APP,
+     GDS_ROLE_DISCOVERY_ADMIN},
+    {UA_GDSID_DIRECTORY_UNREGISTERAPPLICATION, unregister_application, GDS_CALLERS_ROLES_OR_APP,
+     GDS_ROLE_DISCOVERY_ADMIN},
+};
+
+#define HOOK_PROPERTY "Directory.RegisterNeedsDiscoveryAdmin"
+#define HOOK_PROPERTY_NAME "RegisterNeedsDiscoveryAdmin"
+
+static UA_StatusCode add_hook_property(gds_server *s, UA_NodeId id) {
+    UA_Boolean no = false;
+    UA_VariableAttributes va = UA_VariableAttributes_default;
+    va.displayName = UA_LOCALIZEDTEXT("en", HOOK_PROPERTY_NAME);
+    va.dataType = UA_TYPES[UA_TYPES_BOOLEAN].typeId;
+    va.valueRank = UA_VALUERANK_SCALAR;
+    va.accessLevel = UA_ACCESSLEVELMASK_READ;
+    UA_Variant_setScalar(&va.value, &no, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    UA_StatusCode r = UA_Server_addVariableNode(
+        s->ua, id, UA_NODEID_NUMERIC(s->ns, UA_GDSID_DIRECTORY), UA_NS0ID(HASPROPERTY),
+        UA_QUALIFIEDNAME(1, HOOK_PROPERTY_NAME), UA_NS0ID(PROPERTYTYPE), va, NULL, NULL);
+    /* the mark of OpenGDS's own nodes (docs/architecture.md) */
+    return r == UA_STATUSCODE_GOOD ? UA_Server_setNodeContext(s->ua, id, s) : r;
+}
+
+UA_StatusCode gds_directory_hook_changed(gds_server *s, bool hook) {
+    UA_NodeId id = UA_NODEID_STRING(1, HOOK_PROPERTY);
+    UA_NodeClass nc = UA_NODECLASS_UNSPECIFIED;
+    bool there = UA_Server_readNodeClass(s->ua, id, &nc) == UA_STATUSCODE_GOOD;
+    void *mark = NULL;
+    bool ours = there && UA_Server_getNodeContext(s->ua, id, &mark) == UA_STATUSCODE_GOOD &&
+                mark == s;
+    if(hook && there && !ours)
+        return UA_STATUSCODE_BADNODEIDEXISTS;
+    UA_StatusCode r = UA_STATUSCODE_GOOD;
+    for(size_t i = 0; i < GDS_ARRAY_SIZE(registration_methods) && r == UA_STATUSCODE_GOOD; i++) {
+        const gds_method_entry *m = &registration_methods[i];
+        UA_NodeId method = UA_NODEID_NUMERIC(s->ns, m->id);
+        /* with a hook nobody's call is refused before the hook is asked */
+        r = gds_bind_method(s, &method, m->cb, hook ? GDS_CALLERS_ANY : m->callers,
+                            hook ? 0 : m->roles);
+    }
+    if(r != UA_STATUSCODE_GOOD)
+        return r;
+    if(hook && !there)
+        return add_hook_property(s, id);
+    return !hook && ours ? UA_Server_deleteNode(s->ua, id, true) : r;
+}
+
 /* The callers are what the UserExecutable attribute answers
  * (gds_bind_method); each method checks them itself as well. Update and
  * Unregister are for DiscoveryAdmin and the application itself (§6.5.7,
  * §6.5.8), Register for DiscoveryAdmin (§6.5.6). The ApplicationAdmin
- * Privilege (§6.2 Table 2) is not honoured. GetApplication is for the
- * application itself too. */
+ * Privilege (§6.2 Table 2) is what an embedder's registration hook gives; the
+ * three are then bound for every session (gds_directory_hook_changed).
+ * GetApplication is for the application itself too. */
 UA_StatusCode gds_directory_install(gds_server *s) {
     static const gds_method_entry m[] = {
         {UA_GDSID_DIRECTORY_FINDAPPLICATIONS, find_applications, GDS_CALLERS_ANY, 0},
-        {UA_GDSID_DIRECTORY_REGISTERAPPLICATION, register_application, GDS_CALLERS_ROLES,
-         GDS_ROLE_DISCOVERY_ADMIN},
-        {UA_GDSID_DIRECTORY_UPDATEAPPLICATION, update_application, GDS_CALLERS_ROLES_OR_APP,
-         GDS_ROLE_DISCOVERY_ADMIN},
-        {UA_GDSID_DIRECTORY_UNREGISTERAPPLICATION, unregister_application,
-         GDS_CALLERS_ROLES_OR_APP, GDS_ROLE_DISCOVERY_ADMIN},
         {UA_GDSID_DIRECTORY_GETAPPLICATION, get_application, GDS_CALLERS_ANY, 0},
         {UA_GDSID_DIRECTORY_QUERYAPPLICATIONS, query_applications, GDS_CALLERS_ANY, 0},
         {UA_GDSID_DIRECTORY_QUERYSERVERS, query_servers, GDS_CALLERS_ANY, 0},
     };
-    return gds_install_methods(s, m, GDS_ARRAY_SIZE(m));
+    UA_StatusCode r = gds_install_methods(s, m, GDS_ARRAY_SIZE(m));
+    return r == UA_STATUSCODE_GOOD ? gds_directory_hook_changed(s, false) : r;
 }
