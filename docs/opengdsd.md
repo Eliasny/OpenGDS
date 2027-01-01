@@ -288,11 +288,11 @@ sudo install -d -o opengds-ca -g opengds-ca -m 0700 /var/lib/opengds-signer/ca/b
 sudo systemctl restart opengds
 ```
 
-With `signer =` make it as the user `opengdsd` runs as and restart `opengdsd`; with `opengds-signer --listen`, make it as the signer's user and restart the signer, then `opengdsd`. The signer's log then names the CA in its line `opengds-signer: issuing CAs: ...`. A directory that the signer's user cannot write keeps the signer from starting; its line `opengds-signer: CA in ...` says so.
+With `signer =` make it as the user `opengdsd` runs as and restart `opengdsd`; with `opengds-signer --listen`, make it as the signer's user and restart the signer, then `opengdsd`. The signer's log then names the CA in its line `opengds-signer: issuing CAs: ...`. A directory that the signer's user cannot write keeps the signer from opening its CA, and its line `opengds-signer: CA in ...` says so: as a service of its own or as the child of `signer =` it then does not start; with `--listen` it opens the CA at the first connection, so it runs and closes each connection.
 
 - Without the directory nothing changes: the type is not in CertificateTypes, and a request for it is Bad_InvalidArgument.
 - Every trust list then carries that CA and its CRL, for every application.
-- The type cannot be turned off again. A directory that is removed after certificates were issued makes revoking them fail (docs/ca.md).
+- The type cannot be turned off again. A directory that is removed or made anew after certificates were issued makes revoking them fail (docs/ca.md).
 - An older OpenGDS does not see these directories: it does not offer the types, its trust lists lose these CAs, and it puts the serial of such a certificate on the RSA CRL, where it revokes nothing. Revoke these certificates before going back to an older version.
 - An application cannot connect to the GDS with such a certificate yet.
 
