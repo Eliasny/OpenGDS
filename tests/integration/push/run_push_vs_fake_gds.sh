@@ -94,7 +94,10 @@ expect "RegisterApplication: BadEntryExists" "$W/register1.txt"
 echo "=============== 3. gdsadm push setup, with a record that differs ==============="
 printf 'secret\n' > "$W/setup.pw"
 chmod 600 "$W/setup.pw"
-"$DEV" --port "$DEV_PORT" --pki "$W/pki-dev" --setup --admin setup:secret > "$W/device.log" 2>&1 &
+# Room for one Session: setup closes each Session before it opens the next,
+# also after ApplyChanges closed the SecureChannel (12 §7.10.9)
+"$DEV" --port "$DEV_PORT" --pki "$W/pki-dev" --setup --admin setup:secret --max-sessions 1 \
+    > "$W/device.log" 2>&1 &
 DPID=$!
 i=0
 until listening "$W/device.log"; do

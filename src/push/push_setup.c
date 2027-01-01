@@ -222,6 +222,19 @@ static UA_StatusCode open_settled(const push_setup_job *j, const gdsc_session_cf
     }
 }
 
+/* Steps 4 and 5 open Sessions of their own, so that of steps 1-3 is closed
+ * first, also after ApplyChanges closed its SecureChannel (§7.10.9): once the
+ * device presents the certificate, the Session is got back for the close */
+static UA_StatusCode rejoin_after_apply(const push_setup_job *j, gdsc_session *s,
+                                        const push_report *pushed) {
+    if(pushed->certificateUpdated && !j->conn.reversePort &&
+       gdsc_wait_presents(j->conn.endpointUrl, &j->certificateType, &pushed->issued,
+                          j->settleMs ? j->settleMs : DEFAULT_SETTLE_MS) != UA_STATUSCODE_GOOD) {
+        /* the rejoin says whether the Session can be had */
+    }
+    return gdsc_session_rejoin(s);
+}
+
 /* Steps 1-3 on the setup session. The device is trusted through its
  * pre-authorized certificate, or through the GDS CA once the GDS issued it a
  * certificate (then it is found configured and refused in step 1). */
@@ -291,6 +304,8 @@ static gds_status setup_and_push(const push_setup_job *j, push_setup_report *rep
             rep->failedStep = PUSH_SETUP_STEP_PUSH;
             rep->failedCode = rep->push.failedCode;
         }
+        if(rep->push.applied)
+            rep->sessionLeft = rejoin_after_apply(j, s, &rep->push);
     }
     UA_TrustListDataType_clear(&tl);
     UA_ApplicationDescription_clear(&ad);
