@@ -787,12 +787,13 @@ GDS_MUST_CHECK gds_status gds_server_set_keycred_source(struct gds_server *s,
  * store must already answer cert_is_revoked true for the serial (a
  * signer revokes nothing else; GDS_EDENIED otherwise), so the embedder
  * records the revocation in its store first, exactly as RevokeCertificate
- * (OPC 10000-12 §7.9.6) does. The issuing CA: the one whose subject is
- * `certificate`'s issuer name when certificate is not NULL; else the
- * issuer of certificateType (an ns0 ApplicationCertificateType); else,
- * with both NULL, every issuer this server has, so a serial whose
- * certificate is lost (a signer journal entry that never reached the
- * store) is on every CRL. Idempotent: a serial already on a CRL stays
+ * (OPC 10000-12 §7.9.6) does. The issuing CA: the one whose key signed
+ * `certificate`; or, when certificate is NULL and certificateType (an ns0
+ * ApplicationCertificateType) is not, the one whose key signed the
+ * certificate stored under the serial (a store with cert_scan), else the
+ * issuer of certificateType; else, with both NULL, every issuer this
+ * server has, so a serial whose certificate is lost (a signer journal
+ * entry that never reached the store) is on every CRL. Idempotent: a serial already on a CRL stays
  * there once. Then, as after RevokeCertificate, the certificate is taken
  * out of the trust lists that hold it (the DefaultApplicationGroup's and
  * the plugins' own), which get the new CRL and a new LastUpdateTime; a
