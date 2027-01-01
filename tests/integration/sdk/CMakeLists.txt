@@ -1,0 +1,7 @@
+# OpenGDS - test servers and clients written like a customer's (tests/sdk)
+# against opengdsd, gdsadm and the push engine
+# SPDX-License-Identifier: MPL-2.0
+add_test(NAME integration_sdk_pull
+         COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_sdk_pull.sh" "${CMAKE_BINARY_DIR}"
+                 "${CMAKE_CURRENT_BINARY_DIR}/pull-run")
+set_tests_properties(integration_sdk_pull PROPERTIES TIMEOUT 300)
