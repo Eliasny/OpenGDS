@@ -538,6 +538,14 @@ static void t_fail_keeps(ga_ctx *ctx, void *p) {
         ga_not_tested(ctx, "UpdateCertificate(t-wrongkey) was accepted (SRV-UPD-02 reports it)");
         return;
     }
+    const char *unclear = st_unclear(t->client, bad);
+    if(unclear) { /* ApplyChanges only after a refusal of the target */
+        st_drop_queued(t);
+        ga_not_tested(ctx, "UpdateCertificate(t-wrongkey) -> %s: %s, so it may have been accepted; "
+                           "ApplyChanges not called",
+                      UA_StatusCode_name(bad), unclear);
+        return;
+    }
     r = st_apply(t->client);
     bool applied = false;
     long sec = 0;
@@ -583,11 +591,16 @@ static void t_partial(ga_ctx *ctx, void *p) {
     }
     UA_StatusCode ru = st_update_cert(t, c, &g2, &t->caDer, 1, &acr);
     if(ru != UA_STATUSCODE_GOOD) {
+        const char *unclear = st_unclear(c, ru);
         st_discard(c); /* the queued list goes with the session */
         gds_buf_free(&g2);
-        ga_pass(ctx, "UpdateCertificate(t-good2) refused (%s): its issuer is not in the queued "
-                     "trust list",
-                UA_StatusCode_name(ru));
+        if(unclear)
+            ga_not_tested(ctx, "UpdateCertificate(t-good2) -> %s: %s", UA_StatusCode_name(ru),
+                          unclear);
+        else
+            ga_pass(ctx, "UpdateCertificate(t-good2) refused (%s): its issuer is not in the "
+                         "queued trust list",
+                    UA_StatusCode_name(ru));
         return;
     }
     UA_StatusCode ra = st_apply(c);

@@ -735,6 +735,15 @@ static void t_aud_cert(ga_ctx *ctx, void *p) {
         ga_not_tested(ctx, "UpdateCertificate accepted t-aud-wrongkey (SRV-UPD-02 checks it)");
         return;
     }
+    const char *unclear = st_unclear(t->client, bad);
+    if(unclear) { /* the session it may be queued in must not apply below */
+        st_drop_queued(t);
+        unwatch(t, &w);
+        ga_not_tested(ctx, "UpdateCertificate(t-aud-wrongkey) -> %s: %s, so it may have been "
+                           "accepted",
+                      UA_StatusCode_name(bad), unclear);
+        return;
+    }
     pump(&w, SETTLE_MS);
     tally(&w);
     size_t onFailure = w.cert;

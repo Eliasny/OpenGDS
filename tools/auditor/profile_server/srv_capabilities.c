@@ -511,8 +511,10 @@ static void t_cap_key_unadvertised(ga_ctx *ctx, void *p) {
     UA_Client *c = NULL;
     r = st_admin_fresh(t, true, &c);
     bool acr = false;
+    const char *unclear = NULL;
     if(r == UA_STATUSCODE_GOOD) {
         r = st_update_cert_key(t, c, &cert, &t->caDer, 1, "PEM", &pem, &acr);
+        unclear = st_unclear(c, r);
         st_discard(c);
     } else {
         ga_not_tested(ctx, "setup: second admin session -> %s", UA_StatusCode_name(r));
@@ -522,7 +524,10 @@ static void t_cap_key_unadvertised(ga_ctx *ctx, void *p) {
     }
     gds_buf_free(&cert);
     gds_buf_free_secret(&pem);
-    if(r == UA_STATUSCODE_BADNOTSUPPORTED)
+    if(unclear)
+        ga_not_tested(ctx, "UpdateCertificate with a PEM private key -> %s: %s",
+                      UA_StatusCode_name(r), unclear);
+    else if(r == UA_STATUSCODE_BADNOTSUPPORTED)
         ga_pass(ctx, "UpdateCertificate with a PEM private key -> Bad_NotSupported");
     else if(r == UA_STATUSCODE_GOOD)
         ga_fail(ctx, "UpdateCertificate accepted a private key although "
@@ -651,6 +656,7 @@ static void t_cap_max_size(ga_ctx *ctx, void *p) {
     bool acr = false;
     UA_StatusCode w = st_write_trustlist(c, &big, 4096, &acr, ctx);
     UA_TrustListDataType_clear(&big);
+    const char *unclear = st_unclear(c, w);
     if(w == UA_STATUSCODE_GOOD)
         ga_note(ctx, "CloseAndUpdate -> Good, ApplyChangesRequired %s", acr ? "TRUE" : "FALSE");
     r = st_read_trustlist(c, ST_MASK_ALL, &after);
@@ -661,7 +667,9 @@ static void t_cap_max_size(ga_ctx *ctx, void *p) {
         ga_note(ctx, "read-back -> %s", UA_StatusCode_name(r));
     UA_TrustListDataType_clear(&before);
     UA_TrustListDataType_clear(&after);
-    if(w == UA_STATUSCODE_GOOD)
+    if(unclear)
+        ga_not_tested(ctx, "writing the big list -> %s: %s", UA_StatusCode_name(w), unclear);
+    else if(w == UA_STATUSCODE_GOOD)
         ga_fail(ctx, "a trust list of %zu bytes was accepted (MaxTrustListSize %zu)", size, max);
     else if(!same)
         ga_fail(ctx, "refused with %s, but the trust list changed: %s", UA_StatusCode_name(w),

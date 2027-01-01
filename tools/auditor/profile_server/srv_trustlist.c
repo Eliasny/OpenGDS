@@ -274,16 +274,19 @@ static void t_tl_masks_read(ga_ctx *ctx, void *p) {
 }
 
 /* Write `tl` in a fresh admin session with CloseAndUpdate (or Close), call
- * ApplyChanges there, then close it; *wr is the write's status. */
+ * ApplyChanges there, then close it; *wr is the write's status. *unclear: why
+ * the target may have taken the list all the same (st_unclear), in which case
+ * ApplyChanges is not called. */
 static UA_StatusCode probe_write(const srv_target *t, const UA_TrustListDataType *tl, bool update,
-                                 UA_StatusCode *wr, ga_ctx *ctx) {
+                                 UA_StatusCode *wr, const char **unclear, ga_ctx *ctx) {
     UA_Client *c = NULL;
     UA_StatusCode r = st_admin_fresh(t, true, &c);
     if(r != UA_STATUSCODE_GOOD)
         return r;
     bool acr = false;
     *wr = st_write_trustlist_ex(c, tl, 512, update, &acr, ctx);
-    if(*wr != UA_STATUSCODE_GOOD || !update) {
+    *unclear = st_unclear(c, *wr);
+    if(!*unclear && (*wr != UA_STATUSCODE_GOOD || !update)) {
         /* nothing may be queued now: ApplyChanges must find nothing to do */
         UA_StatusCode a = st_apply(c);
         ga_note(ctx, "ApplyChanges in the same session -> %s", UA_StatusCode_name(a));
@@ -307,8 +310,9 @@ static void t_tl_close(ga_ctx *ctx, void *p) {
     if(r == UA_STATUSCODE_GOOD)
         r = st_list_copy_add(&l0, &t->peerCert, NULL, &other);
     UA_StatusCode w = UA_STATUSCODE_GOOD;
+    const char *unclear = NULL;
     if(r == UA_STATUSCODE_GOOD)
-        r = probe_write(t, &other, false, &w, ctx);
+        r = probe_write(t, &other, false, &w, &unclear, ctx);
     UA_TrustListDataType_clear(&other);
     if(r != UA_STATUSCODE_GOOD) {
         UA_TrustListDataType_clear(&l0);
@@ -345,14 +349,15 @@ static void refuse_entry(ga_ctx *ctx, srv_target *t, const gds_buf *bad, const c
     if(r == UA_STATUSCODE_GOOD)
         r = st_list_copy_add(&l0, bad, NULL, &in);
     UA_StatusCode w = UA_STATUSCODE_GOOD;
+    const char *unclear = NULL;
     if(r == UA_STATUSCODE_GOOD)
-        r = probe_write(t, &in, true, &w, ctx);
+        r = probe_write(t, &in, true, &w, &unclear, ctx);
     UA_TrustListDataType_clear(&in);
     if(r == UA_STATUSCODE_GOOD)
         r = applied(t, &l1);
     char why[160] = "";
     bool same = r == UA_STATUSCODE_GOOD && st_lists_equal(&l0, &l1, why, sizeof(why));
-    if(r == UA_STATUSCODE_GOOD && w == UA_STATUSCODE_GOOD && !same) { /* take it back */
+    if(r == UA_STATUSCODE_GOOD && (w == UA_STATUSCODE_GOOD || unclear) && !same) { /* take it back */
         UA_StatusCode b = write_apply(t, &l0, ctx);
         ga_note(ctx, "putting the previous list back -> %s", UA_StatusCode_name(b));
     }
@@ -360,6 +365,9 @@ static void refuse_entry(ga_ctx *ctx, srv_target *t, const gds_buf *bad, const c
     UA_TrustListDataType_clear(&l1);
     if(r != UA_STATUSCODE_GOOD)
         ga_not_tested(ctx, "setup -> %s", UA_StatusCode_name(r));
+    else if(unclear)
+        ga_not_tested(ctx, "writing a list with %s -> %s: %s", what, UA_StatusCode_name(w),
+                      unclear);
     else if(w == UA_STATUSCODE_GOOD && expired)
         ga_warn(ctx, "CloseAndUpdate accepted a list with %s: Validity Period is a suppressible "
                      "error (4 §6.1.3 Table 100), which §7.8.2.5 lets a server ignore",
@@ -501,7 +509,15 @@ static void t_tl_add(ga_ctx *ctx, void *p) {
 static void add_refused(ga_ctx *ctx, srv_target *t, const gds_buf *cert, bool trusted,
                         const char *what, UA_StatusCode want, UA_StatusCode alsoOk) {
     UA_StatusCode r = add_cert(t->client, cert, trusted);
-    if(r == UA_STATUSCODE_GOOD) {
+    const char *unclear = st_unclear(t->client, r);
+    if(unclear) { /* it may be in the list: taken out on a new session */
+        st_close(t);
+        UA_StatusCode u = st_admin(t);
+        if(u == UA_STATUSCODE_GOOD)
+            u = remove_cert(t->client, cert, trusted);
+        ga_note(ctx, "undo: RemoveCertificate -> %s", UA_StatusCode_name(u));
+        ga_not_tested(ctx, "AddCertificate of %s -> %s: %s", what, UA_StatusCode_name(r), unclear);
+    } else if(r == UA_STATUSCODE_GOOD) {
         UA_StatusCode u = remove_cert(t->client, cert, trusted);
         ga_note(ctx, "undo: RemoveCertificate -> %s", UA_StatusCode_name(u));
         ga_fail(ctx, "AddCertificate accepted %s", what);

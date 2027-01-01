@@ -283,6 +283,20 @@ bool st_no_answer(UA_Client *c, UA_StatusCode r) {
     }
 }
 
+const char *st_unclear(UA_Client *c, UA_StatusCode r) {
+    if(st_no_answer(c, r))
+        return "no answer";
+    if(r == UA_STATUSCODE_BADUNEXPECTEDERROR || r == UA_STATUSCODE_BADDECODINGERROR ||
+       r == UA_STATUSCODE_BADCOMMUNICATIONERROR)
+        return "an answer the Auditor cannot read";
+    return NULL;
+}
+
+void st_drop_queued(srv_target *t) {
+    st_close(t);
+    t->certQueued = t->listQueued = false;
+}
+
 bool st_answered_or_not_tested(ga_ctx *ctx, UA_Client *c, UA_StatusCode r, const char *what) {
     if(!st_no_answer(c, r))
         return true;

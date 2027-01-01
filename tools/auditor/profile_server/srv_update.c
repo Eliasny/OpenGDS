@@ -171,6 +171,18 @@ static void put_back(ga_ctx *ctx, srv_target *t, bool acr) {
     }
 }
 
+/* A call that had to be refused and that the target may have accepted: what
+ * is queued goes with its Session, and the test is Not tested. */
+static bool may_have_accepted(ga_ctx *ctx, srv_target *t, UA_StatusCode r, const char *what) {
+    const char *unclear = st_unclear(t->client, r);
+    if(!unclear)
+        return false;
+    st_drop_queued(t);
+    ga_not_tested(ctx, "%s -> %s: %s, so it may have been accepted", what, UA_StatusCode_name(r),
+                  unclear);
+    return true;
+}
+
 /* The verdict for a call that must be refused. good: the codes that pass
  * (n of them, 0: any Bad code passes). */
 static void expect_refused(ga_ctx *ctx, srv_target *t, UA_StatusCode r, bool acr,
@@ -180,6 +192,8 @@ static void expect_refused(ga_ctx *ctx, srv_target *t, UA_StatusCode r, bool acr
         ga_fail(ctx, "UpdateCertificate accepted %s", what);
         return;
     }
+    if(may_have_accepted(ctx, t, r, what))
+        return;
     bool listed = n == 0;
     for(size_t i = 0; i < n && !listed; i++)
         listed = r == good[i];
@@ -381,7 +395,7 @@ static void t_update_expired(ga_ctx *ctx, void *p) {
         put_back(ctx, t, acr);
         ga_warn(ctx, "UpdateCertificate accepted t-expired: Validity Period is a suppressible "
                      "error (4 §6.1.3 Table 100), which §7.10.5 lets a server ignore");
-    } else
+    } else if(!may_have_accepted(ctx, t, r, "t-expired"))
         ga_warn(ctx, "UpdateCertificate refused t-expired (%s): §7.10.5 says suppressible "
                      "errors, as Validity Period is (4 §6.1.3 Table 100), shall be ignored",
                 UA_StatusCode_name(r));
@@ -529,7 +543,9 @@ static void t_update_bad_key(ga_ctx *ctx, void *p) {
     if(r == UA_STATUSCODE_GOOD) {
         put_back(ctx, t, acr);
         ga_fail(ctx, "UpdateCertificate accepted a %s private key of another certificate", fmt);
-    } else if(r == UA_STATUSCODE_BADNOTSUPPORTED)
+    } else if(may_have_accepted(ctx, t, r, "a private key of another certificate"))
+        return;
+    else if(r == UA_STATUSCODE_BADNOTSUPPORTED)
         ga_pass(ctx, "a private key that does not match -> Bad_NotSupported");
     else
         ga_warn(ctx, "a private key that does not match refused with %s (Bad_NotSupported "

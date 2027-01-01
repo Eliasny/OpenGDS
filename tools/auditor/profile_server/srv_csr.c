@@ -345,9 +345,14 @@ static void t_csr_discards_old(ga_ctx *ctx, void *p) {
     }
     bool acr = false;
     r = st_update_cert(t, c, &cert, &t->caDer, 1, &acr);
+    const char *unclear = st_unclear(c, r);
     st_discard(c);
     gds_buf_free(&cert);
-    if(r == UA_STATUSCODE_BADTRANSACTIONPENDING)
+    if(unclear)
+        ga_not_tested(ctx, "UpdateCertificate with a certificate for the first new key pair -> %s: "
+                           "%s",
+                      UA_StatusCode_name(r), unclear);
+    else if(r == UA_STATUSCODE_BADTRANSACTIONPENDING)
         ga_not_tested(ctx, "another Session holds a transaction: %s", UA_StatusCode_name(r));
     else if(r == UA_STATUSCODE_GOOD)
         /* "is discarded" and "may be discarded" (§7.10.10) */

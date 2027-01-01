@@ -128,6 +128,14 @@ GDS_MUST_CHECK bool st_admin_or_not_tested(ga_ctx *ctx, srv_target *t);
  * gone or no response came in time? A Bad code the target sent and a response
  * the client cannot decode are answers. */
 GDS_MUST_CHECK bool st_no_answer(UA_Client *c, UA_StatusCode r);
+/* For a call that sent something the target had to refuse: why the target
+ * may have accepted r all the same, or NULL (r is Good, or a refusal). No
+ * answer, or one the Auditor cannot read: Good without the expected outputs,
+ * or a response that does not decode. Call it while c is still open. */
+const char *st_unclear(UA_Client *c, UA_StatusCode r);
+/* Then: the admin session is closed, which discards what it queued (12
+ * §7.10.2), so no ApplyChanges of the Auditor puts it in use. */
+void st_drop_queued(srv_target *t);
 /* The same as a second gate, after the call `what` that gave r: without an
  * answer the test is decided Not tested ("<what> -> <status> (no answer:
  * ...)") and false is returned. */
