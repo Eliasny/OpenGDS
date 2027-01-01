@@ -154,8 +154,14 @@ A message on a connection has a limit, the same in `opengdsd` and in the clients
 
 - A chunk above the buffer: `opengdsd` sends an Error message with Bad_TcpMessageTooLarge (OPC 10000-6 §7.1.5) and closes the connection.
 - A request above MaxMessageSize or MaxChunkCount, which a client must not send (§7.1.2.4): the same Error at the chunk that passes the limit, and the connection is closed. The standard names no status for this; it is what open62541 answers.
-- An answer of `opengdsd` above the limit: an Error message with Bad_ResponseTooLarge, and the connection is closed. `opengdsd` also applies its own limit when a client accepts more, and cuts the answers that can grow (below), so only a caller that asks for very much in one request gets there: thousands of nodes in one Read, or one field of an event selected many times.
+- An answer of `opengdsd` to a request above the limit: an Error message with Bad_ResponseTooLarge, and the connection is closed. `opengdsd` cuts the answers in the table below so that they fit. A caller's own request can still get there: thousands of nodes in one Read, a HistoryRead that names several nodes (the first event of every node is kept, also when the answer has no bytes left), or several large calls in one Call request, such as two QueryApplications (each call has the whole budget for itself). The Error and the closed connection are on that caller's own connection.
+- A Publish answer above the limit is not delivered. No Error message follows and the connection stays: the notifications in it are lost for that subscription. A subscription's own filter gets there, such as one field of an event selected many times; `opengdsd` keeps its Publish answers to 16 notifications.
+- The FindServers list is not cut. It is the library's own answer, made from what servers registered with RegisterServer. When it does not fit into one message, the call is answered with Bad_ResponseTooLarge and the connection is closed, until entries have expired. A call that names the servers it asks for (serverUris) gets only those.
 - A server's answer above the limit of an OpenGDS client: the client closes the SecureChannel, the call returns Bad_SecureChannelClosed, and standard error has `Processing the message returned the error code BadTcpMessageTooLarge`.
+
+The sizes a client announces in its Hello do not change what `opengdsd` sends: the library holds an answer against the limit of `opengdsd` only. A page can be up to 1 MiB, so a client needs a MaxMessageSize of at least 1,310,720 (or none), or asks for less (maxRecordsToReturn, the length of a Read, the number of events). OPC 10000-6 §7.1.2.3 says "the Server shall return an Error Message with a Bad_ResponseTooLarge error if a response Message exceeds this value"; `opengdsd` does not do that for a client's smaller size today.
+
+`gdsadm push` and the Manager pages read a server's Roles in parts of at most 1,000 references, and take at most 10,000. The Auditor's programs are not part of this: their Browse requests are as before.
 
 What `opengdsd` cuts so that an answer fits, to at most 1 MiB, Publish by a count:
 
@@ -167,7 +173,7 @@ What `opengdsd` cuts so that an answer fits, to at most 1 MiB, Publish by a coun
 | GetRejectedList | the older entries are left out (OPC 10000-12, GetRejectedList) |
 | Publish | at most 16 notifications; MoreNotifications says there are more |
 
-QueryServers has no way to say that there is more, so it answers Bad_ResponseTooLarge instead (Application records).
+QueryServers has no way to say that there is more, so it answers Bad_ResponseTooLarge instead (Application records). The FindServers list is not cut (above).
 
 An embedding program changes the server's limits as `gds_server.h` says.
 

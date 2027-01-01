@@ -2,7 +2,7 @@
 
 **Status (2027-01-01):** found when OpenGDS set the message limits of its server and clients. Seen on the pinned v1.5.11 with a server and a client of the library alone. It has not been searched upstream yet; do that before posting. Elias posts it (O5).
 
-**Patch:** none, and nothing is carried. OpenGDS cuts its own large answers so that it does not reach the limit.
+**Patch:** none, and nothing is carried. OpenGDS cuts large answers of its own (`docs/opengdsd.md`) so that they do not reach the limit.
 
 ## What the spec says
 

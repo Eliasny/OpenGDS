@@ -163,7 +163,7 @@ Every value from the network is untrusted until checked, even after open62541 ha
 | Open file handles per session (TrustList) | 4 |
 | Pending requests per application | 4 |
 | Sessions, sessions per client certificate | 500, 8 |
-| Message size, chunk count | 1,310,720 bytes in at most 320 chunks of 64 KiB, set in `opengdsd` and in every client that `libgdsclient` makes (`src/common/ua_limits.c`); the Auditor's clients too, its own servers not. An answer that can grow is cut to 1 MiB, and a Publish answer has at most 16 notifications |
+| Message size, chunk count | 1,310,720 bytes in at most 320 chunks of 64 KiB, set in `opengdsd` and in every client that `libgdsclient` makes (`src/common/ua_limits.c`); the Auditor's clients too, its own servers not. TrustList Read, QueryApplications, HistoryRead and GetRejectedList answers are cut to 1 MiB and a Publish answer has at most 16 notifications; the FindServers list is not cut (`docs/opengdsd.md`) |
 
 - All certificates and CSRs are parsed by OpenSSL only, with the size checked first. After parsing, the DER is re-encoded and compared with the input, so two parsers can never disagree about what was signed.
 - Text that reaches logs is escaped (control characters, newlines), so a peer cannot forge log lines.
