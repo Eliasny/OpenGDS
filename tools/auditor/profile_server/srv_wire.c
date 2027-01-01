@@ -611,7 +611,7 @@ static void t_wire_unknown(ga_ctx *ctx, void *p) {
 #define WATCH_WARN_SEC 30
 /* A peer session that was not answered for longer than this, although it is
  * serviced, may have ended by its timeout, which a server may revise down */
-#define PEER_IDLE_SEC (2 * SESSION_SERVICE_SEC)
+#define PEER_IDLE_SEC (2L * SESSION_SERVICE_SEC)
 #define TL_OBJ UA_NS0ID_SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST
 
 /* The request limit while watching: short, so that one Read that gets no
