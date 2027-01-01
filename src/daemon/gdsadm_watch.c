@@ -126,7 +126,7 @@ static bool as_bool(const UA_Variant *v, bool *out) {
     return true;
 }
 
-/* NodeId in its standard string form (OPC 10000-6 §5.3.1.10). */
+/* NodeId in its standard string form (OPC 10000-6 §5.1.12). */
 static bool node_text(const UA_Variant *v, UA_String *out) {
     UA_String_init(out);
     if(!UA_Variant_hasScalarType(v, &UA_TYPES[UA_TYPES_NODEID]))

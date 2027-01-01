@@ -1,0 +1,6 @@
+# push_test_server --break update-wrong-key-late (run_faults.sh)
+SRV-TL-02,pass
+SRV-UPD-01,pass
+SRV-UPD-02,not_tested
+SRV-TXN-03,not_tested
+SRV-RESTORE,pass

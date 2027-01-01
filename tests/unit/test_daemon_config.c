@@ -100,6 +100,57 @@ static void test_refused_host(void) {
     CHECK(parse(BASE "port = 70000\n", &c, &line) == GDS_EINVAL && !c.hostRefused);
 }
 
+/* application_uri is a URI, as one that registers has to be */
+static void test_application_uri(void) {
+    gdsd_config c;
+    unsigned line = 0;
+#define REST                                                                             \
+    "data_dir = /var/lib/opengds\n"                                                      \
+    "users_file = /etc/opengds/users\n"                                                  \
+    "ca_dir = /var/lib/opengds-signer/ca\n"
+    static const char *const good[] = {"urn:plant:gds", "https://gds.example/ua"};
+    for(size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+        char text[1024];
+        CHECK(gds_path(text, sizeof(text), "%sapplication_uri = %s \r\n", REST, good[i]) ==
+              GDS_OK);
+        CHECK(parse(text, &c, &line) == GDS_OK && !c.uriRefused &&
+              strcmp(c.applicationUri, good[i]) == 0);
+    }
+    static const struct {
+        const char *value, *shown;
+    } bad[] = {{"mygds", "mygds"},
+               {"urn:a b", "urn:a b"},
+               {"urn:\xc3\xa4", "urn:??"},
+               {"", ""}};
+    for(size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char text[1024];
+        CHECK(gds_path(text, sizeof(text), "# line 1\napplication_uri = %s\n%s", bad[i].value,
+                       REST) == GDS_OK);
+        if(!CHECK(parse(text, &c, &line) == GDS_EINVAL && line == 2 && c.uriRefused &&
+                  !c.hostRefused && strcmp(c.refusedUri, bad[i].shown) == 0))
+            fprintf(stderr, "  '%s'\n", bad[i].value);
+    }
+    /* the longest, and one byte more; 80 bytes of it are shown */
+    char uri[GDSD_MAX_URI + 2], text[4096], shown[GDSD_URI_SHOWN + sizeof("...")];
+    memset(uri, 'a', sizeof(uri));
+    memcpy(uri, "urn:", 4);
+    uri[GDSD_MAX_URI] = '\0';
+    CHECK(gds_path(text, sizeof(text), "%sapplication_uri = %s\n", REST, uri) == GDS_OK);
+    CHECK(parse(text, &c, &line) == GDS_OK && strcmp(c.applicationUri, uri) == 0);
+    uri[GDSD_MAX_URI] = 'a';
+    uri[GDSD_MAX_URI + 1] = '\0';
+    CHECK(gds_path(text, sizeof(text), "%sapplication_uri = %s\n", REST, uri) == GDS_OK);
+    CHECK(gds_path(shown, sizeof(shown), "%.*s...", GDSD_URI_SHOWN, uri) == GDS_OK);
+    CHECK(parse(text, &c, &line) == GDS_EINVAL && line == 4 && c.uriRefused &&
+          strcmp(c.refusedUri, shown) == 0);
+    /* 80 bytes are shown whole */
+    uri[GDSD_URI_SHOWN] = '\0';
+    uri[3] = '.';
+    CHECK(gds_path(text, sizeof(text), "%sapplication_uri = %s\n", REST, uri) == GDS_OK);
+    CHECK(parse(text, &c, &line) == GDS_EINVAL && strcmp(c.refusedUri, uri) == 0);
+#undef REST
+}
+
 /* Values a key does not accept. */
 static void test_bad_values(void) {
     gdsd_config c;
@@ -223,6 +274,7 @@ int main(void) {
     test_mdns();
     test_hosts();
     test_refused_host();
+    test_application_uri();
     test_bad_values();
     test_refused();
     return CHECK_DONE();

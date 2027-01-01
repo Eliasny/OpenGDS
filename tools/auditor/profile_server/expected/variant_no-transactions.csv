@@ -1,0 +1,10 @@
+# push_test_server --variant no-transactions (run_variants.sh)
+# Behaviour that OPC 10000-12 allows: no Fail.
+SRV-TL-02,pass
+SRV-TL-04,pass
+SRV-UPD-01,pass
+SRV-UPD-09,not_supported
+SRV-TXN-03,pass
+SRV-TXN-08,not_tested
+SRV-TXN-10,not_supported
+SRV-TXN-11,not_supported

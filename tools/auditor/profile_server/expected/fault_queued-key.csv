@@ -1,0 +1,7 @@
+# push_test_server --break update-no-key-check --break transactions-no-cancel (run_faults.sh)
+SRV-TL-02,pass
+SRV-UPD-01,pass
+SRV-TXN-03,pass
+SRV-TXN-10,not_tested
+SRV-TXN-12,pass
+SRV-RESTORE,pass

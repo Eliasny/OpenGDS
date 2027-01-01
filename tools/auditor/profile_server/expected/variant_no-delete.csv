@@ -1,0 +1,7 @@
+# push_test_server --variant no-delete (run_variants.sh)
+# Behaviour that OPC 10000-12 allows: no Fail.
+SRV-TL-02,pass
+SRV-UPD-01,pass
+SRV-UPD-13,not_supported
+SRV-TXN-02,pass
+SRV-TXN-03,pass

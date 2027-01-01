@@ -1,0 +1,3 @@
+# push_test_server --break kc-delete-noop, without SRV-KC-05 (run_faults.sh)
+SRV-KC-01,pass
+SRV-KC-09,not_tested

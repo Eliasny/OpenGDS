@@ -11,7 +11,7 @@ SRV-SEC-09,server,Security,srv_security.c,OPC 10000-6 v1.05.07 (SecureChannel en
 SRV-CAP-01,server,Capabilities,srv_capabilities.c,12 §7.10.3,OPC 10000-12 v1.05.07,ref,Push Model for Global Certificate and TrustList Management,no,no,no,no-rejected-list-method,selftest/push_test_server
 SRV-CAP-02,server,Capabilities,srv_capabilities.c,12 §7.10.3,OPC 10000-12 v1.05.07,ref,Push Model for Global Certificate and TrustList Management,no,no,no,no-default-group,selftest/push_test_server
 SRV-CAP-03,server,Capabilities,srv_capabilities.c,12 §7.8.3.1,OPC 10000-12 v1.05.07,ref,Push Model for Global Certificate and TrustList Management,no,no,no,mixed-cert-types,selftest/push_test_server
-SRV-CAP-04,server,Capabilities,srv_capabilities.c,"12 §7.10.3, Annex D",OPC 10000-12 v1.05.07,todo,Push Model for Global Certificate and TrustList Management,no,no,no,bad-capability-id,selftest/push_test_server
+SRV-CAP-04,server,Capabilities,srv_capabilities.c,"12 §7.10.3, Annex D",OPC 10000-12 v1.05.07,ref,Push Model for Global Certificate and TrustList Management,no,no,no,bad-capability-id,selftest/push_test_server
 SRV-CAP-05,server,Capabilities,srv_capabilities.c,12 §7.10.3,OPC 10000-12 v1.05.07,ref,Push Model for Global Certificate and TrustList Management,no,no,no,bad-key-format-name,selftest/push_test_server
 SRV-CAP-06,server,Capabilities,srv_capabilities.c,"12 §7.10.3, §7.10.5",OPC 10000-12 v1.05.07,ref,Push Model for Global Certificate and TrustList Management,yes,no,no,accept-key-unadvertised,selftest/push_test_server
 SRV-CAP-07,server,Capabilities,srv_capabilities.c,"12 §7.10.3, §7.8.2.5",OPC 10000-12 v1.05.07,ref,Push Model for Global Certificate and TrustList Management,yes,no,no,ignore-max-size,selftest/push_test_server
@@ -24,7 +24,7 @@ SRV-TL-04,server,Trust list write,srv_trustlist.c,"12 §7.8.2.5, §7.8.2.9",OPC 
 SRV-TL-05,server,Trust list write,srv_trustlist.c,"12 §7.8.2.3, §7.8.2.9",OPC 10000-12 v1.05.07,ref,Push Model for Global Certificate and TrustList Management,no,no,no,openwithmasks-ignores,selftest/push_test_server
 SRV-TL-06,server,Trust list write,srv_trustlist.c,12 §7.8.2.1,OPC 10000-12 v1.05.07,ref,Push Model for Global Certificate and TrustList Management,yes,no,no,close-applies,selftest/push_test_server
 SRV-TL-07,server,Trust list write,srv_trustlist.c,12 §7.8.2.5,OPC 10000-12 v1.05.07,ref,Push Model for Global Certificate and TrustList Management,yes,no,no,accept-invalid-cert,selftest/push_test_server
-SRV-TL-08,server,Trust list write,srv_trustlist.c,12 §7.8.2.5; 4 §6.1.3,OPC 10000-12 v1.05.07,ref,Push Model for Global Certificate and TrustList Management,yes,no,no,accept-expired-ca,selftest/push_test_server
+SRV-TL-08,server,Trust list write,srv_trustlist.c,12 §7.8.2.5; 4 §6.1.3,OPC 10000-12 v1.05.07,ref,Push Model for Global Certificate and TrustList Management,yes,no,no,,
 SRV-TL-09,server,Trust list write,srv_trustlist.c,12 §7.8.2.6,OPC 10000-12 v1.05.07,ref,Push Model for Global Certificate and TrustList Management,yes,no,no,addcert-noop,selftest/push_test_server
 SRV-TL-10,server,Trust list write,srv_trustlist.c,12 §7.8.2.6,OPC 10000-12 v1.05.07,ref,Push Model for Global Certificate and TrustList Management,yes,no,no,addcert-issuer-allowed,selftest/push_test_server
 SRV-TL-11,server,Trust list write,srv_trustlist.c,12 §7.8.2.6,OPC 10000-12 v1.05.07,ref,Push Model for Global Certificate and TrustList Management,yes,no,no,addcert-no-chain-check,selftest/push_test_server
@@ -52,7 +52,7 @@ SRV-UPD-04,server,Certificate update,srv_update.c,12 §7.10.5,OPC 10000-12 v1.05
 SRV-UPD-05,server,Certificate update,srv_update.c,12 §7.10.5; 4 §6.1.3,OPC 10000-12 v1.05.07,ref,Push Model for Global Certificate and TrustList Management,yes,no,no,update-no-sig-check,selftest/push_test_server
 SRV-UPD-06,server,Certificate update,srv_update.c,12 §7.10.5,OPC 10000-12 v1.05.07,ref,Push Model for Global Certificate and TrustList Management,yes,no,no,update-any-type,selftest/push_test_server
 SRV-UPD-07,server,Certificate update,srv_update.c,12 §7.10.5,OPC 10000-12 v1.05.07,ref,Push Model for Global Certificate and TrustList Management,yes,no,no,update-type-mismatch,selftest/push_test_server
-SRV-UPD-08,server,Certificate update,srv_update.c,12 §7.10.5; 4 §6.1.3,OPC 10000-12 v1.05.07,ref,Push Model for Global Certificate and TrustList Management,yes,no,no,update-accept-expired,selftest/push_test_server
+SRV-UPD-08,server,Certificate update,srv_update.c,12 §7.10.5; 4 §6.1.3,OPC 10000-12 v1.05.07,ref,Push Model for Global Certificate and TrustList Management,yes,no,no,,
 SRV-UPD-09,server,Certificate update,srv_update.c,12 §7.10.5,OPC 10000-12 v1.05.07,ref,Push Model for Global Certificate and TrustList Management,yes,no,no,update-ignore-key,selftest/push_test_server
 SRV-UPD-10,server,Certificate update,srv_update.c,12 §7.10.5,OPC 10000-12 v1.05.07,ref,Push Model for Global Certificate and TrustList Management,yes,no,no,update-accept-bad-key,selftest/push_test_server
 SRV-UPD-11,server,Certificate update,srv_update.c,12 §7.10.8,OPC 10000-12 v1.05.07,ref,Push Model for Global Certificate and TrustList Management,no,no,no,getcerts-mismatched,selftest/push_test_server

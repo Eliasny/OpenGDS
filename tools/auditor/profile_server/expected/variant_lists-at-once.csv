@@ -1,0 +1,6 @@
+# push_test_server --variant lists-at-once (run_variants.sh)
+# Behaviour that OPC 10000-12 allows: no Fail.
+SRV-TL-02,pass
+SRV-UPD-01,pass
+SRV-TXN-03,pass
+SRV-PER-04,pass
