@@ -27,6 +27,7 @@ struct _OguiShell {
     int navW, propsW, bottomH; /* first sizes, set once the window has its size */
     gboolean sized;
     guint tick;
+    gulong firstShow; /* the window's "realize", until it has come */
 };
 
 static void shell_free(gpointer p) {
@@ -281,14 +282,46 @@ static void build_menu(OguiShell *s) {
     section(help, h1);
 }
 
+/* The place of the bar's menu with this label, or -1. From the end: the
+ * frame's own menus come after the product's. */
+static int menu_at(const OguiShell *s, const char *label) {
+    GMenuModel *bar = G_MENU_MODEL(s->menu);
+    int at = -1;
+    for(int i = g_menu_model_get_n_items(bar) - 1; at < 0 && i >= 0; i--) {
+        char *l = NULL;
+        if(g_menu_model_get_item_attribute(bar, i, G_MENU_ATTRIBUTE_LABEL, "s", &l) &&
+           g_strcmp0(l, label) == 0)
+            at = i;
+        g_free(l);
+    }
+    return at;
+}
+
+/* Only a program that can open a second window has the Window menu. It may add
+ * its actions after the frame is made, so this is decided when the window is
+ * first shown. */
+static void on_first_realize(GtkWidget *w, gpointer data) {
+    OguiShell *s = data;
+    g_clear_signal_handler(&s->firstShow, w);
+    GtkApplication *app = gtk_window_get_application(GTK_WINDOW(w));
+    if(app && g_action_map_lookup_action(G_ACTION_MAP(app), "new-window"))
+        return;
+    int at = menu_at(s, "_Window");
+    if(at >= 0)
+        g_menu_remove(s->menu, at);
+}
+
 GMenu *ogui_shell_menu(OguiShell *s) {
     return s->menu;
 }
 
 void ogui_shell_insert_menu(OguiShell *s, const char *label, GMenuModel *menu) {
-    /* after File, Edit, View and the product menus already inserted, before Window */
-    int n = g_menu_model_get_n_items(G_MENU_MODEL(s->menu));
-    g_menu_insert_submenu(s->menu, n - 2, label, menu);
+    /* after File, Edit, View and the product menus already inserted, before
+     * Window, or before Help where there is no Window */
+    int at = menu_at(s, "_Window");
+    if(at < 0)
+        at = menu_at(s, "_Help");
+    g_menu_insert_submenu(s->menu, at, label, menu);
 }
 
 static void tool_face(GtkWidget *btn, const char *icon, const char *label) {
@@ -572,6 +605,7 @@ OguiShell *ogui_shell_new(GtkApplication *app, const char *product) {
 
     GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     build_menu(s);
+    s->firstShow = g_signal_connect(s->win, "realize", G_CALLBACK(on_first_realize), s);
     s->menubar = gtk_popover_menu_bar_new_from_model(G_MENU_MODEL(s->menu));
     gtk_widget_add_css_class(s->menubar, "ogui-menubar");
     gtk_box_append(GTK_BOX(root), s->menubar);
