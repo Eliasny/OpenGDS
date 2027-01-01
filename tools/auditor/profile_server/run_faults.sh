@@ -11,10 +11,18 @@
 #                        Fail of SRV-AUD-01
 #   queued-key           a wrong key accepted, and no CancelChanges: the
 #                        certificate queued by SRV-TXN-10 is never applied
-#   accepted-key         a wrong key accepted and applied at once: the server
-#                        says so, as queued-key requires that it does not (its
-#                        library fails to install the key, and the restore of
-#                        that server then succeeds in some runs only)
+#   accepted-key         the server is asked to apply a wrong key at once, and
+#                        says so, as queued-key requires that it does not. Its
+#                        library fails to install the key, so the call is
+#                        refused (SRV-UPD-02 passes), and the restore of that
+#                        server then succeeds in some runs only
+#   late-wrong-key       a wrong key accepted, answered after the request
+#                        limit: SRV-TXN-10 never applies it
+#   late-wrong-key-upd   the same at SRV-UPD-02: nothing that builds on that
+#                        Session is applied
+#   slow-apply           a change is in use 22 s after its ApplyChanges, and
+#                        each channel and Session of the Auditor raises audit
+#                        events meanwhile: SRV-AUD-01 and -02 pass
 #   kept-crl-session     a revoked certificate's session stays, and idle
 #                        sessions are closed after 6 s: still a Fail
 #   delete-noop          an Object that never showed its credential: not a
@@ -56,7 +64,8 @@ cp "$W/aud/own/cert.der" "$W/auditor-plain.der"
 cp "$W/aud/admin/own/cert.der" "$W/auditor-admin.der"
 
 # fault <name> <exit code> <tests> <gdsaudit options> [push_test_server options]
-# (exit code 1: the run cannot restore the target; any: that is not the point)
+# (exit code 1: the run cannot restore the target; any: 0 or 1, as that is not
+# the point)
 fault() {
     name=$1
     want=$2
@@ -89,7 +98,7 @@ fault() {
     wait "$SRV" 2>/dev/null
     SRV=""
     cat "$W/$name.tap"
-    if { [ "$want" != any ] && [ $got -ne "$want" ]; } || ! grep -q "^# expectations: 0 mismatch" "$W/$name.tap"; then
+    if { [ "$want" != any ] && [ $got -ne "$want" ]; } || [ $got -gt 1 ] || ! grep -q "^# expectations: 0 mismatch" "$W/$name.tap"; then
         echo "FAILED: $name: exit code $got, want $want, or a verdict not as pinned"
         tail -40 "$W/server-$name.log"
         RC=1
@@ -144,6 +153,12 @@ fault no-audit-event 0 "SRV-AUD-01" "--settle-timeout 15" \
     --break audit-no-trustlist-event --session-timeout 6000
 fault queued-key 0 "SRV-TL-02,SRV-UPD-01,SRV-TXN-03,SRV-TXN-10,SRV-TXN-12,SRV-RESTORE" \
     "--settle-timeout 20" --break update-no-key-check --break transactions-no-cancel
+# without this the line below would hold for a run that never got to the fault
+if { [ -z "$ONLY" ] || [ "$ONLY" = queued-key ]; } &&
+    ! grep -q "UpdateCertificate(t-wrongkey) was accepted" "$W/queued-key.tap"; then
+    echo "FAILED: queued-key: the wrong certificate was not accepted"
+    RC=1
+fi
 if { [ -z "$ONLY" ] || [ "$ONLY" = queued-key ]; } &&
     grep -q "put in use a certificate whose key" "$W/server-queued-key.log"; then
     echo "FAILED: queued-key: the wrong certificate was applied"
@@ -156,6 +171,19 @@ if { [ -z "$ONLY" ] || [ "$ONLY" = accepted-key ]; } &&
     echo "FAILED: accepted-key: the server does not say that it was asked to apply a wrong key"
     RC=1
 fi
+fault late-wrong-key 0 "SRV-TL-02,SRV-UPD-01,SRV-TXN-03,SRV-TXN-10,SRV-RESTORE" \
+    "--request-timeout 5 --settle-timeout 20" --break update-wrong-key-late
+fault late-wrong-key-upd 0 "SRV-TL-02,SRV-UPD-01,SRV-UPD-02,SRV-TXN-03,SRV-RESTORE" \
+    "--request-timeout 5 --settle-timeout 20" --break update-wrong-key-late
+for name in late-wrong-key late-wrong-key-upd; do
+    [ -n "$ONLY" ] && [ "$ONLY" != $name ] && continue
+    if grep -q "put in use a certificate whose key" "$W/server-$name.log"; then
+        echo "FAILED: $name: the wrong certificate was applied"
+        RC=1
+    fi
+done
+fault slow-apply 0 "SRV-TL-02,SRV-UPD-01,SRV-TXN-03,SRV-AUD-01,SRV-AUD-02" \
+    "--settle-timeout 60" --apply-delay 22 --session-events
 
 [ $RC -eq 0 ] && echo "the pinned verdicts"
 exit $RC

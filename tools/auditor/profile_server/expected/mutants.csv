@@ -112,3 +112,4 @@ audit-no-trustlist-id,SRV-AUD-01,fail
 audit-cert-event-no-group,SRV-AUD-02,fail
 setup-status-running,SRV-SET-01,fail
 addcert-while-reading,SRV-TL-12,warn
+update-wrong-key-late,SRV-UPD-02,fail

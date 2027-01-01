@@ -29,6 +29,7 @@
  *       [--reverse-connect opc.tcp://host:port]...
  *       [--lose-admin kill|hang|close] [--max-sessions N] [--slow-csr SECONDS]
  *       [--stall SECONDS] [--session-timeout MS] [--away SECONDS]
+ *       [--apply-delay SECONDS] [--session-events]
  *       [--variant <name>] [--break <mutant>] [--list-mutants]
  * --setup: start in the application setup state until the SecurityAdmin
  * Role has an identity (push_setup.h).
@@ -44,6 +45,10 @@
  * one thread, so it answers nothing else meanwhile.
  * --stall: once, one second after a RemoveCertificate was put in use, the
  * whole process sleeps SECONDS, as a busy device may.
+ * --apply-delay: ApplyChanges answers at once and the change is put in use
+ * SECONDS later; the server answers meanwhile.
+ * --session-events: also an audit event for every SecureChannel and Session
+ * that is opened, activated or closed. Correct behaviour, not a fault.
  * --session-timeout: a Session idle longer than MS is closed.
  * --away: a restart takes SECONDS (3 without it).
  * --max-sessions: refuse another Session with Bad_TooManySessions, as a
@@ -588,7 +593,7 @@ static int usage(const char *argv0) {
             "          [--reverse-connect URL]... [--lose-admin kill|hang|close]\n"
             "          [--max-sessions N] [--slow-csr S] [--stall S] [--break MUTANT]\n"
             "          [--variant NAME] [--list-mutants]\n"
-            "          [--session-timeout MS] [--away S]\n",
+            "          [--session-timeout MS] [--away S] [--apply-delay S] [--session-events]\n",
             argv0);
     return 2;
 }
@@ -598,7 +603,8 @@ static int usage(const char *argv0) {
 int main(int argc, char **argv) {
     long port = 4841;
     long maxSessions = 0; /* 0: the library's default */
-    long slowCsr = 0;
+    long slowCsr = 0, applyDelay = 0;
+    bool sessionEvents = false;
     long sessionTimeout = 0; /* 0: the library's default */
     const char *pki = "./pki-push";
     const char *trust[MAX_SEED], *crls[MAX_SEED], *reverse[MAX_SEED];
@@ -610,6 +616,10 @@ int main(int argc, char **argv) {
         const char *v = i + 1 < argc ? argv[i + 1] : NULL;
         if(!strcmp(a, "--no-anonymous")) {
             allowAnonymous = false;
+            continue;
+        }
+        if(!strcmp(a, "--session-events")) {
+            sessionEvents = true;
             continue;
         }
         if(!strcmp(a, "--accept-keys")) { /* SupportedPrivateKeyFormats ["PEM"] */
@@ -643,6 +653,10 @@ int main(int argc, char **argv) {
             if(!gds_parse_long(v, 1, 600, &slowCsr))
                 return usage(argv[0]);
             pm_slow_csr((unsigned)slowCsr);
+        } else if(!strcmp(a, "--apply-delay")) {
+            if(!gds_parse_long(v, 1, 600, &applyDelay))
+                return usage(argv[0]);
+            pm_apply_delay((unsigned)applyDelay);
         } else if(!strcmp(a, "--stall")) {
             if(!gds_parse_long(v, 1, 600, &stallSec))
                 return usage(argv[0]);
@@ -758,6 +772,8 @@ int main(int argc, char **argv) {
     pm_on_restart(restart_after_apply);
     pm_store(pki);
     res |= pm_install(server, mutant, &key, sessionMode);
+    if(res == UA_STATUSCODE_GOOD && sessionEvents)
+        pm_session_events(server);
     if(res == UA_STATUSCODE_GOOD && setupMode)
         res = ps_install(server, pki, isAdminSession, sessionMode);
     if(res == UA_STATUSCODE_GOOD)

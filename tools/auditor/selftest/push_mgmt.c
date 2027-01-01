@@ -194,6 +194,8 @@ static const struct {
     {"kc-accept-plaintext", "SRV-KC-08", "UpdateCredential accepts a plaintext secret"},
     {"kc-delete-noop", "SRV-KC-09", "DeleteCredential returns Good and keeps the Object"},
     {"kc-status-stale", "SRV-KC-10", "ServiceStatus never changes"},
+    {"update-wrong-key-late", "SRV-UPD-02",
+     "UpdateCertificate accepts a certificate for a key it does not hold, and answers 8 s late"},
 };
 
 bool pm_mutant_known(const char *name) {
@@ -250,6 +252,9 @@ static struct {
 static bool acceptKeys; /* set before pm_install */
 static const char *alsoBroken; /* a second --break */
 static unsigned slowCsr;
+static unsigned applyDelay;
+/* update-wrong-key-late: how long its answer takes */
+#define LATE_ANSWER_S 8
 static void (*onListInstalled)(void);
 static void (*onApplied)(void);
 static void (*onRemoved)(void);
@@ -301,6 +306,10 @@ static bool hasStartupPki;
 
 void pm_accept_keys(bool on) {
     acceptKeys = on;
+}
+
+void pm_apply_delay(unsigned seconds) {
+    applyDelay = seconds;
 }
 
 void pm_slow_csr(unsigned seconds) {
@@ -486,6 +495,7 @@ void pm_session_closed(const UA_NodeId *sessionId) {
 }
 
 static void notice_free(void);
+static void later_free(void);
 
 void pm_clear(void) {
     if(hasStartupPki) {
@@ -502,6 +512,7 @@ void pm_clear(void) {
     txn_clear();
     reject_clear();
     notice_free();
+    later_free();
 }
 
 /* ---------------- Trust list helpers ---------------- */
@@ -1390,10 +1401,10 @@ static void note_uri(const UA_ByteString *cert) {
                        "put in use a certificate with another ApplicationUri");
 }
 
-/* update-no-key-check: says that the queued certificate, whose key is not
+/* update-no-key-check, update-wrong-key-late: says that the queued certificate, whose key is not
  * held, is about to be put in use, which run_faults.sh looks for */
 static void note_key(void) {
-    if(!breaking("update-no-key-check"))
+    if(!breaking("update-no-key-check") && !breaking("update-wrong-key-late"))
         return;
     gds_buf c = {P.cert.data, P.cert.length};
     const UA_ByteString *key = P.certKey.length ? &P.certKey : &P.ownKey;
@@ -1643,6 +1654,101 @@ static UA_StatusCode shutdown_notice(UA_Server *server) {
         server, ns0(UA_NS0ID_SERVER_SERVERSTATUS_SECONDSTILLSHUTDOWN), src);
 }
 
+/* ---------------- --apply-delay ----------------
+ * §7.10.9 names no time for the change after an ApplyChanges. Here what was
+ * queued is set aside, the transaction ends with a Good response, and the
+ * change is put in use later. */
+typedef struct {
+    bool hasList, hasCert;
+    UA_TrustListDataType list;
+    UA_ByteString cert, certKey;
+    UA_NodeId certType;
+} queued_change;
+
+static struct {
+    bool pending;
+    UA_UInt64 callback;
+    queued_change q;
+} H;
+
+/* Move the queued change out of P, which is left without one */
+static void take_queued(queued_change *q) {
+    *q = (queued_change){P.hasList, P.hasCert, P.list, P.cert, P.certKey, P.certType};
+    P.hasList = P.hasCert = false;
+    UA_TrustListDataType_init(&P.list);
+    UA_ByteString_init(&P.cert);
+    UA_ByteString_init(&P.certKey);
+    UA_NodeId_init(&P.certType);
+}
+
+static void put_queued(const queued_change *q) {
+    P.hasList = q->hasList;
+    P.hasCert = q->hasCert;
+    P.list = q->list;
+    P.cert = q->cert;
+    P.certKey = q->certKey;
+    P.certType = q->certType;
+}
+
+static void queued_free(queued_change *q) {
+    UA_TrustListDataType_clear(&q->list);
+    UA_ByteString_clear(&q->cert);
+    secret_clear(&q->certKey);
+    UA_NodeId_clear(&q->certType);
+    memset(q, 0, sizeof(*q));
+}
+
+static void later_free(void) {
+    queued_free(&H.q);
+    H.pending = false;
+}
+
+static void later_due(UA_Server *server, void *data) {
+    (void)server, (void)data;
+    if(!H.pending)
+        return;
+    queued_change now;
+    take_queued(&now); /* what another Session has queued meanwhile */
+    put_queued(&H.q);
+    memset(&H.q, 0, sizeof(H.q));
+    H.pending = false;
+    UA_StatusCode r = UA_STATUSCODE_GOOD;
+    if(P.hasCert) {
+        UA_ByteString_clear(&L.cert);
+        UA_NodeId_clear(&L.type);
+        r = UA_ByteString_copy(&P.cert, &L.cert) | UA_NodeId_copy(&P.certType, &L.type);
+    }
+    bool cert = P.hasCert;
+    if(r == UA_STATUSCODE_GOOD)
+        r = apply(false);
+    queued_change done;
+    take_queued(&done);
+    queued_free(&done);
+    put_queued(&now);
+    UA_EventLoop *el = UA_Server_getConfig(P.server)->eventLoop;
+    if(r == UA_STATUSCODE_GOOD && cert && !L.due)
+        L.due = UA_Server_addTimedCallback(P.server, close_channels, NULL,
+                                           el->dateTime_nowMonotonic(el),
+                                           NULL) == UA_STATUSCODE_GOOD;
+    UA_LOG_INFO(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "--apply-delay: put in use -> %s",
+                UA_StatusCode_name(r));
+}
+
+static UA_StatusCode apply_later(void) {
+    if(H.pending) { /* the change before this one is in use first */
+        UA_Server_removeCallback(P.server, H.callback);
+        later_due(P.server, NULL);
+    }
+    take_queued(&H.q);
+    UA_EventLoop *el = UA_Server_getConfig(P.server)->eventLoop;
+    UA_DateTime due = el->dateTime_nowMonotonic(el) + applyDelay * UA_DATETIME_SEC;
+    UA_StatusCode r = UA_Server_addTimedCallback(P.server, later_due, NULL, due, &H.callback);
+    H.pending = r == UA_STATUSCODE_GOOD;
+    if(!H.pending)
+        put_queued(&H.q);
+    return H.pending ? apply_done(UA_STATUSCODE_GOOD) : r;
+}
+
 static UA_StatusCode scApplyChanges(METHOD_ARGS) {
     UNUSED_ARGS;
     UA_StatusCode sec = need_channel(sessionId, false);
@@ -1659,6 +1765,8 @@ static UA_StatusCode scApplyChanges(METHOD_ARGS) {
         if(P.files[i].used && P.files[i].mode == PM_MODE_WRITE_ERASE &&
            UA_NodeId_equal(&P.files[i].session, sessionId))
             return UA_STATUSCODE_BADINVALIDSTATE; /* §7.10.9: a TrustList is still open */
+    if(applyDelay)
+        return apply_later();
     if(P.hasCert && !breaking("apply-ignored") &&
        !breaking("wire-keep-channels") && !breaking("wire-old-cert")) {
         if(N.output)
@@ -2097,6 +2205,10 @@ static UA_StatusCode update_checks(X509 *x, const UA_Variant *issuers, const UA_
     UA_StatusCode r = len > 0 ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADCERTIFICATEINVALID;
     if(r == UA_STATUSCODE_GOOD && !keyGiven && !breaking("update-no-key-check"))
         r = key_for(&c, session, key);
+    if(r != UA_STATUSCODE_GOOD && !keyGiven && breaking("update-wrong-key-late")) {
+        r = UA_STATUSCODE_GOOD;
+        (void)sleep(LATE_ANSWER_S);
+    }
     OPENSSL_free(der);
     if(r == UA_STATUSCODE_GOOD)
         r = chain_check(x, issuers);
@@ -2291,6 +2403,38 @@ static UA_StatusCode tlRemoveCertificate(METHOD_ARGS) {
         onRemoved();
     UA_TrustListDataType_clear(&cur);
     return r;
+}
+
+/* ---------------- --session-events ---------------- */
+
+static void connection_event(UA_Server *server, UA_ApplicationNotificationType type,
+                             const UA_KeyValueMap payload) {
+    (void)server, (void)payload;
+    static const struct {
+        UA_ApplicationNotificationType what;
+        UA_UInt32 event;
+        const char *name;
+    } events[] = {
+        {UA_APPLICATIONNOTIFICATIONTYPE_SECURECHANNEL_OPENED,
+         UA_NS0ID_AUDITOPENSECURECHANNELEVENTTYPE, "channel opened"},
+        {UA_APPLICATIONNOTIFICATIONTYPE_SECURECHANNEL_CLOSED, UA_NS0ID_AUDITCHANNELEVENTTYPE,
+         "channel closed"},
+        {UA_APPLICATIONNOTIFICATIONTYPE_SESSION_CREATED, UA_NS0ID_AUDITCREATESESSIONEVENTTYPE,
+         "Session created"},
+        {UA_APPLICATIONNOTIFICATIONTYPE_SESSION_ACTIVATED,
+         UA_NS0ID_AUDITACTIVATESESSIONEVENTTYPE, "Session activated"},
+        {UA_APPLICATIONNOTIFICATIONTYPE_SESSION_CLOSED, UA_NS0ID_AUDITSESSIONEVENTTYPE,
+         "Session closed"},
+    };
+    for(size_t i = 0; i < GDS_ARRAY_SIZE(events); i++)
+        if(events[i].what == type)
+            audit_event(ns0(events[i].event), UA_NS0ID_SERVER, events[i].name, NULL, 0);
+}
+
+void pm_session_events(UA_Server *server) {
+    UA_ServerConfig *cfg = UA_Server_getConfig(server);
+    cfg->secureChannelNotificationCallback = connection_event;
+    cfg->sessionNotificationCallback = connection_event;
 }
 
 /* ---------------- Install ---------------- */
