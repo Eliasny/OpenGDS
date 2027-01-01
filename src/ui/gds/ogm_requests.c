@@ -40,10 +40,9 @@ typedef struct {
     char subject[512];
     char uri[512];
     char dns[512];  /* comma-separated */
-    char key[64];   /* "RSA 2048", "P-256" */
+    char key[OGUI_SHORT_MAX]; /* "RSA 2048", "P-256", "Ed25519" */
     int keyBits;
     gboolean rsa, ec;
-    char curve[32];
     gboolean signatureOk;
 } csr_info;
 
@@ -78,33 +77,20 @@ static gboolean csr_parse(GBytes *der, csr_info *out) {
     }
     GENERAL_NAMES_free(gens);
     sk_X509_EXTENSION_pop_free(exts, X509_EXTENSION_free);
-    EVP_PKEY *key = X509_REQ_get0_pubkey(req);
-    if(key) {
-        out->keyBits = EVP_PKEY_get_bits(key);
-        if(EVP_PKEY_is_a(key, "RSA")) {
-            out->rsa = TRUE;
-            (void)g_snprintf(out->key, sizeof(out->key), "RSA %d", out->keyBits);
-        } else if(EVP_PKEY_is_a(key, "EC")) {
-            out->ec = TRUE;
-            char group[64] = "";
-            size_t gl = 0;
-            (void)EVP_PKEY_get_utf8_string_param(key, "group", group, sizeof(group), &gl);
-            const char *nice = strcmp(group, "prime256v1") == 0   ? "P-256"
-                               : strcmp(group, "secp384r1") == 0  ? "P-384"
-                                                                  : group;
-            (void)g_strlcpy(out->curve, nice, sizeof(out->curve));
-            (void)g_strlcpy(out->key, nice, sizeof(out->key));
-        } else {
-            (void)g_strlcpy(out->key, "Unknown", sizeof(out->key));
-        }
-        out->signatureOk = X509_REQ_verify(req, key) == 1;
+    ogui_key_kind kind = OGUI_KEY_UNKNOWN;
+    if(ogui_csr_key(g_bytes_get_data(der, NULL), len, out->key, &kind, &out->keyBits)) {
+        out->rsa = kind == OGUI_KEY_RSA;
+        out->ec = kind == OGUI_KEY_EC;
     }
+    EVP_PKEY *key = X509_REQ_get0_pubkey(req);
+    if(key)
+        out->signatureOk = X509_REQ_verify(req, key) == 1;
     X509_REQ_free(req);
     return TRUE;
 }
 
 /* The key a CertificateType asks for (OPC 10000-12 §7.8.4.8, §7.8.4.9,
- * §7.8.4.11, §7.8.4.12) and whether the request's key is one. */
+ * §7.8.4.11 to §7.8.4.16) and whether the request's key is one. */
 static const char *type_key(const UA_NodeId *t, const csr_info *c, gboolean *fits) {
     int rsa = c->rsa ? c->keyBits : 0;
     *fits = FALSE;
@@ -123,6 +109,18 @@ static const char *type_key(const UA_NodeId *t, const csr_info *c, gboolean *fit
     case UA_NS0ID_ECCNISTP384APPLICATIONCERTIFICATETYPE:
         *fits = c->ec && strcmp(c->key, "P-384") == 0;
         return "P-384";
+    case UA_NS0ID_ECCBRAINPOOLP256R1APPLICATIONCERTIFICATETYPE:
+        *fits = c->ec && strcmp(c->key, "Brainpool 256") == 0;
+        return "Brainpool 256";
+    case UA_NS0ID_ECCBRAINPOOLP384R1APPLICATIONCERTIFICATETYPE:
+        *fits = c->ec && strcmp(c->key, "Brainpool 384") == 0;
+        return "Brainpool 384";
+    case UA_NS0ID_ECCCURVE25519APPLICATIONCERTIFICATETYPE:
+        *fits = strcmp(c->key, "Ed25519") == 0;
+        return "Ed25519";
+    case UA_NS0ID_ECCCURVE448APPLICATIONCERTIFICATETYPE:
+        *fits = strcmp(c->key, "Ed448") == 0;
+        return "Ed448";
     default:
         return NULL;
     }
@@ -140,6 +138,14 @@ static const char *type_name(const UA_NodeId *t) {
         return "EccNistP256ApplicationCertificateType";
     case UA_NS0ID_ECCNISTP384APPLICATIONCERTIFICATETYPE:
         return "EccNistP384ApplicationCertificateType";
+    case UA_NS0ID_ECCBRAINPOOLP256R1APPLICATIONCERTIFICATETYPE:
+        return "EccBrainpoolP256r1ApplicationCertificateType";
+    case UA_NS0ID_ECCBRAINPOOLP384R1APPLICATIONCERTIFICATETYPE:
+        return "EccBrainpoolP384r1ApplicationCertificateType";
+    case UA_NS0ID_ECCCURVE25519APPLICATIONCERTIFICATETYPE:
+        return "EccCurve25519ApplicationCertificateType";
+    case UA_NS0ID_ECCCURVE448APPLICATIONCERTIFICATETYPE:
+        return "EccCurve448ApplicationCertificateType";
     default:
         return NULL;
     }

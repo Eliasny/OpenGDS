@@ -103,37 +103,45 @@ static time_t asn1_time(const ASN1_TIME *t) {
 #endif
 }
 
-static void key_text(EVP_PKEY *pk, ogui_cert_info *c) {
+static void key_text(EVP_PKEY *pk, char key[OGUI_SHORT_MAX], ogui_key_kind *kind, int *bits) {
     int id = pk ? EVP_PKEY_get_base_id(pk) : NID_undef;
-    c->keyBits = pk ? EVP_PKEY_get_bits(pk) : 0;
+    *bits = pk ? EVP_PKEY_get_bits(pk) : 0;
     if(id == EVP_PKEY_RSA || id == EVP_PKEY_RSA_PSS) {
-        c->keyKind = OGUI_KEY_RSA;
-        (void)snprintf(c->key, sizeof(c->key), "RSA %d", c->keyBits);
+        *kind = OGUI_KEY_RSA;
+        (void)snprintf(key, OGUI_SHORT_MAX, "RSA %d", *bits);
+    } else if(id == EVP_PKEY_ED25519 || id == EVP_PKEY_ED448) {
+        *kind = OGUI_KEY_EDDSA;
+        put(key, OGUI_SHORT_MAX, id == EVP_PKEY_ED25519 ? "Ed25519" : "Ed448");
     } else if(id == EVP_PKEY_EC) {
-        c->keyKind = OGUI_KEY_EC;
+        *kind = OGUI_KEY_EC;
         char group[64] = "";
         size_t gl = 0;
         if(EVP_PKEY_get_utf8_string_param(pk, OSSL_PKEY_PARAM_GROUP_NAME, group, sizeof(group),
                                           &gl) != 1)
             group[0] = '\0';
         if(strcmp(group, "prime256v1") == 0 || strcmp(group, "P-256") == 0)
-            put(c->key, sizeof(c->key), "P-256");
+            put(key, OGUI_SHORT_MAX, "P-256");
         else if(strcmp(group, "secp384r1") == 0 || strcmp(group, "P-384") == 0)
-            put(c->key, sizeof(c->key), "P-384");
+            put(key, OGUI_SHORT_MAX, "P-384");
         else if(strcmp(group, "secp521r1") == 0)
-            put(c->key, sizeof(c->key), "P-521");
+            put(key, OGUI_SHORT_MAX, "P-521");
         else if(strncmp(group, "brainpool", 9) == 0)
-            (void)snprintf(c->key, sizeof(c->key), "Brainpool %d", c->keyBits);
+            (void)snprintf(key, OGUI_SHORT_MAX, "Brainpool %d", *bits);
         else
-            (void)snprintf(c->key, sizeof(c->key), "EC %d", c->keyBits);
+            (void)snprintf(key, OGUI_SHORT_MAX, "EC %d", *bits);
     } else {
-        c->keyKind = OGUI_KEY_UNKNOWN;
-        put(c->key, sizeof(c->key), id == NID_undef ? "" : OBJ_nid2sn(id));
+        *kind = OGUI_KEY_UNKNOWN;
+        put(key, OGUI_SHORT_MAX, id == NID_undef ? "" : OBJ_nid2sn(id));
     }
 }
 
 static void signature_text(const X509 *x, ogui_cert_info *c) {
     int mdnid = NID_undef, pknid = NID_undef;
+    int sig = X509_get_signature_nid(x);
+    if(sig == NID_ED25519 || sig == NID_ED448) {
+        put(c->signature, sizeof(c->signature), sig == NID_ED25519 ? "Ed25519" : "Ed448");
+        return;
+    }
     if(!OBJ_find_sigid_algs(X509_get_signature_nid(x), &mdnid, &pknid) || mdnid == NID_undef) {
         put(c->signature, sizeof(c->signature), OBJ_nid2ln(X509_get_signature_nid(x)));
         return;
@@ -222,6 +230,22 @@ static X509_CRL *load_crl(const unsigned char *data, size_t len) {
     return x;
 }
 
+bool ogui_csr_key(const unsigned char *der, size_t len, char key[OGUI_SHORT_MAX],
+                  ogui_key_kind *kind, int *bits) {
+    put(key, OGUI_SHORT_MAX, "");
+    *kind = OGUI_KEY_UNKNOWN;
+    *bits = 0;
+    if(!der || !len || len > 1024 * 1024)
+        return false;
+    const unsigned char *p = der;
+    X509_REQ *req = d2i_X509_REQ(NULL, &p, (long)len);
+    if(!req)
+        return false;
+    key_text(X509_REQ_get0_pubkey(req), key, kind, bits);
+    X509_REQ_free(req);
+    return true;
+}
+
 gboolean ogui_cert_is_ca(GBytes *der) {
     gsize len = 0;
     const unsigned char *d = g_bytes_get_data(der, &len);
@@ -248,7 +272,7 @@ bool ogui_cert_parse(const unsigned char *data, size_t len, ogui_cert_info *c) {
     c->notBefore = asn1_time(X509_get0_notBefore(x));
     c->notAfter = asn1_time(X509_get0_notAfter(x));
     EVP_PKEY *pk = X509_get0_pubkey(x);
-    key_text(pk, c);
+    key_text(pk, c->key, &c->keyKind, &c->keyBits);
     signature_text(x, c);
     san_text(x, c);
     /* basicConstraints cA alone, as opengdsd decides what a CA is */

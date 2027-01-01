@@ -145,6 +145,75 @@ static void test_cert(demo_certs *d) {
 }
 
 /* validity: made 102 days ago for 365 days */
+/* Brainpool and EdDSA keys: a certificate and a request of each are read
+ * with the same name */
+typedef struct {
+    const char *alg, *curve, *name, *signature;
+    ogui_key_kind kind;
+    int bits; /* of the curve; 0: not compared */
+} curve_key;
+
+static void check_curve_cert(const curve_key *k, const unsigned char *der, int len) {
+    ogui_cert_info c;
+    if(!CHECK(len > 0 && ogui_cert_parse(der, (size_t)len, &c)))
+        return;
+    CHECK(strcmp(c.key, k->name) == 0);
+    CHECK(strcmp(c.signature, k->signature) == 0);
+    CHECK_EQ_INT(c.keyKind, k->kind);
+    CHECK(k->bits == 0 || c.keyBits == k->bits);
+}
+
+static void check_curve_request(const curve_key *k, const unsigned char *der, int len) {
+    char name[OGUI_SHORT_MAX] = "";
+    ogui_key_kind kind = OGUI_KEY_UNKNOWN;
+    int bits = 0;
+    if(!CHECK(len > 0 && ogui_csr_key(der, (size_t)len, name, &kind, &bits)))
+        return;
+    CHECK(strcmp(name, k->name) == 0);
+    CHECK_EQ_INT(kind, k->kind);
+    CHECK(bits > 0 && (k->bits == 0 || bits == k->bits));
+    /* half a request is none */
+    CHECK(!ogui_csr_key(der, (size_t)len / 2, name, &kind, &bits));
+    CHECK(!name[0] && kind == OGUI_KEY_UNKNOWN && bits == 0);
+}
+
+static void test_curve_key(const curve_key *k) {
+    EVP_PKEY *key = k->curve ? EVP_PKEY_Q_keygen(NULL, NULL, k->alg, k->curve)
+                             : EVP_PKEY_Q_keygen(NULL, NULL, k->alg);
+    const EVP_MD *md = !k->curve ? NULL : k->bits == 256 ? EVP_sha256() : EVP_sha384();
+    X509 *x = X509_new();
+    X509_REQ *req = X509_REQ_new();
+    unsigned char *cd = NULL, *rd = NULL;
+    CHECK(key && x && req && X509_gmtime_adj(X509_getm_notBefore(x), -3600) &&
+          X509_gmtime_adj(X509_getm_notAfter(x), 3600) && X509_set_pubkey(x, key) == 1 &&
+          X509_sign(x, key, md) > 0 && X509_REQ_set_pubkey(req, key) == 1 &&
+          X509_REQ_sign(req, key, md) > 0);
+    int cl = i2d_X509(x, &cd), rl = i2d_X509_REQ(req, &rd);
+    check_curve_cert(k, cd, cl);
+    check_curve_request(k, rd, rl);
+    /* a certificate is no request */
+    char name[OGUI_SHORT_MAX] = "";
+    ogui_key_kind kind = OGUI_KEY_UNKNOWN;
+    int bits = 0;
+    CHECK(cl > 0 && !ogui_csr_key(cd, (size_t)cl, name, &kind, &bits));
+    OPENSSL_free(cd);
+    OPENSSL_free(rd);
+    X509_free(x);
+    X509_REQ_free(req);
+    EVP_PKEY_free(key);
+}
+
+static void test_curve_keys(void) {
+    static const curve_key k[] = {
+        {"EC", "brainpoolP256r1", "Brainpool 256", "SHA-256", OGUI_KEY_EC, 256},
+        {"EC", "brainpoolP384r1", "Brainpool 384", "SHA-384", OGUI_KEY_EC, 384},
+        {"ED25519", NULL, "Ed25519", "Ed25519", OGUI_KEY_EDDSA, 0},
+        {"ED448", NULL, "Ed448", "Ed448", OGUI_KEY_EDDSA, 0},
+    };
+    for(size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++)
+        test_curve_key(&k[i]);
+}
+
 static void test_validity(demo_certs *d) {
     size_t len;
     const unsigned char *der = data(d->plc1, &len);
@@ -485,6 +554,7 @@ int main(void) {
     CHECK_EQ_INT(in_child(fetch_cert, 5000), 0);
     test_no_prompt(d);
     test_cert(d);
+    test_curve_keys();
     test_validity(d);
     test_other_certs(d);
     test_crl(d);
