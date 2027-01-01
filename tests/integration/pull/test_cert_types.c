@@ -230,6 +230,34 @@ static EVP_PKEY *returned_key(const UA_ByteString *bytes, bool pfx, const char *
     return key;
 }
 
+/* A key the GDS made and its certificate: of the type, signed and used as a
+ * certificate for an own key is */
+static void check_key_pair(const rig *g, const curve_type *k, X509 *x, EVP_PKEY *key,
+                           const UA_Variant *issuers) {
+    check("  the key is of the type's algorithm", key && EVP_PKEY_is_a(key, k->alg));
+    if(strcmp(k->alg, "EC") == 0) {
+        char group[64] = "";
+        check("  and on the type's curve",
+              key && EVP_PKEY_get_group_name(key, group, sizeof(group), NULL) == 1 &&
+                  strcmp(group, k->dir) == 0);
+    }
+    check("  and fits the certificate", x && key && X509_check_private_key(x, key) == 1);
+    check("  signed as the type's CA signs", x && X509_get_signature_nid(x) == k->signature);
+    check("  keyUsage is digitalSignature only",
+          x && X509_get_key_usage(x) == KU_DIGITAL_SIGNATURE);
+    const UA_ByteString *i = UA_Variant_hasArrayType(issuers, &UA_TYPES[UA_TYPES_BYTESTRING]) &&
+                                     issuers->arrayLength == 1
+                                 ? issuers->data
+                                 : NULL;
+    X509 *ca = read_cert(g->caDir, k->dir);
+    X509 *issuer = i ? parse_cert(i->data, i->length) : NULL;
+    check("  IssuerCertificates[0] is ca_dir's CA of the type",
+          ca && issuer && X509_cmp(ca, issuer) == 0);
+    check("  which signed it", x && ca && X509_verify(x, X509_get0_pubkey(ca)) == 1);
+    X509_free(issuer);
+    X509_free(ca);
+}
+
 static void key_pair(const rig *g, const curve_type *k, const char *format, const char *password) {
     const struct timespec step = {0, 100L * 1000L * 1000L};
     UA_NodeId req;
@@ -255,8 +283,7 @@ static void key_pair(const rig *g, const curve_type *k, const char *format, cons
         const UA_ByteString *c = out[0].data;
         X509 *x = parse_cert(c->data, c->length);
         EVP_PKEY *key = returned_key(out[1].data, strcmp(format, "PFX") == 0, password);
-        check("  the key is of the type's algorithm", key && EVP_PKEY_is_a(key, k->alg));
-        check("  and fits the certificate", x && key && X509_check_private_key(x, key) == 1);
+        check_key_pair(g, k, x, key, &out[2]);
         EVP_PKEY_free(key);
         X509_free(x);
     }

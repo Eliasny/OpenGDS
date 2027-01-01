@@ -314,6 +314,8 @@ static UA_StatusCode start_key_pair(gds_server *s, gds_session *as, const UA_Nod
     return call_id(s, as, UA_GDSID_DIRECTORY_STARTNEWKEYPAIRREQUEST, in, 7, reqId);
 }
 
+static UA_ByteString lastIssuer; /* IssuerCertificates[0] of the newest Good one */
+
 /* FinishRequest: its code; the certificate in *cert, whether a key came in
  * *key (each NULL: not wanted). */
 static UA_StatusCode finish(gds_server *s, gds_session *as, const UA_NodeId *appId,
@@ -331,6 +333,11 @@ static UA_StatusCode finish(gds_server *s, gds_session *as, const UA_NodeId *app
         CHECK(c->length > 0);
         if(cert)
             CHECK(UA_ByteString_copy(c, cert) == UA_STATUSCODE_GOOD);
+        const UA_Variant *i = &res.outputArguments[2];
+        UA_ByteString_clear(&lastIssuer);
+        if(CHECK(UA_Variant_hasArrayType(i, &UA_TYPES[UA_TYPES_BYTESTRING]) &&
+                 i->arrayLength == 1))
+            CHECK(UA_ByteString_copy(i->data, &lastIssuer) == UA_STATUSCODE_GOOD);
         if(key)
             *key = k->length > 0;
     }
@@ -596,7 +603,8 @@ static EVP_PKEY *make_key(const key_case *c) {
                     : EVP_PKEY_Q_keygen(NULL, NULL, c->alg);
 }
 
-/* The certificate is signed with the key of certType's CA. */
+/* The certificate is signed with the key of certType's CA, and that CA is
+ * the issuer the last FinishRequest named. */
 static void from_ca_of(const UA_ByteString *cert, UA_UInt32 certType) {
     gds_ca_issuer i = GDS_CA_ISSUER_RSA;
     gds_buf der = {0};
@@ -606,6 +614,8 @@ static void from_ca_of(const UA_ByteString *cert, UA_UInt32 certType) {
     X509 *x = cert->length ? d2i_X509(NULL, &p, (long)cert->length) : NULL;
     X509 *ca = der.len ? d2i_X509(NULL, &q, (long)der.len) : NULL;
     CHECK(x && ca && X509_verify(x, X509_get0_pubkey(ca)) == 1);
+    CHECK(der.len > 0 && lastIssuer.length == der.len &&
+          memcmp(lastIssuer.data, der.data, der.len) == 0);
     X509_free(x);
     X509_free(ca);
     gds_buf_free(&der);

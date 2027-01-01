@@ -104,6 +104,9 @@ for n in EccBrainpoolP256r1 EccBrainpoolP384r1 EccCurve25519 EccCurve448; do
     grep -q "urn:opengds:test:cert-types.*valid until .*	$n\$" "$W/certs.txt" ||
         fail "no line for $n"
 done
+# it has no RsaSha256 certificate and four others: no line says it has none
+grep -q "urn:opengds:test:cert-types.*no certificate" "$W/certs.txt" &&
+    fail "a 'no certificate' line for the application"
 
 echo "=============== 5. gdsctl backup and restore ==============="
 "$GDSCTL" backup --store "$W/data/opengds.db" --ca-dir "$W/ca" --out "$W/types.ogdsbak" \
