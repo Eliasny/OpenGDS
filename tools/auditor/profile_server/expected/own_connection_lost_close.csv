@@ -1,0 +1,16 @@
+# Verdicts of a write run (--allow-changes) against a push_test_server that
+# ends the admin session (--lose-admin close, run_own_connection.sh): the test
+# that meets the loss is Not tested, the later ones open a new session.
+SRV-SEC-03,pass
+SRV-SEC-04,not_tested
+SRV-SEC-05,pass
+SRV-SEC-06,pass
+SRV-TL-02,pass
+SRV-UPD-01,pass
+SRV-UPD-10,not_supported
+SRV-TXN-01,pass
+SRV-TXN-03,pass
+SRV-TXN-04,pass
+SRV-TXN-10,pass
+SRV-KC-01,pass
+SRV-KC-02,pass

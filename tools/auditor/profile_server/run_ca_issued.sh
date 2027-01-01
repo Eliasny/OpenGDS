@@ -58,8 +58,11 @@ mkdir -p pki/ApplCerts/own/certs pki/ApplCerts/own/private
 } > openssl.log 2>&1 || { echo "openssl failed:"; cat openssl.log; exit 2; }
 
 "$B/gdsaudit" server --work "$W/aud" --init-only > /dev/null || exit 2
-"$B/push_test_server" --port "$PORT" --pki "$W/pki" --trust "$W/aud/own/cert.der" \
-    --trust "$W/aud/admin/own/cert.der" --admin-cert "$W/aud/admin/own/cert.der" > server.log 2>&1 &
+# two names: push_test_server stores each --trust file under its own
+cp "$W/aud/own/cert.der" auditor-plain.der
+cp "$W/aud/admin/own/cert.der" auditor-admin.der
+"$B/push_test_server" --port "$PORT" --pki "$W/pki" --trust "$W/auditor-plain.der" \
+    --trust "$W/auditor-admin.der" --admin-cert "$W/auditor-admin.der" > server.log 2>&1 &
 SRV=$!
 i=0
 until listening server.log; do

@@ -1,0 +1,16 @@
+# Verdicts of a write run (--allow-changes) against a push_test_server that
+# loses the admin session and answers no more (--lose-admin hang,
+# run_own_connection.sh): nothing after the loss may give a verdict.
+SRV-SEC-03,pass
+SRV-SEC-04,not_tested
+SRV-SEC-05,not_tested
+SRV-SEC-06,not_tested
+SRV-TL-02,not_tested
+SRV-UPD-01,not_tested
+SRV-UPD-10,not_tested
+SRV-TXN-01,not_tested
+SRV-TXN-03,not_tested
+SRV-TXN-04,not_tested
+SRV-TXN-10,not_tested
+SRV-KC-01,not_tested
+SRV-KC-02,not_tested

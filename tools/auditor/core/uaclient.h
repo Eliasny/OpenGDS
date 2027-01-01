@@ -41,10 +41,20 @@ UA_Client *uac_new_secure_mode(const gds_buf *cert, const gds_buf *key,
  * client would then choose none and give up before it sends the request. */
 GDS_MUST_CHECK UA_StatusCode uac_discovery_config(UA_ClientConfig *cc);
 
+/* c accepts Bad_CertificateTimeInvalid for one server certificate, the one
+ * with exactly the bytes of cert, which must outlive c: the way back to a
+ * server that presents an expired certificate the Auditor pushed. Every other
+ * certificate and check stays. */
+void uac_accept_expired(UA_Client *c, const gds_buf *cert);
+
 /* One GetEndpoints: does anything answer at url? Good and a Bad code the
  * target sent are answers. *status is the call's result. */
 GDS_MUST_CHECK bool uac_answers(const char *url, UA_StatusCode *status);
 
+/* The length of the first DER certificate in b: an endpoint's
+ * serverCertificate may carry the chain after the leaf (OPC 10000-4 §7.10).
+ * b->length if it does not start with a DER SEQUENCE that fits. */
+size_t uac_first_cert_len(const UA_ByteString *b);
 /* GetEndpoints over the discovery-only None channel and return the server
  * certificate of the first SignAndEncrypt endpoint (trust on first use in
  * test setups only, Annex G.2). *out is owned by the caller. */

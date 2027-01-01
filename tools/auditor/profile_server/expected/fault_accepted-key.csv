@@ -1,0 +1,4 @@
+# push_test_server --variant apply-at-once --break update-no-key-check (run_faults.sh)
+SRV-TL-02,pass
+SRV-UPD-01,pass
+SRV-UPD-02,pass

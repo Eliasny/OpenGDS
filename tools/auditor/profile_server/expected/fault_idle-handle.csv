@@ -1,0 +1,3 @@
+# push_test_server --break no-activity-timeout --session-timeout 6000 (run_faults.sh)
+SRV-TL-02,pass
+SRV-TL-18,fail

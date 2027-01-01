@@ -120,6 +120,31 @@ UA_StatusCode uac_discovery_config(UA_ClientConfig *cc) {
     return cc->endpoint.securityPolicyUri.data ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADOUTOFMEMORY;
 }
 
+/* Set for the clients of uac_accept_expired only; they all verify with the
+ * same library function */
+static UA_StatusCode (*libVerify)(UA_CertificateGroup *, const UA_ByteString *);
+static const gds_buf *expiredLeaf;
+
+static UA_StatusCode verify_but_expired(UA_CertificateGroup *g, const UA_ByteString *cert) {
+    UA_StatusCode r = libVerify(g, cert);
+    /* open62541 checks the leaf's validity period last: with this code its
+     * chain, trust and revocation checks have passed */
+    if(r == UA_STATUSCODE_BADCERTIFICATETIMEINVALID && expiredLeaf &&
+       uac_first_cert_len(cert) == expiredLeaf->len &&
+       memcmp(cert->data, expiredLeaf->data, expiredLeaf->len) == 0)
+        return UA_STATUSCODE_GOOD;
+    return r;
+}
+
+void uac_accept_expired(UA_Client *c, const gds_buf *cert) {
+    UA_CertificateGroup *g = &UA_Client_getConfig(c)->certificateVerification;
+    if(!cert->len || g->verifyCertificate == verify_but_expired)
+        return;
+    libVerify = g->verifyCertificate;
+    expiredLeaf = cert;
+    g->verifyCertificate = verify_but_expired;
+}
+
 /* GetEndpoints on a client of its own; the caller frees *eps */
 static UA_StatusCode get_endpoints(const char *url, size_t *n, UA_EndpointDescription **eps) {
     *n = 0;
@@ -166,6 +191,22 @@ bool uac_answers(const char *url, UA_StatusCode *status) {
     }
 }
 
+size_t uac_first_cert_len(const UA_ByteString *b) {
+    if(b->length < 4 || b->data[0] != 0x30)
+        return b->length;
+    size_t head = 2, len = b->data[1];
+    if(len & 0x80u) {
+        size_t n = len & 0x7fu;
+        if(n == 0 || n > 3 || b->length < 2 + n)
+            return b->length;
+        len = 0;
+        for(size_t i = 0; i < n; i++)
+            len = (len << 8) | b->data[2 + i];
+        head += n;
+    }
+    return len <= b->length - head ? head + len : b->length;
+}
+
 UA_StatusCode uac_fetch_server_cert(const char *url, UA_ByteString *out) {
     UA_ByteString_init(out);
     size_t n = 0;
@@ -177,7 +218,9 @@ UA_StatusCode uac_fetch_server_cert(const char *url, UA_ByteString *out) {
             if(eps[i].securityMode == UA_MESSAGESECURITYMODE_SIGNANDENCRYPT &&
                eps[i].serverCertificate.length > 0 &&
                eps[i].serverCertificate.length <= GDS_MAX_CERT_SIZE) {
-                r = UA_ByteString_copy(&eps[i].serverCertificate, out);
+                UA_ByteString leaf = eps[i].serverCertificate;
+                leaf.length = uac_first_cert_len(&leaf);
+                r = UA_ByteString_copy(&leaf, out);
                 break;
             }
         }
