@@ -20,8 +20,9 @@
 #   9. a client that follows the TrustList's LastUpdateTime (OPC 10000-12
 #      §7.6) leaves an unchanged list alone, and fetches the new CRL in its
 #      first run after `gdsadm certs revoke`
-#  10. a fresh GDS: register, issue, unregister; gdsctl verify-audit and
-#      restore find the removed certificate on the CRL, no finding
+#  10. a fresh GDS: register, issue, unregister by URI and by ApplicationId;
+#      gdsctl verify-audit and restore find the removed certificates on the
+#      CRL, no finding
 # Usage: run_pull_vs_opengdsd.sh <build-dir> <work-dir> <expected.csv>
 # SPDX-License-Identifier: MPL-2.0
 set -u
@@ -304,7 +305,7 @@ sed -e "s#^data_dir = .*#data_dir = $W/data-audit#" -e "s#^ca_dir = .*#ca_dir = 
     "$W/base.conf" > "$W/opengds.conf"
 start_gds "$W/gds-audit.log"
 C="$W/ca-audit"
-for n in gone stays; do
+for n in gone byid stays; do
     "$PULL" --gds "opc.tcp://127.0.0.1:$PORT" --pki "$W/pki-$n" --trust "$C/ca.der" \
         --crl "$C/ca.crl" --user registrar --password-file "$W/registrar.pw" \
         --app-uri "urn:opengds:pull-tracer:$n" > "$W/pull-$n.log" 2>&1 \
@@ -316,14 +317,44 @@ audit() { # audit <log>
 }
 audit "$W/audit-before.log"
 expect " 0 revoked, record removed" "$W/audit-before.log"
-"$GDSADM" apps unregister urn:opengds:pull-tracer:gone --gds "opc.tcp://127.0.0.1:$PORT" \
-    --cert "$W/pki-stays/own/cert.der" --key "$W/pki-stays/own/private/key.der" \
-    --trust "$C/ca.der" --crl "$C/ca.crl" --user registrar \
-    --password-file "$W/registrar.pw" > "$W/unregister.log" 2>&1 \
+unregister() { # unregister <log> <URI, or --id ID>...
+    log=$1
+    shift
+    "$GDSADM" apps unregister "$@" --gds "opc.tcp://127.0.0.1:$PORT" \
+        --cert "$W/pki-stays/own/cert.der" --key "$W/pki-stays/own/private/key.der" \
+        --trust "$C/ca.der" --crl "$C/ca.crl" --user registrar \
+        --password-file "$W/registrar.pw" > "$log" 2>&1
+}
+unregister "$W/unregister.log" urn:opengds:pull-tracer:gone \
     || { cat "$W/unregister.log"; fail "gdsadm apps unregister"; }
 audit "$W/audit-after.log"
 expect " 1 revoked, record removed" "$W/audit-after.log"
 expect "^findings: 0$" "$W/audit-after.log"
+# the same by the ApplicationId: the last column of apps list
+"$GDSADM" apps list --store "$W/data-audit/opengds.db" > "$W/apps-byid.txt" || fail "gdsadm apps list"
+BYID=$(awk -F '\t' '$4 == "urn:opengds:pull-tracer:byid" { print $NF }' "$W/apps-byid.txt")
+[ -n "$BYID" ] || { cat "$W/apps-byid.txt"; fail "no ApplicationId for byid"; }
+usage_error() { # usage_error <URI, or --id ID>...
+    unregister "$W/usage.log" "$@"
+    rc=$?
+    [ "$rc" = 2 ] || { cat "$W/usage.log"; fail "apps unregister $*: exit $rc, not 2"; }
+    expect "^usage: gdsadm apps unregister" "$W/usage.log"
+}
+usage_error urn:opengds:pull-tracer:byid --id "$BYID" # both
+usage_error --id "$BYID" urn:opengds:pull-tracer:byid
+usage_error                                          # neither
+usage_error --id urn:opengds:pull-tracer:byid        # no NodeId
+usage_error --id "ns=0;i=0"                          # the null NodeId
+usage_error --id "nsu=urn:another;g=00000001-0000-0000-0000-000000000000"
+unregister "$W/unregister-byid.log" --id "$BYID" \
+    || { cat "$W/unregister-byid.log"; fail "gdsadm apps unregister --id"; }
+grep -qF "unregistered $BYID; its certificates are revoked" "$W/unregister-byid.log" \
+    || { cat "$W/unregister-byid.log"; fail "what apps unregister --id prints"; }
+"$GDSADM" apps list --store "$W/data-audit/opengds.db" > "$W/apps-byid.txt" || fail "gdsadm apps list"
+grep -q "pull-tracer:byid" "$W/apps-byid.txt" && { cat "$W/apps-byid.txt"; fail "byid is still there"; }
+audit "$W/audit-byid.log"
+expect " 2 revoked, record removed" "$W/audit-byid.log"
+expect "^findings: 0$" "$W/audit-byid.log"
 "$GDSCTL" backup --store "$W/data-audit/opengds.db" --ca-dir "$C" --out "$W/audit.ogdsbak" \
     --passphrase-file "$W/backup.pw" --kdf-cost 10 || fail "gdsctl backup after unregister"
 stop_gds
@@ -331,5 +362,5 @@ mkdir -p "$W/restored-audit"
 "$GDSCTL" restore --archive "$W/audit.ogdsbak" --passphrase-file "$W/backup.pw" \
     --store "$W/restored-audit/opengds.db" --ca-dir "$W/restored-audit/ca" \
     > "$W/restore-audit.log" 2>&1 || { cat "$W/restore-audit.log"; fail "gdsctl restore"; }
-expect " 0 signed but not committed, 1 revoked, record removed" "$W/restore-audit.log"
+expect " 0 signed but not committed, 2 revoked, record removed" "$W/restore-audit.log"
 echo "PULL TRACER PASSED"

@@ -77,8 +77,12 @@
  *       checks the file only and needs no CONNECTION.
  *
  *   gdsadm apps unregister URI CONNECTION
+ *   gdsadm apps unregister --id APPLICATIONID CONNECTION
  *       UnregisterApplication (§6.5.8) as DiscoveryAdmin; the GDS revokes the
- *       application's certificates
+ *       application's certificates. --id names the record without
+ *       FindApplications (§6.5.4), which refuses a name that is no URI.
+ *       APPLICATIONID is the last column of `gdsadm apps list`, or what
+ *       `apps register` and `import` print
  *
  *   gdsadm certs revoke URI --revoke-cert DER CONNECTION
  *       RevokeCertificate (§7.9.6) as CertificateAuthorityAdmin; the
@@ -130,6 +134,8 @@
 #define DEFAULT_POLL_SECONDS 60
 #define PRESENT_TIMEOUT_MS 30000u
 #define REVERSE_WAIT_MS 60000u
+#define MAX_ID_TEXT 128 /* an ApplicationId as text */
+#define GDS_ID_PREFIX "nsu=" GDSC_GDS_NS_URI ";"
 
 typedef struct {
     const char *gdsUrl, *certFile, *keyFile, *user, *passwordFile;
@@ -1665,24 +1671,54 @@ static bool uri_args(int argc, char **argv, adm_args *a) {
     return true;
 }
 
+/* An ApplicationId as text: "ns=2;g=...", or with the namespace by its URI
+ * (OPC 10000-6 §5.3.1.10), "nsu=http://opcfoundation.org/UA/GDS/;g=...".
+ * byUri: the GDS's namespace index is to be set once it is known */
+static bool parse_app_id(const char *text, UA_NodeId *id, bool *byUri) {
+    *byUri = strncmp(text, GDS_ID_PREFIX, sizeof(GDS_ID_PREFIX) - 1) == 0;
+    const char *s = *byUri ? text + sizeof(GDS_ID_PREFIX) - 1 : text;
+    /* another nsu=, or a second namespace behind the URI */
+    if(strlen(text) > MAX_ID_TEXT || strncmp(s, "nsu=", 4) == 0 ||
+       (*byUri && strncmp(s, "ns=", 3) == 0))
+        return false;
+    if(UA_NodeId_parse(id, UA_STRING((char *)(uintptr_t)s)) == UA_STATUSCODE_GOOD &&
+       !UA_NodeId_isNull(id))
+        return true;
+    UA_NodeId_clear(id);
+    return false;
+}
+
 int gdsadm_apps_unregister(int argc, char **argv) {
     adm_args a;
-    if(!uri_args(argc, argv, &a)) {
-        fprintf(stderr, "usage: gdsadm apps unregister URI CONNECTION\n");
+    UA_NodeId id = UA_NODEID_NULL;
+    const char *idText = NULL;
+    bool byUri = false, ok = false;
+    if(argc > 4 && strcmp(argv[3], "--id") == 0) {
+        idText = argv[4];
+        ok = parse_app_id(idText, &id, &byUri) && parse_args(argc, argv, 5, &a, false);
+    } else {
+        ok = uri_args(argc, argv, &a);
+    }
+    if(!ok) {
+        fprintf(stderr, "usage: gdsadm apps unregister URI CONNECTION\n"
+                        "       gdsadm apps unregister --id APPLICATIONID CONNECTION\n"
+                        "  APPLICATIONID: the last column of `gdsadm apps list --store PATH`\n");
+        UA_NodeId_clear(&id);
         return 2;
     }
     adm_files f;
     memset(&f, 0, sizeof(f));
     gdsc_session *gds = NULL;
     UA_UInt16 ns = 0;
-    UA_NodeId id = UA_NODEID_NULL;
     int rc = open_gds(&a, &f, &gds, &ns);
-    if(rc == 0)
+    if(rc == 0 && !idText)
         rc = find_app_id(gdsc_session_client(gds), ns, a.uri, &id);
     if(rc == 0) {
+        if(byUri)
+            id.namespaceIndex = ns;
         UA_StatusCode r = gdsc_unregister_application(gdsc_session_client(gds), ns, &id);
         if(r == UA_STATUSCODE_GOOD)
-            printf("unregistered %s; its certificates are revoked\n", a.uri);
+            printf("unregistered %s; its certificates are revoked\n", idText ? idText : a.uri);
         else
             rc = report("UnregisterApplication", r);
     }
