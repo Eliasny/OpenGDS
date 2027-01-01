@@ -22,6 +22,8 @@
 
 #include <glib.h>
 
+#include "ogui_cert.h"
+
 G_BEGIN_DECLS
 
 /* The own certificate and key (DER), made if missing or expired.
@@ -29,16 +31,39 @@ G_BEGIN_DECLS
 gboolean ogui_pki_own(const char *program, GBytes **cert, GBytes **key, GError **error);
 
 /* The server certificates trusted one by one, and the issuers that
- * complete their chains (GBytes, DER). */
+ * complete their chains (GBytes, DER). A CA certificate in the folder of
+ * trusted ones is left out, with a line on stderr. */
 GPtrArray *ogui_pki_trusted(void);
 GPtrArray *ogui_pki_issuers(void);
 /* Trust a server certificate: `chain` is its DER, optionally followed by
- * its issuers' (as servers send it). The first is trusted, the rest are
- * stored as issuers. */
+ * its issuers' (as servers send it). The first is trusted, the issuers among
+ * the rest are stored (ogui_pki_add_issuers). Trusted certificates with the
+ * same ApplicationUri and an earlier notBefore are removed: a renewed or
+ * newly set up server retires its old key. A CA certificate
+ * (ogui_cert_is_ca) as the first is refused. */
 gboolean ogui_pki_trust(GBytes *chain, GError **error);
+/* Store the issuers of `chain` that are not stored yet and return how many:
+ * each certificate after the first that is a CA and whose key verifies the one
+ * before it; the first that is not ends the chain. */
+guint ogui_pki_add_issuers(GBytes *chain, GError **error);
+/* Whether one CA issued two certificates, as far as the CA certificate after
+ * the newer one tells: it verifies both, or only one of them, or there is
+ * none that verifies either */
+typedef enum { OGUI_CA_UNKNOWN = 0, OGUI_CA_SAME, OGUI_CA_OTHER } ogui_same_ca;
+
+/* Whether another certificate of the application is trusted: one, not equal
+ * to the first of `chain`, with the same ApplicationUri; of several `old` is
+ * the one with the latest notBefore. ca: what the second certificate of
+ * `chain` tells about the two. newer: the certificate of `chain` has the
+ * later notBefore. */
+gboolean ogui_pki_known_application(GBytes *chain, ogui_cert_info *old, ogui_same_ca *ca,
+                                    gboolean *newer);
+/* How many trusted certificates ogui_pki_trust(chain) would remove */
+guint ogui_pki_would_remove(GBytes *chain);
 /* Whether the first certificate of `chain` is trusted one by one. */
 gboolean ogui_pki_is_trusted(GBytes *chain);
-/* The certificates of a DER chain, in order (GBytes). */
+/* The certificates of a DER chain, in order (GBytes), at most 8 of at most
+ * 16 KiB each; it ends at what is no certificate. */
 GPtrArray *ogui_pki_split_chain(GBytes *chain);
 
 /* Read a certificate, key or CRL file, DER or PEM, as DER. */

@@ -146,6 +146,18 @@ GDS_MUST_CHECK UA_StatusCode gdsc_select_endpoint(const UA_EndpointDescription *
 GDS_MUST_CHECK bool gdsc_cert_names_host(const gds_buf *certDer, const char *endpointUrl,
                                          bool localDomain);
 
+/* Opens one SecureChannel to ep (an endpoint GetEndpoints gave for
+ * endpointUrl) with our certificate, without a session, and returns the
+ * SenderCertificate of the server's OpenSecureChannel answer: the server's
+ * certificate, followed by the CA certificates it appended (OPC 10000-6
+ * §6.7.2.3). Nothing is trusted by this: the caller shows and checks the
+ * result. Blocks up to timeoutMs (0 = 10 s); any thread. Not Good: *out is
+ * empty. */
+GDS_MUST_CHECK UA_StatusCode gdsc_fetch_server_chain(const char *endpointUrl,
+                                                     const UA_EndpointDescription *ep,
+                                                     const gds_buf *cert, const gds_buf *key,
+                                                     UA_UInt32 timeoutMs, gds_buf *out);
+
 /* GetEndpoints, select, check the Server's ApplicationUri, connect and
  * activate the session. *out is freed with gdsc_session_close. An empty trust
  * list (trustN 0) is Bad_CertificateUntrusted before any connection is made:
@@ -158,8 +170,8 @@ UA_Client *gdsc_session_release(gdsc_session *s);
 /* SecurityPolicy URI of the open channel (borrowed) */
 const UA_String *gdsc_session_policy(const gdsc_session *s);
 /* The Server certificate the SecureChannel was opened with, as the client
- * verified it (DER, a copy; free with gds_buf_free). GDS_ENOTFOUND if none
- * was seen. */
+ * verified it, without CA certificates that followed it (DER, a copy; free
+ * with gds_buf_free). GDS_ENOTFOUND if none was seen. */
 GDS_MUST_CHECK gds_status gdsc_session_server_cert(const gdsc_session *s, gds_buf *out);
 /* The Server's ApplicationDescription from the selected endpoint (copied
  * into out; UA_ApplicationDescription_clear it) */

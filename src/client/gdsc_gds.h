@@ -62,6 +62,27 @@ GDS_MUST_CHECK UA_StatusCode gdsc_register_new(UA_Client *c, UA_UInt16 ns,
                                                UA_ApplicationRecordDataType *found,
                                                bool *findFailed);
 
+/* The one record with this ApplicationUri, compared byte for byte. Good with
+ * *found empty: there is none. Bad_TooManyMatches: more than one.
+ * Bad_UnexpectedError: the GDS answered with another application's record.
+ * Other: FindApplications failed. Clear found afterwards. */
+GDS_MUST_CHECK UA_StatusCode gdsc_find_record(UA_Client *c, UA_UInt16 ns,
+                                              const UA_String *applicationUri,
+                                              UA_ApplicationRecordDataType *found);
+
+/* What of a GDS's record is not as in `own`, the record the application would
+ * register (12 §6.4 Table 3): a bit for each field. A name of `own` has to be
+ * among the record's names; DiscoveryUrls and ServerCapabilities are compared
+ * without regard to their order. A ProductUri, DiscoveryUrls or
+ * ServerCapabilities that `own` leaves empty is not compared. */
+#define GDSC_RECORD_APPLICATION_TYPE 0x01u
+#define GDSC_RECORD_APPLICATION_NAMES 0x02u
+#define GDSC_RECORD_PRODUCT_URI 0x04u
+#define GDSC_RECORD_DISCOVERY_URLS 0x08u
+#define GDSC_RECORD_SERVER_CAPABILITIES 0x10u
+unsigned gdsc_record_differs(const UA_ApplicationRecordDataType *gds,
+                             const UA_ApplicationRecordDataType *own);
+
 /* UnregisterApplication (12 §6.5.8); the GDS revokes the application's
  * certificates. */
 GDS_MUST_CHECK UA_StatusCode gdsc_unregister_application(UA_Client *c, UA_UInt16 ns,

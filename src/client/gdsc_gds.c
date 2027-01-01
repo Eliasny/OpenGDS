@@ -176,6 +176,57 @@ static UA_StatusCode take_found(UA_ApplicationRecordDataType *recs, size_t n,
     return r;
 }
 
+UA_StatusCode gdsc_find_record(UA_Client *c, UA_UInt16 ns, const UA_String *applicationUri,
+                               UA_ApplicationRecordDataType *found) {
+    UA_ApplicationRecordDataType_init(found);
+    UA_ApplicationRecordDataType *recs = NULL;
+    size_t n = 0;
+    bool answered = false;
+    UA_StatusCode r = find_uri(c, ns, applicationUri, &recs, &n, &answered);
+    return r != UA_STATUSCODE_GOOD ? r
+                                   : take_found(recs, n, applicationUri, UA_STATUSCODE_GOOD,
+                                                UA_STATUSCODE_BADUNEXPECTEDERROR, found);
+}
+
+/* Every string of a is in b, and every one of b in a */
+static bool same_strings(const UA_String *a, size_t na, const UA_String *b, size_t nb) {
+    bool same = true;
+    for(size_t i = 0; same && i < na + nb; i++) {
+        const UA_String *s = i < na ? &a[i] : &b[i - na];
+        const UA_String *other = i < na ? b : a;
+        const size_t n = i < na ? nb : na;
+        same = false;
+        for(size_t k = 0; !same && k < n; k++)
+            same = UA_String_equal(s, &other[k]);
+    }
+    return same;
+}
+
+unsigned gdsc_record_differs(const UA_ApplicationRecordDataType *gds,
+                             const UA_ApplicationRecordDataType *own) {
+    bool named = true;
+    for(size_t i = 0; named && i < own->applicationNamesSize; i++) {
+        named = false;
+        for(size_t k = 0; !named && k < gds->applicationNamesSize; k++)
+            named = UA_String_equal(&own->applicationNames[i].text, &gds->applicationNames[k].text);
+    }
+    unsigned bits = 0;
+    if(gds->applicationType != own->applicationType)
+        bits |= GDSC_RECORD_APPLICATION_TYPE;
+    if(!named)
+        bits |= GDSC_RECORD_APPLICATION_NAMES;
+    if(own->productUri.length && !UA_String_equal(&gds->productUri, &own->productUri))
+        bits |= GDSC_RECORD_PRODUCT_URI;
+    if(own->discoveryUrlsSize && !same_strings(gds->discoveryUrls, gds->discoveryUrlsSize,
+                                               own->discoveryUrls, own->discoveryUrlsSize))
+        bits |= GDSC_RECORD_DISCOVERY_URLS;
+    if(own->serverCapabilitiesSize &&
+       !same_strings(gds->serverCapabilities, gds->serverCapabilitiesSize,
+                     own->serverCapabilities, own->serverCapabilitiesSize))
+        bits |= GDSC_RECORD_SERVER_CAPABILITIES;
+    return bits;
+}
+
 /* A Method result that says this GDS will not answer the question for this
  * caller, or does not have the Method. After any other Bad one there may be a
  * record that RegisterApplication would double. */
