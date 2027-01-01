@@ -12,7 +12,11 @@ static void t_restore(ga_ctx *ctx, void *p) {
         return;
     }
     char why[384];
+    /* what it could not put back is the verdict, also when the reason is a
+     * call without an answer, and a retry that worked is a Pass */
+    UA_StatusCode kept = st_poll_begin();
     UA_StatusCode r = st_restore(t, why, sizeof(why));
+    st_poll_end(kept);
     if(r != UA_STATUSCODE_GOOD)
         ga_fail(ctx, "restore incomplete: %s", why);
     else if(why[0])

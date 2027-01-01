@@ -1,0 +1,4 @@
+# push_test_server --variant restarts --away 35 (run_faults.sh)
+SRV-TL-02,pass
+SRV-UPD-01,pass
+SRV-TXN-03,warn
