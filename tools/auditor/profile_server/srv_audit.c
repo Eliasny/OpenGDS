@@ -41,6 +41,7 @@ static void nap_ms(long ms) {
 /* ---------------- The event watcher ---------------- */
 
 #define MAX_EVENTS 128 /* events of other kinds are dropped as they are classified */
+#define MAX_TYPES 32   /* event types whose kind is remembered */
 
 /* The fields selected, in this order. The last ones are those every event of
  * an AuditUpdateMethodEventType carries (OPC 10000-5). */
@@ -78,7 +79,13 @@ typedef struct {
     UA_Client *c;
     event ev[MAX_EVENTS];
     size_t n;
-    bool overflow; /* an event did not fit: one of the two types may be lost */
+    /* an event did not fit in this step: one of the two types may be lost */
+    bool overflow;
+    struct {
+        UA_NodeId type;
+        event_kind kind;
+    } known[MAX_TYPES]; /* one Browse for a type, not one for each event */
+    size_t knownN;
     UA_UInt32 subId;
     /* counted from ev by tally() */
     size_t tl, cert, certWrongSource;
@@ -163,10 +170,25 @@ static event_kind kind_of(UA_Client *c, const UA_NodeId *type) {
     return kind;
 }
 
+/* kind_of, remembered. A type that could not be browsed, and any type once
+ * the table is full, is looked up again. */
+static event_kind classify(watcher *w, const UA_NodeId *type) {
+    for(size_t i = 0; i < w->knownN; i++)
+        if(UA_NodeId_equal(&w->known[i].type, type))
+            return w->known[i].kind;
+    event_kind kind = kind_of(w->c, type);
+    if(kind != KIND_UNKNOWN && w->knownN < MAX_TYPES &&
+       UA_NodeId_copy(type, &w->known[w->knownN].type) == UA_STATUSCODE_GOOD)
+        w->known[w->knownN++].kind = kind;
+    return kind;
+}
+
+/* Start a step: what the step before it counted or lost is gone */
 static void counts_reset(watcher *w) {
     for(size_t i = 0; i < w->n; i++)
         UA_NodeId_clear(&w->ev[i].type);
     w->n = w->tl = w->cert = w->certWrongSource = 0;
+    w->overflow = false;
 }
 
 #define INHERITED ((1u << F_COUNT) - (1u << F_METHOD))
@@ -180,7 +202,7 @@ static void tally(watcher *w) {
     for(size_t i = 0; i < w->n; i++) {
         event *e = &w->ev[i];
         if(e->kind == KIND_UNKNOWN)
-            e->kind = kind_of(w->c, &e->type);
+            e->kind = classify(w, &e->type);
         if(e->kind == KIND_OTHER) {
             UA_NodeId_clear(&e->type);
             continue;
@@ -227,11 +249,16 @@ static const char *field_list(unsigned missing) {
 }
 
 /* Pump the watcher's connection for ms (it reconnects after a certificate
- * change; the subscription stays on the server). */
+ * change; the subscription stays on the server). Events of other kinds are
+ * dropped as they come: a Server raises them for each poll of the Auditor's
+ * own, and over a long wait they would fill the buffer. */
 static void pump(watcher *w, long ms) {
-    for(long waited = 0; waited < ms; waited += 50)
+    for(long waited = 0; waited < ms; waited += 50) {
         if(UA_Client_run_iterate(w->c, 50) != UA_STATUSCODE_GOOD)
             nap_ms(50);
+        if(w->n)
+            tally(w); /* here, not in on_event: no call from inside a callback */
+    }
 }
 
 /* Seconds from the response of the last change to `at` */
@@ -366,7 +393,11 @@ static void unwatch(srv_target *t, watcher *w) {
     st_on_wait(t, NULL, NULL);
     st_client_free(w->c);
     w->c = NULL;
-    counts_reset(w);
+    for(size_t i = 0; i < w->n; i++)
+        UA_NodeId_clear(&w->ev[i].type);
+    for(size_t i = 0; i < w->knownN; i++)
+        UA_NodeId_clear(&w->known[i].type);
+    w->n = w->knownN = 0; /* the flags and counts stay */
 }
 
 /* Server.Auditing (OPC 10000-5): the group is Not supported without it. */
@@ -453,6 +484,10 @@ static void in_use(srv_target *t, ga_ctx *ctx, const UA_TrustListDataType *want,
 typedef struct {
     bool noEvent;     /* a step got none */
     const char *lost; /* why that one may be no fault of the target */
+    bool overflow;    /* a step had more events than the buffer holds */
+    bool twice;       /* a step got more than one, no step before it none */
+    bool unsure;      /* more than one after a step with none: one may be that
+                       * step's, come late */
 } aud_steps;
 
 /* The events of one step, whose change puts `want` in use */
@@ -461,6 +496,11 @@ static size_t step_events(srv_target *t, ga_ctx *ctx, watcher *w, const UA_Trust
     const char *why = NULL;
     in_use(t, ctx, want, &why);
     await_events(t, w, false);
+    s->overflow = s->overflow || w->overflow;
+    if(w->tl > 1 && s->noEvent)
+        s->unsure = true;
+    else if(w->tl > 1)
+        s->twice = true;
     if(!w->tl && !s->noEvent) {
         s->noEvent = true;
         may_be_lost(w, channel, &why);
@@ -570,13 +610,17 @@ static bool aud_add_remove(srv_target *t, ga_ctx *ctx, watcher *w, size_t *add, 
 static void aud_trustlist_verdict(ga_ctx *ctx, const size_t n[4], bool addDone,
                                   const aud_steps *s, const watcher *w) {
     size_t write = n[0], back = n[1], add = n[2], rem = n[3];
-    bool twice = write > 1 || back > 1 || add > 1 || rem > 1; /* a Fail whatever was lost */
-    bool ok = !twice && !s->noEvent && write == 1 && back == 1 &&
+    bool ok = !s->twice && !s->noEvent && write == 1 && back == 1 &&
               (!addDone || (add == 1 && rem == 1));
     unsigned missing = w->tlMissing;
-    if(w->overflow)
+    if(s->overflow)
         ga_not_tested(ctx, "more events arrived than the Auditor holds: the counts may be wrong");
-    else if(!twice && s->lost)
+    else if(!s->twice && s->unsure)
+        ga_not_tested(ctx, "more than one event for a change after one with none (write %zu, write "
+                           "back %zu, add %zu, remove %zu): an event of the earlier change may have "
+                           "come late",
+                      write, back, add, rem);
+    else if(!s->twice && s->lost) /* twice is a Fail whatever was lost */
         ga_not_tested(ctx, "no event, but %s: it may be lost", s->lost);
     else if(ok && (missing & 1u << F_TRUSTLIST))
         ga_fail(ctx, "the TrustListUpdatedAuditEventType has no TrustListId (§7.8.2.13)");
@@ -614,11 +658,19 @@ static void t_aud_trustlist(ga_ctx *ctx, void *p) {
     pump(&w, EARLIER_MS);
     counts_reset(&w);
     size_t write = 0, back = 0, add = 0, rem = 0;
-    aud_steps s = {false, NULL};
+    aud_steps s = {0};
     r = aud_change_list(t, ctx, &w, &write, &back, &s);
     if(r != UA_STATUSCODE_GOOD) {
         unwatch(t, &w);
-        if(s.noEvent && !s.lost)
+        if(s.twice)
+            ga_fail(ctx, "more than one TrustListUpdatedAuditEventType for a change (write %zu, "
+                         "write back %zu); a later step failed: %s",
+                    write, back, UA_StatusCode_name(r));
+        else if(s.unsure)
+            ga_not_tested(ctx, "more than one event for a change after one with none: an event of "
+                               "the earlier change may have come late; a later step failed: %s",
+                          UA_StatusCode_name(r));
+        else if(s.noEvent && !s.lost)
             ga_fail(ctx, "no TrustListUpdatedAuditEventType for a change; a later step failed: %s",
                     UA_StatusCode_name(r));
         else
@@ -686,6 +738,7 @@ static void t_aud_cert(ga_ctx *ctx, void *p) {
     pump(&w, SETTLE_MS);
     tally(&w);
     size_t onFailure = w.cert;
+    bool overflow = w.overflow;
     counts_reset(&w);
     /* 2. a new certificate for the target's key, applied */
     r = st_admin(t);
@@ -727,7 +780,7 @@ static void t_aud_cert(ga_ctx *ctx, void *p) {
     /* an event lost with the channel or the Session is no fault of the server */
     bool cannotTell = changed == 0 && (rc != UA_STATUSCODE_GOOD || !subscribed(&w) ||
                                        unclassified(&w));
-    bool overflow = w.overflow;
+    overflow = overflow || w.overflow;
     long late = w.lateSec;
     unwatch(t, &w);
     ga_note(ctx, "CertificateUpdatedAuditEventType: failed call %zu, change %zu (SourceNode not "
