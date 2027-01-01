@@ -27,7 +27,7 @@ Once its socket, store and CA are open (with `--listen`: at the first connection
 - Landlock: the CA directory read-write, the store's directory read-only (SQLite then maps its shared-memory file read-only), the passphrase file or `$CREDENTIALS_DIRECTORY` read-only, and nothing else. It also allows no TCP bind or connect and, on kernels with Landlock ABI 6, no signals or abstract sockets outside the process. On kernels without Landlock the signer logs a warning and goes on.
 - seccomp: an allowlist of the system calls it uses. Any other call fails with EPERM. `execve`, `ptrace`, `socket`, `connect`, `bind`, `listen`, `bpf`, `keyctl`, `mount` and module loading kill the process, as does new executable memory.
 
-`opengdsd` sandboxes itself the same way once it has started (store, CA or signer connection, own certificate), with a wider profile for the OPC UA server:
+`opengdsd` sandboxes itself the same way once it has started (store, CA or signer connection, own certificate), with a wider profile for the OPC UA server. Every thread of `opengdsd` runs inside it:
 
 - Landlock: `data_dir` read-write, `ca_dir` read-write only with the in-process CA, the configuration and users files read-only, and `/etc/hosts`, `/etc/resolv.conf`, `/etc/nsswitch.conf`, `/etc/host.conf`, `/etc/gai.conf` and `/etc/localtime` read-only. TCP bind is allowed only on `port`. TCP connect is not allowed unless `push = true`, which lets the push engine connect to devices (`docs/push.md`).
 - seccomp: the signer's allowlist plus sockets, epoll, timers and threads. `clone` is allowed only with `CLONE_THREAD`, so `fork` fails, and `clone3` answers ENOSYS so that libc falls back to `clone`. `ioctl` is limited to FIONBIO and FIONREAD. `execve`, `ptrace` and the others kill the process.
@@ -66,6 +66,9 @@ hostname = gds.example.com, gds, 192.0.2.10
 ```
 
 The first entry is the one that is announced and listened on: `opengdsd` listens on the addresses that name resolves to, and does not start if it cannot. The other entries are names and addresses that lead there; they do not open further listen sockets. Every entry goes into the certificate and into the DiscoveryUrls of the GDS's own record. A name is one host name or IP address, without scheme or port; an IPv6 address may stand in brackets. No label of a name is empty or begins or ends with a hyphen; one dot at the end is allowed and dropped. Without `hostname` the machine's host name is used. With `loopback_only = true` the certificate names `localhost` and `127.0.0.1`. When the certificate in `data_dir/own/` does not name all of them, for instance after `hostname` changed, `opengdsd` gets a new one at its next start. A client that pinned the old certificate itself, rather than the CA, has to be given the new one. At that start the DiscoveryUrls of the GDS's own record are set to what `opengds.conf` says.
+A changed `port` changes those DiscoveryUrls and not the certificate. On a machine whose address comes from DHCP, set `hostname` to a name, not to the address.
+
+The certificate also carries `application_uri`, the GDS's ApplicationUri (OPC 10000-6 §6.2.2), and a client that checks it refuses a certificate with another one (OPC 10000-4 §6.1.3). After `application_uri` changed, `opengdsd` gets a new certificate at its next start and registers a second record, for the new URI. URIs are compared byte for byte: a change of case is a change. A client that pinned the old certificate itself, rather than the CA, has to be given the new one. The record of the former name stays registered, with its certificate. `opengdsd` says so when it writes the new certificate at its start; when that start could not get one and `opengdsd` gets it later while it runs, the log has no line about the former record. When no client needs that record any more, a DiscoveryAdmin removes it: `gdsadm apps unregister '<old URI>' CONNECTION`. Unregistering revokes the certificates of that record, so do it only after `opengdsd` runs with its new certificate.
 
 ### Renewal
 
@@ -77,6 +80,7 @@ A renewal is logged as
 
 ```
 opengdsd: the GDS's own certificate was renewed; valid until 2027-11-24T10:00:00Z
+opengdsd: A client that trusted the old certificate itself, and not the CA, has to trust the new one.
 ```
 
 **If it fails**, the log says at which step and why. What happens then depends on whether the new pair was written.
@@ -239,12 +243,12 @@ These requests go through the same approval policy as signing requests. The pass
 A KeyCredential is a user name and secret that an application uses with a resource that is not an OPC UA server, for example an MQTT broker for PubSub (OPC 10000-12 §8). The administrator lists each resource in the configuration; `opengdsd` then offers a KeyCredentialService Object for it under `KeyCredentialManagement` (§8.5.3):
 
 ```
-keycred_service = mqtt urn:example:broker http://opcfoundation.org/UA/Profile/Transport/pubsub-mqtt-uadp
+keycred_service = mqtt urn:example:broker http://opcfoundation.org/UA-Profile/Authentication/mqtt-username
 ```
 
 The three words are the service name (1 to 64 of `A-Z a-z 0-9 . _ -`, the BrowseName of the Object), its ResourceUri and its ProfileUris, comma-separated (at most 8). The key may be repeated for up to 8 services. Each Object has ResourceUri, ProfileUris and SecurityPolicyUris (Basic256Sha256, Aes128_Sha256_RsaOaep and Aes256_Sha256_RsaPss), the methods StartRequest and FinishRequest, and the optional Revoke.
 
-An application asks with StartRequest (§8.5.5), for itself over its own channel, or a user with the KeyCredentialAdmin role asks for it. Every call needs a SignAndEncrypt session. When the caller gives a PublicKey (an RSA certificate) and a SecurityPolicyUri, the secret is returned encrypted for that certificate as an RsaEncryptedSecret (OPC 10000-4 §7.40.2.4); without them it is returned as plain text inside the encrypted session. ECC policies are refused with Bad_SecurityPolicyRejected.
+An application asks with StartRequest (§8.5.5), for itself over its own channel, or a user with the KeyCredentialAdmin role asks for it. RequestedRoles are ignored. Every call needs a SignAndEncrypt session. When the caller gives a PublicKey (an RSA certificate) and a SecurityPolicyUri, the secret is returned encrypted for that certificate as an RsaEncryptedSecret (OPC 10000-4 §7.40.2.4); without them it is returned as plain text inside the encrypted session. ECC policies are refused with Bad_SecurityPolicyRejected.
 
 Requests follow `approval` exactly as certificate requests do: `auto` approves every request, `renewals` approves a repeat request from the application itself for a service where it already holds a credential, and `manual` approves none. A waiting request is a DialogCondition named KeyCredentialRequest under `Approvals`, answered the same way (Respond2, RegistrationAuthorityAdmin). Until then FinishRequest (§8.5.6) answers Bad_RequestNotComplete, and after a rejection Bad_RequestNotAllowed. FinishRequest must come over the same certificate as StartRequest. With CancelRequest TRUE it ends the request without a credential.
 
@@ -393,7 +397,8 @@ apply at once to every open session.
   RemoveApplication, AddEndpoint, RemoveEndpoint on each Role under
   `Server.ServerCapabilities.RoleSet`. Users-file grants are listed as fixed
   rules and cannot be removed. Applications and Endpoints are include lists:
-  once a Role has entries, it is granted only to those clients or Endpoints.
+  once a Role has entries, it is granted only to those clients, or to Sessions
+  on a listed Endpoint (see "Endpoints lists").
   The Anonymous, AuthenticatedUser and TrustedApplication Roles cannot be
   changed (§4.3). Anonymous rules are refused on every Role, and
   AuthenticatedUser and TrustedApplication rules on the administrator Roles.
@@ -410,6 +415,62 @@ apply at once to every open session.
   installation.
 - Every change raises an audit event (RoleMappingRuleChangedAuditEventType,
   or AuditUpdateMethodEventType for users; passwords are blanked).
+
+### Endpoints lists
+
+A Role with Endpoints entries is granted only to the Sessions whose Endpoint
+one of them matches, also for users of the users file. An Access Token carries
+the Roles of a Session of the same identity on the same Endpoint.
+
+- **A Session's Endpoint** is the one that its SecureChannel uses (OPC 10000-18
+  §4.4.1): the URL the client named in the Hello that opened the channel
+  (OPC 10000-6 §7.1.2.3), and the SecurityMode, SecurityPolicy and transport
+  profile of the channel's Endpoint. A Session that moves to another
+  SecureChannel has the Endpoint of that one.
+- **URLs are compared by their parts**: the scheme `opc.tcp`; the host, a name
+  without regard to case and one trailing dot, an address by its value; and the
+  port, 4840 when there is none. Nothing is resolved: `localhost` and
+  `127.0.0.1` are two Endpoints, and a GDS that is reached by several names
+  needs an entry for each. The path is not compared.
+- A SecurityMode, SecurityPolicy URI or transport profile URI that an entry
+  leaves at its default (Invalid, empty) is not compared (§4.4.2).
+- AddEndpoint answers Bad_InvalidArgument for a URL that is not
+  `opc.tcp://host[:port]`; a final `/` is allowed, a path is not.
+- **SecurityAdmin keeps its own Endpoint**: AddEndpoint and RemoveEndpoint on
+  that Role answer Bad_RequestNotAllowed when the list would not admit the
+  Session that calls (§4.4.9).
+- **The URL is what the client says.** Whoever holds a password, or a device
+  with its certificate, and reaches the GDS's port can name any URL. A list
+  keeps honest clients to the address that is meant for a task; it ties no Role
+  to a network and replaces no firewall. SecurityMode and SecurityPolicy are
+  facts of the channel and hold.
+- `opengdsd` has Sessions on SignAndEncrypt only (see "Clients"), so an entry
+  with the mode None or Sign admits nobody there. An entry with a POLICY_URI
+  grants its Role only to Sessions on that SecurityPolicy; `gdsadm` and the
+  Manager always choose the strongest one the GDS offers, so an entry with
+  another policy never matches them.
+
+At start the log names each Role that has a list, with the number of its
+entries and of those that are no `opc.tcp://host[:port]`, which match nothing.
+**After an update**, entries that a store already holds count: a Role whose
+list was granted to nobody is granted again to the Sessions on a listed
+Endpoint, without anybody doing anything. Read the start lines, and remove what
+should not be there (`gdsadm roles list`, `remove-endpoint`).
+
+**The way back** when SecurityAdmin's list admits nobody who connects (after a
+change of `port` or `hostname`, a restore on another host, or with entries made
+before an update): connect as an entry says, with its URL. For a host name, add
+it as an alias of the GDS in the administrator's hosts file. For an address,
+make the GDS reachable at it again for the repair. Set `port` back if it
+changed, and add `--suppress-hostname-invalid` if the certificate does not name
+that host. Then `gdsadm roles list` and `remove-endpoint`. An entry that names
+a SecurityPolicy other than the strongest one cannot be met with `gdsadm`; an
+OPC UA client that lets one choose the policy is needed. An entry that names a
+transport profile other than that of UA-TCP, the only one `opengdsd` has, is
+met by no client. If no entry can admit a Session (none is an
+`opc.tcp://host[:port]` with a mode, policy and transport profile that
+`opengdsd` offers), nobody has had the Role since the entries were made: only a
+restore of a backup made before them leads out (see "Backup and restore").
 
 ### What UserExecutable answers
 
@@ -446,12 +507,21 @@ gdsadm roles add-identity DiscoveryAdmin UserName alice CONNECTION
 gdsadm roles remove-identity DiscoveryAdmin UserName alice CONNECTION
 gdsadm roles add-app Observer urn:example:hmi CONNECTION
 gdsadm roles remove-app Observer urn:example:hmi CONNECTION
+gdsadm roles add-endpoint DiscoveryAdmin opc.tcp://gds.example.com:4840 CONNECTION
+gdsadm roles remove-endpoint DiscoveryAdmin 1 CONNECTION
 ```
 
 CONNECTION is the same as for `gdsadm apps register`; `--user` must be a
 SecurityAdmin. Identity types: UserName, Thumbprint (SHA-256 of the user
 certificate, upper-case hex), X509Subject, Application, AuthenticatedUser,
 TrustedApplication.
+
+`add-endpoint ROLE URL [MODE [POLICY_URI]]` takes the mode `any` (the default:
+not compared), `None`, `Sign` or `SignAndEncrypt`. `remove-endpoint ROLE
+NUMBER` removes the entry that `roles list` shows as `endpoint NUMBER`, and
+prints it. The number is the entry's place in the list as it is when the
+command runs: when somebody else may be changing the same list, run `gdsadm
+roles list` again right before.
 
 ## Inspecting a running GDS
 

@@ -104,7 +104,8 @@ the Roles; opengdsd lets a SecurityAdmin configure them over SignAndEncrypt.
 | RoleType Identities | Property | M | §4.4.1 | `gds.p18.identities_read` (pass) |
 | AddIdentity / RemoveIdentity | Method | O | §4.4.5, §4.4.6 | `gds.p18.add_remove_identity` (pass), `gds.p18.identity_needs_admin` (pass), `gds.p18.anonymous_admin` (pass), `gds.p18.user_rule_grants_role` (pass) |
 | AddApplication / RemoveApplication | Method | O | §4.4.7, §4.4.8 | `gds.p18.add_remove_application` (pass) |
-| AddEndpoint / RemoveEndpoint | Method | O | §4.4.9, §4.4.10 | `gds.p18.add_remove_endpoint` (pass) |
+| AddEndpoint / RemoveEndpoint | Method | O | §4.4.9, §4.4.10 | `gds.p18.add_remove_endpoint` (pass), `unit_authz`, `integration_role_endpoints` |
+| RoleType Endpoints, EndpointType: a Role with entries is granted only to Sessions on a listed Endpoint | Property | O | §4.4.1, §4.4.2 | `unit_authz`, `integration_role_endpoints` |
 | Fixed Roles (Anonymous, AuthenticatedUser, TrustedApplication) | Objects | M | §4.3 | `gds.p18.fixed_roles` (pass) |
 | RoleMappingRuleChangedAuditEventType | Event | M | §4.5 | `gds.p18.audit_rule_changed` (pass) |
 | UserManagement Users, PasswordLength | Properties | M | §5.2.1 | `gds.p18.add_remove_user` (pass), `gds.p18.short_password` (pass), `gds.p18.user_mgmt_needs_admin` (pass) |
@@ -138,7 +139,7 @@ KeyCredential push (§8.6), against `push_test_server` with a mutant per test:
 | UpdateCredential: RsaEncryptedSecret, SecurityPolicy, thumbprint, plaintext | 12 §8.6.7 | `SRV-KC-05` .. `SRV-KC-08` (pass) |
 | DeleteCredential | 12 §8.6.8 | `SRV-KC-09` (pass) |
 | ServiceStatus | 12 §8.6.5 | `SRV-KC-10` (pass, slow) |
-| OpenGDS as the administration component (§8.4): `gdsadm push keycred` and `keycred-delete` | 12 §8.4, §8.5.5 - §8.5.7, §8.6.3 - §8.6.8 | `integration_push_vs_opengdsd` step 7b |
+| OpenGDS as the administration component (§8.4): `gdsadm push keycred` and `keycred-delete` | 12 §8.4, §8.5.5 - §8.5.7, §8.6.3 - §8.6.8 | `integration_push_vs_opengdsd` steps 7b to 7d, `unit_push_keycred` |
 
 OpenGDS as the CertificateManager and Administration Component that pushes
 (`src/push/`, `gdsadm`):

@@ -488,7 +488,8 @@ static void test_role_boolean(gds_server *s) {
  * NodeId that the standard gives the Property. */
 static void test_ns0(gds_server *s) {
     const UA_NodeId server = UA_NS0ID(SERVER), pubsub = UA_NS0ID(PUBLISHSUBSCRIBE);
-    UA_String profile = UA_STRING("http://opcfoundation.org/UA-Profile/Transport/pubsub-mqtt-uadp");
+    UA_String profile =
+        UA_STRING("http://opcfoundation.org/UA-Profile/Authentication/mqtt-username");
     gds_property_def d = property(pubsub, 0, "SupportedTransportProfiles", UA_NS0ID(STRING),
                                   array(&profile, 1, UA_TYPES_STRING));
     CHECK(gds_server_add_property(s, &d) == GDS_EINVAL); /* no NodeId given */

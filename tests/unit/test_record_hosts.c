@@ -1,5 +1,5 @@
-/* OpenGDS unit test: gds_record_names_host (src/common/url_host.c), which the
- * push engine asks before a renewal, against what it stands for: the CA issues
+/* OpenGDS unit test: gds_endpoint_url, and gds_record_names_host (both
+ * src/common/url_host.c), which the push engine asks before a renewal, against what it stands for: the CA issues
  * a certificate from the record (src/ca/ca_x509.c) and gds_cert_names_host
  * looks at it. Both have to answer the same for every host.
  * SPDX-License-Identifier: MPL-2.0 */
@@ -135,11 +135,55 @@ static void check_refused(gds_ca *ca, const gds_buf *csr) {
     CHECK(!named && list[0] == '\0');
 }
 
+/* gds_endpoint_url: URL, the one spelling, NULL if it is none */
+static void check_endpoint_urls(void) {
+    static const struct {
+        const char *url, *out;
+        bool path;
+    } v[] = {
+        {"opc.tcp://gds.example:58810", "opc.tcp://gds.example:58810", false},
+        {"OPC.TCP://GDS.Example.:58810/", "opc.tcp://gds.example:58810", false},
+        {"opc.tcp://gds.example", "opc.tcp://gds.example:4840", false},
+        {"opc.tcp://gds.example:04840", "opc.tcp://gds.example:4840", false},
+        {"opc.tcp://[2001:DB8:0:0:0:0:0:1]:4840", "opc.tcp://[2001:db8::1]:4840", false},
+        {"opc.tcp://192.0.2.7:1/x", "opc.tcp://192.0.2.7:1", true},
+        {"", NULL, false},
+        {"opc.tcp://:4840", NULL, false},
+        {"opc.https://gds.example:443", NULL, false},
+        {"gds.example:4840", NULL, false},
+        {"opc.tcp://.:4840", NULL, false},
+        {"opc.tcp://gds.example:", NULL, false},
+        {"opc.tcp://gds.example:0", NULL, false},
+        {"opc.tcp://gds.example:65536", NULL, false},
+        {"opc.tcp://gds.example:4840x", NULL, false},
+        {"opc.tcp://user@gds.example", NULL, false},
+        {"opc.tcp://[2001:db8::1", NULL, false},
+    };
+    char out[GDS_ENDPOINT_URL_LEN];
+    bool path = false;
+    for(size_t i = 0; i < sizeof(v) / sizeof(v[0]); i++) {
+        UA_String url = UA_STRING((char *)(uintptr_t)v[i].url);
+        gds_status st = gds_endpoint_url(&url, out, sizeof(out), &path);
+        if(!CHECK(st == (v[i].out ? GDS_OK : GDS_EINVAL) &&
+                  strcmp(out, v[i].out ? v[i].out : "") == 0 && path == v[i].path))
+            fprintf(stderr, "  \"%s\": \"%s\"\n", v[i].url, out);
+    }
+    /* 253 letters fit, 254 do not */
+    char text[10 + 254 + 1] = "opc.tcp://";
+    memset(text + 10, 'a', 254);
+    UA_String url = {10 + 253, (UA_Byte *)text};
+    CHECK(gds_endpoint_url(&url, out, sizeof(out), &path) == GDS_OK);
+    CHECK(gds_endpoint_url(&url, out, 20, &path) == GDS_EINVAL && out[0] == '\0');
+    url.length++;
+    CHECK(gds_endpoint_url(&url, out, sizeof(out), &path) == GDS_EINVAL);
+}
+
 int main(int argc, char **argv) {
     if(argc < 2) {
         fprintf(stderr, "usage: %s <dir>\n", argv[0]);
         return 2;
     }
+    check_endpoint_urls();
     static const char *const files[] = {"ca.key.pem", "ca.der", "ca.crl"};
     for(size_t i = 0; i < 3; i++) {
         char f[1024];

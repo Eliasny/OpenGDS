@@ -41,3 +41,9 @@ add_subdirectory(hostname)
 
 # opengdsd renews its own certificate while it runs
 add_subdirectory(renew)
+
+# the Endpoints list of a Role (OPC 10000-18 §4.4.1), gdsadm against opengdsd
+add_subdirectory(roles)
+
+# every thread of opengdsd is inside its sandbox
+add_subdirectory(sandbox)
