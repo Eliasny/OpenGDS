@@ -86,4 +86,4 @@ $B/tests/sdk/sdk_client read --pki c --url $DEV --app-uri urn:example:c \
 $B/tests/sdk/sdk_client call --pki c --url $DEV --app-uri urn:example:c World
 ```
 
-The tests that run them are in `tests/integration/sdk`.
+The tests that run them are in `tests/integration/sdk`; `integration_ui_session` (`tests/ui`) uses `sdk_server` as a server without an endpoint without security.
