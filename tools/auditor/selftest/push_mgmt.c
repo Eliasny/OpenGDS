@@ -286,7 +286,7 @@ bool pm_variant_set(const char *name) {
                                         "kc-delete-keeps",
                                         "lists-at-once", "no-delete", "audit-late",
                                         "kc-other-profile", "expired-time-invalid",
-                                        "expired-at-once"};
+                                        "expired-at-once", "rejected-too-large"};
     for(size_t i = 0; i < GDS_ARRAY_SIZE(names); i++)
         if(strcmp(names[i], name) == 0) {
             variant = names[i];
@@ -2022,6 +2022,8 @@ void pm_many_rejected(void) { manyRejected = true; }
 static UA_StatusCode rejected_out(size_t outputSize, UA_Variant *output) {
     if(outputSize < 1)
         return UA_STATUSCODE_BADINTERNALERROR;
+    if(pm_variant("rejected-too-large")) /* a list that does not fit a message */
+        return UA_STATUSCODE_BADRESPONSETOOLARGE;
     if(manyRejected) {
         static UA_Byte entry[PM_MANY_SIZE];
         static UA_ByteString many[PM_MANY];
