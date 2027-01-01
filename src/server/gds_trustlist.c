@@ -46,7 +46,6 @@
 
 #define FILE_MODE_READ 0x01u
 #define FILE_MODE_WRITE_ERASE 0x06u
-#define MAX_READ_CHUNK ((size_t)1024 * 1024)
 #define ACTIVITY_TIMEOUT_MS 60000.0
 #define GROUP_ID UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP
 #define TL_NODE(m) UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_TRUSTLIST_##m
@@ -769,7 +768,6 @@ static UA_StatusCode handle_arg(void *sessionContext, size_t inputSize, const UA
 
 static GDS_METHOD(tl_read) {
     GDS_METHOD_UNUSED;
-    (void)methodContext;
     gds_tl_handle *h = NULL;
     UA_StatusCode r = handle_arg(sessionContext, inputSize, input, &h);
     if(r != UA_STATUSCODE_GOOD)
@@ -787,8 +785,11 @@ static GDS_METHOD(tl_read) {
     size_t n = h->file.length - h->pos;
     if(n > want)
         n = want;
-    if(n > MAX_READ_CHUNK)
-        n = MAX_READ_CHUNK; /* a shorter Read is allowed; empty means end of file */
+    /* OPC 10000-20 §4.2.4: "The Server is allowed to return less data than
+     * specified length." An empty answer is still the end of the file. */
+    const size_t most = gds_page_bytes(gds_ctx(methodContext));
+    if(n > most)
+        n = most;
     UA_ByteString chunk = {n, n ? h->file.data + h->pos : NULL};
     r = UA_Variant_setScalarCopy(&output[0], &chunk, &UA_TYPES[UA_TYPES_BYTESTRING]);
     if(r == UA_STATUSCODE_GOOD)

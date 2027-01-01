@@ -6,7 +6,8 @@
  * Usage: test_push_engine <push_test_server> <work-dir> <port>
  * (port: the device; port + 1: the GDS; port + 2: nobody; port + 3: a device
  * in the application setup state; port + 4: the device the target moves to;
- * port + 5: a device with room for one Session)
+ * port + 5: a device with room for one Session; port + 6: a device whose
+ * rejected list is larger than one message)
  *
  * Besides its own CA the GDS trust list holds the Auditor's test CA
  * (trusted), an intermediate CA of it and an unrelated CA (both only in
@@ -57,6 +58,9 @@
  *                  logged and audited once, no further job while nothing is
  *                  due, renewed as soon as the record names the host. By
  *                  default it renews as before
+ *   rejected-too-large  its harvest is given up and logged, and the push of the
+ *                  same period is made over a new connection; with nothing to
+ *                  push, no Session stays on the device
  *   setup-state    a device whose self-signed certificate the GDS trusts,
  *                  but which is in the application setup state (Annex G.2):
  *                  the job fails and nothing is pushed
@@ -124,7 +128,7 @@ static struct {
     const char *work;
     char devUrl[64], gdsUrl[64], setupUrl[64], movedUrl[64];
     UA_UInt16 gdsPort;
-    pid_t device, setupDevice, movedDevice, fullDevice;
+    pid_t device, setupDevice, movedDevice, fullDevice, manyDevice;
     testca_t testca, subca, outca; /* trusted; its intermediate; unrelated */
     gds_store *store;
     gds_ca *ca;
@@ -199,9 +203,11 @@ static bool self_signed(const char *cn, const char *uri, UA_ByteString *cert,
 
 /* ---- the device ---- */
 
-/* <work>/pki-<name>, <work>/<name>.log; opt, val: more arguments, or NULL */
-static gds_status start_device(const char *bin, long portNo, const char *name, const char *opt,
-                               const char *val, pid_t *pid) {
+/* <work>/pki-<name>, <work>/<name>.log; opt, val, more: more arguments, up to
+ * the first NULL */
+static gds_status start_device_with(const char *bin, long portNo, const char *name,
+                                    const char *opt, const char *val, const char *more,
+                                    pid_t *pid) {
     char pki[GDS_MAX_PATH], caf[GDS_MAX_PATH], crlf[GDS_MAX_PATH], gdsf[GDS_MAX_PATH],
         log[GDS_MAX_PATH], port[16];
     gds_status s;
@@ -220,11 +226,16 @@ static gds_status start_device(const char *bin, long portNo, const char *name, c
         rc = posix_spawn_file_actions_adddup2(&fa, 1, 2);
     char *argv[] = {(char *)(uintptr_t)bin, "--port", port, "--pki", pki, "--trust", caf, "--crl",
                     crlf, "--admin-cert", gdsf, (char *)(uintptr_t)opt, (char *)(uintptr_t)val,
-                    NULL};
+                    (char *)(uintptr_t)more, NULL};
     if(rc == 0)
         rc = posix_spawn(pid, bin, &fa, NULL, argv, environ);
     posix_spawn_file_actions_destroy(&fa);
     return rc == 0 ? GDS_OK : GDS_EIO;
+}
+
+static gds_status start_device(const char *bin, long portNo, const char *name, const char *opt,
+                               const char *val, pid_t *pid) {
+    return start_device_with(bin, portNo, name, opt, val, NULL, pid);
 }
 
 static gds_status read_self_signed(const char *name, gds_buf *out) {
@@ -1114,6 +1125,68 @@ static void case_setup_state(const char *bin, long port) {
            d);
 }
 
+static unsigned long long certPushesBefore, harvestsBefore;
+
+static bool harvested_anew(void) {
+    return status_of(SERVER_URI).rejectedHarvests > harvestsBefore;
+}
+
+/* The engine's line for the harvest that it gives up */
+#define GIVEN_UP "opengds: push: " SERVER_URI ": GetRejectedList: BadSecureChannelClosed and " \
+                 "the connection is closed, as by an answer of more than 1310720 bytes"
+
+/* The device is started again with room for one Session. Nothing is to be
+ * pushed, and the harvest of a period leaves no Session behind: that of the
+ * next one gets its own */
+static void case_rejected_too_large_again(const char *bin, long port) {
+    const unsigned long long pushed = status_of(SERVER_URI).certificatePushes;
+    bool ok = F.manyDevice > 0 && kill(F.manyDevice, SIGTERM) == 0 &&
+              waitpid(F.manyDevice, NULL, 0) == F.manyDevice;
+    if(ok)
+        F.manyDevice = 0;
+    char log[GDS_MAX_PATH];
+    const int was = log_to("engine-few.log", log, sizeof(log));
+    ok = ok && was >= 0 &&
+         start_device_with(bin, port, "many", "--max-sessions", "1", "--many-rejected",
+                           &F.manyDevice) == GDS_OK;
+    harvestsBefore = status_of(SERVER_URI).rejectedHarvests + 1; /* two more */
+    ok = ok && wait_for(harvested_anew, WAIT_S);
+    const push_target_status st = status_of(SERVER_URI);
+    result("rejected-too-large-session",
+           ok && st.certificatePushes == pushed && in_file(log, GIVEN_UP) >= 2 &&
+               in_file(log, "BadTooManySessions") == 0,
+           UA_StatusCode_name(st.lastResult));
+    log_back(was);
+}
+
+/* The target moves to a device whose rejected list is larger than one message:
+ * the harvest is given up, the push of the same period is made over a new
+ * connection */
+static void case_rejected_too_large(const char *bin, long port) {
+    char url[64];
+    (void)snprintf(url, sizeof(url), "opc.tcp://localhost:%ld", port);
+    gds_buf self = {0};
+    certPushesBefore = status_of(SERVER_URI).certificatePushes;
+    harvestsBefore = status_of(SERVER_URI).rejectedHarvests;
+    bool ok = start_device(bin, port, "many", "--many-rejected", NULL, &F.manyDevice) == GDS_OK &&
+              wait_device("many", url, &self);
+    const UA_ByteString cert = {self.len, self.data};
+    ok = ok && gds_server_trust_certificate(F.server, "test", &cert, 10000) == GDS_OK;
+    char log[GDS_MAX_PATH];
+    const int was = log_to("engine-many.log", log, sizeof(log));
+    ok = ok && was >= 0 && target(SERVER_URI, url);
+    ok = ok && wait_for(harvested_anew, WAIT_S);
+    /* the job that gave up the harvest is the one that pushed */
+    push_target_status st = status_of(SERVER_URI);
+    const bool given = ok && in_file(log, GIVEN_UP) >= 1;
+    result("rejected-too-large-harvest", given, NULL);
+    result("rejected-too-large-push",
+           given && st.certificatePushes > certPushesBefore && st.lastResult == UA_STATUSCODE_GOOD,
+           UA_StatusCode_name(st.lastResult));
+    log_back(was);
+    gds_buf_free(&self);
+}
+
 /* ---- set-up ---- */
 
 static bool write_users(void) {
@@ -1303,8 +1376,9 @@ static void teardown(void) {
         (void)pthread_join(F.serverThread, NULL);
     }
     gds_server_delete(F.server);
-    const pid_t devices[4] = {F.device, F.setupDevice, F.movedDevice, F.fullDevice};
-    for(size_t i = 0; i < 4; i++) {
+    const pid_t devices[5] = {F.device, F.setupDevice, F.movedDevice, F.fullDevice,
+                              F.manyDevice};
+    for(size_t i = 0; i < 5; i++) {
         if(devices[i] > 0) {
             kill(devices[i], SIGTERM);
             waitpid(devices[i], NULL, 0);
@@ -1364,6 +1438,8 @@ int main(int argc, char **argv) {
         case_own_cert();
         case_held(argv[1], port + 5);
         case_setup_state(argv[1], port + 3);
+        case_rejected_too_large(argv[1], port + 6);
+        case_rejected_too_large_again(argv[1], port + 6);
         result("slot", __atomic_load_n(&F.nextCalls, __ATOMIC_RELAXED) > 0 &&
                            __atomic_load_n(&F.doneCalls, __ATOMIC_RELAXED) > 0,
                NULL);

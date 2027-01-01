@@ -1880,8 +1880,6 @@ static UA_StatusCode print_rules(UA_Client *c, const UA_NodeId *role, const char
 
 static int roles_list(UA_Client *c) {
     const UA_NodeId roleSet = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERCAPABILITIES_ROLESET);
-    UA_BrowseRequest req;
-    UA_BrowseRequest_init(&req);
     UA_BrowseDescription d;
     UA_BrowseDescription_init(&d);
     d.nodeId = roleSet;
@@ -1890,19 +1888,15 @@ static int roles_list(UA_Client *c) {
     d.includeSubtypes = true;
     d.nodeClassMask = UA_NODECLASS_OBJECT;
     d.resultMask = UA_BROWSERESULTMASK_BROWSENAME;
-    req.nodesToBrowse = &d;
-    req.nodesToBrowseSize = 1;
-    UA_BrowseResponse resp = UA_Client_Service_browse(c, req);
-    UA_StatusCode r = resp.responseHeader.serviceResult;
-    if(r == UA_STATUSCODE_GOOD && resp.resultsSize == 1)
-        r = resp.results[0].statusCode;
+    UA_BrowseResult all;
+    UA_StatusCode r = gdsc_browse_all(c, &d, &all);
     int rc = 0;
     if(r != UA_STATUSCODE_GOOD) {
         rc = report("browse RoleSet", r);
     } else {
         static const char *const props[] = {"Identities", "Applications", "Endpoints"};
-        for(size_t i = 0; i < resp.results[0].referencesSize; i++) {
-            const UA_ReferenceDescription *rd = &resp.results[0].references[i];
+        for(size_t i = 0; i < all.referencesSize; i++) {
+            const UA_ReferenceDescription *rd = &all.references[i];
             print_text(&rd->browseName.name);
             printf("\n");
             for(size_t p = 0; p < GDS_ARRAY_SIZE(props); p++) {
@@ -1916,7 +1910,7 @@ static int roles_list(UA_Client *c) {
                 break;
         }
     }
-    UA_BrowseResponse_clear(&resp);
+    UA_BrowseResult_clear(&all);
     return rc;
 }
 

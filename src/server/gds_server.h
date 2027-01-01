@@ -159,7 +159,16 @@ typedef struct gds_server gds_server;
  * gds_server_sign_request and gds_server_sign_own_cert wait their whole
  * timeoutMs, unless the loop starts to turn meanwhile, and return GDS_EREMOTE.
  * The request of the former stays and is signed once the loop turns; the latter
- * sets its request to Failed. */
+ * sets its request to Failed.
+ *
+ * A message on a connection has at most 1,310,720 bytes in 320 chunks
+ * (common/limits.h). A program that wants other limits sets tcpBufSize,
+ * tcpMaxMsgSize and tcpMaxChunks of UA_Server_getConfig(gds_server_ua(s))
+ * before the loop turns; a SecureChannel keeps the values it was opened with,
+ * and the answers that OpenGDS cuts take four fifths of tcpMaxMsgSize, at
+ * most 1 MiB. Below 1,310,720 the program must lower
+ * maxNotificationsPerPublish (16) too, by one for every 65 KiB: OpenGDS does
+ * not do that. */
 GDS_MUST_CHECK gds_status gds_server_new(const gds_server_config *cfg, gds_server **out);
 /* Runs until *running is false. */
 GDS_MUST_CHECK gds_status gds_server_run(gds_server *s, volatile UA_Boolean *running);

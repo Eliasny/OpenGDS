@@ -11,6 +11,7 @@
 #include "common/limits.h"
 #include "gds_target.h"
 #include "spec_tests.h"
+#include "common/ua_limits.h"
 #include "common/banned.h"
 
 #define POLICY_PREFIX "http://opcfoundation.org/UA/SecurityPolicy#"
@@ -31,6 +32,7 @@ static UA_Client *none_client(void) {
         return NULL;
     }
     cfg.securityMode = UA_MESSAGESECURITYMODE_NONE;
+    gds_ua_limits_client(&cfg);
     return UA_Client_newWithConfig(&cfg);
 }
 
