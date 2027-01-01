@@ -505,18 +505,25 @@ static void t_tl_add(ga_ctx *ctx, void *p) {
                 UA_StatusCode_name(r));
 }
 
+/* The answer to an Add that should be refused does not say that it was: the
+ * certificate may be in the list, so it is taken out on a new session */
+static void add_unclear(ga_ctx *ctx, srv_target *t, const gds_buf *cert, bool trusted,
+                        const char *what, UA_StatusCode r, const char *unclear) {
+    st_close(t);
+    UA_StatusCode u = st_admin(t);
+    if(u == UA_STATUSCODE_GOOD)
+        u = remove_cert(t->client, cert, trusted);
+    ga_note(ctx, "undo: RemoveCertificate -> %s", UA_StatusCode_name(u));
+    ga_not_tested(ctx, "AddCertificate of %s -> %s: %s", what, UA_StatusCode_name(r), unclear);
+}
+
 /* An Add that should be refused; a Good is undone. */
 static void add_refused(ga_ctx *ctx, srv_target *t, const gds_buf *cert, bool trusted,
                         const char *what, UA_StatusCode want, UA_StatusCode alsoOk) {
     UA_StatusCode r = add_cert(t->client, cert, trusted);
     const char *unclear = st_unclear(t->client, r);
-    if(unclear) { /* it may be in the list: taken out on a new session */
-        st_close(t);
-        UA_StatusCode u = st_admin(t);
-        if(u == UA_STATUSCODE_GOOD)
-            u = remove_cert(t->client, cert, trusted);
-        ga_note(ctx, "undo: RemoveCertificate -> %s", UA_StatusCode_name(u));
-        ga_not_tested(ctx, "AddCertificate of %s -> %s: %s", what, UA_StatusCode_name(r), unclear);
+    if(unclear) {
+        add_unclear(ctx, t, cert, trusted, what, r, unclear);
     } else if(r == UA_STATUSCODE_GOOD) {
         UA_StatusCode u = remove_cert(t->client, cert, trusted);
         ga_note(ctx, "undo: RemoveCertificate -> %s", UA_StatusCode_name(u));
@@ -585,8 +592,13 @@ static bool add_while_reading(ga_ctx *ctx, srv_target *t, const gds_buf *extra) 
         return false;
     }
     UA_StatusCode a = add_cert(t->client, extra, true);
+    const char *unclear = st_unclear(t->client, a);
     (void)call_h(t->client, "Close", TLM(CLOSE), h, NULL);
     ga_note(ctx, "AddCertificate while open for reading -> %s", UA_StatusCode_name(a));
+    if(unclear) {
+        add_unclear(ctx, t, extra, true, "peer-extra while open for reading", a, unclear);
+        return false;
+    }
     if(a != UA_STATUSCODE_GOOD)
         return true;
     UA_StatusCode u = remove_cert(t->client, extra, true);
@@ -626,6 +638,7 @@ static void t_tl_add_open(ga_ctx *ctx, void *p) {
         return;
     }
     r = add_cert(t->client, &extra, true);
+    const char *unclear = st_unclear(t->client, r);
     UA_Variant_setScalar(&in, &h, &UA_TYPES[UA_TYPES_UINT32]);
     out = NULL; /* freed above, and a Close that fails leaves it as it is */
     outN = 0;
@@ -633,7 +646,9 @@ static void t_tl_add_open(ga_ctx *ctx, void *p) {
     if(out)
         UA_Array_delete(out, outN, &UA_TYPES[UA_TYPES_VARIANT]);
     ga_note(ctx, "Close -> %s", UA_StatusCode_name(cr));
-    if(r == UA_STATUSCODE_GOOD) {
+    if(unclear) {
+        add_unclear(ctx, t, &extra, true, "peer-extra while open for writing", r, unclear);
+    } else if(r == UA_STATUSCODE_GOOD) {
         UA_StatusCode u = remove_cert(t->client, &extra, true);
         ga_note(ctx, "undo: RemoveCertificate -> %s", UA_StatusCode_name(u));
         ga_fail(ctx, "AddCertificate succeeded while the TrustList was open for writing");
