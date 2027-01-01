@@ -453,6 +453,25 @@ gboolean ogui_pki_known_application(GBytes *chain, ogui_cert_info *old, ogui_sam
     return found;
 }
 
+static gboolean valid_now(GBytes *der) {
+    ogui_cert_info c;
+    gsize len = 0;
+    const unsigned char *d = g_bytes_get_data(der, &len);
+    return ogui_cert_parse(d, len, &c) && ogui_cert_validity(&c, time(NULL), 0) == OGUI_VALIDITY_OK;
+}
+
+gboolean ogui_pki_is_renewal(GBytes *chain, ogui_cert_info *old) {
+    ogui_same_ca ca = OGUI_CA_UNKNOWN;
+    gboolean newer = FALSE;
+    if(!ogui_pki_known_application(chain, old, &ca, &newer) || ca != OGUI_CA_SAME || !newer)
+        return FALSE;
+    GPtrArray *a = ogui_pki_split_chain(chain);
+    const gboolean ok = a->len > 1 && !ogui_cert_is_ca(a->pdata[0]) && valid_now(a->pdata[0]) &&
+                        valid_now(a->pdata[1]);
+    g_ptr_array_unref(a);
+    return ok;
+}
+
 gboolean ogui_pki_trust(GBytes *chain, GError **error) {
     GPtrArray *a = ogui_pki_split_chain(chain);
     gboolean ok = a->len > 0;

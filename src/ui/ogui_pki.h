@@ -69,6 +69,14 @@ GPtrArray *ogui_pki_split_chain(GBytes *chain);
 /* Read a certificate, key or CRL file, DER or PEM, as DER. */
 GBytes *ogui_pki_load_der(const char *path, GError **error);
 
+/* Whether the first certificate of `chain` renews a trusted one, so that it
+ * may be trusted without asking; `old` as for ogui_pki_known_application. All
+ * of: that function finds one, with OGUI_CA_SAME and the certificate of
+ * `chain` newer; that certificate is valid now and no CA's; the second
+ * certificate of `chain`, the CA's, is valid now. Revocation is not looked
+ * at. */
+gboolean ogui_pki_is_renewal(GBytes *chain, ogui_cert_info *old);
+
 G_END_DECLS
 
 #endif

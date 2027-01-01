@@ -11,6 +11,15 @@ if(TARGET ogui_net)
     target_link_libraries(test_ogui_core PRIVATE ogui_net)
     add_test(NAME ui_core COMMAND test_ogui_core)
 
+    # Which new certificate of a trusted server is accepted without a question,
+    # on certificates made in the test; no display
+    add_executable(test_ogui_pki test_ogui_pki.c)
+    target_include_directories(test_ogui_pki PRIVATE "${PROJECT_SOURCE_DIR}/tests/unit")
+    target_link_libraries(test_ogui_pki PRIVATE ogui_gtk)
+    add_test(NAME ui_pki COMMAND test_ogui_pki)
+    set_tests_properties(ui_pki PROPERTIES TIMEOUT 120 ENVIRONMENT
+                         "XDG_CONFIG_HOME=${CMAKE_CURRENT_BINARY_DIR}/pki-config")
+
     # The window's keyboard shortcuts and tools, with the first tool of the
     # OpenGDS Manager's pages; it needs a display (below)
     add_executable(test_ogui_shell test_ogui_shell.c)
