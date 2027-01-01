@@ -128,6 +128,13 @@ static const gds_kc_service *service_of(const gds_server *s, const UA_NodeId *ob
     return NULL;
 }
 
+static const gds_kc_service *service_named(const gds_server *s, const char *name) {
+    for(size_t i = 0; i < s->nKc; i++)
+        if(strcmp(s->kc[i].name, name) == 0)
+            return &s->kc[i];
+    return NULL;
+}
+
 /* ---- access ---- */
 
 static bool encrypted(const void *sessionContext) {
@@ -396,6 +403,44 @@ void gds_keycred_hook_refused(gds_server *s, UA_MethodCallback fn, const UA_Node
                     UA_STATUSCODE_BADUSERACCESSDENIED);
 }
 
+/* The StartRequest that accepted it has its event; this one says that it was
+ * rejected since. Of the arguments, the request holds PublicKey and
+ * SecurityPolicyUri, and the ApplicationUri is its record's; RequestedRoles
+ * are not kept. ResourceUri is left out for a service that is no longer
+ * configured. */
+void gds_keycred_audit_rejected(gds_server *s, const char *actor, const gds_kc_request *q,
+                                const UA_String *uri, const char *reason) {
+    UA_String own = UA_STRING_NULL;
+    if(!uri) {
+        app_uri(s, &q->appId, &own);
+        uri = &own;
+    }
+    char msg[128];
+    int n = snprintf(msg, sizeof(msg), "rejected: %s", reason);
+    if(n < 0 || (size_t)n >= sizeof(msg))
+        msg[0] = '\0';
+    const gds_kc_service *k = service_named(s, q->service);
+    UA_String res = k ? UA_STRING(k->resourceUri) : UA_STRING_NULL;
+    gds_event_field f;
+    f.nsIndex = 0;
+    f.name = "ResourceUri";
+    UA_Variant_setScalar(&f.value, &res, &UA_TYPES[UA_TYPES_STRING]);
+    UA_ByteString key = {q->publicKey.len, q->publicKey.data};
+    UA_String policy = {strnlen(q->policy, GDS_MAX_KC_POLICY), (UA_Byte *)(uintptr_t)q->policy};
+    UA_Variant args[3];
+    UA_Variant_setScalar(&args[0], (void *)(uintptr_t)uri, &UA_TYPES[UA_TYPES_STRING]);
+    UA_Variant_setScalar(&args[1], &key, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    UA_Variant_setScalar(&args[2], &policy, &UA_TYPES[UA_TYPES_STRING]);
+    gds_status a = gds_method_audit(s, actor, UA_GDSID_KEYCREDENTIALREQUESTEDAUDITEVENTTYPE,
+                                    UA_GDSID_KEYCREDENTIALSERVICETYPE_STARTREQUEST,
+                                    UA_GDSID_WELLKNOWNROLE_KEYCREDENTIALADMIN, &f, k ? 1 : 0, args,
+                                    3, false, msg);
+    if(a != GDS_OK && a != GDS_EUNSUPPORTED)
+        fprintf(stderr, "opengds: audit of a rejected KeyCredential request: %s\n",
+                gds_status_name(a));
+    UA_String_clear(&own);
+}
+
 /* ---- a KeyCredential source (gds_plugin.h) ---- */
 
 static UA_StatusCode finish_outputs(const gds_kc_request *q, const char *credentialId,
@@ -434,13 +479,6 @@ static void source_job_free(void *p) {
     for(size_t i = 0; i < j->nArgs; i++)
         UA_Variant_clear(&j->args[i]);
     free(j);
-}
-
-static const gds_kc_service *service_named(const gds_server *s, const char *name) {
-    for(size_t i = 0; i < s->nKc; i++)
-        if(strcmp(s->kc[i].name, name) == 0)
-            return &s->kc[i];
-    return NULL;
 }
 
 static source_job *source_job_new(gds_server *s, const gds_kc_service *k, void *sessionContext,

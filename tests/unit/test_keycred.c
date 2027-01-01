@@ -480,7 +480,9 @@ static bool find_requested(void *ctx, const gds_audit_row *row) {
     const UA_Variant *values = it[8].data; /* MethodId, InputArguments first */
     if(((const UA_ExpandedNodeId *)it[0].data)->nodeId.identifier.numeric ==
            UA_GDSID_KEYCREDENTIALREQUESTEDAUDITEVENTTYPE &&
-       CHECK(it[8].arrayLength >= 2) && CHECK_EQ_INT(values[1].arrayLength, 4)) {
+       CHECK(it[8].arrayLength >= 2) &&
+       values[1].arrayLength != 3 && /* not a later rejection */
+       CHECK_EQ_INT(values[1].arrayLength, 4)) {
         const UA_Variant *args = values[1].data;
         q->n++;
         q->ok = *(const UA_Boolean *)it[4].data;
@@ -516,6 +518,104 @@ static void start_with_roles(gds_server *s, UA_NodeId *roles, size_t n) {
           UA_Variant_hasScalarType(&res.outputArguments[0], &UA_TYPES[UA_TYPES_NODEID]));
     UA_CallMethodResult_clear(&res);
     UA_NodeId_clear(&m);
+}
+
+/* What unregistering left in the log: the KeyCredential requests that
+ * waited, then the unregistration */
+typedef struct {
+    size_t n;
+    UA_UInt32 type[4];
+    char message[4][64], user[4][32], uri[4][64];
+    size_t nArgs[4], keyLen[4];
+} ended;
+
+/* The body as gds_audit.c writes it (Variant[9]) */
+static bool find_ended(void *ctx, const gds_audit_row *row) {
+    ended *e = ctx;
+    UA_Variant v;
+    UA_ByteString b = {row->body.len, row->body.data};
+    if(e->n == 4 ||
+       !CHECK(UA_decodeBinary(&b, &v, &UA_TYPES[UA_TYPES_VARIANT], NULL) == UA_STATUSCODE_GOOD))
+        return true;
+    const UA_Variant *it = v.data;
+    const UA_Variant *values = it[8].data; /* MethodId, InputArguments first */
+    size_t i = e->n++;
+    e->type[i] = ((const UA_ExpandedNodeId *)it[0].data)->nodeId.identifier.numeric;
+    const UA_String *m = it[3].data;
+    if(UA_Variant_hasScalarType(&it[3], &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]))
+        m = &((const UA_LocalizedText *)it[3].data)->text;
+    (void)snprintf(e->message[i], sizeof(e->message[i]), "%.*s", (int)m->length,
+                   (const char *)m->data);
+    copy_str(&it[6], e->user[i], sizeof(e->user[i]));
+    if(it[8].arrayLength >= 2) {
+        const UA_Variant *args = values[1].data;
+        e->nArgs[i] = values[1].arrayLength;
+        if(e->nArgs[i] == 3) {
+            copy_str(&args[0], e->uri[i], sizeof(e->uri[i]));
+            if(UA_Variant_hasScalarType(&args[1], &UA_TYPES[UA_TYPES_BYTESTRING]))
+                e->keyLen[i] = ((const UA_ByteString *)args[1].data)->length;
+        }
+    }
+    UA_Variant_clear(&v);
+    return true;
+}
+
+/* A request that waits for an administrator and one that waits for
+ * FinishRequest end with their application (§8.5.9). */
+static void test_unregister(gds_server *s) {
+    static const char leaving[] = TEST_URI ":leaving";
+    UA_NodeId waiting = UA_NODEID_NULL, approved = UA_NODEID_NULL, theirs = UA_NODEID_NULL;
+    delivered d;
+    UA_String uri = UA_STRING((char *)(uintptr_t)leaving);
+    UA_ApplicationRecordDataType *recs = NULL;
+    size_t nRecs = 0;
+    if(!register_app(s, leaving) ||
+       !CHECK_EQ_INT(start_full(s, &admin, leaving, &reqCert, GDS_POLICY_BASIC256SHA256, &waiting),
+                     UA_STATUSCODE_GOOD) ||
+       !CHECK_EQ_INT(start_full(s, &admin, leaving, NULL, NULL, &approved), UA_STATUSCODE_GOOD) ||
+       !CHECK_EQ_INT(start(s, &admin, &theirs), UA_STATUSCODE_GOOD))
+        return;
+    CHECK_EQ_INT(respond2(s, &approved, 0), UA_STATUSCODE_GOOD);
+    gds_lock(s);
+    CHECK(gds_store_app_find_uri(s->store, &uri, 1, &recs, &nRecs) == GDS_OK);
+    gds_unlock(s);
+    if(!CHECK_EQ_INT(nRecs, 1))
+        return;
+
+    recs[0].applicationId.namespaceIndex = s->ns; /* the store keeps 0 */
+    static ended e;
+    int64_t seq = requested_since(s, 0).last;
+    UA_Variant in;
+    UA_Variant_setScalar(&in, &recs[0].applicationId, &UA_TYPES[UA_TYPES_NODEID]);
+    UA_CallMethodResult res =
+        call_on(s, &admin, UA_NODEID_NUMERIC(s->ns, UA_GDSID_DIRECTORY),
+                UA_NODEID_NUMERIC(s->ns, UA_GDSID_DIRECTORY_UNREGISTERAPPLICATION), &in, 1);
+    CHECK_EQ_INT(res.statusCode, UA_STATUSCODE_GOOD);
+    UA_CallMethodResult_clear(&res);
+    UA_Array_delete(recs, nRecs, &UA_TYPES_GDS[UA_TYPES_GDS_APPLICATIONRECORDDATATYPE]);
+
+    gds_lock(s);
+    CHECK(gds_store_audit_scan(s->store, seq + 1, find_ended, &e) == GDS_OK);
+    gds_unlock(s);
+    if(CHECK_EQ_INT(e.n, 3)) {
+        for(size_t i = 0; i < 2; i++) {
+            CHECK_EQ_INT(e.type[i], UA_GDSID_KEYCREDENTIALREQUESTEDAUDITEVENTTYPE);
+            CHECK(strcmp(e.message[i], "rejected: the application was unregistered") == 0);
+            CHECK(strcmp(e.user[i], "registrar") == 0);
+            CHECK_EQ_INT(e.nArgs[i], 3);
+            CHECK(strcmp(e.uri[i], leaving) == 0);
+        }
+        CHECK_EQ_INT(e.keyLen[0], reqCert.length); /* the waiting one first */
+        CHECK_EQ_INT(e.keyLen[1], 0);
+        CHECK_EQ_INT(e.type[2], UA_GDSID_APPLICATIONREGISTRATIONCHANGEDAUDITEVENTTYPE);
+    }
+    CHECK_EQ_INT(finish(s, &approved, &d), UA_STATUSCODE_BADINVALIDARGUMENT);
+    /* the other application's request still waits */
+    CHECK_EQ_INT(finish(s, &theirs, &d), UA_STATUSCODE_BADREQUESTNOTCOMPLETE);
+    CHECK_EQ_INT(respond2(s, &theirs, 1), UA_STATUSCODE_GOOD);
+    UA_NodeId_clear(&waiting);
+    UA_NodeId_clear(&approved);
+    UA_NodeId_clear(&theirs);
 }
 
 /* RequestedRoles the server does not use are ignored however many there are
@@ -609,6 +709,7 @@ static void run_phase(const gds_server_config *cfg, gds_store *st, int phase, UA
         test_nodes(s);
         test_refused(s);
         test_manual(s, st, pending);
+        test_unregister(s);
     } else if(phase == 1) {
         test_rebuilt(s, pending);
     } else if(phase == 2) {

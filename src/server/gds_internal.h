@@ -446,6 +446,11 @@ void gds_cert_event_fields(const gds_server *s, UA_UInt32 certType, gds_cert_fie
  * "rejected: <reason>", actor the ClientUserId or NULL. Not under storeLock. */
 void gds_audit_rejected(gds_server *s, const char *actor, const gds_request *q,
                         const char *reason);
+/* The same for a KeyCredential request (gds_keycred.c), with
+ * KeyCredentialRequested (§8.5.9). uri is the application's ApplicationUri,
+ * NULL: that of its record. Not under storeLock. */
+void gds_keycred_audit_rejected(gds_server *s, const char *actor, const gds_kc_request *q,
+                                const UA_String *uri, const char *reason);
 /* A core method that runs part of its work on a plugin worker (A19):
  * run(ctx, caller, inputs) on a worker, then done(s, ctx, run's status,
  * output) on the server thread, whose status completes the call (also

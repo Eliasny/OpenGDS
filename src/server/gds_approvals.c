@@ -285,7 +285,7 @@ void gds_respond_audit(gds_server *s, const gds_respond_record *rec) {
 typedef struct {
     bool kc;
     UA_Guid appId;
-    char service[GDS_MAX_KC_SERVICE + 1]; /* of a KeyCredential request */
+    gds_kc_request kcReq;                 /* of a KeyCredential request; the caller clears it */
     gds_request cert;                     /* of a certificate request; the caller clears it */
 } decided;
 
@@ -293,22 +293,20 @@ typedef struct {
  * is no longer Pending (decided already, or not a dialog of ours). */
 /* A KeyCredential request (gds_keycred.c): Approved or Rejected. */
 static gds_status decide_kc(gds_server *s, const UA_Guid *reqId, UA_Int32 resp, decided *d) {
-    gds_kc_request q;
-    gds_status st = gds_store_kc_req_get(s->store, reqId, &q);
+    gds_kc_request *q = &d->kcReq;
+    gds_status st = gds_store_kc_req_get(s->store, reqId, q);
     if(st == GDS_EUNSUPPORTED)
         st = GDS_ENOTFOUND;
     d->kc = st == GDS_OK;
     if(st == GDS_OK) {
-        d->appId = q.appId;
-        memcpy(d->service, q.service, sizeof(d->service));
-        d->service[sizeof(d->service) - 1] = '\0';
+        d->appId = q->appId;
+        q->service[sizeof(q->service) - 1] = '\0';
     }
-    if(st == GDS_OK && q.state != GDS_KC_PENDING)
+    if(st == GDS_OK && q->state != GDS_KC_PENDING)
         st = GDS_ESTATE;
     if(st == GDS_OK)
         st = gds_store_kc_req_set_state(s->store, reqId,
                                          resp == RESP_APPROVE ? GDS_KC_APPROVED : GDS_KC_REJECTED);
-    gds_kc_request_clear(&q);
     return st;
 }
 
@@ -345,7 +343,7 @@ static const char *decision_text(gds_server *s, const UA_Guid *reqId, const deci
     UA_String none = UA_STRING("an unknown application");
     bool known = gds_load_app(s, &d->appId, &rec) == UA_STATUSCODE_GOOD;
     gds_status st = request_text(out, len, reqId, known ? &rec.applicationUri : &none,
-                                 d->kc ? d->service : NULL, what);
+                                 d->kc ? d->kcReq.service : NULL, what);
     UA_ApplicationRecordDataType_clear(&rec);
     if(st != GDS_OK) /* no memory for the id: the SourceNode still names the request */
         st = gds_path(out, len, "Request %s", what);
@@ -437,9 +435,15 @@ static UA_StatusCode respond(gds_server *s, const UA_NodeId *objectId, const voi
     rec.visibleToSize = 2;
     if(gds_audit_result(r))
         gds_respond_audit(s, &rec);
-    /* §7.9.12: the request is rejected now */
-    if(r == UA_STATUSCODE_GOOD && resp == RESP_REJECT && !d.kc)
-        gds_audit_rejected(s, rec.user, &d.cert, "an administrator rejected the request");
+    /* §7.9.12, §8.5.9: the request is rejected now */
+    if(r == UA_STATUSCODE_GOOD && resp == RESP_REJECT) {
+        static const char reason[] = "an administrator rejected the request";
+        if(d.kc)
+            gds_keycred_audit_rejected(s, rec.user, &d.kcReq, NULL, reason);
+        else
+            gds_audit_rejected(s, rec.user, &d.cert, reason);
+    }
+    gds_kc_request_clear(&d.kcReq);
     gds_request_clear(&d.cert);
     if(r == UA_STATUSCODE_GOOD) {
         /* committed: a failure from here on leaves a stale view, not a

@@ -1029,6 +1029,85 @@ static void test_hook(gds_server *s, gds_store *st, UA_Client *anon) {
 
 /* ---- the server ---- */
 
+/* A KeyCredential request of the application that waits for an
+ * administrator, who rejects it. */
+static void start_and_reject(UA_Client *kc, UA_Client *ra) {
+    UA_String uri = UA_STRING(APP_URI), none = UA_STRING_NULL;
+    UA_ByteString noKey = UA_BYTESTRING_NULL;
+    UA_Variant in[4];
+    UA_Variant_setScalar(&in[0], &uri, &UA_TYPES[UA_TYPES_STRING]);
+    UA_Variant_setScalar(&in[1], &noKey, &UA_TYPES[UA_TYPES_BYTESTRING]);
+    UA_Variant_setScalar(&in[2], &none, &UA_TYPES[UA_TYPES_STRING]);
+    UA_Variant_setArray(&in[3], NULL, 0, &UA_TYPES[UA_TYPES_NODEID]);
+    size_t nOut = 0;
+    UA_Variant *out = NULL;
+    UA_NodeId dialog = UA_NODEID_NULL;
+    CHECK_EQ_INT(UA_Client_call(
+                     kc, UA_NODEID_STRING(NS, "KeyCredentialManagement/" SERVICE),
+                     UA_NODEID_NUMERIC(NS, UA_GDSID_KEYCREDENTIALSERVICETYPE_STARTREQUEST), 4, in,
+                     &nOut, &out),
+                 UA_STATUSCODE_GOOD);
+    if(CHECK(nOut == 1 && UA_Variant_hasScalarType(&out[0], &UA_TYPES[UA_TYPES_NODEID])))
+        dialog = UA_NODEID_GUID(1, ((const UA_NodeId *)out[0].data)->identifier.guid);
+    UA_Array_delete(out, nOut, &UA_TYPES[UA_TYPES_VARIANT]);
+
+    UA_Int32 reject = 1;
+    UA_Variant answer;
+    UA_Variant_setScalar(&answer, &reject, &UA_TYPES[UA_TYPES_INT32]);
+    nOut = 0;
+    out = NULL;
+    CHECK_EQ_INT(UA_Client_call(ra, dialog, UA_NS0ID(DIALOGCONDITIONTYPE_RESPOND), 1, &answer,
+                                &nOut, &out),
+                 UA_STATUSCODE_GOOD);
+    UA_Array_delete(out, nOut, &UA_TYPES[UA_TYPES_VARIANT]);
+}
+
+#define KC_REJECTED "rejected: an administrator rejected the request"
+
+static void check_rejected_row(const row *r) {
+    CHECK_EQ_INT(r->type, KC_EVENT);
+    CHECK(!r->status);
+    CHECK(strcmp(r->message, KC_REJECTED) == 0);
+    CHECK(strcmp(r->user, "ra") == 0);
+    CHECK_EQ_INT(r->nArgs, 3);
+    const UA_Variant *res = field_of(r, "ResourceUri");
+    CHECK(res && same_text(res, SERVICE_URI));
+}
+
+static void check_rejected_event(const UA_Variant *f) {
+    UA_LocalizedText message = UA_LOCALIZEDTEXT("", KC_REJECTED);
+    CHECK(UA_Variant_hasScalarType(&f[F_STATUS], &UA_TYPES[UA_TYPES_BOOLEAN]) &&
+          !*(const UA_Boolean *)f[F_STATUS].data);
+    CHECK(same_text(&f[F_USER], "ra"));
+    CHECK(UA_Variant_hasScalarType(&f[F_MESSAGE], &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]) &&
+          UA_String_equal(&((const UA_LocalizedText *)f[F_MESSAGE].data)->text, &message.text));
+    CHECK(same_text(&f[F_RESOURCE], SERVICE_URI));
+    CHECK(f[F_ARGS].type == &UA_TYPES[UA_TYPES_VARIANT] && f[F_ARGS].arrayLength == 3 &&
+          same_text(f[F_ARGS].data, APP_URI));
+}
+
+/* An administrator's rejection of a KeyCredential request: the request's
+ * event with Status FALSE (§8.5.9), live and in the log. */
+static void test_kc_rejected(gds_server *s, gds_store *st) {
+    static watcher seen;
+    UA_Client *watch = connect_as("secadm");
+    UA_Client *kc = connect_as("kc");
+    UA_Client *ra = connect_as("ra");
+    if(watch && kc && ra && CHECK_EQ_INT(subscribe(watch, &seen), UA_STATUSCODE_GOOD)) {
+        (void)new_rows(s, st);
+        start_and_reject(kc, ra);
+        if(CHECK_EQ_INT(new_rows(s, st), 2)) /* accepted, then rejected */
+            check_rejected_row(&rows[1]);
+        pump(&watch, 1, &seen, 2);
+        if(CHECK_EQ_INT(seen.n, 2))
+            check_rejected_event(seen.f[1]);
+    }
+    watcher_clear(&seen);
+    disconnect(watch);
+    disconnect(kc);
+    disconnect(ra);
+}
+
 static UA_Boolean running = true;
 static gds_status runResult = GDS_EIO;
 
@@ -1046,6 +1125,7 @@ typedef enum {
     PHASE_LIMITS, /* the library's answers and the limits */
     PHASE_HOOK,   /* the may_manage hook */
     PHASE_SIGN,   /* a program that added a Sign endpoint */
+    PHASE_REJECT, /* an administrator rejects a KeyCredential request */
     PHASE_STANDBY /* the node becomes a standby and stops */
 } phase_id;
 
@@ -1083,6 +1163,7 @@ static void run_cases(gds_server *s, gds_store *st, UA_Client *anon, phase_id ph
         test_cancel(s, st, anon);
         break;
     case PHASE_SIGN: test_sign(s, st); break;
+    case PHASE_REJECT: test_kc_rejected(s, st); break;
     case PHASE_STANDBY:
         pass_minutes(60);
         refuse(anon, 13);
@@ -1137,8 +1218,9 @@ static bool write_users(const char *dir, gds_users *u) {
         return false;
     int n = snprintf(text, sizeof(text),
                      "secadm SecurityAdmin %s\nobs Observer %s\n"
-                     "ca CertificateAuthorityAdmin %s\nkc KeyCredentialAdmin %s\n",
-                     cred, cred, cred, cred);
+                     "ca CertificateAuthorityAdmin %s\nkc KeyCredentialAdmin %s\n"
+                     "ra RegistrationAuthorityAdmin %s\n",
+                     cred, cred, cred, cred, cred);
     return CHECK(n > 0 && (size_t)n < sizeof(text)) &&
            CHECK(gds_file_write_atomic(path, text, (size_t)n, 0600) == GDS_OK) &&
            CHECK(gds_users_load(path, u) == GDS_OK);

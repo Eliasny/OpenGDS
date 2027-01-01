@@ -12,7 +12,7 @@
  * and the next revocation, start or promotion makes up for it.
  * UnregisterApplication deletes the record last, and only when no
  * certificate was stored while the CA worked. The requests that still wait
- * are deleted with it; each gets a "rejected" audit event (§7.9.12).
+ * are deleted with it; each gets a "rejected" audit event (§7.9.12, §8.5.9).
  * SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/server.h>
 #include <openssl/x509.h>
@@ -29,7 +29,7 @@
 /* UnregisterApplication: how often certificates that the signing worker
  * stores in the meantime are looked for again */
 #define UNREGISTER_ROUNDS 32
-/* and how many waiting requests get an audit event */
+/* and how many waiting requests of each kind get an audit event */
 #define UNREGISTER_EVENTS 64
 
 typedef struct {
@@ -184,7 +184,9 @@ static bool count_serial(void *ctx, const gds_buf *serial) {
 typedef struct {
     UA_Guid app;
     gds_request cert[UNREGISTER_EVENTS];
-    size_t nCert, missed; /* missed: waiting, but not copied */
+    gds_kc_request kc[UNREGISTER_EVENTS];
+    size_t nCert, nKc, missed; /* missed: waiting, but not copied */
+    UA_String uri;             /* the ApplicationUri, for the KeyCredential events */
 } waiting;
 
 static bool collect_request(void *ctx, const gds_request *r) {
@@ -206,10 +208,36 @@ static bool collect_request(void *ctx, const gds_request *r) {
     return true;
 }
 
+static bool collect_kc_request(void *ctx, const gds_kc_request *r) {
+    waiting *w = ctx;
+    if(!UA_Guid_equal(&r->appId, &w->app))
+        return true;
+    if(w->nKc == UNREGISTER_EVENTS || r->publicKey.len > GDS_MAX_CERT_SIZE) {
+        w->missed++;
+        return true;
+    }
+    gds_kc_request *c = &w->kc[w->nKc];
+    *c = *r;
+    c->service[GDS_MAX_KC_SERVICE] = '\0';
+    c->publicKey = (gds_buf){0};
+    if(r->publicKey.len > 0 &&
+       gds_buf_dup(r->publicKey.data, r->publicKey.len, &c->publicKey) != GDS_OK)
+        w->missed++;
+    else
+        w->nKc++;
+    return true;
+}
+
 static void drop_requests(waiting *w) {
     for(size_t i = 0; i < w->nCert; i++)
         gds_request_clear(&w->cert[i]);
     w->nCert = 0;
+}
+
+static void drop_kc_requests(waiting *w) {
+    for(size_t i = 0; i < w->nKc; i++)
+        gds_kc_request_clear(&w->kc[i]);
+    w->nKc = 0;
 }
 
 static void scan_failed(const char *what, gds_status st) {
@@ -219,7 +247,8 @@ static void scan_failed(const char *what, gds_status st) {
 }
 
 /* Under storeLock, before the record is deleted. A certificate request waits
- * for an administrator or for the signer. */
+ * for an administrator or for the signer, a KeyCredential request for an
+ * administrator or for FinishRequest. */
 static void collect_waiting(gds_server *s, waiting *w) {
     gds_status st = gds_store_req_scan(s->store, GDS_REQ_PENDING, collect_request, w);
     if(st == GDS_OK)
@@ -229,6 +258,22 @@ static void collect_waiting(gds_server *s, waiting *w) {
         drop_requests(w);
         w->missed = 0;
     }
+    const size_t missed = w->missed;
+    st = gds_store_kc_req_scan(s->store, GDS_KC_PENDING, collect_kc_request, w);
+    if(st == GDS_OK)
+        st = gds_store_kc_req_scan(s->store, GDS_KC_APPROVED, collect_kc_request, w);
+    if(st != GDS_OK) {
+        scan_failed("KeyCredential requests", st);
+        drop_kc_requests(w);
+        w->missed = missed;
+    }
+    UA_ApplicationRecordDataType rec;
+    UA_ApplicationRecordDataType_init(&rec);
+    if(w->nKc > 0 && gds_store_app_get(s->store, &w->app, &rec) == GDS_OK) {
+        w->uri = rec.applicationUri;
+        rec.applicationUri = UA_STRING_NULL;
+    }
+    UA_ApplicationRecordDataType_clear(&rec);
 }
 
 /* Not under storeLock. */
@@ -236,6 +281,8 @@ static void audit_waiting(gds_server *s, const char *actor, const waiting *w) {
     static const char reason[] = "the application was unregistered";
     for(size_t i = 0; i < w->nCert; i++)
         gds_audit_rejected(s, actor, &w->cert[i], reason);
+    for(size_t i = 0; i < w->nKc; i++)
+        gds_keycred_audit_rejected(s, actor, &w->kc[i], &w->uri, reason);
     if(w->missed > 0)
         fprintf(stderr, "opengds: UnregisterApplication: %zu waiting requests got no audit event\n",
                 w->missed);
@@ -281,6 +328,8 @@ UA_StatusCode gds_revoke_and_delete_app(gds_server *s, const UA_Guid *appId, con
         if(r == UA_STATUSCODE_GOOD)
             audit_waiting(s, actor, w);
         drop_requests(w);
+        drop_kc_requests(w);
+        UA_String_clear(&w->uri);
         free(w);
     }
     return r;
