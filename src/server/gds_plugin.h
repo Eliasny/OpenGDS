@@ -764,10 +764,10 @@ GDS_MUST_CHECK gds_status gds_server_set_application_rights_hook(struct gds_serv
  * audit event (§6.5.12) names the hook and the SHA-256 of the channel's
  * certificate. A record that was changed or deleted while the hook was
  * asked is left as it is: the call is refused. With false the call is a
- * refused request in the audit log, within that log's limits. A call that
- * was cancelled or timed out, or whose Session was closed meanwhile (OPC
- * 10000-4 §5.7.4.1), is not carried out even after true and leaves no
- * record; the hook may still have been asked, so one that wants every
+ * refused request in the audit log, within that log's limits, also when it
+ * was cancelled or timed out, or its Session was closed meanwhile (OPC
+ * 10000-4 §5.7.4.1). After true such a call is not carried out and leaves no
+ * record; the hook has been asked all the same, so one that wants every
  * attempt on record writes its own (gds_server_raise_audit_event). During
  * gds_server_delete the calls that wait are still asked and carried out.
  * The store has no compare-and-write: another thread or process that writes

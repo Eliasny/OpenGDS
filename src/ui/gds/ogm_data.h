@@ -54,9 +54,9 @@ typedef struct {
 #define OGM_MAY_READ_REQUEST (1u << 9) /* Approvals GetCertificateRequest */
 #define OGM_MAY_MODIFY_USER (1u << 10) /* UserManagement ModifyUser */
 #define OGM_MAY_REMOVE_USER (1u << 11) /* UserManagement RemoveUser */
-/* Set with OGM_MAY_REGISTER, on a server that answers that bit for others
- * than DiscoveryAdmins too: its Property Directory.RegisterNeedsDiscoveryAdmin
- * reads FALSE, or whether it has one could not be read. */
+/* Set with OGM_MAY_REGISTER unless the server answers that it has no node
+ * Directory.RegisterNeedsDiscoveryAdmin: a server with that Property may
+ * answer the bit for others than DiscoveryAdmins too. */
 #define OGM_REGISTER_PROVES_NO_ROLE (1u << 12)
 /* The first names of four of the bits, for programs that still use them. */
 #define OGM_ROLE_DISCOVERY_ADMIN OGM_MAY_REGISTER

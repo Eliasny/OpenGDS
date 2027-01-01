@@ -78,9 +78,9 @@ A server that gives the ApplicationAdmin Privilege through a program's hook
 answers TRUE for RegisterApplication, UpdateApplication and
 UnregisterApplication to everybody, and says so with its Property
 `RegisterNeedsDiscoveryAdmin` (`docs/opengdsd.md`). There the three buttons
-follow their methods and no Role is named from RegisterApplication, also for a
-user who has DiscoveryAdmin. The same holds when the program cannot tell
-whether the server has the Property.
+follow their methods. No Role is named from RegisterApplication, also for a
+user who has DiscoveryAdmin, unless the server answers that it has no such
+node: whatever the Property reads, and also when it cannot be read.
 
 This needs a server that answers the attribute for each session: OpenGDS
 from the change of December 2026. A server that answers TRUE to everybody

@@ -2,12 +2,14 @@
  *
  * OPC 10000-12 §7.9.3, §7.9.4 and §8.5.9 ask for the event of a
  * StartSigningRequest, StartNewKeyPairRequest or StartRequest also when the
- * call fails. Anyone who can open a session can make such a call, so what a
- * caller without the right leaves in the log is limited: per session and for
- * the whole server, the arguments to REFUSED_ARGS_MAX bytes. A call beyond
- * a limit is only counted. The count goes into the log with the next of these
- * events, or as a record of its own before any other record and when the
- * server stops.
+ * call fails. With a registration rights hook set, refused
+ * RegisterApplication, UpdateApplication and UnregisterApplication calls are
+ * recorded here too, within the same limits. Anyone who can open a session
+ * can make such a call, so what a caller without the right leaves in the log
+ * is limited: per session and for the whole server, the arguments to
+ * REFUSED_ARGS_MAX bytes. A call beyond a limit is only counted. The count
+ * goes into the log with the next of these events, or as a record of its own
+ * before any other record and when the server stops.
  *
  * One refused call makes the log grow by at most about 6 KiB: the
  * InputArguments (at most 4,096 bytes), a Message (under 256), a user name (at
@@ -207,7 +209,8 @@ void gds_refused_audit(gds_server *s, const UA_NodeId *sessionId, const void *se
 }
 
 /* The count as a record of its own, for SecurityAdmin. It stands for calls of
- * any of the three Methods, so it is a plain AuditEventType. The NodeSet marks
+ * any of the three request Methods, and with a registration rights hook of the
+ * Directory's three too, so it is a plain AuditEventType. The NodeSet marks
  * that type abstract, as it does AuditUpdateMethodEventType, which OpenGDS
  * raises for a failed revocation; no clause of OPC 10000-12 forbids it. */
 void gds_refused_flush(gds_server *s) {
