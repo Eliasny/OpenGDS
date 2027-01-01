@@ -34,7 +34,18 @@
  *   9. the dialog is cancelled under the question about the server's
  *      certificate: answering it leaves the program's session alone
  * 5 to 7 are about memory that is gone: they prove it under ASan.
- * Usage: test_ogui_signin URL CA_DER CRL_DER PASSWORD_FILE SERVER_PID [close]
+ * With "trust", "renewed" or "other-ca" instead, one run each over the same
+ * settings folder, the server at URL being another for each:
+ *   13. "Trust this server"
+ *   14. the server has a renewed certificate of the same CA: no question, a
+ *       connection, the new certificate trusted in place of the old one, and
+ *       the status bar says so
+ *   15. the server at the address is of another CA, with the same
+ *       ApplicationUri: the question, with its warning
+ * Usage: test_ogui_signin URL CA_DER CRL_DER PASSWORD_FILE SERVER_PID
+ *        [close|trust|renewed|other-ca]
+ * The CA of CA_DER is in the folder ca beside the data folder of the server
+ * with the renewed certificate.
  * SPDX-License-Identifier: MPL-2.0 */
 #include <gtk/gtk.h>
 #include <open62541/plugin/accesscontrol_default.h>
@@ -69,7 +80,7 @@ static struct {
     const char *url, *ca, *crl;
     char *password;
     pid_t server;
-    gboolean close; /* steps 5 to 9 */
+    const char *part; /* NULL: steps 0 to 4 and 10 to 12 */
     GtkApplication *app;
     OguiShell *shell;
     OguiSession *session;
@@ -971,6 +982,116 @@ static void test_texts(void) {
     trusted_with_chain_field();
 }
 
+/* ---- 13. to 15. a renewed certificate of the server ---- */
+
+/* The certificate in data/own/ of the server that has the CA of T.ca */
+static GBytes *servers_certificate(void) {
+    char *ca = g_path_get_dirname(T.ca), *work = g_path_get_dirname(ca);
+    char *file = g_build_filename(work, "data", "own", "cert.der", NULL);
+    GBytes *b = ogui_pki_load_der(file, NULL);
+    g_free(file);
+    g_free(work);
+    g_free(ca);
+    return b;
+}
+
+/* The one trusted certificate is `cert` */
+static gboolean trusted_is(GBytes *cert) {
+    GPtrArray *a = ogui_pki_trusted();
+    const gboolean is = a->len == 1 && cert && g_bytes_equal(a->pdata[0], cert);
+    g_ptr_array_unref(a);
+    return is;
+}
+
+/* What the status bar says of `cert`; g_free it */
+static char *renewed_notice(GBytes *cert) {
+    ogui_cert_info c;
+    gsize len = 0;
+    const unsigned char *d = g_bytes_get_data(cert, &len);
+    char until[32] = "";
+    if(CHECK(ogui_cert_parse(d, len, &c)))
+        ogui_format_date(c.notAfter, FALSE, until, sizeof(until));
+    return g_strdup_printf("The server at %s has a renewed certificate (fingerprint %s, valid "
+                           "until %s). The CA that issued the one you trusted issued this one "
+                           "too; it is trusted now in its place.", T.url, c.sha1, until);
+}
+
+static GtkWidget *shown_notice(void) {
+    GtkWidget *l = first_widget(GTK_WIDGET(ogui_shell_window(T.shell)), has_text,
+                                "has a renewed certificate");
+    return l && gtk_widget_is_visible(l) ? l : NULL;
+}
+
+static gboolean asked_or_done(void) {
+    return asked() || no_dialog();
+}
+
+static void test_first_trust(void) {
+    printf("=== 13. trust the server\n");
+    test_pki_empty();
+    sign_out();
+    trust_the_server();
+    GBytes *cert = servers_certificate();
+    CHECK(trusted_is(cert));
+    CHECK_EQ_INT(test_pki("issuers", FALSE), 1);
+    CHECK(shown_notice() == NULL);
+    if(cert)
+        g_bytes_unref(cert);
+}
+
+static void test_renewed(void) {
+    printf("=== 14. a renewed certificate of the same CA\n");
+    GBytes *cert = servers_certificate();
+    CHECK(cert != NULL && !trusted_is(cert)); /* the old one still */
+    CHECK_EQ_INT(test_pki("trusted", FALSE), 1);
+    dialog d = {0};
+    if(cert && open_with(&d, "", "")) {
+        press(d.connect);
+        /* a question would wait for its answer */
+        CHECK(wait_for(asked_or_done));
+        if(CHECK(!asked())) {
+            CHECK(connected());
+            CHECK(trusted_is(cert));
+            char *want = renewed_notice(cert);
+            GtkWidget *l = shown_notice();
+            CHECK(l && strcmp(gtk_label_get_text(GTK_LABEL(l)), want) == 0);
+            g_free(want);
+            /* the next sign-in has nothing to say */
+            sign_in_without_question();
+            CHECK(shown_notice() == NULL);
+        }
+    }
+    g_clear_weak_pointer(&d.win);
+    if(cert)
+        g_bytes_unref(cert);
+}
+
+static void test_other_ca(void) {
+    printf("=== 15. a server of another CA at the address\n");
+    GBytes *cert = servers_certificate(); /* trusted by step 14 */
+    CHECK(trusted_is(cert));
+    dialog d = {0};
+    if(open_with(&d, "", "")) {
+        press(d.connect);
+        CHECK(wait_for(asked_or_done));
+        if(CHECK(asked())) {
+            GtkWindow *w = dialog_titled("Trust this server?");
+            CHECK(first_widget(GTK_WIDGET(w), has_text, "does not come from the same CA") != NULL);
+            GtkWidget *cancel = answer("Cancel");
+            if(CHECK(cancel != NULL))
+                press(cancel);
+            check_said("Not connected: the server's certificate was not trusted.");
+        }
+        CHECK(!connected());
+        CHECK(trusted_is(cert));
+        CHECK(shown_notice() == NULL);
+        press(d.cancel);
+    }
+    g_clear_weak_pointer(&d.win);
+    if(cert)
+        g_bytes_unref(cert);
+}
+
 /* ---- the program ---- */
 
 static void nothing(GSimpleAction *a, GVariant *v, gpointer data) {
@@ -1001,7 +1122,13 @@ static void on_activate(GtkApplication *app, gpointer data) {
     (void)first_widget(GTK_WIDGET(ogui_shell_window(T.shell)), watch, NULL);
     CHECK(watched > 0);
 
-    if(T.close) {
+    if(g_strcmp0(T.part, "trust") == 0) {
+        test_first_trust();
+    } else if(g_strcmp0(T.part, "renewed") == 0) {
+        test_renewed();
+    } else if(g_strcmp0(T.part, "other-ca") == 0) {
+        test_other_ca();
+    } else if(g_strcmp0(T.part, "close") == 0) {
         test_form(app);
         test_closed_while_pending(app);
         test_destroyed_dialog();
@@ -1023,14 +1150,19 @@ static void on_activate(GtkApplication *app, gpointer data) {
     g_object_unref(T.session);
 }
 
+static gboolean is_part(const char *name) {
+    static const char *const parts[] = {"close", "trust", "renewed", "other-ca", NULL};
+    return g_strv_contains(parts, name);
+}
+
 int main(int argc, char **argv) {
-    if(argc != 6 && !(argc == 7 && strcmp(argv[6], "close") == 0)) {
-        fprintf(stderr,
-                "usage: test_ogui_signin URL CA_DER CRL_DER PASSWORD_FILE SERVER_PID [close]\n");
+    if(argc != 6 && !(argc == 7 && is_part(argv[6]))) {
+        fprintf(stderr, "usage: test_ogui_signin URL CA_DER CRL_DER PASSWORD_FILE SERVER_PID "
+                        "[close|trust|renewed|other-ca]\n");
         return 2;
     }
     T.url = argv[1];
-    T.close = argc == 7;
+    T.part = argc == 7 ? argv[6] : NULL;
     T.ca = argv[2];
     T.crl = argv[3];
     T.server = (pid_t)g_ascii_strtoll(argv[5], NULL, 10);

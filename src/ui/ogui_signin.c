@@ -34,6 +34,9 @@ typedef struct {
      * reference to it, so this struct is still there for the answer. */
     gboolean destroyed;
     guint32 lastStatus; /* of the last connect */
+    /* Since Connect was pressed: what to tell once connected, when a renewed
+     * certificate was trusted without asking; else NULL */
+    char *renewed;
 } signin;
 
 /* ---- settings ---- */
@@ -144,6 +147,7 @@ static void signin_free(gpointer p) {
     signin *st = p;
     g_object_unref(st->session);
     g_free(st->program);
+    g_free(st->renewed);
     g_free(st);
 }
 
@@ -215,6 +219,19 @@ static gboolean finish_cancelled(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 
+/* Trusts the server's certificate and connects again */
+static void trust_and_connect(signin *st, GBytes *der) {
+    GError *e = NULL;
+    if(ogui_pki_trust(der, &e)) {
+        start_connect(st);
+    } else {
+        g_clear_pointer(&st->renewed, g_free);
+        show_error(st, e ? e->message : "The certificate could not be saved.");
+        set_busy(st, FALSE, NULL);
+    }
+    g_clear_error(&e);
+}
+
 static void on_trust_answer(gboolean trust, gpointer data) {
     signin *st = data;
     if(st->destroyed)
@@ -228,14 +245,7 @@ static void on_trust_answer(gboolean trust, gpointer data) {
     }
     GBytes *der = g_object_steal_data(G_OBJECT(st->win), "ogui-fetched");
     if(trust && der) {
-        GError *e = NULL;
-        if(ogui_pki_trust(der, &e)) {
-            start_connect(st);
-        } else {
-            show_error(st, e ? e->message : "The certificate could not be saved.");
-            set_busy(st, FALSE, NULL);
-        }
-        g_clear_error(&e);
+        trust_and_connect(st, der);
     } else {
         set_busy(st, FALSE, NULL);
         show_error(st, "Not connected: the server's certificate was not trusted.");
@@ -256,6 +266,47 @@ static char *host_refused_text(const char *url, const char *names) {
                                  url, listed, names ? "one of these names" : "a name it has");
     g_free(listed);
     return text;
+}
+
+/* What is said of the renewed certificate of the server at url, the first of
+ * `chain` */
+static char *renewed_text(const char *url, GBytes *chain) {
+    GPtrArray *a = ogui_pki_split_chain(chain);
+    gsize len = 0;
+    const unsigned char *der = a->len ? g_bytes_get_data(a->pdata[0], &len) : NULL;
+    ogui_cert_info c = {0};
+    char until[32] = "";
+    if(der && ogui_cert_parse(der, len, &c))
+        ogui_format_date(c.notAfter, FALSE, until, sizeof(until));
+    g_ptr_array_unref(a);
+    return g_strdup_printf("The server at %s has a renewed certificate (fingerprint %s, valid "
+                           "until %s). The CA that issued the one you trusted issued this one "
+                           "too; it is trusted now in its place.", url, c.sha1, until);
+}
+
+/* In the status bar of the window the dialog is for, which does not stop the
+ * person; NULL hides an earlier text. A window that is not of the shell has no
+ * place for it */
+static void say_renewed(const signin *st, const char *text) {
+    GtkWindow *parent = gtk_window_get_transient_for(st->win);
+    OguiShell *shell = parent ? ogui_shell_from_window(parent) : NULL;
+    if(!shell)
+        return;
+    GtkLabel *l = g_object_get_data(G_OBJECT(parent), "ogui-renewed");
+    if(!l && text) {
+        l = ogui_shell_add_status(shell, "info", FALSE);
+        /* all of it, in as many lines as the window's width needs */
+        gtk_label_set_ellipsize(l, PANGO_ELLIPSIZE_NONE);
+        gtk_label_set_wrap(l, TRUE);
+        gtk_label_set_wrap_mode(l, PANGO_WRAP_WORD_CHAR);
+        gtk_label_set_xalign(l, 0);
+        gtk_label_set_selectable(l, TRUE);
+        g_object_set_data(G_OBJECT(parent), "ogui-renewed", l);
+    }
+    if(l) {
+        gtk_label_set_text(l, text ? text : "");
+        gtk_widget_set_visible(gtk_widget_get_parent(GTK_WIDGET(l)), text != NULL);
+    }
 }
 
 static void take_cert(signin *st, GBytes *der, guint32 status) {
@@ -293,17 +344,28 @@ static void take_cert(signin *st, GBytes *der, guint32 status) {
         return;
     }
     st->askedTrust = TRUE;
+    char *url = address(st);
+    gsize len = 0;
+    const guint8 *d = g_bytes_get_data(der, &len);
+    const gds_buf leaf = {(uint8_t *)(uintptr_t)d, len};
+    const gboolean named = gdsc_cert_names_host(&leaf, url, false);
+    ogui_cert_info old;
+    /* a renewal by the CA of the trusted certificate stands for the answer
+     * "Trust this server", which is not offered for another host's */
+    if(named && ogui_pki_is_renewal(der, &old)) {
+        g_free(st->renewed);
+        st->renewed = renewed_text(url, der);
+        g_free(url);
+        trust_and_connect(st, der);
+        return;
+    }
     g_object_set_data_full(G_OBJECT(st->win), "ogui-fetched", g_bytes_ref(der),
                            (GDestroyNotify)g_bytes_unref);
     set_busy(st, TRUE, "Waiting for your answer…");
     /* a certificate that does not name the address is said to be one before
      * anyone trusts it */
-    char *url = address(st);
-    gsize len = 0;
-    const guint8 *d = g_bytes_get_data(der, &len);
-    const gds_buf leaf = {(uint8_t *)(uintptr_t)d, len};
     char *wrong = NULL;
-    if(!gdsc_cert_names_host(&leaf, url, false)) {
+    if(!named) {
         char names[512];
         gds_cert_host_list(d, len, names, sizeof(names));
         char *what = host_refused_text(url, names);
@@ -352,6 +414,7 @@ static void take_answer(signin *st, guint32 status) {
     if(status == 0) {
         save_settings(st);
         gtk_editable_set_text(GTK_EDITABLE(st->password), "");
+        say_renewed(st, st->renewed);
         finish(st, TRUE);
         return;
     }
@@ -469,6 +532,7 @@ static void on_connect(GtkButton *b, gpointer data) {
     (void)b;
     signin *st = data;
     st->askedTrust = st->addedIssuers = FALSE;
+    g_clear_pointer(&st->renewed, g_free);
     start_connect(st);
 }
 

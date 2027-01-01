@@ -130,6 +130,16 @@ if(TARGET ogui_net)
                              ENVIRONMENT "${_ogui_env}"
                              PASS_REGULAR_EXPRESSION "UI SIGNIN TEST PASSED")
 
+        # a renewed certificate of the trusted server is accepted without a
+        # question, one of another CA is not; the same port
+        add_test(NAME integration_ui_renewed
+                 COMMAND "${XVFB_RUN}" -a -s "-screen 0 1600x1000x24"
+                         sh "${CMAKE_CURRENT_SOURCE_DIR}/run_ogui_signin.sh" "${PROJECT_BINARY_DIR}"
+                         "${CMAKE_CURRENT_BINARY_DIR}/renewed-run" renew)
+        set_tests_properties(integration_ui_renewed PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE
+                             ENVIRONMENT "${_ogui_env}"
+                             PASS_REGULAR_EXPRESSION "UI SIGNIN TEST PASSED")
+
         # The OpenGDS Manager against a real opengdsd: every page once, and
         # a picture of each (docs/opengds-manager.md)
         if(TARGET opengds-manager AND OPENGDS_BUILD_AUDITOR)
