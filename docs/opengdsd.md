@@ -338,7 +338,7 @@ Every change is validated first (structure, signatures, validity period, revocat
 
 | Event | Raised by |
 |---|---|
-| ApplicationRegistrationChangedAuditEventType (§6.5.12) | RegisterApplication, UpdateApplication, UnregisterApplication |
+| ApplicationRegistrationChangedAuditEventType (§6.5.12) | RegisterApplication, UpdateApplication, UnregisterApplication. A call that the registration rights hook of a program that embeds OpenGDS allowed says so in its Message, with the SHA-256 of the certificate of the SecureChannel |
 | CertificateRequestedAuditEventType (§7.9.12) | StartSigningRequest, StartNewKeyPairRequest, accepted or refused; never with the PrivateKeyPassword. A second one, with Status FALSE, when a request that was accepted is rejected later: by the signer, an issuance hold or an administrator, because the GDS's own certificate was not signed in time, because the password or the private key of a key pair request is gone, or because the application was unregistered while it waited (see below). It names the administrator who rejected it, the user who unregistered the application, or the actor of a program that embeds OpenGDS and waits for the request, and otherwise no user |
 | CertificateDeliveredAuditEventType (§7.9.13) | FinishRequest that returns a certificate |
 | CertificateRevokedAuditEventType (§7.9.14) | RevokeCertificate that succeeded; a failed call is recorded as a plain AuditUpdateMethodEventType |
@@ -362,6 +362,8 @@ A rejected certificate request is described as one that the signer rejected: App
 A record holds at most 64 KiB. When the arguments of a call are larger, the largest ones are replaced, in the log and in the event, by a text that says so, for example `[shortened: ByteString, 70000 bytes]`; for a text, a list of texts or an application record its beginning or the ApplicationUri follows.
 
 **Refused requests.** StartSigningRequest, StartNewKeyPairRequest and the StartRequest of a KeyCredentialService are also recorded when they are refused (OPC 10000-12 §7.9.3, §7.9.4, §8.5.9), and when they fail for another reason for a caller without the right to make them. A standby records none of them. The event is that of the request, with Status FALSE, ClientUserId (none for an anonymous session) and a Message with the status code and the SHA-256 of the certificate of the SecureChannel, such as `BadUserAccessDenied; certificate sha256:<64 hex digits>`. Its InputArguments take at most 4 KiB: beyond that the largest are replaced by the text described above. Anyone who can open a session can make such a call, so they are limited: 10 in a session and then one more for every minute, and 100 for all sessions together and then ten more for every minute. A call beyond a limit is answered like any other and only counted. The count is in the Message of the next of these events (`; 37 refused requests before this one were not recorded`), or in a record of its own, an AuditEventType for SecurityAdmin (`37 refused requests were not recorded`), before the next other audit record or when the server stops. A node that stops as a standby does not write the record (its store is read-only): it writes the count to its log only. The limits and the count are kept in memory.
+
+In a program that embeds OpenGDS and sets a registration rights hook, RegisterApplication, UpdateApplication and UnregisterApplication are recorded in the same way and within the same limits when they are refused, and when they fail for another reason for a caller without the right to make them. A call that was allowed by the hook and found its record changed or deleted is refused, and its Message says that the record changed while the hook was asked. A call that was cancelled, timed out or whose Session was closed after the hook allowed it changes nothing and leaves no record. opengdsd records none of these, as before.
 
 Past events are read with the standard HistoryRead service (OPC 10000-11 §6.5.3, ReadEventDetails) on the Server Object, served straight from the store's audit log; no second copy is kept. The Server Object's EventNotifier has HistoryRead set, and `HistoryServerCapabilities` says AccessHistoryEventsCapability TRUE and MaxReturnEventValues 1000. Only a SecurityAdmin over SignAndEncrypt may read the history (others get Bad_UserAccessDenied). StartTime before EndTime reads forward, after it backward (newest first); with only one of them, NumValuesPerNode records from that time. A call returns at most 1,000 records and a continuation point for the rest. Select clauses name fields by BrowseName: the AuditEventType fields, Time, Message, Severity, SourceName and the event type's own fields; a field the record does not have is null. The where clause may be empty or one OfType element; anything else answers Bad_ContentFilterInvalid. The EventId of a record from the history is its place in the log, not the EventId the live event carried. This needs open62541 built with `UA_ENABLE_HISTORIZING` (as `scripts/build_open62541.sh` does); without it the GDS offers no HistoryRead.
 
@@ -531,6 +533,15 @@ so they can read FALSE for a session that may call them.
 A Client may not take TRUE as a promise: the arguments, a hook or the node
 role (a standby) can still refuse the call. FALSE changes nothing about a
 Call: the method answers with its own StatusCode and audits the refusal.
+
+A program that embeds OpenGDS and sets a registration rights hook
+(`gds_server_set_registration_rights_hook`, `gds_plugin.h`) gives the
+ApplicationAdmin Privilege (OPC 10000-12 §6.2 Table 2). There RegisterApplication,
+UpdateApplication and UnregisterApplication answer TRUE to every session, and
+the `Directory` Object has the Property `1:RegisterNeedsDiscoveryAdmin`
+(NodeId `ns=1;s=Directory.RegisterNeedsDiscoveryAdmin`, a Boolean) with the
+value FALSE: UserExecutable of RegisterApplication is not for the
+DiscoveryAdmin Role alone. opengdsd sets no hook and has no such Property.
 
 ```sh
 gdsadm roles list CONNECTION

@@ -74,6 +74,14 @@ from AddUser. Each of these methods is for one Role alone
 (`docs/opengdsd.md`, "What UserExecutable answers"). No method proves
 another Role, so no other is named.
 
+A server that gives the ApplicationAdmin Privilege through a program's hook
+answers TRUE for RegisterApplication, UpdateApplication and
+UnregisterApplication to everybody, and says so with its Property
+`RegisterNeedsDiscoveryAdmin` (`docs/opengdsd.md`). There the three buttons
+follow their methods and no Role is named from RegisterApplication, also for a
+user who has DiscoveryAdmin. The same holds when the program cannot tell
+whether the server has the Property.
+
 This needs a server that answers the attribute for each session: OpenGDS
 from the change of December 2026. A server that answers TRUE to everybody
 leaves the buttons enabled and decides at the call, and the status bar then
