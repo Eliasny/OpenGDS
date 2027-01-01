@@ -9,7 +9,8 @@
 #      says that the check was suppressed
 #   3. --gds-uri: the GDS's own passes, another one does not
 #   4. started again with `hostname = localhost, 127.0.0.1` on the same data
-#      directory: a new certificate, the address is accepted
+#      directory: a new certificate, the address is accepted, and the GDS's
+#      own record has the DiscoveryUrls of the new list
 #   5. started once more: the certificate stays
 # Usage: run_gdsadm_host.sh <build-dir> <work-dir>
 # SPDX-License-Identifier: MPL-2.0
@@ -112,6 +113,19 @@ refused() { # refused <file>
     expect "--suppress-hostname-invalid" "$1"
 }
 
+# the GDS's own record has these DiscoveryUrls and no others: apps import asks
+# with FindApplications and says where the record differs
+record_has() { # record_has <result> <json list of URLs>
+    cat > "$W/record.json" <<JSON
+{"Applications": [{"ApplicationUri": "$URI", "ApplicationType": 3,
+  "ApplicationNames": [{"Text": "OpenGDS"}], "DiscoveryUrls": [$2],
+  "ServerCapabilities": ["GDS"]}]}
+JSON
+    "$GDSADM" apps import "$W/record.json" --gds "$BYNAME" $ADM --cert "$W/client.der" \
+        --key "$W/client.key" > "$W/record.txt" 2>&1
+    expect "$URI	$1" "$W/record.txt"
+}
+
 echo "=============== 1. by an address the certificate lacks ==============="
 start_gds localhost
 watch "$BYNAME" || fail "watch by name"
@@ -154,6 +168,8 @@ watch "$BYADDR" || fail "watch by the address the certificate now names"
 grep -q "does not name" "$W/watch.txt" && fail "a warning for a named address"
 watch "$BYNAME" || fail "watch by name"
 roles "$BYADDR" || fail "roles list by the address"
+record_has "exists$" "\"$BYNAME\", \"$BYADDR\""
+record_has "differs	DiscoveryUrls$" "\"$BYNAME\""
 stop_gds
 
 echo "=============== 5. and once more: the certificate stays ==============="

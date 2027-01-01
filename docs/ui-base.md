@@ -40,7 +40,7 @@ open62541 build as well, so the Auditor's GUI-only Windows build
 `ogui_shell_new(app, "OpenGDS Manager")` makes the window of the drawings:
 
 ```
- menu bar        File  Edit  View  <product menus>  Window  Help
+ menu bar        File  Edit  View  <product menus>  [Window]  Help
  toolbar         [icon label] [icon label] |  ...              [find ...]
  +-----------+-------------------------------------+-------------+
  | tree      | tabs                                | properties  |
@@ -52,6 +52,8 @@ open62541 build as well, so the Auditor's GUI-only Windows build
 ```
 
 - The title is `<context> - <product>` (`ogui_shell_set_context`).
+- The Window menu is shown only by a program that has the action `app.new-window` when its window is
+  first shown.
 - Tree, properties and bottom regions can be closed and reopened from the
   View menu (`win.show-navigation`, `win.show-properties`, `win.show-bottom`).
   Their default sizes are 236, 304 and 152 pixels.
