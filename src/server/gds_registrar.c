@@ -41,39 +41,64 @@ static bool app_guid(const gds_server *s, const UA_NodeId *id, UA_Guid *out) {
     return true;
 }
 
+/* The event of a GDS method and what it points to */
+typedef struct {
+    gds_audit_event ev;
+    gds_event_field f[4];
+    UA_NodeId methodId, visible[2];
+} method_event;
+
+static void method_event_of(const gds_server *s, UA_UInt32 type, UA_UInt32 method,
+                            unsigned gdsRole, const gds_event_field *extra, size_t nExtra,
+                            const UA_Variant *args, size_t nArgs, bool ok, const char *msg,
+                            method_event *m) {
+    memset(m, 0, sizeof(*m));
+    size_t n = 0;
+    m->methodId = UA_NODEID_NUMERIC(s->ns, method);
+    m->f[n].nsIndex = 0;
+    m->f[n].name = "MethodId";
+    UA_Variant_setScalar(&m->f[n].value, &m->methodId, &UA_TYPES[UA_TYPES_NODEID]);
+    n++;
+    m->f[n].nsIndex = 0;
+    m->f[n].name = "InputArguments";
+    UA_Variant_setArray(&m->f[n].value, (void *)(uintptr_t)args, nArgs,
+                        &UA_TYPES[UA_TYPES_VARIANT]);
+    n++;
+    for(size_t i = 0; i < nExtra && n < GDS_ARRAY_SIZE(m->f); i++)
+        m->f[n++] = extra[i];
+    m->visible[0] = UA_NODEID_NUMERIC(0, UA_NS0ID_WELLKNOWNROLE_SECURITYADMIN);
+    m->visible[1] = UA_NODEID_NUMERIC(s->ns, gdsRole);
+    gds_audit_event *ev = &m->ev;
+    ev->abi_major = GDS_PLUGIN_ABI_MAJOR;
+    ev->abi_minor = GDS_PLUGIN_ABI_MINOR;
+    ev->struct_size = sizeof(*ev);
+    ev->eventType = type ? UA_NODEID_NUMERIC(s->ns, type)
+                         : UA_NODEID_NUMERIC(0, UA_NS0ID_AUDITUPDATEMETHODEVENTTYPE);
+    ev->severity = SEVERITY_CHANGE;
+    ev->message = msg;
+    ev->status = ok;
+    ev->fields = m->f;
+    ev->fieldsSize = n;
+    ev->visibleTo = m->visible;
+    ev->visibleToSize = 2;
+}
+
 gds_status gds_method_audit(gds_server *s, const char *actor, UA_UInt32 type, UA_UInt32 method,
                             unsigned gdsRole, const gds_event_field *extra, size_t nExtra,
                             const UA_Variant *args, size_t nArgs, bool ok, const char *msg) {
-    gds_event_field f[4];
-    size_t n = 0;
-    UA_NodeId methodId = UA_NODEID_NUMERIC(s->ns, method);
-    f[n].nsIndex = 0;
-    f[n].name = "MethodId";
-    UA_Variant_setScalar(&f[n].value, &methodId, &UA_TYPES[UA_TYPES_NODEID]);
-    n++;
-    f[n].nsIndex = 0;
-    f[n].name = "InputArguments";
-    UA_Variant_setArray(&f[n].value, (void *)(uintptr_t)args, nArgs, &UA_TYPES[UA_TYPES_VARIANT]);
-    n++;
-    for(size_t i = 0; i < nExtra && n < GDS_ARRAY_SIZE(f); i++)
-        f[n++] = extra[i];
-    UA_NodeId visible[2] = {UA_NODEID_NUMERIC(0, UA_NS0ID_WELLKNOWNROLE_SECURITYADMIN),
-                            UA_NODEID_NUMERIC(s->ns, gdsRole)};
-    gds_audit_event ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.abi_major = GDS_PLUGIN_ABI_MAJOR;
-    ev.abi_minor = GDS_PLUGIN_ABI_MINOR;
-    ev.struct_size = sizeof(ev);
-    ev.eventType = type ? UA_NODEID_NUMERIC(s->ns, type)
-                        : UA_NODEID_NUMERIC(0, UA_NS0ID_AUDITUPDATEMETHODEVENTTYPE);
-    ev.severity = SEVERITY_CHANGE;
-    ev.message = msg;
-    ev.status = ok;
-    ev.fields = f;
-    ev.fieldsSize = n;
-    ev.visibleTo = visible;
-    ev.visibleToSize = 2;
-    return gds_audit_raise(s, actor, &ev, NULL);
+    method_event m;
+    method_event_of(s, type, method, gdsRole, extra, nExtra, args, nArgs, ok, msg, &m);
+    return gds_audit_raise(s, actor, &m.ev, NULL);
+}
+
+gds_status gds_method_audit_unflushed(gds_server *s, const char *actor, UA_UInt32 type,
+                                      UA_UInt32 method, unsigned gdsRole,
+                                      const gds_event_field *extra, size_t nExtra,
+                                      const UA_Variant *args, size_t nArgs, const char *msg,
+                                      size_t argsMax) {
+    method_event m;
+    method_event_of(s, type, method, gdsRole, extra, nExtra, args, nArgs, false, msg, &m);
+    return gds_audit_write(s, actor, &m.ev, argsMax);
 }
 
 /* ---- RegisterApplication ---- */
@@ -249,21 +274,25 @@ static gds_status wait_signed(gds_server *s, const gds_sign_waiter *w, uint32_t 
     }
 }
 
+void gds_cert_event_fields(const gds_server *s, UA_UInt32 certType, gds_cert_fields *out) {
+    out->group =
+        UA_NODEID_NUMERIC(s->ns, UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
+    out->type = UA_NODEID_NUMERIC(0, certType);
+    out->f[0].nsIndex = s->ns;
+    out->f[0].name = "CertificateGroup";
+    UA_Variant_setScalar(&out->f[0].value, &out->group, &UA_TYPES[UA_TYPES_NODEID]);
+    out->f[1].nsIndex = s->ns;
+    out->f[1].name = "CertificateType";
+    UA_Variant_setScalar(&out->f[1].value, &out->type, &UA_TYPES[UA_TYPES_NODEID]);
+}
+
 gds_status gds_cert_audit(gds_server *s, const char *actor, UA_UInt32 type, UA_UInt32 method,
                           UA_UInt32 certType, const UA_Variant *args, size_t nArgs, bool ok,
                           const char *msg) {
-    UA_NodeId group =
-        UA_NODEID_NUMERIC(s->ns, UA_GDSID_DIRECTORY_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
-    UA_NodeId ct = UA_NODEID_NUMERIC(0, certType);
-    gds_event_field f[2];
-    f[0].nsIndex = s->ns;
-    f[0].name = "CertificateGroup";
-    UA_Variant_setScalar(&f[0].value, &group, &UA_TYPES[UA_TYPES_NODEID]);
-    f[1].nsIndex = s->ns;
-    f[1].name = "CertificateType";
-    UA_Variant_setScalar(&f[1].value, &ct, &UA_TYPES[UA_TYPES_NODEID]);
+    gds_cert_fields c;
+    gds_cert_event_fields(s, certType, &c);
     return gds_method_audit(s, actor, type, method, UA_GDSID_WELLKNOWNROLE_CERTIFICATEAUTHORITYADMIN,
-                            f, 2, args, nArgs, ok, msg);
+                            c.f, 2, args, nArgs, ok, msg);
 }
 
 typedef struct {

@@ -59,6 +59,7 @@ typedef struct {
     uint64_t opened; /* the order of opening; 0: free */
     uint32_t id;
     UA_ByteString cert;
+    char url[GDS_ENDPOINT_URL_LEN];
 } channel;
 
 struct gds_lockout {
@@ -102,7 +103,7 @@ void gds_lockout_set_clock(gds_lockout *l, gds_clock_fn now) {
     pthread_mutex_unlock(&l->lock);
 }
 
-/* ---- the channels' certificates ---- */
+/* ---- the channels' certificates and Endpoint URLs ---- */
 
 void gds_lockout_channel_closed(gds_lockout *l, uint32_t id) {
     for(size_t i = 0; i < GDS_MAX_CHANNELS; i++) {
@@ -114,7 +115,8 @@ void gds_lockout_channel_closed(gds_lockout *l, uint32_t id) {
     }
 }
 
-void gds_lockout_channel_opened(gds_lockout *l, uint32_t id, const UA_ByteString *cert) {
+void gds_lockout_channel_opened(gds_lockout *l, uint32_t id, const UA_ByteString *cert,
+                                const char *endpointUrl) {
     channel *c = &l->channels[0];
     for(size_t i = 1; i < GDS_MAX_CHANNELS && c->opened; i++)
         if(l->channels[i].opened < c->opened)
@@ -124,6 +126,7 @@ void gds_lockout_channel_opened(gds_lockout *l, uint32_t id, const UA_ByteString
     /* out of memory: as a channel that is not in the table */
     if(cert->length == 0 || UA_ByteString_copy(cert, &c->cert) != UA_STATUSCODE_GOOD)
         return;
+    (void)snprintf(c->url, sizeof(c->url), "%s", endpointUrl);
     c->id = id;
     c->opened = ++l->lastOpened;
 }
@@ -133,6 +136,13 @@ const UA_ByteString *gds_lockout_channel_cert(const gds_lockout *l, uint32_t id)
         if(l->channels[i].opened && l->channels[i].id == id)
             return &l->channels[i].cert;
     return NULL;
+}
+
+const char *gds_lockout_channel_url(const gds_lockout *l, uint32_t id) {
+    for(size_t i = 0; i < GDS_MAX_CHANNELS; i++)
+        if(l->channels[i].opened && l->channels[i].id == id)
+            return l->channels[i].url;
+    return "";
 }
 
 /* ---- a table; lock held ---- */

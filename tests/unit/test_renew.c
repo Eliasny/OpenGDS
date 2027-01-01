@@ -1,10 +1,11 @@
 /* OpenGDS unit test: when a certificate is due for renewal (common/renew.h),
- * and that the GDS's own certificate is renewed at start by that rule, and
- * what opengdsd says when the signer does not answer in time.
+ * and that the GDS's own certificate is renewed at start by that rule and when
+ * the configuration changes, and what opengdsd says when the signer does not
+ * answer in time.
  * SPDX-License-Identifier: MPL-2.0 */
 #include <openssl/evp.h>
 #include <openssl/pem.h>
-#include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
 #include <fcntl.h>
 #include <string.h>
@@ -16,6 +17,7 @@
 #include "ca_ipc.h"
 #include "check.h"
 #include "common/buf.h"
+#include "common/ids.h"
 #include "common/renew.h"
 #include "own_cert.h"
 #include "store.h"
@@ -130,6 +132,344 @@ static void test_more_names(gdsd_own_params p, gds_store *st, gds_ca *ca,
     start_with(&p, st, ca, certPath, -HOUR, 365 * DAY, false);
 }
 
+static bool same(const gds_buf *a, const gds_buf *b) {
+    return a->len == b->len && a->len > 0 && memcmp(a->data, b->data, a->len) == 0;
+}
+
+/* ---- what the configuration changes ---- */
+
+static const char *const otherUri = "carries another ApplicationUri than the configuration";
+static const char *const formerName = "application_uri has changed. The record of the former";
+static const char *const newOne = "opengdsd: the GDS has a new certificate. A client that";
+static const char *const command = "gdsadm apps unregister";
+
+static size_t times(const gds_buf *said, const char *line) {
+    size_t n = 0;
+    for(const char *at = (const char *)said->data; at && (at = strstr(at, line)); at++)
+        n++;
+    return n;
+}
+
+/* gdsd_own_cert; said: what went to stderr, a string */
+static bool own_start(const char *dir, const gdsd_own_params *p, gds_store *st, gds_ca *ca,
+                      gds_buf *cert, gds_buf *said) {
+    char err[1100];
+    gds_buf key = {0};
+    gds_buf_free(cert);
+    gds_buf_free(said);
+    if(!CHECK(gds_path(err, sizeof(err), "%s/stderr", dir) == GDS_OK))
+        return false;
+    int fd = open(err, O_WRONLY | O_CREAT | O_TRUNC, 0600), was = dup(2);
+    if(!CHECK(fd >= 0 && was >= 0 && dup2(fd, 2) == 2))
+        return false;
+    gds_status r = gdsd_own_cert(p, st, ca, cert, &key, NULL);
+    CHECK(dup2(was, 2) == 2);
+    (void)close(was);
+    (void)close(fd);
+    gds_buf_free_secret(&key);
+    bool ok = CHECK(gds_file_read(err, 65536, said) == GDS_OK &&
+                    gds_buf_append(said, "", 1, 65537) == GDS_OK);
+    if(ok)
+        fputs((const char *)said->data, stderr);
+    return CHECK_EQ_INT(r, GDS_OK) && ok;
+}
+
+/* The parameters of a GDS with an empty data directory of its own */
+static bool own_dir(const char *dir, const char *name, const char *uri, const char *host,
+                    char data[1024], gdsd_own_params *p) {
+    char path[1100];
+    if(!CHECK(gds_path(data, 1024, "%s/%s", dir, name) == GDS_OK) ||
+       !CHECK(gds_mkdirs(data, 0700) == GDS_OK) ||
+       !CHECK(gds_path(path, sizeof(path), "%s/own/cert.der", data) == GDS_OK))
+        return false;
+    (void)unlink(path); /* of an earlier run */
+    *p = (gdsd_own_params){data, uri,  "OpenGDS renew test", "urn:opengds:test",
+                           host, 4840, 0,                    NULL,
+                           0,    false};
+    return true;
+}
+
+/* Is uri an entry of the certificate's subjectAltName? */
+static bool carries(const gds_buf *cert, const char *uri) {
+    const unsigned char *pc = cert->data;
+    X509 *x = d2i_X509(NULL, &pc, (long)cert->len);
+    GENERAL_NAMES *names = x ? X509_get_ext_d2i(x, NID_subject_alt_name, NULL, NULL) : NULL;
+    bool found = false;
+    for(int i = 0; names && i < sk_GENERAL_NAME_num(names); i++) {
+        const GENERAL_NAME *g = sk_GENERAL_NAME_value(names, i);
+        found = found || (g->type == GEN_URI &&
+                          (size_t)ASN1_STRING_length(g->d.ia5) == strlen(uri) &&
+                          memcmp(ASN1_STRING_get0_data(g->d.ia5), uri, strlen(uri)) == 0);
+    }
+    GENERAL_NAMES_free(names);
+    X509_free(x);
+    return found;
+}
+
+/* The record of uri has this one DiscoveryUrl; url NULL: there is a record */
+static bool record_has(gds_store *st, const char *uri, const char *url) {
+    UA_String u = UA_STRING((char *)(uintptr_t)uri);
+    UA_ApplicationRecordDataType *found = NULL;
+    size_t n = 0;
+    bool ok = gds_store_app_find_uri(st, &u, 1, &found, &n) == GDS_OK && n == 1;
+    if(ok && url) {
+        const UA_String want = UA_STRING((char *)(uintptr_t)url);
+        ok = found[0].discoveryUrlsSize == 1 && UA_String_equal(&found[0].discoveryUrls[0], &want);
+    }
+    UA_Array_delete(found, n, &UA_TYPES_GDS[UA_TYPES_GDS_APPLICATIONRECORDDATATYPE]);
+    return ok;
+}
+
+static void test_changed_uri(const char *dir, gds_store *st, gds_ca *ca) {
+    static const char a[] = "urn:opengds:test:name-a", b[] = "urn:opengds:test:name-b";
+    char data[1024];
+    gdsd_own_params p;
+    gds_buf first = {0}, cert = {0}, said = {0};
+    if(!own_dir(dir, "changed-uri", a, "gds.example", data, &p))
+        return;
+    if(own_start(data, &p, st, ca, &first, &said)) {
+        CHECK(carries(&first, a));
+        CHECK(!times(&said, otherUri) && !times(&said, formerName) && !times(&said, newOne));
+    }
+    p.applicationUri = b;
+    if(own_start(data, &p, st, ca, &cert, &said)) {
+        CHECK(!same(&cert, &first));
+        CHECK(carries(&cert, b) && !carries(&cert, a));
+        CHECK(record_has(st, a, NULL) && record_has(st, b, NULL));
+        CHECK_EQ_INT(times(&said, otherUri), 1);
+        CHECK_EQ_INT(times(&said, formerName), 1);
+        CHECK_EQ_INT(times(&said, "name, urn:opengds:test:name-a, stays registered"), 1);
+        CHECK_EQ_INT(times(&said, "gdsadm apps unregister 'urn:opengds:test:name-a' "
+                                  "CONNECTION\n"), 1);
+        CHECK_EQ_INT(times(&said, newOne), 1);
+    }
+    gds_buf_free(&first);
+    if(CHECK(gds_buf_dup(cert.data, cert.len, &first) == GDS_OK) &&
+       own_start(data, &p, st, ca, &cert, &said)) {
+        CHECK(same(&cert, &first));
+        CHECK(!times(&said, otherUri) && !times(&said, formerName) && !times(&said, newOne));
+    }
+    gds_buf_free(&first);
+    gds_buf_free(&cert);
+    gds_buf_free(&said);
+}
+
+/* A CA that gives out its certificate and refuses to sign */
+static gds_status refuse_csr(void *ctx, const gds_ca_subject *subj, const gds_buf *csrDer,
+                             gds_ca_issued *out) {
+    (void)ctx, (void)subj, (void)csrDer, (void)out;
+    return GDS_ESTATE;
+}
+static gds_status real_ca_cert(void *ctx, gds_buf *out) {
+    return gds_ca_get_ca_cert(ctx, out);
+}
+static gds_status real_crl(void *ctx, gds_buf *out) {
+    return gds_ca_get_crl(ctx, out);
+}
+static void keep_ca(void *ctx) {
+    (void)ctx;
+}
+
+/* Issuing fails after application_uri changed: nothing about the former
+ * record, whose certificate stays in use. The start that can issue says it. */
+static void test_issue_fails(const char *dir, gds_store *st, gds_ca *ca) {
+    static const char a[] = "urn:opengds:test:fails-a", b[] = "urn:opengds:test:fails-b";
+    static const gds_ca_backend refusing = {.abiVersion = GDS_CA_ABI_VERSION,
+                                            .sign_csr = refuse_csr,
+                                            .get_ca_cert = real_ca_cert,
+                                            .get_crl = real_crl,
+                                            .destroy = keep_ca};
+    char data[1024];
+    gdsd_own_params p;
+    gds_buf first = {0}, cert = {0}, said = {0};
+    gds_ca *noSign = NULL;
+    if(own_dir(dir, "issue-fails", a, "gds.example", data, &p) &&
+       CHECK(gds_ca_wrap(&refusing, ca, &noSign) == GDS_OK) &&
+       own_start(data, &p, st, ca, &first, &said)) {
+        p.applicationUri = b;
+        if(own_start(data, &p, st, noSign, &cert, &said)) {
+            CHECK(same(&cert, &first));
+            CHECK_EQ_INT(times(&said, "going on with the present one"), 1);
+            CHECK(!times(&said, formerName) && !times(&said, command) && !times(&said, newOne));
+        }
+        if(own_start(data, &p, st, ca, &cert, &said)) {
+            CHECK(!same(&cert, &first));
+            CHECK_EQ_INT(times(&said, formerName), 1);
+            CHECK_EQ_INT(times(&said, command), 1);
+            CHECK_EQ_INT(times(&said, newOne), 1);
+        }
+    }
+    gds_ca_close(noSign);
+    gds_buf_free(&first);
+    gds_buf_free(&cert);
+    gds_buf_free(&said);
+}
+
+/* A former name in quotes for the shell; one with a quote: no command */
+static void test_quoted_former(const char *dir, gds_store *st, gds_ca *ca) {
+    static const struct {
+        const char *dir, *former, *line;
+        size_t commands;
+    } t[] = {
+        {"amp-uri", "urn:host:R&D:gds",
+         "gdsadm apps unregister 'urn:host:R&D:gds' CONNECTION\n", 1},
+        {"quote-uri", "urn:host:o'brien:gds",
+         "name, urn:host:o'brien:gds, stays registered with its certificate.\n", 0},
+    };
+    for(size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        char data[1024];
+        gdsd_own_params p;
+        gds_buf cert = {0}, said = {0};
+        if(own_dir(dir, t[i].dir, t[i].former, "gds.example", data, &p) &&
+           own_start(data, &p, st, ca, &cert, &said)) {
+            p.applicationUri = t[i].commands ? "urn:opengds:test:after-amp"
+                                             : "urn:opengds:test:after-quote";
+            if(own_start(data, &p, st, ca, &cert, &said)) {
+                CHECK_EQ_INT(times(&said, t[i].line), 1);
+                CHECK_EQ_INT(times(&said, command), t[i].commands);
+            }
+        }
+        gds_buf_free(&cert);
+        gds_buf_free(&said);
+    }
+}
+
+/* The certificate at certPath with uri as its only subjectAltName entry,
+ * signed by the CA again */
+static bool rename_own(const char *certPath, const char *uri) {
+    gds_buf cert = {0};
+    if(!CHECK(gds_file_read(certPath, 65536, &cert) == GDS_OK))
+        return false;
+    const unsigned char *pc = cert.data;
+    X509 *x = d2i_X509(NULL, &pc, (long)cert.len);
+    EVP_PKEY *k = ca_key();
+    GENERAL_NAMES *names = sk_GENERAL_NAME_new_null();
+    GENERAL_NAME *g = GENERAL_NAME_new();
+    ASN1_IA5STRING *v = ASN1_IA5STRING_new();
+    unsigned char *der = NULL;
+    int n = -1;
+    if(x && k && names && g && v && ASN1_STRING_set(v, uri, -1) == 1) {
+        GENERAL_NAME_set0_value(g, GEN_URI, v);
+        v = NULL;
+        if(sk_GENERAL_NAME_push(names, g) > 0) {
+            g = NULL;
+            if(X509_add1_ext_i2d(x, NID_subject_alt_name, names, 0, X509V3_ADD_REPLACE) == 1 &&
+               X509_sign(x, k, EVP_sha256()) > 0)
+                n = i2d_X509(x, &der);
+        }
+    }
+    bool ok = CHECK(n > 0) &&
+              CHECK(gds_file_write_atomic(certPath, der, (size_t)n, 0644) == GDS_OK);
+    OPENSSL_free(der);
+    ASN1_IA5STRING_free(v);
+    GENERAL_NAME_free(g);
+    GENERAL_NAMES_free(names);
+    X509_free(x);
+    EVP_PKEY_free(k);
+    gds_buf_free(&cert);
+    return ok;
+}
+
+/* A former name that is not fit for the log: neither it nor the command */
+static void test_unprintable_former(const char *dir, gds_store *st, gds_ca *ca) {
+    static char odd[] = "urn:opengds:test:odd\nname";
+    char data[1024], certPath[1100];
+    gdsd_own_params p;
+    gds_buf cert = {0}, said = {0};
+    if(!own_dir(dir, "odd-uri", "urn:opengds:test:plain", "gds.example", data, &p) ||
+       !CHECK(gds_path(certPath, sizeof(certPath), "%s/own/cert.der", data) == GDS_OK))
+        return;
+    UA_ApplicationRecordDataType rec;
+    UA_ApplicationRecordDataType_init(&rec);
+    rec.applicationUri = UA_STRING(odd);
+    rec.applicationType = UA_APPLICATIONTYPE_DISCOVERYSERVER;
+    UA_Guid id;
+    if(own_start(data, &p, st, ca, &cert, &said) && rename_own(certPath, odd) &&
+       CHECK(gds_guid_random(&id) == GDS_OK) &&
+       CHECK(gds_store_app_insert(st, &id, &rec) == GDS_OK) &&
+       own_start(data, &p, st, ca, &cert, &said)) {
+        CHECK_EQ_INT(times(&said, "record of the former name stays registered with its "
+                                  "certificate.\n"), 1);
+        CHECK(!times(&said, "test:odd") && !times(&said, command));
+    }
+    gds_buf_free(&cert);
+    gds_buf_free(&said);
+}
+
+static void test_changed_host(const char *dir, gds_store *st, gds_ca *ca) {
+    static const char uri[] = "urn:opengds:test:host";
+    char data[1024];
+    gdsd_own_params p;
+    gds_buf cert = {0}, said = {0};
+    if(own_dir(dir, "changed-host", uri, "h1.example", data, &p) &&
+       own_start(data, &p, st, ca, &cert, &said)) {
+        CHECK(record_has(st, uri, "opc.tcp://h1.example:4840"));
+        p.host = "h2.example";
+        if(own_start(data, &p, st, ca, &cert, &said)) {
+            CHECK(record_has(st, uri, "opc.tcp://h2.example:4840"));
+            CHECK_EQ_INT(times(&said, newOne), 1);
+            CHECK(!times(&said, otherUri) && !times(&said, formerName));
+        }
+    }
+    gds_buf_free(&cert);
+    gds_buf_free(&said);
+}
+
+static void test_changed_port(const char *dir, gds_store *st, gds_ca *ca) {
+    static const char uri[] = "urn:opengds:test:port";
+    char data[1024];
+    gdsd_own_params p;
+    gds_buf first = {0}, cert = {0}, said = {0};
+    if(own_dir(dir, "changed-port", uri, "gds.example", data, &p) &&
+       own_start(data, &p, st, ca, &first, &said)) {
+        p.port = 4841;
+        if(own_start(data, &p, st, ca, &cert, &said)) {
+            CHECK(record_has(st, uri, "opc.tcp://gds.example:4841"));
+            CHECK(same(&cert, &first) && !times(&said, newOne));
+        }
+    }
+    gds_buf_free(&first);
+    gds_buf_free(&cert);
+    gds_buf_free(&said);
+}
+
+/* Another spelling of the same host name is no change */
+static void test_host_spelling(const char *dir, gds_store *st, gds_ca *ca) {
+    static const char *const hosts[] = {"Example.ORG", "Example.ORG."};
+    char data[1024];
+    gdsd_own_params p;
+    gds_buf first = {0}, cert = {0}, said = {0};
+    if(own_dir(dir, "spelling", "urn:opengds:test:spelling", "example.org", data, &p) &&
+       own_start(data, &p, st, ca, &first, &said)) {
+        for(size_t i = 0; i < sizeof(hosts) / sizeof(hosts[0]); i++) {
+            p.host = hosts[i];
+            if(own_start(data, &p, st, ca, &cert, &said))
+                CHECK(same(&cert, &first) && !times(&said, newOne));
+        }
+    }
+    gds_buf_free(&first);
+    gds_buf_free(&cert);
+    gds_buf_free(&said);
+}
+
+/* URIs are compared as they are */
+static void test_uri_case(const char *dir, gds_store *st, gds_ca *ca) {
+    char data[1024];
+    gdsd_own_params p;
+    gds_buf first = {0}, cert = {0}, said = {0};
+    if(own_dir(dir, "uri-case", "urn:x:GDS", "gds.example", data, &p) &&
+       own_start(data, &p, st, ca, &first, &said)) {
+        p.applicationUri = "urn:x:gds";
+        if(own_start(data, &p, st, ca, &cert, &said)) {
+            CHECK(!same(&cert, &first));
+            CHECK(carries(&cert, "urn:x:gds") && !carries(&cert, "urn:x:GDS"));
+        }
+    }
+    gds_buf_free(&first);
+    gds_buf_free(&cert);
+    gds_buf_free(&said);
+}
+
 /* ---- the write of a new pair ---- */
 
 typedef struct {
@@ -140,10 +480,6 @@ typedef struct {
 static bool load(const char *certPath, const char *keyPath, gds_buf *cert, gds_buf *key) {
     return CHECK(gds_file_read(certPath, GDS_MAX_CERT_SIZE, cert) == GDS_OK) &&
            CHECK(gds_file_read(keyPath, GDS_MAX_CERT_SIZE, key) == GDS_OK);
-}
-
-static bool same(const gds_buf *a, const gds_buf *b) {
-    return a->len == b->len && a->len > 0 && memcmp(a->data, b->data, a->len) == 0;
 }
 
 static bool put(const char *path, const gds_buf *b) {
@@ -229,7 +565,8 @@ static void test_write(const gdsd_own_params *p, gds_store *st, gds_ca *ca) {
 }
 
 static void test_own_cert(const char *dir, gds_store *st, gds_ca *ca) {
-    char data[1024], certPath[1100], caKey[1100];
+    char data[1024], certPath[1100];
+    static char caKey[1100]; /* caKeyPath outlives this function */
     if(!CHECK(gds_path(data, sizeof(data), "%s/data", dir) == GDS_OK) ||
        !CHECK(gds_path(certPath, sizeof(certPath), "%s/own/cert.der", data) == GDS_OK) ||
        !CHECK(gds_path(caKey, sizeof(caKey), "%s/ca/ca.key.pem", dir) == GDS_OK))
@@ -329,8 +666,17 @@ int main(int argc, char **argv) {
     cc.keyPassphrase = &pass;
     gds_ca *ca = NULL;
     gds_store *st = NULL;
-    if(CHECK(gds_ca_openssl_open(&cc, &ca) == GDS_OK) && CHECK(gds_store_open(db, &st) == GDS_OK))
+    if(CHECK(gds_ca_openssl_open(&cc, &ca) == GDS_OK) && CHECK(gds_store_open(db, &st) == GDS_OK)) {
         test_own_cert(argv[1], st, ca);
+        test_changed_uri(argv[1], st, ca);
+        test_unprintable_former(argv[1], st, ca);
+        test_issue_fails(argv[1], st, ca);
+        test_quoted_former(argv[1], st, ca);
+        test_changed_host(argv[1], st, ca);
+        test_changed_port(argv[1], st, ca);
+        test_host_spelling(argv[1], st, ca);
+        test_uri_case(argv[1], st, ca);
+    }
     if(st)
         test_no_signer(argv[1], st);
     gds_store_close(st);

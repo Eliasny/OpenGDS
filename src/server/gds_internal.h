@@ -13,6 +13,7 @@
 
 #include "ca.h"
 #include "common/ua_args.h"
+#include "common/url_host.h"
 #include "gds_access.h"
 #include "gds_plugin.h"
 #include "gds_server.h"
@@ -124,12 +125,17 @@ void gds_lockout_failed(gds_lockout *l, const uint8_t client[32], bool unknown,
 void gds_lockout_succeeded(gds_lockout *l, const uint8_t client[32], bool unknown,
                            const uint8_t mark[GDS_MARK_LEN]);
 /* The client certificate of each open SecureChannel, for the failures that
- * open62541 finds itself (gds_access.c). When the table is full the oldest
- * goes. The server thread only, so no lock; the certificate is valid until
- * the next opened or closed, NULL for a channel that is not there. */
-void gds_lockout_channel_opened(gds_lockout *l, uint32_t channel, const UA_ByteString *cert);
+ * open62541 finds itself, and the Endpoint URL its Hello named (as
+ * gds_endpoint_url spells it, "" for none), for the Sessions on it
+ * (gds_access.c). A channel without a certificate is not kept. When the table
+ * is full the oldest goes. The server thread only, so no lock; what is
+ * returned is valid until the next opened or closed. For a channel that is not
+ * there the certificate is NULL and the URL "". */
+void gds_lockout_channel_opened(gds_lockout *l, uint32_t channel, const UA_ByteString *cert,
+                                const char *endpointUrl);
 void gds_lockout_channel_closed(gds_lockout *l, uint32_t channel);
 const UA_ByteString *gds_lockout_channel_cert(const gds_lockout *l, uint32_t channel);
+const char *gds_lockout_channel_url(const gds_lockout *l, uint32_t channel);
 /* The same for a SecureChannel's client certificate; id is the user name as
  * it was sent, or the user certificate. GDS_ID_NONE, with an empty id: a
  * failure with no identity, which no success forgets. refused: do not look
@@ -289,6 +295,8 @@ struct gds_server {
     /* the AuthorizationService (gds_authz.c); NULL when not configured */
     struct gds_authz *authz;
     gds_lockout *lockout;
+    /* the limits and count of refused requests (gds_refused.c) */
+    struct gds_refused *refused;
     /* securityRejectedSessionCount before the ActivateSession in work, and
      * whether the access control plugin was asked in it (gds_access.c); the
      * server thread only */
@@ -297,6 +305,9 @@ struct gds_server {
     unsigned passwordMinLength;
     bool singleAdmin;
     bool signinAsked;
+    /* the SecureChannel of the ActivateSession in work; 0: none known
+     * (gds_access.c); the server thread only */
+    uint32_t signinChannel;
     /* the GDS methods that not every session may call, for the UserExecutable
      * attribute (gds_bind_method); fixed before the server runs */
     gds_role_method roleMethods[GDS_MAX_ROLE_METHODS];
@@ -369,12 +380,52 @@ GDS_MUST_CHECK gds_status gds_method_audit(gds_server *s, const char *actor, UA_
                                            const gds_event_field *extra, size_t nExtra,
                                            const UA_Variant *args, size_t nArgs, bool ok,
                                            const char *msg);
+/* gds_method_audit for gds_refused.c: Status FALSE, the InputArguments
+ * shortened to argsMax bytes, and no count of refused requests before it. */
+GDS_MUST_CHECK gds_status gds_method_audit_unflushed(gds_server *s, const char *actor,
+                                                     UA_UInt32 type, UA_UInt32 method,
+                                                     unsigned gdsRole,
+                                                     const gds_event_field *extra, size_t nExtra,
+                                                     const UA_Variant *args, size_t nArgs,
+                                                     const char *msg, size_t argsMax);
+/* gds_audit_raise without the count of refused requests; argsMax as above. */
+GDS_MUST_CHECK gds_status gds_audit_write(gds_server *s, const char *user,
+                                          const gds_audit_event *ev, size_t argsMax);
+/* ---- refused requests (gds_refused.c) ----
+ * The audit event of a request that was refused, or that failed for a caller
+ * without the right to make it (OPC 10000-12 §7.9.3, §7.9.4, §8.5.9), within
+ * limits per session and for the server: Status FALSE, the Message names the
+ * status and the certificate of the SecureChannel. sessionContext may be a
+ * job's copy of a session; sessionId only keys the limit. The other
+ * parameters are gds_method_audit's. A failure is logged. */
+void gds_refused_audit(gds_server *s, const UA_NodeId *sessionId, const void *sessionContext,
+                       UA_UInt32 eventType, UA_UInt32 method, unsigned gdsRole,
+                       const gds_event_field *extra, size_t nExtra, const UA_Variant *args,
+                       size_t nArgs, UA_StatusCode status);
+/* "sha256:<64 hex>" of a DER certificate; false for an empty one or a buffer
+ * that is too short. */
+bool gds_cert_sha256_text(const UA_ByteString *der, char *out, size_t outLen);
+/* The clock of the limits, for tests; NULL: the real one. */
+void gds_refused_audit_clock(gds_server *s, UA_DateTime (*nowMonotonic)(void));
+struct gds_refused *gds_refused_new(void);
+void gds_refused_free(struct gds_refused *r);
+/* Writes the count of refused requests that are not in the log, if any.
+ * Not under storeLock. */
+void gds_refused_flush(gds_server *s);
+/* The may_manage hook refused the caller of fn (gds_embed.c): the event of
+ * the request, if fn is one of those above. */
+void gds_certmgr_hook_refused(gds_server *s, UA_MethodCallback fn, const UA_NodeId *sessionId,
+                              void *sessionContext, size_t inputSize, const UA_Variant *input);
+void gds_keycred_hook_refused(gds_server *s, UA_MethodCallback fn, const UA_NodeId *sessionId,
+                              void *sessionContext, const UA_NodeId *objectId, size_t inputSize,
+                              const UA_Variant *input);
 /* The ClientUserId of a session's audit events: its user, NULL if anonymous. */
 const char *gds_session_actor(const void *sessionContext);
 /* Should a method call's result be audited? Not while it completes
- * asynchronously (it runs again), and not when the session was refused
- * (access denied, insufficient security): only callers allowed to make the
- * change leave a record, so the log cannot be flooded by anyone. */
+ * asynchronously (it runs again), not on a standby, and not when the session
+ * was refused (access denied, insufficient security), so that the log cannot
+ * be flooded by anyone. The requests whose clause asks for an event also
+ * then have one through gds_refused_audit. */
 bool gds_audit_result(UA_StatusCode r);
 /* The audit event of a certificate method (gds_registrar.c): type is
  * CertificateRequested or CertificateDelivered, actor the ClientUserId,
@@ -383,6 +434,13 @@ GDS_MUST_CHECK gds_status gds_cert_audit(gds_server *s, const char *actor, UA_UI
                                          UA_UInt32 method, UA_UInt32 certType,
                                          const UA_Variant *args, size_t nArgs, bool ok,
                                          const char *msg);
+/* The CertificateGroup and CertificateType fields of a certificate event;
+ * f points into the struct. */
+typedef struct {
+    UA_NodeId group, type;
+    gds_event_field f[2];
+} gds_cert_fields;
+void gds_cert_event_fields(const gds_server *s, UA_UInt32 certType, gds_cert_fields *out);
 /* CertificateRequested with Status FALSE for a request that was accepted
  * and ends without a certificate (gds_certmgr.c): the Message is
  * "rejected: <reason>", actor the ClientUserId or NULL. Not under storeLock. */

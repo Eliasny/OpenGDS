@@ -354,7 +354,8 @@ int main(int argc, char **argv) {
         return CHECK_DONE();
 
     static gds_users users;
-    static const char *const prof[] = {"http://opcfoundation.org/UA/Profile/Transport/pubsub-mqtt-uadp"};
+    static const char *const prof[] = {
+        "http://opcfoundation.org/UA-Profile/Authentication/mqtt-username"};
     static const gds_keycred_service svc[] = {{"mqtt", BROKER, prof, 1}};
     UA_UInt16 port = (UA_UInt16)(18000 + getpid() % 1000);
     gds_server_config cfg = {0};

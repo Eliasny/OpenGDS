@@ -56,6 +56,8 @@ extern char **environ;
 #define MAX_LOG (1u << 20)
 #define RENEWED "the GDS's own certificate was renewed; valid until "
 #define DEV_URI "urn:opengds:test:pushserver" /* push_test_server's */
+#define PINNED "A client that trusted the old certificate itself, and not the CA, has to " \
+    "trust the new one."
 #define ADMITTED "SecurityAdmin=yes (GDS application certificate)"
 #define HOSTS "localhost, 127.0.0.1"
 
@@ -538,6 +540,11 @@ static bool case_renew(void) {
     for(int i = 0; changed && i < 100 && !log_has(RENEWED); i++)
         nap_ms(100);
     result("renew-log", changed && log_has(RENEWED), NULL);
+    for(int i = 0; changed && i < 100 && !log_has(PINNED); i++)
+        nap_ms(100);
+    result("renew-log-pinned",
+           changed && count_in("gds.log", PINNED) == 1 && !log_has("application_uri has changed"),
+           NULL);
     result("renew-files", changed && file_is("data/own/cert.der", &now) && key_fits(&now) &&
                               signed_by(&now, "ca/ca.der"), NULL);
     result("renew-store", changed && in_store(&now), NULL);

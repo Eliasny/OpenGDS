@@ -88,7 +88,7 @@ signer = $SIGNER
 ca_passphrase_file = $W/ca.pw
 organization = OpenGDS pull tracer
 approval = auto
-keycred_service = mqtt urn:opengds:pull-tracer:broker http://opcfoundation.org/UA/Profile/Transport/pubsub-mqtt-uadp
+keycred_service = mqtt urn:opengds:pull-tracer:broker http://opcfoundation.org/UA-Profile/Authentication/mqtt-username
 authorization_service = true
 CONF
 
