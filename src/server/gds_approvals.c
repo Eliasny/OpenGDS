@@ -350,17 +350,28 @@ static const char *decision_text(gds_server *s, const UA_Guid *reqId, const deci
     return st == GDS_OK ? out : what;
 }
 
-/* The dialog after the decision: Inactive, Retain false, the decision as
- * its Message, its last event, then gone (decided dialogs are not kept). */
+/* The dialog's last event: Inactive, Retain false, text as its Message. A
+ * client takes the dialog off its list by it. */
+static UA_StatusCode last_event(UA_Server *ua, UA_NodeId c, const char *text) {
+    UA_Boolean retain = false;
+    UA_LocalizedText message = UA_LOCALIZEDTEXT("en", (char *)(uintptr_t)text);
+    UA_StatusCode r = gds_cond_set_two_state(ua, c, "DialogState", false, "Inactive");
+    if(r == UA_STATUSCODE_GOOD)
+        r = gds_cond_set_field(ua, c, "Message", &message, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]);
+    if(r == UA_STATUSCODE_GOOD)
+        r = gds_cond_set_field(ua, c, "Retain", &retain, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    if(r == UA_STATUSCODE_GOOD)
+        r = gds_cond_trigger(ua, c, source_id());
+    return r;
+}
+
+/* The dialog after the decision: its last event, with the decision as its
+ * Message, then gone (decided dialogs are not kept). */
 static UA_StatusCode close_dialog(UA_Server *ua, UA_NodeId c, UA_Int32 resp,
                                   const UA_LocalizedText *comment, const char *user,
                                   const char *text) {
-    UA_Boolean retain = false;
     UA_String u = UA_STRING((char *)(uintptr_t)user);
-    UA_LocalizedText message = UA_LOCALIZEDTEXT("en", (char *)(uintptr_t)text);
     UA_StatusCode r = gds_cond_set_field(ua, c, "LastResponse", &resp, &UA_TYPES[UA_TYPES_INT32]);
-    if(r == UA_STATUSCODE_GOOD)
-        r = gds_cond_set_two_state(ua, c, "DialogState", false, "Inactive");
     /* §5.6.4: a NULL Comment is ignored; an empty text with a locale resets it */
     if(r == UA_STATUSCODE_GOOD && comment &&
        (comment->locale.length > 0 || comment->text.length > 0))
@@ -368,13 +379,8 @@ static UA_StatusCode close_dialog(UA_Server *ua, UA_NodeId c, UA_Int32 resp,
     if(r == UA_STATUSCODE_GOOD)
         r = gds_cond_set_field(ua, c, "ClientUserId", &u, &UA_TYPES[UA_TYPES_STRING]);
     if(r == UA_STATUSCODE_GOOD)
-        r = gds_cond_set_field(ua, c, "Message", &message, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]);
-    if(r == UA_STATUSCODE_GOOD)
-        r = gds_cond_set_field(ua, c, "Retain", &retain, &UA_TYPES[UA_TYPES_BOOLEAN]);
-    UA_NodeId src = source_id();
-    if(r == UA_STATUSCODE_GOOD)
-        r = gds_cond_trigger(ua, c, src);
-    (void)UA_Server_deleteCondition(ua, c, src);
+        r = last_event(ua, c, text);
+    (void)UA_Server_deleteCondition(ua, c, source_id());
     return r;
 }
 
@@ -576,6 +582,16 @@ static UA_StatusCode add_get_request(gds_server *s) {
 static bool dialog_exists(UA_Server *ua, const UA_Guid *reqId) {
     UA_NodeClass nc;
     return UA_Server_readNodeClass(ua, UA_NODEID_GUID(APP_NS, *reqId), &nc) == UA_STATUSCODE_GOOD;
+}
+
+void gds_approvals_withdraw(gds_server *s, const UA_Guid *reqId) {
+    if(!dialog_exists(s->ua, reqId))
+        return;
+    UA_StatusCode r = last_event(s->ua, UA_NODEID_GUID(APP_NS, *reqId),
+                                 "Request withdrawn: the application was unregistered");
+    if(r != UA_STATUSCODE_GOOD)
+        fprintf(stderr, "opengds: closing an approval dialog: %s\n", UA_StatusCode_name(r));
+    gds_approvals_drop(s, reqId);
 }
 
 /* Remove the dialogs whose request is not Pending any more (or all of

@@ -657,6 +657,9 @@ GDS_MUST_CHECK UA_StatusCode gds_approvals_raise(gds_server *s, const gds_reques
 GDS_MUST_CHECK UA_StatusCode gds_approvals_raise_kc(gds_server *s, const gds_kc_request *q,
                                                     const UA_String *appUri);
 void gds_approvals_drop(gds_server *s, const UA_Guid *reqId);
+/* The dialog of a request deleted with its application: its last event
+ * (Retain false), then gone. No answer is recorded. */
+void gds_approvals_withdraw(gds_server *s, const UA_Guid *reqId);
 /* The node role changed: re-synchronise the dialogs with the store on the
  * server thread (none on a STANDBY). Any thread. */
 void gds_approvals_role_changed(gds_server *s);

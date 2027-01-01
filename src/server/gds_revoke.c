@@ -295,7 +295,7 @@ static void collect_waiting(gds_server *s, waiting *w) {
  * happened. Server thread, not under storeLock. */
 static void end_dialogs(gds_server *s, const waiting *w) {
     for(size_t i = 0; i < w->nDialogs; i++)
-        gds_approvals_drop(s, &w->dialog[i]);
+        gds_approvals_withdraw(s, &w->dialog[i]);
     if(w->dialogsLeft > 0)
         fprintf(stderr, "opengds: UnregisterApplication: %zu approval dialogs remain\n",
                 w->dialogsLeft);
