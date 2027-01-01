@@ -362,9 +362,42 @@ static UA_StatusCode fill(UA_Server *ua, const UA_EventFilter *f, const hrow *r,
 
 /* ---- one node ---- */
 
+/* The events of one answer take *left bytes at most (gds_page_bytes): those
+ * from the first that does not fit on are left to the continuation point. The
+ * first of a node always comes. Returns how many of *he stay. */
+static size_t cut_events(UA_HistoryEvent *he, size_t *left) {
+    const UA_DataType *t = &UA_TYPES[UA_TYPES_HISTORYEVENTFIELDLIST];
+    size_t keep = 0;
+    for(; keep < he->eventsSize; keep++) {
+        const size_t size = UA_calcSizeBinary(&he->events[keep], t, NULL);
+        if(size > *left && keep > 0)
+            break;
+        *left -= size < *left ? size : *left;
+    }
+    for(size_t i = keep; i < he->eventsSize; i++)
+        UA_clear(&he->events[i], t);
+    he->eventsSize = keep; /* the array keeps its place; the rest is empty */
+    return keep;
+}
+
+/* The continuation point, if the first `kept` matches are not all: forward the
+ * next matching record that is not returned, backward below the oldest
+ * returned */
+static void cp_set(UA_HistoryReadResult *res, const scan_ctx *c, bool backward, size_t kept) {
+    const size_t n = c->n;
+    if(!c->more && kept >= n)
+        return;
+    int64_t at = c->next;
+    if(backward)
+        at = c->rows[(c->head + n - kept) % n].seq;
+    else if(kept < n)
+        at = c->rows[kept].seq;
+    cp_write(&res->continuationPoint, backward, at);
+}
+
 static UA_StatusCode read_node(gds_server *s, const UA_ReadEventDetails *d, bool release,
                                const UA_HistoryReadValueId *id, UA_HistoryReadResult *res,
-                               UA_HistoryEvent *he) {
+                               UA_HistoryEvent *he, size_t *left) {
     UA_NodeId server = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
     if(!UA_NodeId_equal(&id->nodeId, &server))
         return UA_STATUSCODE_BADHISTORYOPERATIONUNSUPPORTED;
@@ -410,11 +443,8 @@ static UA_StatusCode read_node(gds_server *s, const UA_ReadEventDetails *d, bool
         size_t k = q.backward ? (c.head + n - 1 - i) % n : i;
         r = fill(s->ua, f, &c.rows[k], &he->events[i]);
     }
-    if(r == UA_STATUSCODE_GOOD && c.more) {
-        /* forward: the next matching record; backward: below the oldest returned */
-        cp_write(&res->continuationPoint, q.backward,
-                 q.backward ? c.rows[c.head % n].seq : c.next);
-    }
+    if(r == UA_STATUSCODE_GOOD)
+        cp_set(res, &c, q.backward, n ? cut_events(he, left) : 0);
     for(size_t i = 0; i < n; i++)
         UA_Variant_clear(&c.rows[i].body);
     free(c.rows);
@@ -439,9 +469,10 @@ static void read_event(UA_Server *server, void *hdbContext, const UA_NodeId *ses
     const gds_session *ss = gds_session_get(sessionContext);
     bool allowed = ss && ss->securityMode == UA_MESSAGESECURITYMODE_SIGNANDENCRYPT &&
                    gds_session_has(sessionContext, GDS_ROLE_SECURITY_ADMIN);
+    size_t left = gds_page_bytes(s); /* for all nodes of the request */
     for(size_t i = 0; i < nodesSize && i < response->resultsSize; i++) {
         UA_HistoryReadResult *res = &response->results[i];
-        res->statusCode = allowed ? read_node(s, details, release, &nodes[i], res, data[i])
+        res->statusCode = allowed ? read_node(s, details, release, &nodes[i], res, data[i], &left)
                                   : UA_STATUSCODE_BADUSERACCESSDENIED;
     }
 }

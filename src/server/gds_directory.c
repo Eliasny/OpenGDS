@@ -304,7 +304,12 @@ static bool match(const UA_String *pattern, const UA_String *text) {
  * answers: a record that does not fit comes with the next call, and the
  * first one comes whole even if it has more URLs than MaxRecordsToReturn.
  * And an answer is never cut silently: more than GDS_MAX_QUERY_RECORDS
- * entries, when the caller asked for them, is Bad_ResponseTooLarge. */
+ * entries, when the caller asked for them, is Bad_ResponseTooLarge.
+ *
+ * The entries of an answer also take at most gds_page_bytes, as the message
+ * has a limit. QueryApplications then ends the page early, and NextRecordId
+ * says that there is more. QueryServers cannot say it, so it answers
+ * Bad_ResponseTooLarge, and the caller asks for fewer. */
 typedef enum { Q_APPS, Q_SERVERS } query_kind;
 
 typedef struct {
@@ -319,6 +324,7 @@ typedef struct {
     void *out;    /* UA_ApplicationDescription or UA_ServerOnNetwork
                    * [GDS_MAX_QUERY_RECORDS] */
     size_t n;
+    size_t bytes, budget; /* of the entries in out, encoded */
     int64_t last; /* identifier of the last record returned */
     bool more;
     UA_StatusCode r;
@@ -435,6 +441,11 @@ static UA_StatusCode on_network(const query_ctx *c, int64_t recordId,
     return r;
 }
 
+static const UA_DataType *out_type(query_kind k) {
+    return k == Q_APPS ? &UA_TYPES[UA_TYPES_APPLICATIONDESCRIPTION]
+                       : &UA_TYPES[UA_TYPES_SERVERONNETWORK];
+}
+
 static bool query_cb(void *p, int64_t recordId, const UA_ApplicationRecordDataType *rec) {
     query_ctx *c = p;
     if(recordId <= 0 || recordId > (int64_t)UINT32_MAX) {
@@ -454,14 +465,29 @@ static bool query_cb(void *p, int64_t recordId, const UA_ApplicationRecordDataTy
         c->r = UA_STATUSCODE_BADRESPONSETOOLARGE;
         return false;
     }
+    /* the record's entries, behind the ones that are counted */
+    const UA_DataType *t = out_type(c->kind);
+    size_t made = 0, size = 0;
     for(size_t i = 0; i < need && c->r == UA_STATUSCODE_GOOD; i++) {
-        if(c->kind == Q_APPS)
-            c->r = describe(c, rec, &((UA_ApplicationDescription *)c->out)[c->n]);
-        else
-            c->r = on_network(c, recordId, rec, i, &((UA_ServerOnNetwork *)c->out)[c->n]);
-        if(c->r == UA_STATUSCODE_GOOD)
-            c->n++;
+        void *to = (uint8_t *)c->out + (c->n + i) * t->memSize;
+        c->r = c->kind == Q_APPS ? describe(c, rec, to) : on_network(c, recordId, rec, i, to);
+        if(c->r == UA_STATUSCODE_GOOD) {
+            size += UA_calcSizeBinary(to, t, NULL);
+            made++;
+        }
     }
+    /* a record is never split, and the first comes whatever its size */
+    if(c->r == UA_STATUSCODE_GOOD && c->n > 0 && c->bytes + size > c->budget) {
+        for(size_t i = 0; i < made; i++)
+            UA_clear((uint8_t *)c->out + (c->n + i) * t->memSize, t);
+        if(c->kind == Q_APPS)
+            c->more = true;
+        else
+            c->r = UA_STATUSCODE_BADRESPONSETOOLARGE;
+        return false;
+    }
+    c->n += made;
+    c->bytes += size;
     c->last = recordId;
     return c->r == UA_STATUSCODE_GOOD;
 }
@@ -509,11 +535,6 @@ static UA_StatusCode query_inputs(size_t inputSize, const UA_Variant *input, que
     return r == UA_STATUSCODE_GOOD ? r : UA_STATUSCODE_BADINVALIDARGUMENT;
 }
 
-static const UA_DataType *out_type(query_kind k) {
-    return k == Q_APPS ? &UA_TYPES[UA_TYPES_APPLICATIONDESCRIPTION]
-                       : &UA_TYPES[UA_TYPES_SERVERONNETWORK];
-}
-
 static UA_StatusCode query(UA_Server *server, const UA_NodeId *sessionId, gds_server *s,
                            query_kind kind, size_t inputSize, const UA_Variant *input,
                            UA_Variant *output) {
@@ -533,6 +554,7 @@ static UA_StatusCode query(UA_Server *server, const UA_NodeId *sessionId, gds_se
         c.localesN = locales.arrayLength;
     }
     const UA_DataType *t = out_type(kind);
+    c.budget = gds_page_bytes(s);
     c.out = UA_Array_new(GDS_MAX_QUERY_RECORDS, t);
     if(!c.out) {
         UA_Variant_clear(&locales);

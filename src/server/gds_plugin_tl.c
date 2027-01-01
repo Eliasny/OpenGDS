@@ -444,14 +444,16 @@ static UA_StatusCode m_open(gds_server *s, gds_ptl *p, const UA_NodeId *sid, siz
     return r;
 }
 
-static UA_StatusCode m_read(ptl_handle *h, size_t n, const UA_Variant *in, size_t nOut,
-                            UA_Variant *out) {
+static UA_StatusCode m_read(ptl_handle *h, size_t most, size_t n, const UA_Variant *in,
+                            size_t nOut, UA_Variant *out) {
     if(n != 2 || !UA_Variant_hasScalarType(&in[1], &UA_TYPES[UA_TYPES_INT32]))
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     UA_Int32 len = *(UA_Int32 *)in[1].data;
     if(h->write || len < 0)
         return h->write ? UA_STATUSCODE_BADINVALIDSTATE : UA_STATUSCODE_BADINVALIDARGUMENT;
     size_t left = h->file.length - h->pos, take = (size_t)len < left ? (size_t)len : left;
+    if(take > most) /* gds_page_bytes; a shorter Read is allowed, as in tl_read */
+        take = most;
     UA_ByteString chunk = {take, take ? h->file.data + h->pos : NULL};
     UA_StatusCode r = set_out(out, nOut, &chunk, &UA_TYPES[UA_TYPES_BYTESTRING]);
     if(r == UA_STATUSCODE_GOOD)
@@ -768,7 +770,7 @@ static UA_StatusCode with_handle(gds_server *s, gds_ptl *p, UA_UInt32 id, const 
         update_open_count(s, p);
         return UA_STATUSCODE_GOOD;
     case UA_NS0ID_FILETYPE_READ:
-        return m_read(h, n, in, nOut, out);
+        return m_read(h, gds_page_bytes(s), n, in, nOut, out);
     case UA_NS0ID_FILETYPE_WRITE:
         return m_write(h, n, in);
     case UA_NS0ID_FILETYPE_GETPOSITION:

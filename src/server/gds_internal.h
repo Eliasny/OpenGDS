@@ -297,6 +297,8 @@ struct gds_server {
     gds_lockout *lockout;
     /* the limits and count of refused requests (gds_refused.c) */
     struct gds_refused *refused;
+    /* the library's GetRejectedList, under ours (gds_own_config.c) */
+    UA_MethodCallback libraryRejectedList;
     /* securityRejectedSessionCount before the ActivateSession in work, and
      * whether the access control plugin was asked in it (gds_access.c); the
      * server thread only */
@@ -735,6 +737,9 @@ GDS_MUST_CHECK UA_StatusCode gds_cond_set_two_state(UA_Server *ua, UA_NodeId c, 
  * for every group of the server without a certificate store. install: takes
  * the push management out; before the server runs. */
 void gds_own_accept_all(UA_CertificateGroup *g);
+/* The most bytes of an answer that OpenGDS cuts: four fifths of the server's
+ * MaxMessageSize, at most GDS_MAX_PAGE_BYTES (gds_server.c). */
+size_t gds_page_bytes(const gds_server *s);
 GDS_MUST_CHECK UA_StatusCode gds_own_config_install(gds_server *s);
 
 /* Plugin trust lists (gds_plugin_tl.c). Is this one of the FileType /

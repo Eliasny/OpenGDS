@@ -23,6 +23,7 @@
 #include "common/der_first.h"
 #include "common/monotonic.h"
 #include "common/no_prompt.h"
+#include "common/ua_limits.h"
 #include "common/banned.h"
 
 #define URL_MAX 600
@@ -372,6 +373,17 @@ static UA_StatusCode set_issuers(UA_ServerConfig *c, const gds_buf *leaf, const 
     return UA_STATUSCODE_GOOD;
 }
 
+_Static_assert((size_t)GDS_MSG_MAX_SIZE / 5 * 4 == GDS_MAX_PAGE_BYTES, "gds_page_bytes");
+/* what stands around the events of a Publish answer fits into 64 KiB */
+_Static_assert((GDS_MAX_AUDIT_BODY + 1024) * GDS_MAX_NOTIFICATIONS <= GDS_MSG_MAX_SIZE - 65536,
+               "a Publish answer of the largest events");
+
+size_t gds_page_bytes(const gds_server *s) {
+    const UA_UInt32 max = UA_Server_getConfig(s->ua)->tcpMaxMsgSize;
+    const size_t page = (size_t)max / 5 * 4;
+    return max == 0 || page > GDS_MAX_PAGE_BYTES ? GDS_MAX_PAGE_BYTES : page;
+}
+
 static UA_StatusCode configure(UA_ServerConfig *c, const gds_server_config *cfg,
                                const gds_buf *leaf, const gds_buf *extra,
                                const gds_buf *caCert, gds_server *s) {
@@ -381,6 +393,8 @@ static UA_StatusCode configure(UA_ServerConfig *c, const gds_server_config *cfg,
     /* open62541's default is 100 of each (docs/perf.md finding 1) */
     c->maxSessions = (UA_UInt16)(cfg->maxSessions ? cfg->maxSessions : GDS_DEFAULT_SESSIONS);
     c->maxSecureChannels = (UA_UInt16)(c->maxSessions + c->maxSessions / 10);
+    gds_ua_limits_server(c);
+    c->maxNotificationsPerPublish = GDS_MAX_NOTIFICATIONS;
     gds_embed_configure(c, s);
     /* Accept-all at channel level (see the file comment); user
      * certificates only with a DefaultUserTokenGroup trust list. */

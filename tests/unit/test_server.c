@@ -101,6 +101,15 @@ static void test_service_level(gds_server *s) {
     CHECK_EQ_INT(gds_server_role(s), GDS_NODE_PRIMARY);
 }
 
+/* One message of 1.25 MiB at most, in buffers of 64 KiB (common/limits.h),
+ * not the library's 512 MiB. */
+static void test_message_limits(const UA_ServerConfig *c) {
+    CHECK_EQ_INT(c->tcpBufSize, 65536);
+    CHECK_EQ_INT(c->tcpMaxMsgSize, 1310720);
+    CHECK_EQ_INT(c->tcpMaxChunks, 320);
+    CHECK_EQ_INT(c->maxNotificationsPerPublish, 16);
+}
+
 /* Sessions only over SignAndEncrypt; None only for discovery. */
 static void test_endpoints(gds_server *s) {
     UA_ServerConfig *c = UA_Server_getConfig(gds_server_ua(s));
@@ -277,6 +286,7 @@ int main(int argc, char **argv) {
         const UA_ServerConfig *uc = UA_Server_getConfig(gds_server_ua(s));
         CHECK_EQ_INT(uc->maxSessions, GDS_DEFAULT_SESSIONS);
         CHECK_EQ_INT(uc->maxSecureChannels, GDS_DEFAULT_SESSIONS + GDS_DEFAULT_SESSIONS / 10);
+        test_message_limits(uc);
         test_endpoints(s);
         test_service_level(s);
         test_read_only(s);
