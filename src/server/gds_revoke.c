@@ -351,9 +351,10 @@ static bool row_of_serial(void *ctx, const gds_cert_row *row) {
 }
 
 /* Which CAs gds_server_revoke_serial's serial goes to: the one that signed
- * the certificate, given or else stored under the serial; for a certificate
- * that cannot be read, the type's; with neither certificate nor type, every
- * one. l->issuers has room for all. */
+ * the certificate, given or else stored under the serial (a certificate that
+ * no CA here signed is an orphan, and the call fails); where the store has no
+ * row for the serial, or no cert_scan, the type's; with neither certificate
+ * nor type, every one. l->issuers has room for all. */
 static gds_status serial_cas(gds_server *s, const UA_ByteString *certificate,
                              const UA_NodeId *certificateType, serial_list *l) {
     gds_ca_issuer type = GDS_CA_ISSUER_RSA;

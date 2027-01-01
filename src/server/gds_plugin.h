@@ -793,8 +793,9 @@ GDS_MUST_CHECK gds_status gds_server_set_keycred_source(struct gds_server *s,
  * certificate stored under the serial (a store with cert_scan), else the
  * issuer of certificateType; else, with both NULL, every issuer this
  * server has, so a serial whose certificate is lost (a signer journal
- * entry that never reached the store) is on every CRL. Idempotent: a serial already on a CRL stays
- * there once. Then, as after RevokeCertificate, the certificate is taken
+ * entry that never reached the store) is on every CRL. Idempotent: a
+ * serial already on a CRL stays there once. Then, as after
+ * RevokeCertificate, the certificate is taken
  * out of the trust lists that hold it (the DefaultApplicationGroup's and
  * the plugins' own), which get the new CRL and a new LastUpdateTime; a
  * failure of that part is logged and does not change the result.
