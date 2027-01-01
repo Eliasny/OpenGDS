@@ -118,6 +118,7 @@ static int attempt(gdsd_renew *r) {
     if(gdsd_own_not_after(&r->newCert, until, sizeof(until)) != GDS_OK)
         until[0] = '\0';
     fprintf(stderr, "opengdsd: the GDS's own certificate was renewed; valid until %s\n", until);
+    fprintf(stderr, "opengdsd: " GDSD_OWN_PINNED "\n"); /* it always replaces one */
     gds_buf_free(&r->cert);
     r->cert = r->newCert;
     r->newCert = (gds_buf){0};
