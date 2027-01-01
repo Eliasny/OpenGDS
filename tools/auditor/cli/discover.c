@@ -18,6 +18,7 @@
 
 #include "common/buf.h"
 #include "common/limits.h"
+#include "uaclient.h"
 #include "x509util.h"
 
 #include "common/banned.h"
@@ -61,7 +62,8 @@ static UA_Client *new_client(void) {
     UA_ClientConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.logging = UA_Log_Stdout_new(UA_LOGLEVEL_FATAL);
-    if(!cfg.logging || UA_ClientConfig_setDefault(&cfg) != UA_STATUSCODE_GOOD) {
+    if(!cfg.logging || UA_ClientConfig_setDefault(&cfg) != UA_STATUSCODE_GOOD ||
+       uac_discovery_config(&cfg) != UA_STATUSCODE_GOOD) {
         UA_ClientConfig_clear(&cfg);
         return NULL;
     }

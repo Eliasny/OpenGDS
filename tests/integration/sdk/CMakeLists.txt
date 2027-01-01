@@ -18,3 +18,10 @@ if(TARGET gdsaudit)
                      "${CMAKE_CURRENT_BINARY_DIR}/pair-run")
     set_tests_properties(integration_sdk_pair PROPERTIES TIMEOUT 300)
 endif()
+
+if(TARGET gdsaudit)
+    add_test(NAME integration_sdk_auditor
+             COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run_sdk_auditor.sh" "${CMAKE_BINARY_DIR}"
+                     "${CMAKE_CURRENT_BINARY_DIR}/auditor-run")
+    set_tests_properties(integration_sdk_auditor PROPERTIES TIMEOUT 300)
+endif()
