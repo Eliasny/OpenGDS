@@ -86,4 +86,7 @@ $B/tests/sdk/sdk_client read --pki c --url $DEV --app-uri urn:example:c \
 $B/tests/sdk/sdk_client call --pki c --url $DEV --app-uri urn:example:c World
 ```
 
-The tests that run them are in `tests/integration/sdk`; `integration_ui_session` (`tests/ui`) uses `sdk_server` as a server without an endpoint without security.
+The tests that run them are in `tests/integration/sdk`. Other tests use them where they need an ordinary peer:
+
+- `sdk_client pull` is the pulling application in `integration_pull_vs_opengdsd`, `integration_mdns_watch`, `integration_ui_session`, `integration_ui_manager` (but for one renewal with `pull_test_client --break renew-always`) and `integration_ui_pages`.
+- `sdk_server` is the server without an endpoint without security in `integration_ui_session`.

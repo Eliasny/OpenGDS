@@ -1,9 +1,11 @@
 #!/bin/sh
 # OpenGDS Manager's pages against opengdsd: see test_ogm_pages.c for the
-# steps. Two requests wait, the test's certificates and revocation lists are
-# made here with openssl ca (one directory per CA, no authorityKeyIdentifier
-# in a list, and each list's number set here, so "newer" never depends on the
-# clock). The test stops the server with SIGSTOP and kills it at the end.
+# steps. The applications' certificates and requests are sdk_client's
+# (tests/sdk). Two requests wait, the test's certificates and revocation lists
+# are made here with openssl ca (one directory per CA, no
+# authorityKeyIdentifier in a list, and each list's number set here, so
+# "newer" never depends on the clock). The test stops the server with SIGSTOP
+# and kills it at the end.
 # Usage: run_ogm_pages.sh <build-dir> <work-dir>
 # SPDX-License-Identifier: MPL-2.0
 set -u
@@ -14,7 +16,7 @@ PORT=${OPENGDS_PORT:-4865}
 GDSD="$B/src/daemon/opengdsd"
 SIGNER="$B/src/signer/opengds-signer"
 GDSADM="$B/src/daemon/gdsadm"
-PULL="$B/tools/auditor/pull_test_client"
+SDKC="$B/tests/sdk/sdk_client"
 TEST="$B/tests/ui/test_ogm_pages"
 URL="opc.tcp://127.0.0.1:$PORT"
 P=urn:example:plant
@@ -76,9 +78,11 @@ start_gds() {
         sleep 0.1
     done
 }
-pull() { # pull <app-uri> <pki-dir>
-    "$PULL" --gds "$URL" --pki "$2" --trust "$W/ca/ca.der" --crl "$W/ca/ca.crl" \
-        --user admin --password-file "$W/admin.pw" --app-uri "$1"
+pull() { # pull <app-uri> <pki-dir> [extra...]
+    u=$1 k=$2
+    shift 2
+    "$SDKC" pull --gds "$URL" --pki "$k" --trust "$W/ca/ca.der" --crl "$W/ca/ca.crl" \
+        --user admin --password-file "$W/admin.pw" --app-uri "$u" "$@"
 }
 
 conf auto
@@ -100,8 +104,13 @@ PID=""
 # two requests wait
 conf manual
 start_gds
-pull "$P:press2" "$W/pki-press2" > "$W/wait-press2.log" 2>&1 || fail "request of press2"
-pull "$P:hmi1" "$W/pki-hmi1" > "$W/wait-hmi1.log" 2>&1 || fail "request of hmi1"
+# each asks once and leaves its request waiting: exit 3
+for a in press2 hmi1; do
+    pull "$P:$a" "$W/pki-$a" --poll-seconds 0 > "$W/wait-$a.log" 2>&1
+    RC=$?
+    [ $RC = 3 ] || fail "request of $a: exit $RC, not 3"
+    grep -q "^sdk_client: pending " "$W/wait-$a.log" || fail "request of $a does not wait"
+done
 
 # ---- the certificates and lists of the trust list's steps ----
 K="$W/pki"
