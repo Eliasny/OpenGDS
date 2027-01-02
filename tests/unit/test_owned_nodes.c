@@ -335,6 +335,8 @@ static void test_ns0_nodes(gds_server *s) {
 static void test_other_nodes(gds_server *s) {
     refused(s, "Directory", UA_NODEID_NUMERIC(s->ns, UA_GDSID_DIRECTORY));
     refused(s, "DiscoveryAdmin", UA_NODEID_NUMERIC(s->ns, UA_GDSID_WELLKNOWNROLE_DISCOVERYADMIN));
+    refused(s, "RegisterNeedsDiscoveryAdmin",
+            UA_NODEID_STRING(1, "Directory.RegisterNeedsDiscoveryAdmin"));
     /* a Property of a GDS object that open62541 numbered in namespace 0 */
     UA_NodeId policies = child(s, UA_NODEID_STRING(s->ns, "KeyCredentialManagement/mqtt"), s->ns,
                                "SecurityPolicyUris", NULL);
@@ -623,7 +625,14 @@ static void test_method_under_declaration(gds_server *s) {
 
 /* ---- setup ---- */
 
+static bool no_registration(void *ctx, const gds_caller *c, const gds_registration_change *ch) {
+    (void)ctx, (void)c, (void)ch;
+    return false;
+}
+
 static void setup(gds_server *s, const char *dir) {
+    /* its Property is a node of OpenGDS as well */
+    CHECK(gds_server_set_registration_rights_hook(s, no_registration, NULL) == GDS_OK);
     CHECK(gds_server_add_namespace(s, EMBED_NS, &ns) == GDS_OK);
     UA_NodeId obj = UA_NODEID_NUMERIC(ns, OWN_OBJ), objects = UA_NS0ID(OBJECTSFOLDER);
     CHECK(gds_server_add_object(s, &obj, &objects, "Embedder", NULL) == GDS_OK);
