@@ -1,7 +1,7 @@
 #!/bin/sh
 # T1 pull tracer: opengdsd with opengds-signer, end to end on localhost.
 #   1. gdsaudit gds: every T0 spec test, verdicts pinned in expected/opengds.csv
-#   2. pull_test_client: register, sign, FinishRequest, trust list
+#   2. sdk_client (tests/sdk): register, sign, FinishRequest, trust list
 #   2b. test_cert_rules: the codes for certificate requests (12 §7.9), from two
 #      channels with different client certificates
 #   3. restart opengdsd: records, certificates and the GDS's own certificate
@@ -36,7 +36,7 @@ SIGNER="$B/src/signer/opengds-signer"
 GDSADM="$B/src/daemon/gdsadm"
 GDSCTL="$B/src/gdsctl/gdsctl"
 AUDIT="$B/tools/auditor/gdsaudit"
-PULL="$B/tools/auditor/pull_test_client"
+SDKC="$B/tests/sdk/sdk_client"
 RULES="$B/tests/integration/pull/test_cert_rules"
 
 rm -rf "$W"
@@ -101,11 +101,12 @@ start_gds "$W/gds1.log"
     --user registrar --password-file "$W/registrar.pw" --work "$W/auditor" \
     --allow-changes --poll-seconds 10 --expect "$EXPECT" || fail "gdsaudit verdicts differ"
 
-echo "=============== 2. pull_test_client -> opengdsd ==============="
-"$PULL" --gds "opc.tcp://127.0.0.1:$PORT" --pki "$W/pki-pull" --trust "$W/ca/ca.der" \
+echo "=============== 2. sdk_client -> opengdsd ==============="
+"$SDKC" pull --gds "opc.tcp://127.0.0.1:$PORT" --pki "$W/pki-pull" --trust "$W/ca/ca.der" \
     --crl "$W/ca/ca.crl" --user registrar --password-file "$W/registrar.pw" \
-    > "$W/pull1.log" 2>&1 || { cat "$W/pull1.log"; fail "first pull run"; }
-expect "PULL WORKFLOW COMPLETE" "$W/pull1.log"
+    --app-uri urn:opengds:test:pullclient > "$W/pull1.log" 2>&1 \
+    || { cat "$W/pull1.log"; fail "first pull run"; }
+expect "sdk_client: PULL COMPLETE" "$W/pull1.log"
 OWN1=$(sha256sum "$W/data/own/cert.der" | cut -d' ' -f1)
 
 echo "=============== 2b. certificate requests: codes, and the same client certificate ==============="
@@ -118,11 +119,12 @@ start_gds "$W/gds2.log"
 grep -q "issuing the GDS's own certificate" "$W/gds2.log" && fail "own certificate reissued"
 OWN2=$(sha256sum "$W/data/own/cert.der" | cut -d' ' -f1)
 [ "$OWN1" = "$OWN2" ] || fail "own certificate changed across restart"
-"$PULL" --gds "opc.tcp://127.0.0.1:$PORT" --pki "$W/pki-pull" --trust "$W/ca/ca.der" \
+"$SDKC" pull --gds "opc.tcp://127.0.0.1:$PORT" --pki "$W/pki-pull" --trust "$W/ca/ca.der" \
     --crl "$W/ca/ca.crl" --user registrar --password-file "$W/registrar.pw" \
-    > "$W/pull2.log" 2>&1 || { cat "$W/pull2.log"; fail "second pull run"; }
-expect "already registered" "$W/pull2.log"
-expect "updateRequired = false" "$W/pull2.log"
+    --app-uri urn:opengds:test:pullclient > "$W/pull2.log" 2>&1 \
+    || { cat "$W/pull2.log"; fail "second pull run"; }
+expect "sdk_client: already registered" "$W/pull2.log"
+expect "sdk_client: updateRequired = false" "$W/pull2.log"
 
 echo "=============== 4. gdsadm reads the live store ==============="
 "$GDSADM" apps list --store "$W/data/opengds.db" > "$W/apps.txt" || fail "gdsadm apps list"
@@ -150,11 +152,11 @@ if command -v systemd-socket-activate > /dev/null 2>&1; then
     echo "signer_socket = $SOCK" >> "$W/socket.conf"
     cp "$W/socket.conf" "$W/opengds.conf"
     start_gds "$W/gds3.log"
-    "$PULL" --gds "opc.tcp://127.0.0.1:$PORT" --pki "$W/pki-pull2" --trust "$W/ca/ca.der" \
+    "$SDKC" pull --gds "opc.tcp://127.0.0.1:$PORT" --pki "$W/pki-pull2" --trust "$W/ca/ca.der" \
         --crl "$W/ca/ca.crl" --user registrar --password-file "$W/registrar.pw" \
         --app-uri "urn:opengds:pull-tracer:second" > "$W/pull3.log" 2>&1 \
         || { cat "$W/pull3.log" "$W/activate.log"; fail "pull through the socket-activated signer"; }
-    expect "PULL WORKFLOW COMPLETE" "$W/pull3.log"
+    expect "sdk_client: PULL COMPLETE" "$W/pull3.log"
     stop_gds
     kill "$ACT" 2>/dev/null
     ACT="" # gone: the trap below must not signal its number again
@@ -207,11 +209,11 @@ echo "signer_socket = $LSOCK" >> "$W/listen.conf"
 cp "$W/listen.conf" "$W/opengds.conf"
 for n in 1 2; do # the second start is a second connection to the same signer
     start_gds "$W/gds-listen$n.log"
-    "$PULL" --gds "opc.tcp://127.0.0.1:$PORT" --pki "$W/pki-listen$n" --trust "$LCA/ca.der" \
+    "$SDKC" pull --gds "opc.tcp://127.0.0.1:$PORT" --pki "$W/pki-listen$n" --trust "$LCA/ca.der" \
         --crl "$LCA/ca.crl" --user registrar --password-file "$W/registrar.pw" \
         --app-uri "urn:opengds:pull-tracer:listen$n" > "$W/pull-listen$n.log" 2>&1 \
         || { cat "$W/pull-listen$n.log" "$W/listen.log"; fail "pull through signer --listen ($n)"; }
-    expect "PULL WORKFLOW COMPLETE" "$W/pull-listen$n.log"
+    expect "sdk_client: PULL COMPLETE" "$W/pull-listen$n.log"
     [ "$(stat -c %a "$W/data-listen/opengds.db")" = "640" ] || fail "store is not 0640"
     stop_gds
 done
@@ -221,7 +223,7 @@ kill "$LST" 2>/dev/null
 echo "=============== 7. manual approval (gdsadm approvals) ==============="
 sed -e 's/^approval = .*/approval = manual/' "$W/base.conf" > "$W/opengds.conf"
 start_gds "$W/gds-manual.log"
-"$PULL" --gds "opc.tcp://127.0.0.1:$PORT" --pki "$W/pki-manual" --trust "$W/ca/ca.der" \
+"$SDKC" pull --gds "opc.tcp://127.0.0.1:$PORT" --pki "$W/pki-manual" --trust "$W/ca/ca.der" \
     --crl "$W/ca/ca.crl" --user registrar --password-file "$W/registrar.pw" \
     --app-uri "urn:opengds:pull-tracer:manual" --poll-seconds 60 > "$W/pull-manual.log" 2>&1 &
 PC=$!
@@ -242,7 +244,7 @@ expect "BadUserAccessDenied" "$W/approve-denied.log"
 "$GDSADM" approvals approve $ADM --user approver --comment "pull tracer" "$RID" \
     > "$W/approve.log" 2>&1 || { cat "$W/approve.log"; fail "gdsadm approvals approve"; }
 wait "$PC" || { cat "$W/pull-manual.log"; fail "pull after approval"; }
-expect "PULL WORKFLOW COMPLETE" "$W/pull-manual.log"
+expect "sdk_client: PULL COMPLETE" "$W/pull-manual.log"
 "$GDSADM" approvals list --store "$W/data/opengds.db" > "$W/pending.txt"
 [ -s "$W/pending.txt" ] && { cat "$W/pending.txt"; fail "requests still wait after approval"; }
 
@@ -261,16 +263,17 @@ sed -e "s#^data_dir = .*#data_dir = $R/data#" -e "s#^ca_dir = .*#ca_dir = $R/ca#
     "$W/base.conf" > "$W/opengds.conf"
 start_gds "$W/gds-restored.log"
 # a client from before the backup, then a new one; both trust the original CA
-"$PULL" --gds "opc.tcp://127.0.0.1:$PORT" --pki "$W/pki-pull" --trust "$W/ca/ca.der" \
+"$SDKC" pull --gds "opc.tcp://127.0.0.1:$PORT" --pki "$W/pki-pull" --trust "$W/ca/ca.der" \
     --crl "$W/ca/ca.crl" --user registrar --password-file "$W/registrar.pw" \
-    > "$W/pull-restored1.log" 2>&1 || { cat "$W/pull-restored1.log"; fail "pull after the restore"; }
-expect "already registered" "$W/pull-restored1.log"
-expect "updateRequired = false" "$W/pull-restored1.log"
-"$PULL" --gds "opc.tcp://127.0.0.1:$PORT" --pki "$W/pki-restored" --trust "$W/ca/ca.der" \
+    --app-uri urn:opengds:test:pullclient > "$W/pull-restored1.log" 2>&1 \
+    || { cat "$W/pull-restored1.log"; fail "pull after the restore"; }
+expect "sdk_client: already registered" "$W/pull-restored1.log"
+expect "sdk_client: updateRequired = false" "$W/pull-restored1.log"
+"$SDKC" pull --gds "opc.tcp://127.0.0.1:$PORT" --pki "$W/pki-restored" --trust "$W/ca/ca.der" \
     --crl "$W/ca/ca.crl" --user registrar --password-file "$W/registrar.pw" \
     --app-uri "urn:opengds:pull-tracer:restored" > "$W/pull-restored2.log" 2>&1 \
     || { cat "$W/pull-restored2.log"; fail "new client after the restore"; }
-expect "PULL WORKFLOW COMPLETE" "$W/pull-restored2.log"
+expect "sdk_client: PULL COMPLETE" "$W/pull-restored2.log"
 stop_gds
 for f in ca.der nistP256/ca.der nistP384/ca.der token/token.der; do
     cmp "$W/ca/$f" "$R/ca/$f" || fail "opengdsd made a new $f after the restore"
@@ -279,14 +282,14 @@ echo "=============== 9. a revocation reaches the next pull run ==============="
 cp "$W/base.conf" "$W/opengds.conf"
 start_gds "$W/gds-revoke.log"
 pull_run() { # pull_run <pki> <name in the ApplicationUri> <log>
-    "$PULL" --gds "opc.tcp://127.0.0.1:$PORT" --pki "$1" --trust "$W/ca/ca.der" \
+    "$SDKC" pull --gds "opc.tcp://127.0.0.1:$PORT" --pki "$1" --trust "$W/ca/ca.der" \
         --crl "$W/ca/ca.crl" --user registrar --password-file "$W/registrar.pw" \
         --app-uri "urn:opengds:pull-tracer:$2" > "$3" 2>&1 || { cat "$3"; fail "pull run of $2"; }
 }
 pull_run "$W/pki-revoked" revoked "$W/pull-revoked.log"
 # another certificate issued, and a restart: the list is still the same
 pull_run "$W/pki-manual" manual "$W/pull-same.log"
-expect "trust list unchanged since the last download: skipped" "$W/pull-same.log"
+expect "sdk_client: trust list unchanged since the last download: skipped" "$W/pull-same.log"
 "$GDSADM" certs revoke urn:opengds:pull-tracer:revoked --revoke-cert "$W/pki-revoked/own/cert.der" \
     --gds "opc.tcp://127.0.0.1:$PORT" --cert "$W/pki-manual/own/cert.der" \
     --key "$W/pki-manual/own/private/key.der" --trust "$W/ca/ca.der" --crl "$W/ca/ca.crl" \
@@ -295,10 +298,10 @@ expect "trust list unchanged since the last download: skipped" "$W/pull-same.log
 pull_run "$W/pki-manual" manual "$W/pull-changed.log"
 grep -q "skipped" "$W/pull-changed.log" && fail "the trust list was not fetched after a revocation"
 FOUND=no
-for f in "$W/pki-manual/trusted/crl/"*; do cmp -s "$f" "$W/ca/ca.crl" && FOUND=yes; done
+for f in "$W/pki-manual/ApplCerts/trusted/crl/"*; do cmp -s "$f" "$W/ca/ca.crl" && FOUND=yes; done
 [ "$FOUND" = yes ] || fail "the client does not have the CA's new CRL"
 pull_run "$W/pki-manual" manual "$W/pull-same2.log"
-expect "trust list unchanged since the last download: skipped" "$W/pull-same2.log"
+expect "sdk_client: trust list unchanged since the last download: skipped" "$W/pull-same2.log"
 stop_gds
 echo "=============== 10. verify-audit after UnregisterApplication ==============="
 sed -e "s#^data_dir = .*#data_dir = $W/data-audit#" -e "s#^ca_dir = .*#ca_dir = $W/ca-audit#" \
@@ -306,7 +309,7 @@ sed -e "s#^data_dir = .*#data_dir = $W/data-audit#" -e "s#^ca_dir = .*#ca_dir = 
 start_gds "$W/gds-audit.log"
 C="$W/ca-audit"
 for n in gone byid stays; do
-    "$PULL" --gds "opc.tcp://127.0.0.1:$PORT" --pki "$W/pki-$n" --trust "$C/ca.der" \
+    "$SDKC" pull --gds "opc.tcp://127.0.0.1:$PORT" --pki "$W/pki-$n" --trust "$C/ca.der" \
         --crl "$C/ca.crl" --user registrar --password-file "$W/registrar.pw" \
         --app-uri "urn:opengds:pull-tracer:$n" > "$W/pull-$n.log" 2>&1 \
         || { cat "$W/pull-$n.log"; fail "pull run of $n"; }

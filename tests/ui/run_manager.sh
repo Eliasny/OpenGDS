@@ -10,7 +10,8 @@
 # (test_ogm_rights.c), and the buttons and the status bar for the
 # administrator and, in runs of their own, for the three other users. Last,
 # the GDS is stopped under a signed-in Manager (--lost), which must offer
-# Connect again.
+# Connect again. The applications' certificates are pulled with sdk_client
+# (tests/sdk), the renewal of hmi1 with pull_test_client.
 # Usage: run_manager.sh <build-dir> <work-dir> [picture-dir]
 # SPDX-License-Identifier: MPL-2.0
 set -u
@@ -23,6 +24,7 @@ GDSD="$B/src/daemon/opengdsd"
 SIGNER="$B/src/signer/opengds-signer"
 GDSADM="$B/src/daemon/gdsadm"
 PULL="$B/tools/auditor/pull_test_client"
+SDKC="$B/tests/sdk/sdk_client"
 MANAGER="$B/src/ui/opengds-manager"
 RIGHTS="$B/tests/ui/test_ogm_rights"
 URL="opc.tcp://127.0.0.1:$PORT"
@@ -95,7 +97,7 @@ stop_gds() {
 pull() { # pull <app-uri> <pki-dir> [extra...]
     u=$1 k=$2
     shift 2
-    "$PULL" --gds "$URL" --pki "$k" --trust "$W/ca/ca.der" --crl "$W/ca/ca.crl" \
+    "$SDKC" pull --gds "$URL" --pki "$k" --trust "$W/ca/ca.der" --crl "$W/ca/ca.crl" \
         --user registrar --password-file "$W/admin.pw" --app-uri "$u" "$@"
 }
 
@@ -129,11 +131,16 @@ stop_gds
 # requests wait from now on: a first certificate (press2), a renewal (hmi1)
 conf manual
 start_gds
-# (the pull client asks once and leaves its request waiting; renew-always
-# makes hmi1 renew a certificate that is still good)
-pull "$P:press2" "$W/pki-press2" > "$W/wait-press2.log" 2>&1 || fail "request of press2"
-pull "$P:hmi1" "$W/pki-hmi1" --break renew-always > "$W/wait-hmi1.log" 2>&1 \
-    || fail "request of hmi1"
+# (the client asks once and leaves its request waiting: exit 3)
+pull "$P:press2" "$W/pki-press2" --poll-seconds 0 > "$W/wait-press2.log" 2>&1
+RC=$?
+[ $RC = 3 ] || fail "request of press2: exit $RC, not 3"
+grep -q "^sdk_client: pending " "$W/wait-press2.log" || fail "request of press2 does not wait"
+# the stand-in, for its --break renew-always: hmi1 renews a certificate that is
+# still good
+"$PULL" --gds "$URL" --pki "$W/pki-hmi1" --trust "$W/ca/ca.der" --crl "$W/ca/ca.crl" \
+    --user registrar --password-file "$W/admin.pw" --app-uri "$P:hmi1" --break renew-always \
+    > "$W/wait-hmi1.log" 2>&1 || fail "request of hmi1"
 N=$("$GDSADM" approvals list --store "$W/data/opengds.db" | grep -c "$P:press2\|$P:hmi1")
 [ "$N" = 2 ] || fail "$N requests wait, not 2"
 
