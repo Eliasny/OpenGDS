@@ -8,7 +8,8 @@
 #      Annex D); skipped where the host cannot open the multicast socket
 #   4. gdsadm watch --json: ConditionRefresh works before the first
 #      Condition (patch 0008); a certificate request that waits for approval
-#      (approval = manual) shows as its DialogCondition, live
+#      (approval = manual) shows as its DialogCondition, live; the request is
+#      made by sdk_client (tests/sdk)
 #   5. gdsadm watch (text) started later: ConditionRefresh shows the
 #      waiting request (OPC 10000-9 §5.5.7); approving it ends the wait
 #   6. a running gdsadm watch --json shows the answer and the comment of
@@ -25,7 +26,7 @@ GDSD="$B/src/daemon/opengdsd"
 SIGNER="$B/src/signer/opengds-signer"
 GDSADM="$B/src/daemon/gdsadm"
 AUDIT="$B/tools/auditor/gdsaudit"
-PULL="$B/tools/auditor/pull_test_client"
+SDKC="$B/tests/sdk/sdk_client"
 URL="opc.tcp://127.0.0.1:$PORT"
 
 rm -rf "$W"
@@ -135,7 +136,7 @@ until grep -q "Created the MonitoredItem" "$W/gds.log"; do
     [ $i -gt 300 ] && fail "gdsadm watch did not subscribe in 30 s"
     sleep 0.1
 done
-"$PULL" --gds "$URL" --pki "$W/pki" --trust "$W/ca/ca.der" --crl "$W/ca/ca.crl" \
+"$SDKC" pull --gds "$URL" --pki "$W/pki" --trust "$W/ca/ca.der" --crl "$W/ca/ca.crl" \
     --user registrar --password-file "$W/admin.pw" --app-uri "urn:opengds:mdns-watch:device" \
     --poll-seconds 60 > "$W/pull.log" 2>&1 &
 PC=$!
@@ -164,10 +165,10 @@ RID=$("$GDSADM" approvals list --store "$W/data/opengds.db" | grep "urn:opengds:
 "$GDSADM" approvals approve --url "$URL" --password-file "$W/admin.pw" --trust "$W/ca/ca.der" \
     --crl "$W/ca/ca.crl" --user approver "$RID" > "$W/approve.log" 2>&1 || fail "approve"
 wait "$PC" || { cat "$W/pull.log"; fail "pull after approval"; }
-expect "PULL WORKFLOW COMPLETE" "$W/pull.log"
+expect "sdk_client: PULL COMPLETE" "$W/pull.log"
 
 echo "=============== 6. gdsadm watch: the answer to a request ==============="
-"$PULL" --gds "$URL" --pki "$W/pki2" --trust "$W/ca/ca.der" --crl "$W/ca/ca.crl" \
+"$SDKC" pull --gds "$URL" --pki "$W/pki2" --trust "$W/ca/ca.der" --crl "$W/ca/ca.crl" \
     --user registrar --password-file "$W/admin.pw" --app-uri "urn:opengds:mdns-watch:other" \
     --poll-seconds 60 > "$W/pull2.log" 2>&1 &
 PC=$!
@@ -203,7 +204,11 @@ grep '"eventType":"AuditConditionRespondEventType"' "$W/watch-reject.json" > "$W
     || fail "no audit event of the answer"
 expect '"selectedResponse":1' "$W/answer.json"
 expect '"comment":"unknown device"' "$W/answer.json"
-wait "$PC" # it ends without a certificate
+# it ends without a certificate: FinishRequest is refused
+wait "$PC"
+RC=$?
+[ $RC = 1 ] || { cat "$W/pull2.log"; fail "the refused request: exit $RC, not 1"; }
+expect "^sdk_client: FinishRequest: BadRequestNotAllowed$" "$W/pull2.log"
 BG=""
 
 echo "=============== 7. gdsadm watch refuses a wrong password ==============="

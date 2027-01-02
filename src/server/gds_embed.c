@@ -8,13 +8,17 @@
  *      job's output pointer in the in-flight table, queue it, and return
  *      Good_CompletesAsynchronously.
  *   2. Worker: build the caller view (gds_caller.c), check the method's
- *      Roles, Privileges and security mode, run the callback on job-owned
+ *      Roles, Privileges and security mode, run the callback (or, for a
+ *      rights or registration job, the embedder's hook) on job-owned
  *      memory, push the job onto the done list and wake the server thread
  *      with a timed callback. No lock of ours is held across a call into
  *      open62541.
  *   3. Server thread, drain: for each done job whose output pointer is
  *      still set, move the outputs and call
  *      UA_Server_setAsyncCallMethodResult; free the job.
+ *      A registration that the embedder's hook was asked about is a job
+ *      of this pool too: when it allowed, the Method runs again here, but
+ *      not for a Session that was closed meanwhile.
  *   4. Cancel callback (timeout, Cancel service, UA_Server_delete; under
  *      the server lock): clear the job's output pointer. No lock taken.
  * The in-flight table and output pointers are touched only on the server
@@ -61,10 +65,13 @@ struct gds_job {
     UA_Guid app;
     bool approval; /* A22: the approval hook, not may_manage */
     bool allowed;
+    bool registration, regHasStored; /* the registration hook, not may_manage */
+    uint32_t regAction;
     size_t outSize; /* a rights check writes open62541's outputs itself */
     UA_NodeId sessionId;
     gds_session snap; /* the session as it was at the call; job-owned */
     UA_NodeId objectId;
+    UA_ApplicationRecordDataType regStored;
     UA_Variant *in;
     size_t nIn;
     UA_Variant *out; /* job-owned outputs */
@@ -106,6 +113,7 @@ static void job_free(gds_job *j) {
     UA_String_clear(&j->snap.securityPolicyUri);
     UA_ByteString_clear(&j->snap.clientCert);
     UA_NodeId_clear(&j->methodId);
+    UA_ApplicationRecordDataType_clear(&j->regStored);
     if(j->ctx && j->ctxFree)
         j->ctxFree(j->ctx);
     free(j);
@@ -146,6 +154,24 @@ static void run_rights(gds_job *j) {
         gds_caller_buf_clear(&cb);
 }
 
+/* The embedder's registration hook, on a worker. */
+static void run_registration(gds_job *j) {
+    gds_caller_buf cb;
+    gds_status st = gds_caller_build(j->s, &j->sessionId, &j->snap, &cb);
+    gds_registration_change c = {GDS_PLUGIN_ABI_MAJOR, GDS_PLUGIN_ABI_MINOR, sizeof(c),
+                                 j->regAction,         NULL,                 NULL};
+    if(j->regHasStored)
+        c.stored = &j->regStored;
+    UA_StatusCode r = UA_STATUSCODE_GOOD;
+    if(j->regAction != GDS_REGISTRATION_UNREGISTER)
+        r = gds_in_record(j->nIn, j->in, 0, &c.proposed);
+    j->allowed = st == GDS_OK && r == UA_STATUSCODE_GOOD &&
+                 j->s->mayRegister(j->s->mayRegisterCtx, &cb.view, &c);
+    j->status = j->allowed ? UA_STATUSCODE_GOOD : UA_STATUSCODE_BADUSERACCESSDENIED;
+    if(st == GDS_OK)
+        gds_caller_buf_clear(&cb);
+}
+
 static void run_deferred(gds_job *j) {
     gds_caller_buf cb;
     gds_status st = gds_caller_build(j->s, &j->sessionId, &j->snap, &cb);
@@ -165,7 +191,10 @@ static void run_job(gds_job *j) {
         return;
     }
     if(j->gdsMethod) {
-        run_rights(j);
+        if(j->registration)
+            run_registration(j);
+        else
+            run_rights(j);
         return;
     }
     gds_caller_buf cb;
@@ -231,30 +260,45 @@ static gds_status pool_start(gds_server *s) {
     return GDS_OK;
 }
 
-/* The may_manage hook refused and the method does not run: its audit event,
+/* The may_manage or registration hook refused and the method does not run: its audit event,
  * if it has one. Uses the job's copies only. */
 static void audit_hook_refused(gds_server *s, gds_job *j) {
     gds_certmgr_hook_refused(s, j->gdsMethod, &j->sessionId, &j->snap, j->nIn, j->in);
     gds_keycred_hook_refused(s, j->gdsMethod, &j->sessionId, &j->snap, &j->objectId, j->nIn,
                              j->in);
+    gds_directory_hook_refused(s, j->gdsMethod, &j->sessionId, &j->snap, j->nIn, j->in);
 }
 
 /* A14/A22: the GDS method itself, on the server thread, with the hook's
  * answer on the job's copy of the session. */
 static void rerun_gds_method(UA_Server *server, gds_server *s, gds_job *j) {
     UA_StatusCode r = j->status;
+    bool run = j->allowed || j->approval;
     if(j->approval) { /* A22: run again either way, with the answer */
         j->snap.approvalAsked = true;
         j->snap.approvalGranted = j->allowed;
         j->snap.approvalApp = j->app;
+    } else if(j->allowed && j->registration) {
+        /* CloseSession answers the calls that still wait with
+         * Bad_SessionClosed (OPC 10000-4 §5.7.4.1): this one must not happen
+         * after that. The Session cannot close between this test and the
+         * write, both on the server thread. */
+        if(gds_access_session_live(&j->sessionId)) {
+            j->snap.regGranted = true;
+            j->snap.regAction = j->regAction;
+            j->snap.regStored = j->regHasStored ? &j->regStored : NULL;
+        } else { /* not run, nothing recorded; the library drops the answer */
+            run = false;
+            r = UA_STATUSCODE_BADSESSIONCLOSED;
+        }
     } else if(j->allowed) {
         j->snap.managedGranted = true;
         j->snap.managedApp = j->app;
     }
-    if(j->allowed || j->approval) {
+    if(run) {
         r = j->gdsMethod(server, &j->sessionId, &j->snap, &j->methodId, s, &j->objectId, NULL,
                          j->nIn, j->in, j->outSize, j->output);
-    } else {
+    } else if(!j->allowed) {
         audit_hook_refused(s, j);
     }
     /* deferred again (rights, then approval): the new job answers; the
@@ -879,6 +923,39 @@ UA_StatusCode gds_embed_defer_rights(gds_server *s, UA_MethodCallback fn, const 
     return enqueue(s, slot, j, output);
 }
 
+UA_StatusCode gds_embed_defer_registration(
+    gds_server *s, UA_MethodCallback fn, const UA_NodeId *sessionId, void *sessionContext,
+    const UA_NodeId *methodId, const UA_NodeId *objectId, uint32_t action,
+    UA_ApplicationRecordDataType *stored, size_t inputSize, const UA_Variant *input,
+    size_t outputSize, UA_Variant *output) {
+    const gds_session *ss = sessionContext;
+    if(!s->mayRegister || !ss || ss->regGranted || s->plugWorkers == 0)
+        return UA_STATUSCODE_BADUSERACCESSDENIED;
+    size_t slot = free_slot(s);
+    if(slot == GDS_PLUGIN_QUEUE)
+        return UA_STATUSCODE_BADSERVERTOOBUSY;
+    gds_job *j = NULL;
+    UA_StatusCode r =
+        job_new(NULL, ss, sessionId, objectId, inputSize, input, outputSize, &j);
+    if(r != UA_STATUSCODE_GOOD)
+        return r;
+    j->s = s;
+    j->gdsMethod = fn;
+    j->registration = true;
+    j->regAction = action;
+    if(stored) {
+        j->regStored = *stored;
+        UA_ApplicationRecordDataType_init(stored);
+        j->regHasStored = true;
+    }
+    r = UA_NodeId_copy(methodId, &j->methodId);
+    if(r != UA_STATUSCODE_GOOD) {
+        job_free(j);
+        return r;
+    }
+    return enqueue(s, slot, j, output);
+}
+
 UA_StatusCode gds_embed_defer_approval(gds_server *s, UA_MethodCallback fn,
                                        const UA_NodeId *sessionId, void *sessionContext,
                                        const UA_NodeId *methodId, const UA_NodeId *objectId,
@@ -955,6 +1032,30 @@ gds_status gds_server_set_application_rights_hook(gds_server *s, gds_may_manage_
         return st;
     s->mayManage = fn;
     s->mayManageCtx = ctx;
+    return GDS_OK;
+}
+
+/* Has the loop turned, or gds_server_run started them? */
+static bool threads_up(gds_server *s) {
+    pthread_mutex_lock(&s->plugLock);
+    bool up = s->threadsUp;
+    pthread_mutex_unlock(&s->plugLock);
+    return up;
+}
+
+gds_status gds_server_set_registration_rights_hook(gds_server *s, gds_may_register_fn fn,
+                                                   void *ctx) {
+    if(!s)
+        return GDS_EINVAL;
+    if(__atomic_load_n(&s->started, __ATOMIC_ACQUIRE) || threads_up(s))
+        return GDS_ESTATE;
+    gds_status st = fn ? gds_embed_pool_start(s) : GDS_OK;
+    if(st == GDS_OK)
+        st = gds_ua_status(gds_directory_hook_changed(s, fn != NULL));
+    if(st != GDS_OK)
+        return st;
+    s->mayRegister = fn;
+    s->mayRegisterCtx = ctx;
     return GDS_OK;
 }
 

@@ -2,12 +2,14 @@
  *
  * OPC 10000-12 §7.9.3, §7.9.4 and §8.5.9 ask for the event of a
  * StartSigningRequest, StartNewKeyPairRequest or StartRequest also when the
- * call fails. Anyone who can open a session can make such a call, so what a
- * caller without the right leaves in the log is limited: per session and for
- * the whole server, the arguments to REFUSED_ARGS_MAX bytes. A call beyond
- * a limit is only counted. The count goes into the log with the next of these
- * events, or as a record of its own before any other record and when the
- * server stops.
+ * call fails. With a registration rights hook set, refused
+ * RegisterApplication, UpdateApplication and UnregisterApplication calls are
+ * recorded here too, within the same limits. Anyone who can open a session
+ * can make such a call, so what a caller without the right leaves in the log
+ * is limited: per session and for the whole server, the arguments to
+ * REFUSED_ARGS_MAX bytes. A call beyond a limit is only counted. The count
+ * goes into the log with the next of these events, or as a record of its own
+ * before any other record and when the server stops.
  *
  * One refused call makes the log grow by at most about 6 KiB: the
  * InputArguments (at most 4,096 bytes), a Message (under 256), a user name (at
@@ -160,10 +162,10 @@ static void count(struct gds_refused *r, unsigned long long n) {
     pthread_mutex_unlock(&r->lock);
 }
 
-void gds_refused_audit(gds_server *s, const UA_NodeId *sessionId, const void *sessionContext,
-                       UA_UInt32 eventType, UA_UInt32 method, unsigned gdsRole,
-                       const gds_event_field *extra, size_t nExtra, const UA_Variant *args,
-                       size_t nArgs, UA_StatusCode status) {
+void gds_refused_audit_why(gds_server *s, const UA_NodeId *sessionId, const void *sessionContext,
+                           UA_UInt32 eventType, UA_UInt32 method, unsigned gdsRole,
+                           const gds_event_field *extra, size_t nExtra, const UA_Variant *args,
+                           size_t nArgs, UA_StatusCode status, const char *why) {
     struct gds_refused *r = s->refused;
     /* a STANDBY's store is read-only */
     if(!gds_store_has_audit(s->store) || gds_server_role(s) == GDS_NODE_STANDBY)
@@ -185,7 +187,8 @@ void gds_refused_audit(gds_server *s, const UA_NodeId *sessionId, const void *se
                           "not recorded", before, before == 1 ? "" : "s",
                           before == 1 ? "was" : "were") != GDS_OK)
         left[0] = '\0';
-    if(gds_path(msg, sizeof(msg), "%s%s%s%s", UA_StatusCode_name(status),
+    if(gds_path(msg, sizeof(msg), "%s%s%s%s%s%s", UA_StatusCode_name(status),
+                why ? "; " : "", why ? why : "",
                 hasCert ? "; certificate " : "", hasCert ? cert : "", left) != GDS_OK)
         msg[0] = '\0';
     gds_status st = gds_method_audit_unflushed(s, gds_session_actor(sessionContext), eventType,
@@ -197,8 +200,17 @@ void gds_refused_audit(gds_server *s, const UA_NodeId *sessionId, const void *se
     }
 }
 
+void gds_refused_audit(gds_server *s, const UA_NodeId *sessionId, const void *sessionContext,
+                       UA_UInt32 eventType, UA_UInt32 method, unsigned gdsRole,
+                       const gds_event_field *extra, size_t nExtra, const UA_Variant *args,
+                       size_t nArgs, UA_StatusCode status) {
+    gds_refused_audit_why(s, sessionId, sessionContext, eventType, method, gdsRole, extra, nExtra,
+                          args, nArgs, status, NULL);
+}
+
 /* The count as a record of its own, for SecurityAdmin. It stands for calls of
- * any of the three Methods, so it is a plain AuditEventType. The NodeSet marks
+ * any of the three request Methods, and with a registration rights hook of the
+ * Directory's three too, so it is a plain AuditEventType. The NodeSet marks
  * that type abstract, as it does AuditUpdateMethodEventType, which OpenGDS
  * raises for a failed revocation; no clause of OPC 10000-12 forbids it. */
 void gds_refused_flush(gds_server *s) {

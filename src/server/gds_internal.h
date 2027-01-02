@@ -263,6 +263,9 @@ struct gds_server {
     /* CertificateManager rights hook (UASM ask A14); fixed before run */
     gds_may_manage_fn mayManage;
     void *mayManageCtx;
+    /* Registration rights hook; fixed before run */
+    gds_may_register_fn mayRegister;
+    void *mayRegisterCtx;
     /* Approval hook (UASM ask A22); fixed before run */
     gds_approve_fn approve;
     void *approveCtx;
@@ -360,6 +363,27 @@ GDS_MUST_CHECK UA_StatusCode gds_embed_defer_rights(gds_server *s, UA_MethodCall
                                                     const UA_NodeId *objectId, const UA_Guid *app,
                                                     size_t inputSize, const UA_Variant *input,
                                                     size_t outputSize, UA_Variant *output);
+/* RegisterApplication, UpdateApplication or UnregisterApplication without
+ * another right: ask the embedder's registration hook on a worker and, if it
+ * allows and the Session is still open, run fn again on the server thread.
+ * stored: NULL for REGISTER; else moved into the job when one is made (it is
+ * empty then). Good_CompletesAsynchronously; Bad_UserAccessDenied without a
+ * hook or a worker or when the hook has answered; Bad_ServerTooBusy when the
+ * queue is full. */
+GDS_MUST_CHECK UA_StatusCode gds_embed_defer_registration(
+    gds_server *s, UA_MethodCallback fn, const UA_NodeId *sessionId, void *sessionContext,
+    const UA_NodeId *methodId, const UA_NodeId *objectId, uint32_t action,
+    UA_ApplicationRecordDataType *stored, size_t inputSize, const UA_Variant *input,
+    size_t outputSize, UA_Variant *output);
+/* The registration hook refused the caller of fn (gds_embed.c): the event of
+ * the request, if fn is one of the three Directory Methods above. */
+void gds_directory_hook_refused(gds_server *s, UA_MethodCallback fn, const UA_NodeId *sessionId,
+                                void *sessionContext, size_t inputSize, const UA_Variant *input);
+/* Binds those Methods for a server with (hook) or without a registration
+ * hook, and makes or removes the Property Directory.RegisterNeedsDiscoveryAdmin.
+ * Bad_NodeIdExists, and nothing changed: the program has a node of that
+ * NodeId. Before the server runs. */
+GDS_MUST_CHECK UA_StatusCode gds_directory_hook_changed(gds_server *s, bool hook);
 /* A22: StartSigningRequest for app would wait for an administrator; ask
  * the embedder's approval hook on a worker, then run fn again on the
  * server thread with the answer on the session copy (approvalAsked).
@@ -404,6 +428,11 @@ void gds_refused_audit(gds_server *s, const UA_NodeId *sessionId, const void *se
                        UA_UInt32 eventType, UA_UInt32 method, unsigned gdsRole,
                        const gds_event_field *extra, size_t nExtra, const UA_Variant *args,
                        size_t nArgs, UA_StatusCode status);
+/* The same, with why after the status in the Message; NULL: none. */
+void gds_refused_audit_why(gds_server *s, const UA_NodeId *sessionId, const void *sessionContext,
+                           UA_UInt32 eventType, UA_UInt32 method, unsigned gdsRole,
+                           const gds_event_field *extra, size_t nExtra, const UA_Variant *args,
+                           size_t nArgs, UA_StatusCode status, const char *why);
 /* "sha256:<64 hex>" of a DER certificate; false for an empty one or a buffer
  * that is too short. */
 bool gds_cert_sha256_text(const UA_ByteString *der, char *out, size_t outLen);

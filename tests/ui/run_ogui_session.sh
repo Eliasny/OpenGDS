@@ -1,8 +1,8 @@
 #!/bin/sh
 # The frontends' session (src/ui/ogui_session.c) against opengdsd: see
-# test_ogui_session.c for the steps. A pull client asks for a certificate
-# first (approval = manual), so a request waits; the test approves it
-# through the session, and the pull client must then finish. sdk_server
+# test_ogui_session.c for the steps. sdk_client (tests/sdk) asks for a
+# certificate first (approval = manual), so a request waits; the test approves
+# it through the session, and sdk_client must then finish. sdk_server
 # (tests/sdk) is a second server, one without an endpoint without security.
 # Usage: run_ogui_session.sh <build-dir> <work-dir>
 # SPDX-License-Identifier: MPL-2.0
@@ -14,7 +14,7 @@ PORT=${OPENGDS_PORT:-4858}
 GDSD="$B/src/daemon/opengdsd"
 SIGNER="$B/src/signer/opengds-signer"
 GDSADM="$B/src/daemon/gdsadm"
-PULL="$B/tools/auditor/pull_test_client"
+SDKC="$B/tests/sdk/sdk_client"
 TEST="$B/tests/ui/test_ogui_session"
 SDKS="$B/tests/sdk/sdk_server"
 SDK_PORT=${OPENGDS_SDK_PORT:-6440}
@@ -82,7 +82,7 @@ until listening "$W/sdk.log"; do
 done
 
 # a request that waits for approval before the session subscribes
-"$PULL" --gds "$URL" --pki "$W/pki" --trust "$W/ca/ca.der" --crl "$W/ca/ca.crl" \
+"$SDKC" pull --gds "$URL" --pki "$W/pki" --trust "$W/ca/ca.der" --crl "$W/ca/ca.crl" \
     --user registrar --password-file "$W/admin.pw" --app-uri "urn:opengds:ui-session:device" \
     --poll-seconds 90 > "$W/pull.log" 2>&1 &
 PC=$!
@@ -101,7 +101,7 @@ cat "$W/test.log"
 [ $RC = 0 ] || fail "test_ogui_session"
 wait "$PC" || fail "the pull client did not finish after the approval"
 PC=""
-grep -q "PULL WORKFLOW COMPLETE" "$W/pull.log" || fail "pull workflow"
+grep -q "sdk_client: PULL COMPLETE" "$W/pull.log" || fail "pull workflow"
 # the approval was audited with the session's user and comment
 "$GDSADM" approvals list --store "$W/data/opengds.db" | grep -q "urn:opengds:ui-session:device" \
     && fail "the request still waits"

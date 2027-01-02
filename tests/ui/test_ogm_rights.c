@@ -169,6 +169,8 @@ int main(int argc, char **argv) {
                "root (DiscoveryAdmin, RegistrationAuthorityAdmin, CertificateAuthorityAdmin, "
                "SecurityAdmin)");
     check_text("nobody", 0, "nobody");
+    check_text("x", OGM_MAY_REGISTER, "x (DiscoveryAdmin)");
+    check_text("x", OGM_MAY_REGISTER | OGM_REGISTER_PROVES_NO_ROLE, "x");
 
     OguiSession *s[N_USERS];
     UA_UInt16 ns = 0;
