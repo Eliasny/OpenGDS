@@ -821,6 +821,22 @@ static int check_own_cert(const adm_files *f, const UA_TrustListDataType *tl) {
     return 1;
 }
 
+static void report_left(const char *uri, UA_StatusCode r) {
+    if(r != UA_STATUSCODE_GOOD)
+        fprintf(stderr, "gdsadm: %s: the Session could not be closed after the change: %s; the "
+                        "device keeps it until its timeout\n", uri, UA_StatusCode_name(r));
+}
+
+/* ApplyChanges closes the SecureChannel (12 §7.10.9), and a Session without
+ * one is not closed: it is got back first */
+static void close_device(gdsc_session *dev, bool applied, const char *uri) {
+    if(!dev)
+        return;
+    if(applied)
+        report_left(uri, gdsc_session_rejoin(dev));
+    gdsc_session_close(dev);
+}
+
 /* Steps 3-5 with the device's record and trust list in hand */
 static int push_to_device(const adm_args *a, adm_files *f, sign_ctx *sc, const char *url,
                           const UA_TrustListDataType *tl) {
@@ -851,7 +867,12 @@ static int push_to_device(const adm_args *a, adm_files *f, sign_ctx *sc, const c
     }
     push_report rep;
     gds_status s = push_run(gdsc_session_client(dev), &job, &rep);
-    gdsc_session_close(dev);
+    /* Over Reverse Connect the check below takes a Session of its own. By a
+     * URL the device's Session is got back once it presents the certificate */
+    if(a->reversePort) {
+        close_device(dev, rep.applied, a->uri);
+        dev = NULL;
+    }
     print_report(&rep, url);
     print_host_advice(&rep, url);
     int rc = s == GDS_OK ? 0 : 1;
@@ -868,6 +889,7 @@ static int push_to_device(const adm_args *a, adm_files *f, sign_ctx *sc, const c
         else
             rc = report("the device does not present the issued certificate", r);
     }
+    close_device(dev, rep.applied, a->uri);
     push_report_clear(&rep);
     return rc;
 }
@@ -1640,6 +1662,7 @@ int gdsadm_push_setup(int argc, char **argv) {
     j.certificateType = GDSC_RSA_SHA256_APP_CERT;
     push_setup_report rep;
     gds_status s = push_setup_run(&j, &rep);
+    report_left(a.serverUri, rep.sessionLeft);
     if(a.serverUrl)
         report_device_host(&f, a.serverUrl, rep.failedCode);
     printf("before: State %s, InApplicationSetup %s\n", state_name(rep.before.state),

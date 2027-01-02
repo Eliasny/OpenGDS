@@ -14,6 +14,8 @@ OpenGDS manages devices that cannot pull their own certificates with the push mo
 6. Calls ApplyChanges if any step asked for it (§7.7.2). If a step fails after the device accepted an earlier one, it calls CancelChanges (§7.10.2).
 7. Checks that the device's endpoints now present the issued certificate.
 
+ApplyChanges closes the SecureChannel, and the device may keep the Session (§7.10.9). `gdsadm` therefore connects again once the device presents the certificate, takes the same Session back and closes it; `push setup` does so before its next connection. Where it cannot, it says so on standard error, the device keeps the Session until its timeout, and the exit code is that of the command without this.
+
 ## Example
 
 ```sh
@@ -68,6 +70,8 @@ A target is due:
 - for GetRejectedList (§7.10.12) every `push_rejected_interval` seconds.
 
 Every job waits a random delay of up to `push_jitter` seconds, so that many targets do not all connect at the same moment. After a failure the target waits `push_backoff_min` seconds, then twice as long after each further failure, up to `push_backoff_max`, plus the jitter.
+
+ApplyChanges closes the SecureChannel, and the device may keep the Session (§7.10.9). Once the wait for the new certificate is over, the engine connects again, takes the same Session back and closes it. If it cannot, for example because the device is not back yet, the log says that the device keeps the Session until its timeout; the job's result is not changed by this.
 
 With redundancy, only the primary pushes. A standby does nothing, and a node that becomes primary looks at every target again.
 
@@ -188,6 +192,8 @@ The endpoint is the one with the highest SecurityLevel among the policies
 direct connection. The device's certificate and ApplicationUri are checked
 the same way. A listening port takes any caller, so `--server-uri` (or the
 record's ApplicationUri for `push now`) is required.
+
+Over Reverse Connect only the device opens connections, so `gdsadm` does not take the Session back after ApplyChanges closed the SecureChannel: `push now` and `push setup` say on standard error that the device keeps it until its timeout.
 
 ## Applications that pull (Annex G.1)
 

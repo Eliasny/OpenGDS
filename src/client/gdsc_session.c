@@ -3,6 +3,7 @@
 #include "gdsc_session.h"
 
 #include <open62541/client_config_default.h>
+#include <open62541/client_highlevel.h>
 #include <open62541/plugin/certificategroup.h>
 #include <openssl/crypto.h>
 #include <openssl/x509v3.h>
@@ -859,6 +860,43 @@ void gdsc_session_close(gdsc_session *s) {
     }
     UA_String_clear(&s->policy);
     free(s);
+}
+
+static bool session_live(UA_Client *c) {
+    UA_SecureChannelState channel = UA_SECURECHANNELSTATE_CLOSED;
+    UA_SessionState session = UA_SESSIONSTATE_CLOSED;
+    UA_Client_getState(c, &channel, &session, NULL);
+    return channel == UA_SECURECHANNELSTATE_OPEN && session == UA_SESSIONSTATE_ACTIVATED;
+}
+
+static UA_StatusCode read_state(UA_Client *c) {
+    UA_Variant v;
+    UA_Variant_init(&v);
+    const UA_StatusCode r = UA_Client_readValueAttribute(
+        c, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_STATE), &v);
+    UA_Variant_clear(&v);
+    return r;
+}
+
+UA_StatusCode gdsc_session_rejoin(gdsc_session *s) {
+    UA_Client *c = s->client;
+    /* The client may not have read the Server's close yet: only a request
+     * tells whether the channel is still there */
+    if(session_live(c)) {
+        const UA_StatusCode asked = read_state(c);
+        if(session_live(c))
+            return asked == UA_STATUSCODE_BADTIMEOUT ? asked : UA_STATUSCODE_GOOD;
+    }
+    if(UA_Client_getConfig(c)->noReconnect)
+        return UA_STATUSCODE_BADNOTCONNECTED;
+    /* The library keeps the endpoint, with the Server certificate of before.
+     * Without it, it asks for the endpoints again and keeps the Session */
+    UA_StatusCode r = UA_Client_disconnectSecureChannel(c);
+    if(r == UA_STATUSCODE_GOOD)
+        r = read_state(c);
+    if(session_live(c))
+        return UA_STATUSCODE_GOOD;
+    return r != UA_STATUSCODE_GOOD ? r : UA_STATUSCODE_BADSESSIONNOTACTIVATED;
 }
 
 UA_StatusCode gdsc_discovery_config(UA_ClientConfig *cc) {

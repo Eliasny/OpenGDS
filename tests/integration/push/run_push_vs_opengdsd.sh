@@ -169,9 +169,11 @@ echo "=============== 2. the device, self-signed, trusting the GDS CA ==========
 # --break deprecated-policy adds Basic128Rsa15/Basic256 endpoints, which
 # present the RsaMinApplicationCertificateType certificate: the push replaces
 # only the RsaSha256 one (12 §7.8.4), and gdsadm must not expect it on them.
+# Room for one Session: a command gets its own only if the one before it closed
+# its Session, also after ApplyChanges closed the SecureChannel (12 §7.10.9).
 "$DEV" --port "$DEV_PORT" --pki "$W/pki-dev" --trust "$W/ca/ca.der" --crl "$W/ca/ca.crl" \
     --trust "$W/foreign.der" --admin-cert "$ADM_CERT" --admin-cert "$W/foreign.der" \
-    --break deprecated-policy > "$W/device.log" 2>&1 &
+    --max-sessions 1 --break deprecated-policy > "$W/device.log" 2>&1 &
 DPID=$!
 wait_log "$DPID" "$W/device.log" push_test_server
 DEV_CERT=$(ls "$W"/pki-dev/ApplCerts/own/certs/selfsigned*.der 2>/dev/null | head -1)

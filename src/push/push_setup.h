@@ -146,6 +146,9 @@ typedef struct {
     push_setup_state before;  /* step 1 */
     push_setup_state after;   /* step 5 */
     push_report push;         /* step 3; push_setup_report_clear frees it */
+    /* Not Good: after ApplyChanges the Session of steps 1-3 could not be had
+     * back, so the device keeps it until its timeout */
+    UA_StatusCode sessionLeft;
     bool adminAdded;
     size_t anonymousRemoved;
     bool done;                /* the device left the setup state */
